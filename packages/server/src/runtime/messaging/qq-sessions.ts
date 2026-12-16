@@ -45,6 +45,8 @@ interface QQOwner {
 interface QQIsolation extends QQOwner {
   checkMemory(): Promise<void>;
   privatePreferences?: boolean;
+  // A formerly opted-in binding can still honor an owner's erase request.
+  eraseRetained?: boolean;
 }
 
 interface QQRotation {
@@ -58,6 +60,10 @@ interface QQRotation {
 export function qqPrivateRouteKey(chat: QQChat, boundAt: string, agentId: string) {
   if (!/^c2c:\S+$/.test(chat.chatId)) throw new Error("Expected a private QQ chat");
   return "session:private:v1:" + qqSessionDigest(chat, boundAt, agentId);
+}
+
+export function qqOrdinaryRouteKey(chat: QQChat, boundAt: string, agentId: string) {
+  return "session:v1:" + qqSessionDigest(chat, boundAt, agentId);
 }
 
 // A first message allocates a runtime, a workspace and a sidebar row. Charge attempts
@@ -172,14 +178,14 @@ export function createQQSessionResolver(
     if (
       previous?.sessionId !== original?.sessionId ||
       previous?.createdAt !== original?.createdAt ||
+      previous?.resetAtMs !== original?.resetAtMs ||
       previous?.key !== original?.key
     )
       throw new Error("QQ chat route changed during creation");
     const { sessionId } = child;
     const kind = chat.chatId.startsWith("group:") ? "群聊" : "私聊";
     sessions.updateTitleIfNull(sessionId, `QQ ${kind} · ${key.slice(-10)}`);
-    // Publish the route and retained fields in one storage operation. A
-    // reset must never leave the old trace attached to a cleared profile.
+    // A reset must never leave the old trace attached to a cleared profile.
     let preferences;
     let resetAtMs;
     if (isolation?.privatePreferences && chat.chatId.startsWith("c2c:")) {
@@ -190,6 +196,29 @@ export function createQQSessionResolver(
         if (!rotation.active()) throw new Error("Private QQ request cancelled");
         preferences = updateQQPreferences(preferences, rotation.reset, rotation.sentAtMs);
         if (!preferences) throw new Error("Stale private QQ request");
+      }
+    } else if (isolation?.eraseRetained && chat.chatId.startsWith("c2c:")) {
+      resetAtMs = rotation?.sentAtMs ?? previous?.resetAtMs;
+      if (rotation) {
+        if (!rotation.active()) throw new Error("Private QQ request cancelled");
+        // Clear and detach the suspended trace in one write before publishing
+        // the new ordinary route. Never copy retained fields to that route.
+        const dormant = qqPrivateRouteKey(chat, initial.boundAt, agentFor(parent));
+        const saved = conversations.get("qq", chat.accountId, dormant);
+        if (saved) {
+          if (saved.key !== dormant) throw new Error("Invalid private QQ route");
+          const retained = updateQQPreferences(
+            readQQPreferences(saved.preferences),
+            rotation.reset,
+            rotation.sentAtMs,
+          );
+          if (!retained) throw new Error("Stale private QQ request");
+          conversations.put("qq", chat.accountId, dormant, {
+            key: dormant,
+            resetAtMs,
+            preferences: retained,
+          });
+        }
       }
     }
     conversations.put("qq", chat.accountId, key, {
@@ -212,11 +241,17 @@ export function createQQSessionResolver(
     const { parent, boundAt } = initial;
     // Conversation storage is shared by every saved binding for the same bot.
     // Include the binding's lifetime, and keep openids out of titles and keys.
-    const personal = isolation?.privatePreferences && chat.chatId.startsWith("c2c:");
-    if (rotation && !personal) throw new Error("Private QQ preferences are disabled");
+    const direct = chat.chatId.startsWith("c2c:");
+    const personal = isolation?.privatePreferences && direct;
+    if (
+      rotation &&
+      !personal &&
+      !(direct && isolation?.eraseRetained && rotation.reset !== "session")
+    )
+      throw new Error("Private QQ preferences are disabled");
     const key = personal
       ? qqPrivateRouteKey(chat, boundAt, agentFor(parent))
-      : "session:v1:" + qqSessionDigest(chat, boundAt, agentFor(parent));
+      : qqOrdinaryRouteKey(chat, boundAt, agentFor(parent));
     // A queued task may only use its original route. Never join a new
     // allocation or repair a missing route on its behalf.
     const pending = opening.get(key);

@@ -163,13 +163,14 @@ describe("private QQ route lifetime", () => {
   const fresh = { reset: "session" as const, active: () => true, sentAtMs: 20 };
   function setup() {
     const f = fixture();
-    const handle = (on: boolean) =>
+    const handle = (on: boolean, eraseRetained = false) =>
       createQQSessionResolver(
         { ...f.deps, agentId: "private" },
         {
           parent: f.parent,
           boundAt: f.binding.createdAt,
           privatePreferences: on,
+          eraseRetained,
           checkMemory: async () => {},
         },
       );
@@ -216,6 +217,36 @@ describe("private QQ route lifetime", () => {
     expect(f.read()).toMatchObject({ sessionId: cleared });
     expect(f.read()?.preferences).toEqual({ avoid: ["香菜"], updatedAt: 21, clearedAt: 21 });
     expect(f.rows.has(first)).toBe(true);
+  });
+
+  it("limits paused rotation to private erasure and rejects a stale request", async () => {
+    const f = setup();
+    const first = await f.resolve(dm);
+    f.seed();
+    const paused = f.handle(false, true);
+    const erase = { ...fresh, reset: "name" as const };
+    await expect(paused(chat, erase)).rejects.toThrow("disabled");
+    await expect(paused(dm, fresh)).rejects.toThrow("disabled");
+    await expect(paused(dm, { ...erase, sentAtMs: 9 })).rejects.toThrow("Stale");
+    expect(f.read()).toMatchObject({ sessionId: first, preferences: { name: "小林" } });
+  });
+
+  it("cannot restore an erased name if publishing the ordinary route fails", async () => {
+    const f = setup();
+    const original = await f.resolve(dm);
+    f.seed();
+    const paused = f.handle(false, true);
+    const put = f.deps.conversations.put;
+    const write = vi.spyOn(f.deps.conversations, "put").mockImplementation((...args) => {
+      if (args[2].startsWith("session:v1:")) throw new Error("Disk full");
+      put(...args);
+    });
+    await expect(paused(dm, { ...fresh, reset: "name" })).rejects.toThrow("Disk full");
+    write.mockRestore();
+    expect(f.read()?.sessionId).toBeUndefined();
+    expect(f.read()?.preferences).toEqual({ avoid: ["香菜"], updatedAt: 20, clearedAt: 20 });
+    expect(await f.resolve(dm)).not.toBe(original);
+    expect(f.read()?.preferences).toEqual({ avoid: ["香菜"], updatedAt: 20, clearedAt: 20 });
   });
 
   it("keeps a newer connection's route if an old allocation finishes last", async () => {
