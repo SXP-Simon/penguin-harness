@@ -1,8 +1,11 @@
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { MessagingBindingRow } from "@prismshadow/penguin-library-messaging/repos/messaging-bindings";
-import { createQQReplay } from "../src/runtime/messaging/qq-policy.js";
+import { createQQPolicy, createQQReplay } from "../src/runtime/messaging/qq-policy.js";
 import { createQQSessionResolver } from "../src/runtime/messaging/qq-sessions.js";
 import { sessionRow } from "./fixtures/session.js";
+import { makeTempRoot } from "./helpers.js";
 
 describe("QQ binding replay state", () => {
   function start() {
@@ -71,39 +74,43 @@ function fixture() {
   const saved = new Map<string, Record<string, unknown>>();
   let sequence = 0;
   let now = 0;
+  const creating = vi.fn(async (_sessionId: string) => {});
   const createSession = vi.fn(async ({ agentId }: { agentId: string }) => {
     const sessionId = `child-${++sequence}`;
-    rows.set(
-      sessionId,
-      sessionRow(sessionId, {
-        agentId,
-        workspace: `/tmp/${sessionId}`,
-        approvalMode: "deny-all",
-      }),
-    );
-    return { sessionId };
-  });
-  function restart(agentId?: string) {
-    return createQQSessionResolver({
+    const row = sessionRow(sessionId, {
       agentId,
-      sessions: {
-        findById: (id) => rows.get(id) ?? null,
-        updateTitleIfNull: (id, title) => {
-          rows.get(id)!.title ??= title;
-        },
-      },
-      service: { createSession },
-      conversations: {
-        get: (channel, account, key) => saved.get(JSON.stringify([channel, account, key])) ?? null,
-        put: (channel, account, key, state) => {
-          saved.set(JSON.stringify([channel, account, key]), state);
-        },
-      },
-      bindings: { findEnabled: (id) => enabled.get(id) ?? null },
-      now: () => now,
+      workspace: `/tmp/${sessionId}`,
+      approvalMode: "deny-all",
+      sandbox: { mode: "read-only", network: "none" },
     });
+    rows.set(sessionId, row);
+    const created = { ...row };
+    await creating(sessionId);
+    return created;
+  });
+  const deps: Parameters<typeof createQQSessionResolver>[0] = {
+    sessions: {
+      findById: (id) => rows.get(id) ?? null,
+      updateTitleIfNull: (id, title) => {
+        rows.get(id)!.title ??= title;
+      },
+    },
+    service: { createSession },
+    conversations: {
+      get: (channel, account, key) => saved.get(JSON.stringify([channel, account, key])) ?? null,
+      put: (channel, account, key, state) => {
+        saved.set(JSON.stringify([channel, account, key]), state);
+      },
+    },
+    bindings: { findEnabled: (id) => enabled.get(id) ?? null },
+    now: () => now,
+  };
+  function restart(agentId?: string) {
+    return createQQSessionResolver({ ...deps, agentId });
   }
   return {
+    deps,
+    creating,
     resolve: restart(),
     restart,
     parent,
@@ -117,6 +124,110 @@ function fixture() {
     },
   };
 }
+
+async function isolated() {
+  const f = fixture();
+  const root = await makeTempRoot();
+  await writeFile(
+    join(root, "qqbot.json"),
+    JSON.stringify([
+      {
+        sessionId: chat.sessionId,
+        projectId: f.parent.projectId,
+        agentId: "qq-only",
+        dailyTurns: 20,
+        groupHours: [0, 24],
+        quietMs: 0,
+      },
+    ]),
+  );
+  const memoryDisabled = vi.fn(async () => true);
+  const policy = createQQPolicy({ ...f.deps, root, memoryDisabled })(f.binding)!;
+  return {
+    ...f,
+    memoryDisabled,
+    admit: () => policy.resolve(chat.chatId),
+    routes: () => [...f.saved.values()].filter((state) => state.sessionId),
+  };
+}
+
+describe("QQ isolation during admission", () => {
+  it("rejects a replacement binding even for the same account during a memory check", async () => {
+    const f = await isolated();
+    const pending = f.admit();
+    f.binding.createdAt = "rebound";
+    await expect(pending).rejects.toThrow(/binding/);
+    expect(f.createSession).not.toHaveBeenCalled();
+  });
+
+  it("checks memory before creation, after creation and once per existing chat", async () => {
+    const f = await isolated();
+    f.memoryDisabled.mockResolvedValueOnce(false);
+    await expect(f.admit()).rejects.toThrow(/Memory/);
+    expect(f.createSession).not.toHaveBeenCalled();
+    f.creating.mockImplementationOnce(async () => {
+      f.memoryDisabled.mockResolvedValueOnce(false);
+    });
+    await expect(f.admit()).rejects.toThrow(/Memory/);
+    expect(f.routes()).toEqual([]);
+    const [a, b] = await Promise.all([f.admit(), f.admit()]);
+    expect(a).toBe("child-2");
+    expect(b).toBe(a);
+    f.memoryDisabled.mockClear();
+    expect(await f.admit()).toBe(a);
+    expect(f.memoryDisabled).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["agentId", "projectId", "workspace", "createdAt"] as const)(
+    "refuses a change to the parent's %s during creation before publishing the route",
+    async (field) => {
+      const f = await isolated();
+      f.creating.mockImplementationOnce(async () => {
+        f.parent[field] = "qq-only";
+      });
+      await expect(f.admit()).rejects.toThrow(/parent/);
+      expect(f.routes()).toEqual([]);
+    },
+  );
+
+  it.each(["create", "reuse"] as const)(
+    "rechecks the child after the last memory check on %s",
+    async (phase) => {
+      const f = await isolated();
+      if (phase === "reuse") await f.admit();
+      else f.memoryDisabled.mockResolvedValueOnce(true);
+      f.memoryDisabled.mockImplementationOnce(async () => {
+        f.rows.get("child-1")!.workspace = "/tmp/another";
+        return true;
+      });
+      await expect(f.admit()).rejects.toThrow(/changed/);
+      expect(f.routes()).toHaveLength(phase === "reuse" ? 1 : 0);
+      expect(f.createSession).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("rejects tool and sandbox escalation during or after creation", async () => {
+    const f = await isolated();
+    f.creating.mockImplementationOnce(async (id) => {
+      f.rows.get(id)!.approvalMode = "allow-all";
+    });
+    await expect(f.admit()).rejects.toThrow(/changed/);
+    expect(f.routes()).toEqual([]);
+    const id = await f.admit();
+    f.rows.get(id)!.sandbox = { mode: "workspace-write", network: "none" };
+    await expect(f.admit()).rejects.toThrow(/sandbox/);
+  });
+
+  it("does not move an in-flight prompt to a replacement Session", async () => {
+    const f = await isolated();
+    const id = await f.admit();
+    const pending = f.admit();
+    f.rows.set(id, { ...f.rows.get(id)!, createdAt: "replacement" });
+    await expect(pending).rejects.toThrow(/changed/);
+    expect(f.createSession).toHaveBeenCalledTimes(1);
+    expect(await f.admit()).toBe("child-2");
+  });
+});
 
 describe("QQ chat Sessions", () => {
   it("shares one creation per chat, separates direct and group identities, and survives restart", async () => {

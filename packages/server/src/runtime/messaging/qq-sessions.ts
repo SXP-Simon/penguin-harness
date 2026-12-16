@@ -7,12 +7,14 @@ import type { SessionServiceIface } from "@prismshadow/penguin-library-platform/
 import type { SessionIndex } from "@prismshadow/penguin-library-session";
 import type { SessionRow } from "@prismshadow/penguin-library-session/repos/sessions";
 
+type QQDestination = Pick<SessionRow, "sessionId" | "workspace" | "createdAt" | "approvalMode">;
+
 interface QQSessionDeps {
   sessions: Pick<SessionIndex, "findById" | "updateTitleIfNull">;
   service: {
     createSession(
       args: Parameters<SessionServiceIface["createSession"]>[0],
-    ): Promise<{ sessionId: string }>;
+    ): Promise<Pick<QQDestination, "sessionId"> | QQDestination>;
   };
   conversations: Pick<MessagingConversations, "get" | "put">;
   bindings: Pick<MessagingBindings, "findEnabled">;
@@ -27,24 +29,45 @@ interface QQChat {
   chatId: string;
 }
 
+interface QQOwner {
+  boundAt: string;
+  parent: SessionRow;
+}
+
+interface QQIsolation extends QQOwner {
+  checkMemory(): Promise<void>;
+}
+
 // A first message allocates a runtime, a workspace and a sidebar row. Charge attempts
 // before opening the runtime, so parallel requests cannot race through the limit.
 const CREATIONS_PER_MINUTE = 12;
 
 /** One gateway on the binding Session, one independent user Session per QQ chat. */
-export function createQQSessionResolver(deps: QQSessionDeps): (args: QQChat) => Promise<string> {
+export function createQQSessionResolver(
+  deps: QQSessionDeps,
+  isolation?: QQIsolation,
+): (args: QQChat) => Promise<string> {
   const { sessions, service, bindings, conversations } = deps;
   const agentFor = (parent: SessionRow) => deps.agentId?.trim() || parent.agentId;
   const opening = new Map<string, Promise<string>>();
   const attempts = new Map<string, number[]>();
 
-  function owner({ sessionId, accountId }: QQChat) {
+  function owner({ sessionId, accountId }: QQChat, expected?: QQOwner) {
     const binding = bindings.findEnabled(sessionId);
     const parent = sessions.findById(sessionId);
     if (!parent || binding?.channel !== "qq" || binding.accountId !== accountId) {
       throw new Error("QQ binding is no longer active for this Session");
     }
-    return { parent, boundAt: binding.createdAt };
+    if (
+      expected &&
+      (binding.createdAt !== expected.boundAt ||
+        parent.createdAt !== expected.parent.createdAt ||
+        parent.projectId !== expected.parent.projectId ||
+        parent.agentId !== expected.parent.agentId ||
+        parent.workspace !== expected.parent.workspace)
+    )
+      throw new Error("QQ binding or parent Session changed. Reconnect before resuming.");
+    return { parent: { ...parent }, boundAt: binding.createdAt };
   }
 
   function checkChild(parent: SessionRow, child: SessionRow) {
@@ -62,9 +85,32 @@ export function createQQSessionResolver(deps: QQSessionDeps): (args: QQChat) => 
     if (child.approvalMode !== "deny-all" && child.approvalMode !== "always-ask") {
       throw new Error("QQ chat Session requires deny-all or always-ask tool approval");
     }
+    if (isolation && (child.sandbox?.mode !== "read-only" || child.sandbox.network !== "none")) {
+      throw new Error("QQ chat Session requires a read-only sandbox without network access");
+    }
   }
 
-  async function open(chat: QQChat, key: string, parent: SessionRow, boundAt: string) {
+  // A memory check yields. Do the final binding and child checks synchronously
+  // afterwards, against the original destination, before returning or publishing it.
+  function recheck(chat: QQChat, initial: QQOwner, expected: QQDestination) {
+    const { parent } = owner(chat, initial);
+    const child = sessions.findById(expected.sessionId);
+    if (
+      !child ||
+      child.createdAt !== expected.createdAt ||
+      child.workspace !== expected.workspace ||
+      child.approvalMode !== expected.approvalMode
+    )
+      throw new Error("QQ chat Session changed during admission");
+    checkChild(parent, child);
+    return child;
+  }
+
+  async function open(chat: QQChat, key: string, initial: QQOwner) {
+    // Refuse before allocating a runtime. Only a new Session needs a second
+    // memory check, since creation can outlive a change to the Agent config.
+    if (isolation) await isolation.checkMemory();
+    const { parent } = isolation ? owner(chat, initial) : initial;
     const now = deps.now();
     const recent = (attempts.get(chat.accountId) ?? []).filter((t) => now - t < 60_000);
     if (recent.length >= CREATIONS_PER_MINUTE) {
@@ -74,7 +120,7 @@ export function createQQSessionResolver(deps: QQSessionDeps): (args: QQChat) => 
 
     // Omit workspace so core allocates a fresh temporary directory. This isolates
     // the Trace, scratchpad and files. User Memory remains an Agent-wide setting.
-    const { sessionId } = await service.createSession({
+    const created = await service.createSession({
       projectId: parent.projectId,
       agentId: agentFor(parent),
       provider: parent.provider,
@@ -86,12 +132,12 @@ export function createQQSessionResolver(deps: QQSessionDeps): (args: QQChat) => 
 
     // Session creation yields. An unbind or deletion during it must never publish
     // this route to a replacement binding or allow the waiting task to start.
-    const current = owner(chat);
-    const child = sessions.findById(sessionId);
-    if (!child || current.boundAt !== boundAt || current.parent.createdAt !== parent.createdAt) {
-      throw new Error("QQ binding or Session changed during creation");
-    }
-    checkChild(current.parent, child);
+    const row = "workspace" in created ? created : sessions.findById(created.sessionId);
+    if (!row) throw new Error("QQ chat Session disappeared during creation");
+    const expected: QQDestination = { ...row, approvalMode: "deny-all" };
+    if (isolation) await isolation.checkMemory();
+    const child = recheck(chat, initial, expected);
+    const { sessionId } = child;
     const kind = chat.chatId.startsWith("group:") ? "群聊" : "私聊";
     sessions.updateTitleIfNull(sessionId, `QQ ${kind} · ${key.slice(-10)}`);
     conversations.put("qq", chat.accountId, key, { sessionId, createdAt: child.createdAt, key });
@@ -100,7 +146,10 @@ export function createQQSessionResolver(deps: QQSessionDeps): (args: QQChat) => 
 
   return async (chat) => {
     if (!/^(?:c2c|group):\S+$/.test(chat.chatId)) throw new Error("Invalid QQ chat identity");
-    const { parent, boundAt } = owner(chat);
+    // The socket's lifetime, not a replacement binding found after an await,
+    // determines which conversation we are allowed to look up.
+    const initial = isolation ?? owner(chat);
+    const { parent, boundAt } = initial;
     // Conversation storage is shared by every saved binding for the same bot.
     // Include the binding's lifetime, and keep openids out of titles and keys.
     const hash = createHash("sha256")
@@ -116,11 +165,16 @@ export function createQQSessionResolver(deps: QQSessionDeps): (args: QQChat) => 
       const child = sessions.findById(state.sessionId);
       // A deleted Session has no row. Replace just its mapping on the next message.
       if (child && state.createdAt === child.createdAt) {
+        if (isolation) {
+          const expected = { ...child };
+          await isolation.checkMemory();
+          return recheck(chat, initial, expected).sessionId;
+        }
         checkChild(parent, child);
         return child.sessionId;
       }
     }
-    const work = open(chat, key, parent, boundAt);
+    const work = open(chat, key, initial);
     opening.set(key, work);
     try {
       return await work;

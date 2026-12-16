@@ -125,9 +125,22 @@ export function createQQPolicy(deps: Deps): NonNullable<MessagingBridgeDeps["qqP
     const opt = settings.find((s) => s.sessionId === sessionId);
     if (!opt) return noPolicy();
     const parent = deps.sessions.findById(sessionId);
-    if (!parent || parent.projectId !== opt.projectId || parent.agentId === opt.agentId)
+    const agentId = opt.agentId.trim();
+    if (!parent || parent.projectId !== opt.projectId || parent.agentId === agentId)
       throw new Error("QQ policy requires a dedicated Agent in the same Project");
-    const resolve = createQQSessionResolver({ ...deps, agentId: opt.agentId });
+    const resolve = createQQSessionResolver(
+      { ...deps, agentId },
+      {
+        boundAt: createdAt,
+        parent: { ...parent },
+        async checkMemory() {
+          if ((await deps.memoryDisabled(opt.projectId, agentId)) !== true)
+            throw new Error(
+              "Disable shared User Memory on the dedicated QQ Agent before resuming.",
+            );
+        },
+      },
+    );
     const intervals = interval(opt.groupHours) ? [opt.groupHours] : opt.groupHours;
     deps.conversations.put("qq", accountId, marker, { boundAt: createdAt });
     // Mainland China local days. Store a pair of aggregate counters per binding,
@@ -138,11 +151,7 @@ export function createQQPolicy(deps: Deps): NonNullable<MessagingBridgeDeps["qqP
     return {
       replay: createQQReplay(deps.conversations, accountId, sessionId, createdAt),
       quietMs: opt.quietMs,
-      async resolve(chatId) {
-        // A UI edit can enable Agent-wide user memory after connecting.
-        // Recheck on every admission, even for an existing child Session.
-        if ((await deps.memoryDisabled(opt.projectId, opt.agentId)) !== true)
-          throw new Error("Disable shared User Memory on the dedicated QQ Agent before resuming.");
+      resolve(chatId) {
         return resolve({ sessionId, accountId, chatId });
       },
       groupOpen(mentioned) {
