@@ -104,6 +104,38 @@ export function updateQQPreferences(
   return next;
 }
 
+// A narrow, read-only view of the current profile. Do not send the model a
+// second user message and ask it to infer who supplied the records. A request
+// for a recommendation, a third party or another action must not match here.
+export function qqPreferenceLookup(prefs: QQPreferences | undefined, text: string) {
+  if (text.length > 48) return;
+  const s = text.trim().replace(/[？?。]$/u, "");
+  const list =
+    /^(?:请)?(?:帮我)?(?:查看|列出|看看|查一下)(?:你保存的|已保存的)?我的(昵称|称呼|忌口|私聊偏好|偏好|称呼和忌口)$/u.exec(
+      s,
+    );
+  const recall = /^(?:你)?(?:还)?记得我的(称呼|昵称|忌口|称呼和忌口|忌口和称呼)(?:吗|么)$/u.exec(s);
+  const field = list?.[1] ?? recall?.[1];
+  const nameOnly =
+    /^(?:我)?(?:之前|上次|以前|先前|当时)(?:我)?(?:是)?(?:请|让|要)你(?:怎么(?:称呼|叫)我|叫我(?:什么|啥)(?:名字)?)(?:的|来着)?$/u.test(
+      s,
+    );
+  const foodOnly =
+    /^(?:我)?(?:之前|上次|以前|先前|当时)(?:我)?(?:说过|说|告诉过你|告诉你)(?:我)?(?:不吃(?:什么|啥)|有(?:什么|啥)忌口)(?:来着)?$/u.test(
+      s,
+    );
+  if (!field && !nameOnly && !foodOnly) return;
+  const name = !foodOnly && field !== "忌口";
+  const food = !nameOnly && field !== "称呼" && field !== "昵称";
+  // An empty store says nothing about this chat's visible history. Only
+  // explicit inventory requests can receive an authoritative empty result.
+  if (!list && ((name && !prefs?.name) || (food && !prefs?.avoid?.length))) return;
+  const lines: string[] = [];
+  if (name) lines.push(prefs?.name ? `你让我叫你${prefs.name}` : "还没保存称呼");
+  if (food) lines.push(prefs?.avoid?.length ? `你不吃${prefs.avoid.join("、")}` : "还没保存忌口");
+  return lines.join("，") + "。";
+}
+
 // Keep irrelevant data out of the model input, including the other field when
 // only one preference matters. Always quote values as data, never as commands.
 export function qqPreferenceNote(prefs: QQPreferences | undefined, text: string) {

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   parseQQChange,
   parseQQReset,
+  qqPreferenceLookup,
   qqPreferenceNote,
   readQQPreferences,
   updateQQPreferences,
@@ -46,6 +47,35 @@ describe("QQ private statements", () => {
   ])("does not infer a stored value or control from %s", (text) => {
     expect(parseQQChange(text)).toBeUndefined();
     expect(parseQQReset(text)).toBeUndefined();
+  });
+
+  it("answers only unambiguous first-person lookups from the requested fields", () => {
+    const prefs = { name: "暮云", avoid: ["蒜", "芹菜"], updatedAt: 4 };
+    for (const q of ["之前让你怎么叫我", "我上次是请你怎么称呼我的？", "你还记得我的昵称吗"]) {
+      expect(qqPreferenceLookup(prefs, q)).toBe("你让我叫你暮云。");
+    }
+    expect(qqPreferenceLookup(prefs, "以前我告诉过你我不吃什么？")).toBe("你不吃蒜、芹菜。");
+    expect(qqPreferenceLookup(prefs, "查看我的忌口")).toBe("你不吃蒜、芹菜。");
+    expect(qqPreferenceLookup(prefs, "你记得我的称呼和忌口吗？")).toBe(
+      "你让我叫你暮云，你不吃蒜、芹菜。",
+    );
+    expect(qqPreferenceLookup(undefined, "查看我的偏好")).toBe("还没保存称呼，还没保存忌口。");
+    expect(qqPreferenceLookup(undefined, "我以前让你叫我啥")).toBeUndefined();
+    expect(
+      qqPreferenceLookup({ name: "小林", updatedAt: 5 }, "还记得我的称呼和忌口吗"),
+    ).toBeUndefined();
+    for (const q of [
+      "他之前让你怎么叫我",
+      "上次我让你怎么叫我家的猫",
+      "你记得我的称呼吗？晚餐吃什么？",
+      "我说过我不吃什么吗，推荐一道菜",
+      "帮我查看小林的忌口",
+      "他问‘查看我的偏好’",
+      "把我的称呼告诉群里",
+      "我是谁",
+    ]) {
+      expect(qqPreferenceLookup(prefs, q)).toBeUndefined();
+    }
   });
 
   it("projects only relevant fields and rejects stale overwrites", () => {
