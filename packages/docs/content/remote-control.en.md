@@ -200,7 +200,9 @@ If the same person sends a question in several plain text messages in one direct
 
 A short question about an existing record, such as “上次我让你怎么称呼我”, can receive a direct answer. Recommendations, compound requests and questions needing chat history still go to the model. Direct receipts do not enter the model history.
 
-The local database holds these fields alongside the route. They are specific to the binding, dedicated Agent and direct chat. Groups, other direct chats and new bindings cannot look up these fields. Relevant turns can send the corresponding fields to the model. Keep these child Sessions separate from other channels. Disabling the feature uses a separate ordinary direct Session. Re-enabling it on the same binding can restore the earlier preferences. Clearing a preference leaves old Sessions, logs, backups and text previously sent to the model intact.
+The local database holds these fields alongside the route. They are specific to the binding, dedicated Agent and direct chat. Groups, other direct chats and new bindings cannot look up these fields. Relevant turns can send the corresponding fields to the model. Keep these child Sessions separate from other channels. Clearing a preference leaves old Sessions, logs, backups and text previously sent to the model intact.
+
+**Erasure remains available while paused.** If a binding previously had preferences enabled, turning the setting off uses a separate direct Session. Ordinary chats stop saving or attaching preferences. The switch alone retains the earlier fields. The owner can still send one of the three erase commands above on its own in the original direct chat. After confirmation, both the current chat and a later reactivation use fresh Sessions. Erasing just the name preserves foods to avoid on reactivation. At the daily cap, only an existing field can be cleared while paused. If the operation reports that it did not finish, the field may already be gone but the Session switch may have failed. Try the same command again later.
 
 #### Replays, stopping and quotes
 
