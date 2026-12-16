@@ -208,6 +208,9 @@ export function createQQPolicy(deps: Deps): NonNullable<MessagingBridgeDeps["qqP
       resolve(chatId) {
         return resolve({ sessionId, accountId, chatId });
       },
+      async checkStart(chatId: string, childId: string): Promise<void> {
+        await resolve({ sessionId, accountId, chatId }, { childId });
+      },
       groupOpen(mentioned, chatId, sentAtMs, stop) {
         const rule = chatId ? opt.groupRules?.[groupLabel(chatId)] : undefined;
         const exceptions = rule?.allowMentionsOutsideHours ?? opt.allowMentionsOutsideHours;

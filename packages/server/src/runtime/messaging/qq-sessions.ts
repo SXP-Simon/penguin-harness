@@ -53,7 +53,7 @@ const CREATIONS_PER_MINUTE = 12;
 export function createQQSessionResolver(
   deps: QQSessionDeps,
   isolation?: QQIsolation,
-): (args: QQChat) => Promise<string> {
+): (args: QQChat, start?: { childId: string }) => Promise<string> {
   const { sessions, service, bindings, conversations } = deps;
   const agentFor = (parent: SessionRow) => deps.agentId?.trim() || parent.agentId;
   const opening = new Map<string, Promise<string>>();
@@ -151,7 +151,7 @@ export function createQQSessionResolver(
     return sessionId;
   }
 
-  return async (chat) => {
+  return async (chat, start) => {
     if (!/^(?:c2c|group):\S+$/.test(chat.chatId)) throw new Error("Invalid QQ chat identity");
     // The socket's lifetime, not a replacement binding found after an await,
     // determines which conversation we are allowed to look up.
@@ -161,22 +161,37 @@ export function createQQSessionResolver(
     // Include the binding's lifetime, and keep openids out of titles and keys.
     const hash = qqSessionDigest(chat, boundAt, agentFor(parent));
     const key = `session:v1:${hash}`;
+    // A queued task may only use its original route. Never join a new
+    // allocation or repair a missing route on its behalf.
     const pending = opening.get(key);
-    if (pending) return pending;
+    if (!start && pending) return pending;
     const state = conversations.get("qq", chat.accountId, key);
-    if (state?.key === key && typeof state.sessionId === "string") {
-      const child = sessions.findById(state.sessionId);
-      // A deleted Session has no row. Replace just its mapping on the next message.
-      if (child && state.createdAt === child.createdAt) {
-        if (isolation) {
-          const expected = { ...child };
-          await isolation.checkMemory();
-          return recheck(chat, initial, expected).sessionId;
+    const child =
+      state?.key === key && typeof state.sessionId === "string"
+        ? sessions.findById(state.sessionId)
+        : null;
+    if (child && child.createdAt === state?.createdAt) {
+      if (start && child.sessionId !== start.childId)
+        throw new Error("QQ chat no longer routes to the queued Session");
+      if (isolation) {
+        const expected = { ...child };
+        await isolation.checkMemory();
+        if (start) {
+          const current = conversations.get("qq", chat.accountId, key);
+          if (
+            current?.key !== key ||
+            current.sessionId !== expected.sessionId ||
+            current.createdAt !== expected.createdAt
+          )
+            throw new Error("QQ chat route changed before task start");
         }
-        checkChild(parent, child);
-        return child.sessionId;
+        return recheck(chat, initial, expected).sessionId;
       }
+      checkChild(parent, child);
+      return child.sessionId;
     }
+    if (start) throw new Error("QQ chat Session is no longer available");
+    // A deleted Session has no row. Replace just its mapping on the next message.
     const work = open(chat, key, initial);
     opening.set(key, work);
     try {

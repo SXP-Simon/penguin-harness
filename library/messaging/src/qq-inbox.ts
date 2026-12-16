@@ -11,6 +11,8 @@ export interface QQChatPolicy {
   groupOpen(mentioned?: boolean, chatId?: string, sentAtMs?: number, stop?: boolean): boolean;
   reserve(direct: boolean, chatId?: string): boolean;
   resolve(chatId: string): Promise<string>;
+  /** Verify the existing route again after queueing. Never provision a replacement. */
+  checkStart?(chatId: string, childId: string): Promise<void>;
 }
 
 interface Request {

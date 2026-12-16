@@ -324,6 +324,52 @@ describe("QQ isolation during admission", () => {
   });
 });
 
+describe("QQ isolation at task start", () => {
+  it("only accepts the admitted chat and child, without reserving or writing a route", async () => {
+    const f = await isolated();
+    const id = await f.admit();
+    const other = await f.policy.resolve("group:other");
+    const put = vi.spyOn(f.deps.conversations, "put");
+    await expect(f.policy.checkStart!(chat.chatId, id)).resolves.toBeUndefined();
+    await expect(f.policy.checkStart!(chat.chatId, other)).rejects.toThrow(/queued Session/);
+    await expect(f.policy.checkStart!("c2c:missing", id)).rejects.toThrow(/unavailable|no longer/);
+    expect(f.createSession).toHaveBeenCalledTimes(2);
+    expect(put).not.toHaveBeenCalled();
+  });
+
+  it("rejects shared memory enabled while a task was queued", async () => {
+    const f = await isolated();
+    const id = await f.admit();
+    f.memoryDisabled.mockResolvedValue(false);
+    await expect(f.policy.checkStart!(chat.chatId, id)).rejects.toThrow(/Memory/);
+  });
+
+  it("never recreates a deleted child for a queued task", async () => {
+    const f = await isolated();
+    const id = await f.admit();
+    f.rows.delete(id);
+    await expect(f.policy.checkStart!(chat.chatId, id)).rejects.toThrow(/no longer/);
+    expect(f.createSession).toHaveBeenCalledTimes(1);
+    expect(f.routes()).toMatchObject([{ sessionId: id }]);
+  });
+
+  it.each(["binding", "parent", "child", "approval", "route"])(
+    "rejects a change to the %s during the final memory check",
+    async (change) => {
+      const f = await isolated();
+      const id = await f.admit();
+      const pending = f.policy.checkStart!(chat.chatId, id);
+      if (change === "binding") f.binding.createdAt = "new";
+      if (change === "parent") f.parent.agentId = "qq-only";
+      if (change === "child") f.rows.delete(id);
+      if (change === "approval") f.rows.get(id)!.approvalMode = "allow-all";
+      if (change === "route") f.routes()[0]!.sessionId = "another";
+      await expect(pending).rejects.toThrow(/changed/);
+      expect(f.createSession).toHaveBeenCalledTimes(1);
+    },
+  );
+});
+
 describe("QQ chat Sessions", () => {
   it("shares one creation per chat, separates direct and group identities, and survives restart", async () => {
     const f = fixture();
