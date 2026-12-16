@@ -20,6 +20,13 @@ export interface QQChatPolicy {
     text: string,
     sentAtMs?: number,
   ): string | undefined;
+  /** A plain private command can switch the route and send a local acknowledgement. */
+  privateCommand?(
+    chatId: string,
+    text: string,
+    sentAtMs: number | undefined,
+    active: () => boolean,
+  ): Promise<{ sessionId: string; notice: string; rotated: boolean } | undefined>;
 }
 
 function isOwnDM(msg: MessagingInboundMessage): boolean {
@@ -57,6 +64,7 @@ interface Request {
   sender: string | null;
   sessionId?: string;
   quotedRef?: string;
+  notice?: string;
   queue?: "pending" | "started";
   since: number;
   stopWaiting?: () => void;
@@ -126,7 +134,7 @@ export class QQInbox {
   offer(msg: MessagingInboundMessage): void {
     if (this.closed || !msg.messageId) return;
     if (
-      this.opts.policy.privateContext &&
+      (this.opts.policy.privateContext || this.opts.policy.privateCommand) &&
       (msg.chatKind === "direct" || msg.chatId.startsWith("c2c:")) &&
       !isOwnDM(msg)
     )
@@ -184,6 +192,24 @@ export class QQInbox {
       // write or throw out of a synchronous follow-up launch.
       this.opts.onError(new Error("Could not access QQ private preferences"));
       return "本次无法读写私聊偏好。不要声称已保存、更改或清除。涉及偏好时，请如实告知。";
+    }
+  }
+
+  notice(ref: string): string | undefined {
+    return this.active(ref)?.notice;
+  }
+
+  private revokePrevious(chatId: string, current: Request): void {
+    for (const [ref, old] of this.requests) {
+      if (old === current) break;
+      if (old.chatId !== chatId || !old.sessionId) continue;
+      this.requests.delete(ref);
+      this.record(old.refs);
+      try {
+        this.opts.cancel(old.sessionId, ref);
+      } catch (error) {
+        this.opts.onError(error);
+      }
     }
   }
 
@@ -261,8 +287,25 @@ export class QQInbox {
     this.requests.set(ref, req);
     const previous = this.chains.get(chatId) ?? Promise.resolve();
     const prepare = async () => {
-      const sessionId = await this.opts.policy.resolve(chatId);
-      if (this.active(ref) !== req) return;
+      const active = () => this.active(ref) === req;
+      const statement = this.opts.policy.privateCommand && singleStatement(parts);
+      const command =
+        statement &&
+        (await this.opts.policy.privateCommand!(
+          chatId,
+          statement.text,
+          statement.sentAtMs,
+          active,
+        ));
+      if (command?.rotated) {
+        this.revokePrevious(chatId, req);
+        // A failed acknowledgement must not repeat an already committed reset.
+        this.record(req.refs);
+      }
+      if (!active()) return;
+      const sessionId = command?.sessionId ?? (await this.opts.policy.resolve(chatId));
+      if (!active()) return;
+      if (command) req.notice = command.notice;
       if (!open()) {
         this.requests.delete(ref);
         return;

@@ -1851,7 +1851,10 @@ export class MessagingBridge {
       const images = parts.flatMap((p) => p.images ?? []);
       const files = parts.flatMap((p) => p.files ?? []);
       const omitted = parts.flatMap((p) => p.omitted ?? []);
-      if (images.length === 0 && files.length === 0 && omitted.length === 0) {
+      const notice = entry.inbox?.notice(last.messageId);
+      if (notice) {
+        await this.replyInbound(entry, last, notice);
+      } else if (images.length === 0 && files.length === 0 && omitted.length === 0) {
         if (text === null) {
           await this.replyInbound(
             entry,

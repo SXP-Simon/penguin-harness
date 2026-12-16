@@ -16,6 +16,7 @@ function gate() {
 function setup(
   replay?: { has(ref: string): boolean; record(refs: string[]): void },
   privateContext?: QQChatPolicy["privateContext"],
+  privateCommand?: QQChatPolicy["privateCommand"],
 ) {
   const groupOpen = vi.fn(() => true);
   const reserve = vi.fn((_direct: boolean) => true);
@@ -33,6 +34,7 @@ function setup(
       resolve,
       ...(replay && { replay }),
       ...(privateContext && { privateContext }),
+      ...(privateCommand && { privateCommand }),
     },
     now: Date.now,
     flush,
@@ -147,6 +149,57 @@ describe("opt-in private context", () => {
     expect(inbox.privateContext(id, parts)).toContain("无法读写");
     expect(onError).toHaveBeenCalledOnce();
     expect(onError.mock.calls[0]![0].message).not.toContain("sensitive");
+  });
+});
+
+describe("private commands", () => {
+  const dm = { chatKind: "direct" as const, chatId: "c2c:甲", senderId: "甲", qqSentAtMs: 0 };
+  const command = async (_chat: string, text: string) =>
+    text !== "/new"
+      ? undefined
+      : {
+          sessionId: "new-child",
+          notice: "done",
+          rotated: true,
+        };
+  it("revokes only earlier requests in the same DM and acknowledges locally", async () => {
+    const { send, inbox, cancel, starts } = setup(undefined, undefined, command);
+    const a = send("old", dm);
+    const b = send("other", { ...dm, senderId: "乙", chatId: "c2c:乙" });
+    const g = send("group", { chatId: "group:甲" });
+    await advance();
+    const c = send("/new", dm);
+    await advance();
+    expect(inbox.notice(c)).toBe("done");
+    expect(inbox.allows(a, "session-c2c:甲")).toBe(false);
+    expect(inbox.allows(b, "session-c2c:乙")).toBe(true);
+    expect(inbox.allows(g, "session-group:甲")).toBe(true);
+    expect(cancel.mock.calls).toEqual([["session-c2c:甲", a]]);
+    expect(starts().at(-1)).toEqual(["new-child", c]);
+  });
+  it("cannot trigger from a quote, a group or the last line of a batch", async () => {
+    const hook = vi.fn(command);
+    const { send } = setup(undefined, undefined, hook);
+    send("/new", { chatId: "group:a" });
+    send("/new", { ...dm, qqHasQuote: true });
+    await advance();
+    send("first", dm);
+    send("/new", dm);
+    await advance();
+    expect(hook).not.toHaveBeenCalled();
+  });
+  it("remembers a committed switch even if the notice fails", async () => {
+    const seen = new Set<string>();
+    const { send, inbox, flush, onError } = setup(
+      { has: (id) => seen.has(id), record: (ids) => ids.forEach((id) => seen.add(id)) },
+      undefined,
+      command,
+    );
+    flush.mockRejectedValueOnce(Error("send failed"));
+    const ref = send("/new", dm);
+    await advance();
+    expect(inbox.handled(ref)).toBe(true);
+    expect(onError).toHaveBeenCalledOnce();
   });
 });
 
