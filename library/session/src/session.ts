@@ -297,7 +297,15 @@ interface ReplyGuard {
   canStart(): boolean;
   onDiscard?(): void;
 }
-const replyGuards = new WeakMap<MessagingReplyRoute, ReplyGuard>();
+// The bridge and runner may resolve distinct session module instances. Share
+// only by object identity within the same JS realm. A cloned or JSON-decoded
+// route never acquires a guard, and no callback travels through the kernel.
+const REPLY_GUARDS = Symbol.for("penguin.session.messaging-reply-guards.v1");
+type ReplyGuards = WeakMap<MessagingReplyRoute, ReplyGuard>;
+const replyGuards = ((globalThis as { [REPLY_GUARDS]?: ReplyGuards })[REPLY_GUARDS] ??= new WeakMap<
+  MessagingReplyRoute,
+  ReplyGuard
+>());
 
 export function guardMessagingReply(
   route: MessagingReplyRoute,
