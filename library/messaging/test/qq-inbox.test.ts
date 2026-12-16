@@ -427,7 +427,7 @@ describe("QQInbox", () => {
     send("重复", { messageId: last });
     send("无标识", { messageId: "" });
     await advance();
-    expect(reserve.mock.calls).toEqual([[false]]);
+    expect(reserve.mock.calls).toEqual([[false, "A"]]);
     expect(inbox.allows(first, "session-A")).toBe(false);
     expect(inbox.allows(undefined, "session-A")).toBe(false);
     expect(inbox.allows(last, "session-B")).toBe(false);
@@ -449,7 +449,7 @@ describe("QQInbox", () => {
     send("即将关闭");
     groupOpen.mockReturnValue(false);
     await advance();
-    expect(reserve.mock.calls).toEqual([[false]]);
+    expect(reserve.mock.calls).toEqual([[false, "A"]]);
     expect(flush.mock.calls[0]![1].map((m) => m.text)).toEqual(["窗内送达"]);
   });
 
@@ -480,7 +480,10 @@ describe("QQInbox", () => {
     await advance();
     expect(cancel.mock.calls).toEqual([["session-DM", ref]]);
     expect(groupOpen).not.toHaveBeenCalled();
-    expect(reserve.mock.calls).toEqual([[true], [true]]);
+    expect(reserve.mock.calls).toEqual([
+      [true, "DM"],
+      [true, "DM"],
+    ]);
     expect(resolve.mock.calls).toEqual([["DM"]]);
   });
 
