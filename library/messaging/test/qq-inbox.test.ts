@@ -18,6 +18,7 @@ function setup(
   privateContext?: QQChatPolicy["privateContext"],
   privateCommand?: QQChatPolicy["privateCommand"],
   isErase?: QQChatPolicy["isErase"],
+  privateBatchContext?: QQChatPolicy["privateBatchContext"],
 ) {
   const groupOpen = vi.fn(() => true);
   const reserve = vi.fn((_direct: boolean) => true);
@@ -37,6 +38,7 @@ function setup(
       ...(privateContext && { privateContext }),
       ...(privateCommand && { privateCommand }),
       ...(isErase && { isErase }),
+      ...(privateBatchContext && { privateBatchContext }),
     },
     now: Date.now,
     flush,
@@ -184,6 +186,44 @@ describe("opt-in private context", () => {
       expect(inbox.privateContext(id, parts)).toBeUndefined();
     expect(access).not.toHaveBeenCalled();
   });
+
+  it.each([false, true])(
+    "projects only the admitted plain DM batch (explicit wait: %s)",
+    async (wait) => {
+      const write = vi.fn();
+      const read = vi.fn(() => "food only");
+      const { send, flush, inbox } = setup(undefined, write, undefined, undefined, read);
+      if (wait) send("等我发完", direct);
+      send("帮我选晚饭", direct);
+      send("要热的", direct);
+      if (wait) send("好了", direct);
+      await advance();
+      expect(flush).toHaveBeenCalledOnce();
+      const [id, parts] = flush.mock.calls[0]!;
+      expect(inbox.privateContext("another child", parts)).toBeUndefined();
+      expect(inbox.privateContext(id, [{ ...parts.at(-1)!, text: "以后叫我乙" }])).toBeUndefined();
+      for (const patch of [
+        { senderId: "乙" },
+        { chatKind: "group" as const },
+        { chatId: "c2c:乙" },
+        { messageId: "foreign" },
+        { qqHasQuote: true },
+        { qqForwarded: true },
+        { qqHasAttachments: true },
+        { text: "说错了，取消" },
+        { text: null },
+      ])
+        expect(
+          inbox.privateContext(id, [{ ...parts[0]!, ...patch }, ...parts.slice(1)]),
+        ).toBeUndefined();
+      expect(inbox.privateContext(id, parts)).toBe("food only");
+      expect(read).toHaveBeenCalledWith("c2c:甲", id, ["帮我选晚饭", "要热的"]);
+      send("不用了", direct);
+      expect(inbox.privateContext(id, parts)).toBeUndefined();
+      expect(read).toHaveBeenCalledOnce();
+      expect(write).not.toHaveBeenCalled();
+    },
+  );
 
   it("does not let a failing lookup report success, include private data or stall a queue", async () => {
     const { send, flush, inbox, onError } = setup(undefined, () => {

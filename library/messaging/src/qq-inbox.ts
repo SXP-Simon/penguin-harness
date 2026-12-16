@@ -1,5 +1,5 @@
 import type { MessagingInboundMessage } from "./connector.js";
-import { isQQStop, QQTurns } from "./qq-turns.js";
+import { isQQStop, qqTurnControl, QQTurns } from "./qq-turns.js";
 
 const REQUEST_TTL_MS = 3_600_000;
 
@@ -26,6 +26,12 @@ export interface QQChatPolicy {
     text: string,
     sentAtMs?: number,
   ): PrivateTurn | undefined;
+  /** Read-only projection for a complete batch. No write, reset or local receipt. */
+  privateBatchContext?(
+    chatId: string,
+    childId: string,
+    lines: readonly string[],
+  ): string | undefined;
   /** Recognize only an owner's explicit erase, never a chat or session switch. */
   isErase?(text: string): boolean;
   /** A plain private command can switch the route and send a local acknowledgement. */
@@ -46,23 +52,23 @@ function isOwnDM(msg: MessagingInboundMessage): boolean {
 
 // Do not learn from a quote, an ASR transcript, an attachment caption, or
 // the tail of a correction. The connector supplies the identity, never text.
+function isPlainDM(msg: MessagingInboundMessage): boolean {
+  return (
+    isOwnDM(msg) &&
+    !msg.qqForwarded &&
+    !msg.qqHasQuote &&
+    !msg.qqQuotedIndex &&
+    !msg.qqQuotedSenderId &&
+    !msg.qqHasAttachments &&
+    !msg.images?.length &&
+    !msg.files?.length &&
+    !msg.omitted?.length
+  );
+}
+
 function singleStatement(parts: readonly MessagingInboundMessage[]) {
   const msg = parts[0];
-  if (
-    parts.length !== 1 ||
-    !msg ||
-    !isOwnDM(msg) ||
-    !msg.text?.trim() ||
-    msg.qqForwarded ||
-    msg.qqHasQuote ||
-    msg.qqQuotedIndex ||
-    msg.qqQuotedSenderId ||
-    msg.qqHasAttachments ||
-    msg.images?.length ||
-    msg.files?.length ||
-    msg.omitted?.length
-  )
-    return;
+  if (parts.length !== 1 || !msg?.text?.trim() || !isPlainDM(msg)) return;
   return { text: msg.text, sentAtMs: msg.qqSentAtMs };
 }
 
@@ -144,7 +150,13 @@ export class QQInbox {
     if (this.closed || !msg.messageId) return false;
     if (msg.chatKind !== "direct" && !msg.chatId.startsWith("c2c:")) return true;
     const { policy } = this.opts;
-    if (!policy.privateOpen && !policy.privateContext && !policy.privateCommand) return true;
+    if (
+      !policy.privateOpen &&
+      !policy.privateContext &&
+      !policy.privateBatchContext &&
+      !policy.privateCommand
+    )
+      return true;
     if (!isOwnDM(msg)) return false;
     try {
       return policy.privateOpen?.(msg.chatId, msg.qqSentAtMs) ?? true;
@@ -192,11 +204,9 @@ export class QQInbox {
     sessionId: string,
     parts: readonly MessagingInboundMessage[],
   ): PrivateTurn | undefined {
-    const access = this.opts.policy.privateContext;
-    if (!access) return;
-    const statement = singleStatement(parts);
-    if (!statement) return;
-    const msg = parts[0]!;
+    const { privateContext, privateBatchContext } = this.opts.policy;
+    const msg = parts.at(-1);
+    if (!msg || (!privateContext && !privateBatchContext)) return;
     const req = this.active(msg.messageId);
     if (
       !req ||
@@ -206,7 +216,31 @@ export class QQInbox {
     )
       return;
     try {
-      return access(req.chatId, sessionId, statement.text, statement.sentAtMs);
+      if (parts.length === 1) {
+        const statement = singleStatement(parts);
+        if (!statement || req.refs.length !== 1) return;
+        return privateContext?.(req.chatId, sessionId, statement.text, statement.sentAtMs);
+      }
+
+      // A completed explicit wait has one leading control ref and a null
+      // final anchor. Neither is part of the user's question.
+      const offset = req.refs.length - parts.length;
+      if (!privateBatchContext || offset !== (msg.text === null ? 1 : 0)) return;
+      const lines: string[] = [];
+      for (const [index, part] of parts.entries()) {
+        if (
+          req.refs[offset + index] !== part.messageId ||
+          part.chatId !== req.chatId ||
+          part.senderId !== req.sender ||
+          !isPlainDM(part) ||
+          qqTurnControl(part)
+        )
+          return;
+        if (part === msg && offset === 1) continue;
+        if (!part.text?.trim()) return;
+        lines.push(part.text);
+      }
+      return privateBatchContext(req.chatId, sessionId, lines);
     } catch {
       // A storage failure must not echo data in logs, claim a successful
       // write or throw out of a synchronous follow-up launch.

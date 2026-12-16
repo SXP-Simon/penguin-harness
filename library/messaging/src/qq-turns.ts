@@ -33,7 +33,7 @@ export function isQQStop(text?: string | null): boolean {
 
 // QQ renders a quote as a Markdown block above the answer. Never search inside the
 // message for instructions. Even an ASR-only event can look exactly like typed text.
-function controlOf(msg: MessagingInboundMessage) {
+export function qqTurnControl(msg: MessagingInboundMessage) {
   if (
     msg.qqHasQuote ||
     msg.qqQuotedIndex ||
@@ -66,7 +66,7 @@ export class QQTurns {
       : msg.chatKind === "direct"
         ? msg.chatId
         : null;
-    const control = controlOf(msg);
+    const control = qqTurnControl(msg);
     // Outside group hours only a known sender's explicit stop may pass.
     if (!allowContent && (!sender || control !== "cancel")) return;
     if (!sender) {
