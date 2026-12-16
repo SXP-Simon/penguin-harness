@@ -270,9 +270,36 @@ describe("opt-in private QQ preferences", () => {
   it("stays absent by default and rejects invalid opt-ins", async () => {
     const { policy } = await isolated();
     expect(policy.privateContext).toBeUndefined();
+    expect(policy.privateBatchContext).toBeUndefined();
     expect(policy.privateCommand).toBeUndefined();
     await expect(isolated(() => ({ privatePreferences: "yes" }))).rejects.toThrow("qqbot.json");
   });
+  it("reads the relevant field of an ordinary batch without making any changes", async () => {
+    const { policy, saved } = await isolated(() => ({ privatePreferences: true }));
+    const id = await policy.resolve(dm);
+    const other = await policy.resolve("c2c:other");
+    const group = await policy.resolve("group:member");
+    const read = policy.privateBatchContext!;
+    policy.privateContext!(dm, id, "以后叫我青芒", 1);
+    policy.privateContext!(dm, id, "我不吃茴香", 2);
+    const before = structuredClone(saved);
+    const menu = ["选个晚餐", "两人份的"];
+    expect(read(dm, id, menu)).toContain("茴香");
+    expect(read(dm, id, menu)).not.toContain("青芒");
+    expect(read(dm, id, ["最近怎样", "有趣吗"])).toBeUndefined();
+    for (const s of ["以后叫我小明", "我不吃西芹", "忘记我的偏好", "/新会话"]) {
+      expect(read(dm, id, [...menu, s])).toBeUndefined();
+      expect(read(dm, id, [s, ...menu])).toBeUndefined();
+    }
+    expect(read("c2c:other", other, menu)).toBeUndefined();
+    expect(() => read(dm, other, menu)).toThrow("route");
+    expect(() => read("group:member", group, menu)).toThrow("private");
+    expect(saved).toEqual(before);
+    await policy.privateCommand!(dm, "忘记我的偏好", 3, active);
+    expect(() => read(dm, id, menu)).toThrow("route");
+    expect(read(dm, await policy.resolve(dm), menu)).toBeUndefined();
+  });
+
   it("only lets the original current private route read or write", async () => {
     const { policy, binding, saved } = await isolated(() => ({ privatePreferences: true }));
     const id = await policy.resolve(dm);

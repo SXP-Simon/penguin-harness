@@ -207,31 +207,37 @@ export function createQQPolicy(deps: Deps): NonNullable<MessagingBridgeDeps["qqP
         },
       },
     );
+    // Both launch callbacks run after the final binding, Agent memory and
+    // child checks. Never trust a replacement route or a group.
+    const privateRoute = (chatId: string, childId: string) => {
+      const chat = { sessionId, accountId, chatId };
+      const key = qqPrivateRouteKey(chat, createdAt, agentId);
+      const binding = deps.bindings.findEnabled(sessionId);
+      const child = deps.sessions.findById(childId);
+      if (
+        binding?.channel !== "qq" ||
+        binding.accountId !== accountId ||
+        binding.createdAt !== createdAt ||
+        !child ||
+        child.agentId !== agentId ||
+        child.projectId !== opt.projectId
+      )
+        throw new Error("Inactive private QQ binding");
+      const state = deps.conversations.get("qq", accountId, key);
+      if (state?.key !== key || state.sessionId !== childId || state.createdAt !== child.createdAt)
+        throw new Error("Private QQ route changed");
+      return { key, state, prefs: readQQPreferences(state.preferences) };
+    };
     const privatePolicy = {
-      // The synchronous launch callback runs after the final binding, Agent
-      // memory and child checks. Never update a replacement route or a group.
+      privateBatchContext(chatId: string, childId: string, lines: readonly string[]) {
+        // Never treat a fragment as a committed change or an instruction to
+        // disclose the old value. Only ordinary questions can use this path.
+        if (lines.some((text) => parseQQReset(text) || parseQQChange(text))) return;
+        const { prefs } = privateRoute(chatId, childId);
+        return qqPreferenceNote(prefs, lines.join("\n"));
+      },
       privateContext(chatId: string, childId: string, text: string, sentAtMs?: number) {
-        const chat = { sessionId, accountId, chatId };
-        const key = qqPrivateRouteKey(chat, createdAt, agentId);
-        const binding = deps.bindings.findEnabled(sessionId);
-        const child = deps.sessions.findById(childId);
-        if (
-          binding?.channel !== "qq" ||
-          binding.accountId !== accountId ||
-          binding.createdAt !== createdAt ||
-          !child ||
-          child.agentId !== agentId ||
-          child.projectId !== opt.projectId
-        )
-          throw new Error("Inactive private QQ binding");
-        const state = deps.conversations.get("qq", accountId, key);
-        if (
-          state?.key !== key ||
-          state.sessionId !== childId ||
-          state.createdAt !== child.createdAt
-        )
-          throw new Error("Private QQ route changed");
-        const prefs = readQQPreferences(state.preferences);
+        const { key, state, prefs } = privateRoute(chatId, childId);
         const update = parseQQChange(text);
         if (!update) {
           const notice = qqPreferenceLookup(prefs, text);
