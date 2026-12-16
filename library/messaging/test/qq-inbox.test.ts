@@ -150,6 +150,29 @@ describe("QQ replay persistence", () => {
     inbox.close();
   });
 
+  it("only releases a queued, live, unstarted batch once on close", async () => {
+    const { inbox, send, flush } = setup();
+    flush.mockImplementation(async (_id, parts) => {
+      inbox.queued(parts.at(-1)!.messageId);
+    });
+    const ran = send("ran");
+    await advance();
+    expect(inbox.queuedStart(ran)).toBe(true);
+    send("cancelled");
+    await advance();
+    send("不用了");
+    send("expired", { qqSentAtMs: Date.now() - hour + 900 });
+    await advance();
+    const wait = send("等我发完");
+    const first = send("first");
+    const second = send("second");
+    const done = send("好了");
+    await advance();
+    expect(inbox.close()).toEqual([wait, first, second, done]);
+    expect(inbox.queuedStart(done)).toBe(false);
+    expect(inbox.close()).toEqual([]);
+  });
+
   it("reports persistence failure without revoking the admitted reply", async () => {
     const { send, inbox, onError } = setup({
       has: () => false,

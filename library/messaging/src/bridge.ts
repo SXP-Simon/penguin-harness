@@ -845,6 +845,10 @@ const MESSAGING_INBOUND_DEDUPE_SIZE = 64;
 class RecentInboundIds {
   private readonly seen = new Set<string>();
 
+  forget(ids: readonly string[]): void {
+    for (const id of ids) this.seen.delete(id);
+  }
+
   /** True when this id was already processed; records it otherwise. */
   check(messageId: string): boolean {
     if (this.seen.has(messageId)) return true;
@@ -1490,7 +1494,17 @@ export class MessagingBridge {
     const entry = this.entries.get(sessionId);
     if (!entry) return;
     this.entries.delete(sessionId);
-    entry.inbox?.close();
+    const retry = entry.inbox?.close();
+    if (retry?.length) {
+      // Both filters outlive a reconnect. No automatic resend: these IDs
+      // merely become eligible if the gateway delivers them again.
+      this.recentInbound.get(inboundKey(sessionId, entry.channel))?.forget(retry);
+      try {
+        entry.connection?.releaseUnstarted?.(retry);
+      } catch {
+        this.log("[messaging] could not release unstarted replies on disconnect");
+      }
+    }
     for (const child of entry.children?.values() ?? []) this.releaseChild(child);
     const dropped = entry.bundles.close();
     if (dropped > 0) {

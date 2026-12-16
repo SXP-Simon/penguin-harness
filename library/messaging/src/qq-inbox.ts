@@ -286,11 +286,19 @@ export class QQInbox {
     if (this.chains.get(chatId) === tail) this.chains.delete(chatId);
   }
 
-  close(): void {
+  /** Return only live follow-ups lost with this in-memory queue. */
+  close(): string[] {
     this.closed = true;
     this.turns.close();
-    for (const pending of this.requests.values()) pending.stopWaiting?.();
+    const retry: string[] = [];
+    const now = this.opts.now();
+    for (const pending of this.requests.values()) {
+      pending.stopWaiting?.();
+      if (pending.queue === "pending" && now - pending.since < REQUEST_TTL_MS)
+        retry.push(...pending.refs);
+    }
     this.requests.clear();
     this.chains.clear();
+    return retry;
   }
 }
