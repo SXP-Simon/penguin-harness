@@ -152,6 +152,14 @@ Create `qqbot.json` in the server's [data root](/configuration) (`PENGUIN_HOME`)
     "quietMs": 800,
     "groupHours": [[9, 12], [18, 21]],
     "allowMentionsOutsideHours": false,
+    "restHours": [23, 7],
+    "groupRules": {
+      "a1b2c3d4e5": {
+        "groupHours": [9, 18],
+        "restHours": [12, 14],
+        "dailyTurns": 15
+      }
+    },
     "dailyTurns": 100
   }
 ]
@@ -159,14 +167,23 @@ Create `qqbot.json` in the server's [data root](/configuration) (`PENGUIN_HOME`)
 
 - `quietMs` sets how long to wait between consecutive messages from one sender in the same chat, from 0 to 5000 milliseconds. Send `等我发完` on its own to hold a turn for up to two minutes. The same sender can finish with `好了`. Unfinished turns are discarded when the wait expires.
 - `groupHours` uses whole hours in Beijing time (UTC+8), inclusive of the start and exclusive of the end. Use `[9, 18]` for one interval or the example above for several. `[22, 7]` runs overnight and `[0, 24]` covers the whole day. Direct chats are unaffected.
-- `allowMentionsOutsideHours` defaults to `false`. Set it to `true` to accept group mentions outside these hours. As this connection handles only mentions in groups, this lets all supported group messages through the local time filter.
+- `allowMentionsOutsideHours` defaults to `false`. Set it to `true` to accept group mentions outside these hours. The rest schedule still applies.
 - `dailyTurns` caps turns across all direct chats and groups on this binding, from 0 to 10000. It resets at midnight in Beijing. A batch counts as one turn. Failed attempts may also count.
+
+Optional `restHours` uses the same format as `groupHours`. Rest takes priority over mentions and stop commands. The platform may still deliver events. The local connector discards resting group events before recording a contact or a reply anchor. When the original timestamp is available, reopening the window also ignores delayed events sent during rest. Earlier tasks may still finish. Direct chats stay open.
+
+Optional `groupRules` uses the last ten characters of the original group session title (for example, `QQ 群聊 · a1b2c3d4e5`). Replace the example key or remove the entire field. This short label selects local settings only. It cannot verify a member's identity. Check it again after changing the binding or the dedicated Agent.
+
+- Group values for `groupHours` and `allowMentionsOutsideHours` override the corresponding defaults independently. Per-group rest adds to the binding-wide rest periods.
+- A group's `dailyTurns` is an additional cap. Zero blocks new tasks for that group. Counts begin when the cap is enabled, survive reconnects and reset at Beijing midnight. Refused group turns do not reduce the remaining total. In the example, the group may use at most 15 of the 100 turns. A turn can involve multiple model requests and variable fees.
 
 Isolated bindings keep digests of the last 512 handled message identifiers to filter replays across restarts. They contain no message text and cannot grant permission to reply. A new ID with the same text still counts as a new question. Older replays, crashes and delivery outcomes remain outside this guarantee.
 
-Send `不用了` or `停止回复` on its own in the same chat to block unsent replies to your latest turn. In a group, @mention the bot as usual. You can cancel even outside group hours. Cancellation cannot recall sent messages and does not guarantee deletion of records or interruption of work already in progress.
+Send `不用了` or `停止回复` on its own in the same chat to block unsent replies to your latest turn. In a group, @mention the bot as usual. You can cancel outside normal group hours except during rest. Cancellation cannot recall sent messages and does not guarantee deletion of records or interruption of work already in progress.
 
 In an isolated group chat, the first text reply can show a quote when a valid message index is available. The agent gets a group-specific alias for a quoted author only if recent records in this group identify a single source. Those temporary records can be lost on disconnect or restart.
+
+A forwarded chat is readable only to the extent that the platform includes its contents. Visible names may distinguish statements but cannot verify group membership. If only a title survives, supply the relevant lines. Parsing checks up to 64 elements, five child levels and 6000 UTF-16 code units. Incomplete records are marked. Attachments nested inside the chat are never fetched.
 
 The server reads the policy when it connects. If the file or entry for a previously isolated binding goes missing, the next connection attempt stops with an error. Restore the rule and re-enable the connection.
 
