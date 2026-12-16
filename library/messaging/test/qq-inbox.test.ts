@@ -91,6 +91,40 @@ it.each(["direct", "group"] as const)(
 
 describe("opt-in private context", () => {
   const direct = { chatKind: "direct" as const, chatId: "c2c:甲", senderId: "甲", qqSentAtMs: 0 };
+  it("checks every batch part again after a private reset ahead of it", async () => {
+    let since = 0;
+    const delayed = gate();
+    const flush = vi.fn(async () => {});
+    const inbox = new QQInbox({
+      policy: {
+        quietMs: 500,
+        groupOpen: () => true,
+        reserve: () => true,
+        resolve: async () => "child",
+        privateOpen: (_id, at) => at !== undefined && at >= since,
+        privateCommand: async (_id, s) => {
+          if (s !== "/new") return;
+          await delayed.ready;
+          since = 200;
+          return { sessionId: "next", rotated: true, notice: "ok" };
+        },
+      },
+      now: Date.now,
+      flush,
+      cancel: vi.fn(),
+      onError: vi.fn(),
+    });
+    inbox.offer({ ...direct, text: "/new", messageId: "1", qqSentAtMs: 100 });
+    await advance();
+    inbox.offer({ ...direct, text: "old", messageId: "2", qqSentAtMs: 150 });
+    inbox.offer({ ...direct, text: "new", messageId: "3", qqSentAtMs: 210 });
+    await advance();
+    delayed.open();
+    await advance();
+    expect(flush).toHaveBeenCalledOnce();
+    expect(inbox.allows("3", "child")).toBe(false);
+    expect(inbox.allows("1", "next")).toBe(true);
+  });
   it("accesses only plain, active input on its admitted child", async () => {
     const access = vi.fn(() => "private note");
     const { send, flush, inbox } = setup(undefined, access);

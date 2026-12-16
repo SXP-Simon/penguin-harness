@@ -181,9 +181,11 @@ export function createQQSessionResolver(
     // Publish the route and retained fields in one storage operation. A
     // reset must never leave the old trace attached to a cleared profile.
     let preferences;
+    let resetAtMs;
     if (isolation?.privatePreferences && chat.chatId.startsWith("c2c:")) {
       if (previous && previous.key !== key) throw new Error("Invalid private QQ route");
       preferences = readQQPreferences(previous?.preferences);
+      resetAtMs = rotation?.sentAtMs ?? previous?.resetAtMs;
       if (rotation) {
         if (!rotation.active()) throw new Error("Private QQ request cancelled");
         preferences = updateQQPreferences(preferences, rotation.reset, rotation.sentAtMs);
@@ -195,6 +197,7 @@ export function createQQSessionResolver(
       createdAt: child.createdAt,
       key,
       ...(preferences && { preferences }),
+      ...(resetAtMs !== undefined && { resetAtMs }),
     });
     return sessionId;
   }

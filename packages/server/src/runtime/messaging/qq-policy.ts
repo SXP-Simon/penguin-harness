@@ -190,6 +190,7 @@ export function createQQPolicy(deps: Deps): NonNullable<MessagingBridgeDeps["qqP
     const agentId = opt.agentId.trim();
     if (!parent || parent.projectId !== opt.projectId || parent.agentId === agentId)
       throw new Error("QQ policy requires a dedicated Agent in the same Project");
+    let connected = true;
     const resolve = createQQSessionResolver(
       { ...deps, agentId },
       {
@@ -201,6 +202,7 @@ export function createQQPolicy(deps: Deps): NonNullable<MessagingBridgeDeps["qqP
             throw new Error(
               "Disable shared User Memory on the dedicated QQ Agent before resuming.",
             );
+          if (!connected) throw new Error("QQ connection closed during admission");
         },
       },
     );
@@ -269,7 +271,36 @@ export function createQQPolicy(deps: Deps): NonNullable<MessagingBridgeDeps["qqP
     };
     const groupLabel = (chatId: string) =>
       qqSessionDigest({ sessionId, accountId, chatId }, createdAt, agentId).slice(-10);
-    deps.conversations.put("qq", accountId, marker, { boundAt: createdAt });
+    // No preferences cross an opt-in change, a new binding or a new Agent.
+    // Keep a time boundary across ordinary reconnects so genuine pending
+    // events still qualify. Groups never consult a private route.
+    const history = deps.conversations.get("qq", accountId, marker);
+    const enabled = opt.privatePreferences === true;
+    const same = history?.boundAt === createdAt;
+    const mode = createHash("sha256")
+      .update(JSON.stringify([agentId, enabled]))
+      .digest("hex");
+    const guardDM = enabled || (same && history.dmSince !== undefined);
+    const dmSince =
+      same && history.mode === mode && integer(history.dmSince, 0, Number.MAX_SAFE_INTEGER)
+        ? history.dmSince
+        : deps.now();
+    deps.conversations.put("qq", accountId, marker, {
+      boundAt: createdAt,
+      ...(guardDM && { mode, dmSince }),
+    });
+    function privateOpen(chatId: string, sentAtMs?: number) {
+      if (!connected || !integer(sentAtMs, dmSince, Number.MAX_SAFE_INTEGER)) return false;
+      if (!enabled) return true;
+      const key = qqPrivateRouteKey({ sessionId, accountId, chatId }, createdAt, agentId);
+      const state = deps.conversations.get("qq", accountId, key);
+      if (!state) return true;
+      if (state.key !== key) return false;
+      // QQ may deliver whole-second timestamps. When ordering a message
+      // against a private reset is ambiguous, never carry that text forward.
+      const at = state.resetAtMs;
+      return at === undefined || (integer(at, 0, Number.MAX_SAFE_INTEGER) && sentAtMs > at);
+    }
     // Mainland China local days. Only explicitly capped groups need an extra counter,
     // with no message text, member identifier or credential. Reserve synchronously
     // before allocating a Session. Failed attempts also consume a turn.
@@ -277,7 +308,11 @@ export function createQQPolicy(deps: Deps): NonNullable<MessagingBridgeDeps["qqP
     const key = "usage:v1:" + sessionId;
     return {
       replay: createQQReplay(deps.conversations, accountId, sessionId, createdAt),
-      ...(opt.privatePreferences && privatePolicy),
+      ...(enabled && privatePolicy),
+      ...(guardDM && { privateOpen }),
+      close() {
+        connected = false;
+      },
       quietMs: opt.quietMs,
       resolve(chatId) {
         return resolve({ sessionId, accountId, chatId });

@@ -1687,6 +1687,7 @@ export class MessagingBridge {
 
   private async onInbound(entry: BridgeEntry, msg: MessagingInboundMessage): Promise<void> {
     if (this.entries.get(entry.sessionId) !== entry) return; // stale connection
+    if (entry.inbox && !entry.inbox.acceptsEvent(msg)) return;
     if (this.isRedelivery(entry, msg)) return;
     // Stamped on acceptance, before anything can go wrong with it: the panel's question is
     // "did the channel deliver anything", which a later failure does not un-answer.

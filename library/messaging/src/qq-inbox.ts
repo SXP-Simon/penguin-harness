@@ -13,6 +13,9 @@ export interface QQChatPolicy {
   resolve(chatId: string): Promise<string>;
   /** Verify the existing route again after queueing. Never provision a replacement. */
   checkStart?(chatId: string, childId: string): Promise<void>;
+  /** Keep traffic from an earlier private scope out of this conversation. */
+  privateOpen?(chatId: string, sentAtMs?: number): boolean;
+  close?(): void;
   /** Optional, synchronous and called only when a verified private turn launches. */
   privateContext?(
     chatId: string,
@@ -131,14 +134,22 @@ export class QQInbox {
     }
   }
 
+  acceptsEvent(msg: MessagingInboundMessage): boolean {
+    if (this.closed || !msg.messageId) return false;
+    if (msg.chatKind !== "direct" && !msg.chatId.startsWith("c2c:")) return true;
+    const { policy } = this.opts;
+    if (!policy.privateOpen && !policy.privateContext && !policy.privateCommand) return true;
+    if (!isOwnDM(msg)) return false;
+    try {
+      return policy.privateOpen?.(msg.chatId, msg.qqSentAtMs) ?? true;
+    } catch {
+      this.opts.onError(new Error("Cannot verify the QQ private message time"));
+      return false;
+    }
+  }
+
   offer(msg: MessagingInboundMessage): void {
-    if (this.closed || !msg.messageId) return;
-    if (
-      (this.opts.policy.privateContext || this.opts.policy.privateCommand) &&
-      (msg.chatKind === "direct" || msg.chatId.startsWith("c2c:")) &&
-      !isOwnDM(msg)
-    )
-      return;
+    if (!this.acceptsEvent(msg)) return;
     // Check both when the message arrives and when its batch closes. A quiet
     // period or an explicit wait can straddle either end of a group window.
     try {
@@ -257,11 +268,12 @@ export class QQInbox {
     const { chatId, messageId: ref } = last;
     const direct = last.chatKind === "direct";
     const open = () =>
-      direct ||
-      this.opts.policy.groupOpen(
-        parts.every((p) => p.qqGroupMention === true),
-        chatId,
-      );
+      direct
+        ? parts.every((p) => this.acceptsEvent(p))
+        : this.opts.policy.groupOpen(
+            parts.every((p) => p.qqGroupMention === true),
+            chatId,
+          );
     if (this.requests.has(ref) || !open()) return;
     // The last event funds the reply. Quiet time and time spent in transit
     // count against that same passive window, before allocating a daily turn.
@@ -295,6 +307,13 @@ export class QQInbox {
     this.requests.set(ref, req);
     const previous = this.chains.get(chatId) ?? Promise.resolve();
     const prepare = async () => {
+      // A private reset on the same lane can finish while this batch is
+      // waiting. Check every original part again before resolving a route.
+      if (direct && !open()) {
+        this.requests.delete(ref);
+        this.record(req.refs);
+        return;
+      }
       const active = () => this.active(ref) === req;
       const statement = this.opts.policy.privateCommand && singleStatement(parts);
       const command =
@@ -314,7 +333,7 @@ export class QQInbox {
       const sessionId = command?.sessionId ?? (await this.opts.policy.resolve(chatId));
       if (!active()) return;
       if (command) req.notice = command.notice;
-      if (!open()) {
+      if (!command?.rotated && !open()) {
         this.requests.delete(ref);
         return;
       }
@@ -405,6 +424,7 @@ export class QQInbox {
   /** Return only live follow-ups lost with this in-memory queue. */
   close(): string[] {
     this.closed = true;
+    this.opts.policy.close?.();
     this.turns.close();
     const retry: string[] = [];
     const now = this.opts.now();

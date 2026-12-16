@@ -220,8 +220,15 @@ describe("private QQ route lifetime", () => {
 
   it("keeps a newer connection's route if an old allocation finishes last", async () => {
     const f = setup();
-    const started = Promise.withResolvers<void>();
-    const finish = Promise.withResolvers<void>();
+    function gate() {
+      let resolve!: () => void;
+      const promise = new Promise<void>((done) => {
+        resolve = done;
+      });
+      return { resolve, promise };
+    }
+    const started = gate();
+    const finish = gate();
     f.creating.mockImplementationOnce(async () => {
       started.resolve();
       await finish.promise;
@@ -317,6 +324,35 @@ describe("opt-in private QQ preferences", () => {
     expect((await policy.privateCommand!(dm, "忘记我的偏好", 4, active))?.rotated).toBe(true);
     expect(access(dm, await policy.resolve(dm), "我的偏好")).toBeUndefined();
   });
+  it("keeps a reset boundary even after losing a child or restarting the connection", async () => {
+    const f = await isolated(() => ({ privatePreferences: true }));
+    await f.policy.resolve(dm);
+    f.advance(5000);
+    const result = await f.policy.privateCommand!(dm, "/新会话", 5000, active);
+    expect(result?.rotated).toBe(true);
+    for (const at of [undefined, NaN, 4000, 5000])
+      expect(f.policy.privateOpen!(dm, at)).toBe(false);
+    expect(f.policy.privateOpen!("c2c:b", 4000)).toBe(true);
+    f.rows.delete(result!.sessionId);
+    await f.policy.resolve(dm);
+    f.policy.close!();
+    f.advance(7000);
+    const next = createQQPolicy({ ...f.deps, root: f.root, memoryDisabled: f.memoryDisabled })(
+      f.binding,
+    )!;
+    expect(next.privateOpen!(dm, 5000)).toBe(false);
+    expect(next.privateOpen!(dm, 5001)).toBe(true);
+  });
+
+  it("does not publish a new route after its connection closes", async () => {
+    const f = await isolated(() => ({ privatePreferences: true }));
+    f.creating.mockImplementationOnce(async () => {
+      f.policy.close!();
+    });
+    await expect(f.policy.resolve(dm)).rejects.toThrow("closed");
+    expect(f.routes()).toHaveLength(0);
+  });
+
   it("requires shared memory to stay off for a private command", async () => {
     const { policy, memoryDisabled, routes } = await isolated(() => ({ privatePreferences: true }));
     const id = await policy.resolve(dm);
