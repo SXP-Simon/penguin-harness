@@ -246,15 +246,33 @@ export function createQQPolicy(deps: Deps): NonNullable<MessagingBridgeDeps["qqP
               : `这条忌口记下了，以后私聊推荐吃的会避开${update.avoid}。`,
         };
       },
+      isErase(text: string) {
+        const cmd = parseQQReset(text);
+        return cmd !== undefined && cmd !== "session";
+      },
       async privateCommand(
         chatId: string,
         text: string,
         sentAtMs: number | undefined,
         active: () => boolean,
+        capped?: { pending: boolean },
       ) {
         const reset = parseQQReset(text);
         if (!reset || !chatId.startsWith("c2c:")) return;
         const chat = { sessionId, accountId, chatId };
+        // Never allocate an empty route for a stranger or repeatedly switch
+        // sessions after the daily limit. A still queued write can be revoked
+        // by the same sender even when no value has yet reached the store.
+        if (capped) {
+          if (reset === "session") return;
+          const key = qqPrivateRouteKey(chat, createdAt, agentId);
+          const state = deps.conversations.get("qq", accountId, key);
+          if (state?.key !== key || !state.sessionId) return;
+          const prefs = readQQPreferences(state.preferences);
+          const name = reset !== "food" && !!prefs?.name;
+          const food = reset !== "name" && !!prefs?.avoid?.length;
+          if (!name && !food && !capped.pending) return;
+        }
         try {
           if (sentAtMs === undefined) throw new Error("Unknown QQ command time");
           const id = await resolve(chat, { reset, sentAtMs, active });

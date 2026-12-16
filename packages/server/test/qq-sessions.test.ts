@@ -299,6 +299,27 @@ describe("opt-in private QQ preferences", () => {
     binding.createdAt = "another";
     expect(() => access(dm, id, "你应该怎么称呼我")).toThrow("binding");
   });
+  it("allows only an existing owner's local erasure after the daily limit", async () => {
+    const { policy, rows } = await isolated(() => ({ privatePreferences: true, dailyTurns: 0 }));
+    const capped = { pending: false };
+    const clear = (s: string) => policy.privateCommand!(dm, s, 3, active, capped);
+    expect(policy.reserve(true, dm)).toBe(false);
+    expect(policy.isErase!("忘记我的忌口")).toBe(true);
+    expect(policy.isErase!("/新会话")).toBe(false);
+    const n = rows.size;
+    expect(await clear("忘记我的偏好")).toBeUndefined();
+    expect(rows.size).toBe(n);
+    const id = await policy.resolve(dm);
+    policy.privateContext!(dm, id, "我不吃香菜", 1);
+    expect(await clear("/新会话")).toBeUndefined();
+    expect(await clear("忘记我的称呼")).toBeUndefined();
+    expect(rows.size).toBe(n + 1);
+    expect((await clear("忘记我的忌口"))?.rotated).toBe(true);
+    expect(await clear("忘记我的偏好")).toBeUndefined();
+    expect(policy.reserve(true, dm)).toBe(false);
+    expect(rows.size).toBe(n + 2);
+  });
+
   it("never reports storage on missing time or an outdated edit", async () => {
     const { policy } = await isolated(() => ({ privatePreferences: true }));
     const id = await policy.resolve(dm);
