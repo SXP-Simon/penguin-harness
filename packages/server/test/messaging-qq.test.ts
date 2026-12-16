@@ -655,6 +655,34 @@ describe("qq binding routes and the passive reply budget", () => {
     expect(runs).toHaveLength(0);
   });
 
+  it("answers a bare group mention once without starting a task or confusing it with a voiceless attachment", async () => {
+    await bindEnabled(SID);
+    const gateway = fake.lastGateway();
+    const d = {
+      id: "bare",
+      group_openid: GROUP_OPENID,
+      content: " ",
+      author: { member_openid: "member" },
+    };
+    const bare = normalizeDispatch({ op: 0, t: "GROUP_AT_MESSAGE_CREATE", d })!;
+    await gateway.fire(bare);
+    await gateway.fire(bare);
+    await waitFor(() => fake.allSends().length === 1);
+    await gateway.fire(
+      normalizeDispatch({
+        op: 0,
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: { ...d, id: "silent", attachments: [{ content_type: "voice", url: "//cdn.example/v" }] },
+      })!,
+    );
+    await waitFor(() => fake.allSends().length === 2);
+    expect(fake.allSends()).toMatchObject([
+      { msgId: "bare", msgSeq: 1, content: "怎么啦？" },
+      { msgId: "silent", msgSeq: 1, content: MESSAGING_UNSUPPORTED_NOTICE },
+    ]);
+    expect(runs).toHaveLength(0);
+  });
+
   // —— renderMarkdown: the per-binding formatting option ————————————————————————
 
   it("renders the constructs QQ has, and degrades the two it does not", async () => {

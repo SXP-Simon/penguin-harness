@@ -2925,6 +2925,7 @@ describe("messaging binding routes and bridge", () => {
     // in for the process that died before the Task existed.
     t.deps.messaging.stop();
     const stillborn = restartBridge({
+      messagingReplyOf: () => null,
       statusOf: () => "idle",
       startTask: () => Promise.reject(new Error("the Session went away")),
       keepLoaded: () => {},
@@ -2959,6 +2960,7 @@ describe("messaging binding routes and bridge", () => {
     const manager = t.deps.manager;
     const calls: string[] = [];
     const bridge = restartBridge({
+      messagingReplyOf: (sid) => manager.messagingReplyOf(sid),
       statusOf: (sid) => manager.statusOf(sid),
       startTask: (sid, input, opts) => manager.startTask(sid, input, opts),
       keepLoaded: (sid, on) => {
