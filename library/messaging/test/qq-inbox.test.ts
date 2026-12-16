@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MessagingInboundMessage } from "../src/connector.js";
 import { QQInbox } from "../src/qq-inbox.js";
 
@@ -184,4 +184,225 @@ it("treats only a stand-alone explicit correction as a replacement", async () =>
   await advance();
   expect(cancel.mock.calls).toEqual([["session-A", ref]]);
   inbox.close();
+});
+
+describe("QQInbox", () => {
+  it("serializes preparation per chat, while another chat passes a slow download", async () => {
+    const { send, resolve, flush, starts } = setup();
+    const slow = gate();
+    flush.mockReturnValueOnce(slow.ready);
+    const one = send("慢图");
+    await advance();
+    const two = send("同群下一条", { senderId: "乙" });
+    const three = send("其他群", { chatId: "B" });
+    await advance();
+    expect(resolve.mock.calls).toEqual([["A"], ["B"]]);
+    expect(starts()).toEqual([
+      ["session-A", one],
+      ["session-B", three],
+    ]);
+    slow.open();
+    await advance(0);
+    expect(starts()).toEqual([
+      ["session-A", one],
+      ["session-B", three],
+      ["session-A", two],
+    ]);
+  });
+
+  it("cancels only the sender's latest request in that chat during resolution", async () => {
+    const { inbox, send, resolve, cancel, starts } = setup();
+    const slow = gate();
+    resolve.mockImplementationOnce(async () => {
+      await slow.ready;
+      return "session-A";
+    });
+    const ref = send("查询");
+    await advance();
+    send("不用了", { senderId: "乙" });
+    send("不用了", { chatId: "B" });
+    expect(cancel).not.toHaveBeenCalled();
+    send("不用了");
+    expect(cancel.mock.calls).toEqual([[undefined, ref]]);
+    const next = send("新任务");
+    await advance();
+    slow.open();
+    await advance(0);
+    expect(starts()).toEqual([["session-A", next]]);
+    expect(inbox.allows(ref, "session-A")).toBe(false);
+  });
+
+  it("skips a withdrawn request queued behind another member before allocating a session", async () => {
+    const { inbox, send, resolve, flush, starts } = setup();
+    const slow = gate();
+    flush.mockReturnValueOnce(slow.ready);
+    const first = send("先处理", { senderId: "乙" });
+    await advance();
+    send("撤回这一条");
+    await advance();
+    send("上一条发错了，忽略吧");
+    slow.open();
+    await advance(0);
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(starts()).toEqual([["session-A", first]]);
+    expect(inbox.allows(first, "session-A")).toBe(true);
+  });
+
+  it("revokes the ref mid-download and checks the task queue again after a delayed start", async () => {
+    const { inbox, send, flush, cancel } = setup();
+    const slow = gate();
+    const queued = new Set<string>();
+    flush.mockImplementationOnce(async (_id, parts) => {
+      await slow.ready;
+      queued.add(parts.at(-1)!.messageId);
+    });
+    cancel.mockImplementation((_id, ref) => {
+      queued.delete(ref);
+    });
+    const ref = send("下载", { images: [{ fetch: vi.fn() }] });
+    await advance();
+    expect(inbox.allows(ref, "session-A")).toBe(true);
+    send("不用了");
+    expect(inbox.allows(ref, "session-A")).toBe(false);
+    expect(cancel.mock.calls).toEqual([["session-A", ref]]);
+    slow.open();
+    await advance(0);
+    expect(queued.size).toBe(0);
+    expect(cancel).toHaveBeenCalledTimes(2);
+  });
+
+  it("cancels the new draft alone and keeps the previous dispatched answer eligible", async () => {
+    const { inbox, send, cancel, flush } = setup();
+    const old = send("较早的任务");
+    await advance();
+    send("草稿");
+    send("不用了");
+    send("等我发完");
+    send("还没发完");
+    send("不用了");
+    await advance();
+    expect(cancel).not.toHaveBeenCalled();
+    expect(flush).toHaveBeenCalledTimes(1);
+    expect(inbox.allows(old, "session-A")).toBe(true);
+  });
+
+  it("admits only the newest anchor, once per batch, and enforces session and TTL", async () => {
+    const { inbox, send, reserve, cancel } = setup();
+    const first = send("连续");
+    const last = send("消息");
+    await advance();
+    send("重复", { messageId: last });
+    send("无标识", { messageId: "" });
+    await advance();
+    expect(reserve.mock.calls).toEqual([[false]]);
+    expect(inbox.allows(first, "session-A")).toBe(false);
+    expect(inbox.allows(undefined, "session-A")).toBe(false);
+    expect(inbox.allows(last, "session-B")).toBe(false);
+    await advance(hour - 501);
+    expect(inbox.allows(last, "session-A")).toBe(true);
+    await advance(1);
+    send("不用了");
+    expect(cancel).not.toHaveBeenCalled();
+    expect(inbox.allows(last, "session-A")).toBe(false);
+  });
+
+  it("checks group hours on receipt and again at admission, never replaying outside traffic", async () => {
+    const { groupOpen, send, flush, reserve } = setup();
+    groupOpen.mockReturnValue(false);
+    send("窗外送达");
+    groupOpen.mockReturnValue(true);
+    send("窗内送达");
+    await advance();
+    send("即将关闭");
+    groupOpen.mockReturnValue(false);
+    await advance();
+    expect(reserve.mock.calls).toEqual([[false]]);
+    expect(flush.mock.calls[0]![1].map((m) => m.text)).toEqual(["窗内送达"]);
+  });
+
+  it("keeps exact stops available outside group hours, without opening new turns", async () => {
+    const { groupOpen, send, cancel, reserve } = setup();
+    const ref = send("查询");
+    await advance();
+    groupOpen.mockReturnValue(false);
+    send("说错了，明天");
+    send("不用了", { qqHasAttachments: true });
+    send("不用了", { senderId: undefined });
+    expect(cancel).not.toHaveBeenCalled();
+    send("不用了");
+    expect(cancel.mock.calls).toEqual([["session-A", ref]]);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(reserve).toHaveBeenCalledTimes(1);
+  });
+
+  it("reserves a direct turn outside group hours and refuses over-quota work before resolution", async () => {
+    const { groupOpen, send, reserve, resolve, cancel } = setup();
+    groupOpen.mockReturnValue(false);
+    const dm = { chatKind: "direct", chatId: "DM", senderId: undefined } as const;
+    const ref = send("你好", dm);
+    await advance();
+    reserve.mockReturnValue(false);
+    send("不用了", dm);
+    send("额度不足", dm);
+    await advance();
+    expect(cancel.mock.calls).toEqual([["session-DM", ref]]);
+    expect(groupOpen).not.toHaveBeenCalled();
+    expect(reserve.mock.calls).toEqual([[true], [true]]);
+    expect(resolve.mock.calls).toEqual([["DM"]]);
+  });
+
+  it("expires both a pending resolution and its queued successor before either starts", async () => {
+    const { send, resolve, flush } = setup();
+    const slow = gate();
+    resolve.mockImplementationOnce(async () => {
+      await slow.ready;
+      return "session-A";
+    });
+    send("超时解析");
+    send("超时排队", { senderId: "乙" });
+    await advance();
+    await advance(hour);
+    slow.open();
+    await advance(0);
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(flush).not.toHaveBeenCalled();
+  });
+
+  it("revokes failed requests and recovers the same chat's chain", async () => {
+    const { send, inbox, resolve, flush, onError } = setup();
+    resolve.mockRejectedValueOnce(new Error("resolve"));
+    flush.mockRejectedValueOnce(new Error("flush"));
+    send("解析失败");
+    const failed = send("准备失败", { senderId: "乙" });
+    const next = send("恢复", { senderId: "丙" });
+    await advance();
+    expect(onError).toHaveBeenCalledTimes(2);
+    expect(inbox.allows(failed, "session-A")).toBe(false);
+    expect(inbox.allows(next, "session-A")).toBe(true);
+  });
+
+  it("closes during preparation, resolution and buffering without resurrecting any ref", async () => {
+    const { inbox, send, flush, resolve, cancel, starts } = setup();
+    const slow = gate();
+    flush.mockReturnValueOnce(slow.ready);
+    const first = send("慢图");
+    await advance();
+    resolve.mockImplementationOnce(async () => {
+      await slow.ready;
+      return "session-B";
+    });
+    send("解析中", { chatId: "B" });
+    send("排队中");
+    await advance();
+    send("合批中");
+    inbox.close();
+    send("不用了");
+    send("已断开");
+    expect(vi.getTimerCount()).toBe(0);
+    expect(inbox.allows(first, "session-A")).toBe(false);
+    slow.open();
+    await advance(0);
+    expect(starts()).toEqual([["session-A", first]]);
+    expect(cancel.mock.calls).toEqual([["session-A", first]]);
+  });
 });
