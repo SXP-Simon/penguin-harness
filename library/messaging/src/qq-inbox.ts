@@ -21,6 +21,7 @@ interface Request {
   chatId: string;
   sender: string | null;
   sessionId?: string;
+  quotedRef?: string;
   since: number;
   stopWaiting?: () => void;
 }
@@ -120,6 +121,13 @@ export class QQInbox {
     }
   }
 
+  quoteStillValid(ref: string): boolean {
+    // Resolve only the original source. A later message that reuses its
+    // quote index cannot retroactively become the author of this question.
+    const source = this.active(ref)?.quotedRef;
+    return !!source && this.active(source) !== undefined;
+  }
+
   private active(ref: string): Request | undefined {
     const req = this.requests.get(ref);
     if (req && this.opts.now() - req.since >= REQUEST_TTL_MS) {
@@ -203,7 +211,9 @@ export class QQInbox {
             )
               sources.push(source);
           }
-        const author = sources.length === 1 ? sources[0]?.sender : undefined;
+        const source = sources.length === 1 ? sources[0] : undefined;
+        const author = source?.sender;
+        if (author) req.quotedRef = source.refs.at(-1);
         parts = [
           ...parts.slice(0, -1),
           {

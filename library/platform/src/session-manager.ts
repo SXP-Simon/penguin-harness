@@ -1998,6 +1998,7 @@ export class SessionManager {
   ): void {
     // Every Task starts here — a retry, a queued follow-up, a background notice's delivery.
     assertNotStranded(entry);
+    input = messagingReplyGuard(messagingReply)?.refreshInput?.(input) ?? input;
     const ac = new AbortController();
     entry.runDriver = driver;
     if (messagingReply) entry.messagingReply = messagingReply;

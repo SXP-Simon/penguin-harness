@@ -185,6 +185,22 @@ it("does not infer authors after cancellation, on ambiguous matches or multiple 
   inbox.close();
 });
 
+it("drops a cancelled source after both questions queued and never substitutes a later sender", async () => {
+  const { inbox, send, flush } = setup();
+  send("original", { qqMessageIndex: "REFIDX_original" });
+  await advance();
+  const quote = send("what about this?", { senderId: "乙", qqQuotedIndex: "REFIDX_original" });
+  await advance();
+  expect(flush.mock.calls.at(-1)![1].at(-1)?.qqQuotedSenderId).toBe("甲");
+  expect(inbox.quoteStillValid(quote)).toBe(true);
+  send("不用了");
+  send("another source", { senderId: "丙", qqMessageIndex: "REFIDX_original" });
+  await advance();
+  expect(inbox.quoteStillValid(quote)).toBe(false);
+  expect(inbox.allows(quote, "session-A")).toBe(true);
+  inbox.close();
+});
+
 it.each(["cancel", "fail", "replacement"])(
   "revalidates the quote after a source %s",
   async (mode) => {

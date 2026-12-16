@@ -297,6 +297,8 @@ interface ReplyGuard {
   canStart(): boolean;
   /** Read mutable policy only at launch, not just at admission. */
   checkStart?(): Promise<boolean>;
+  /** Let a queued task drop stale source metadata before publication and execution. */
+  refreshInput?(input: AmspRecord[]): AmspRecord[];
   onDiscard?(): void;
 }
 // The bridge and runner may resolve distinct session module instances. Share

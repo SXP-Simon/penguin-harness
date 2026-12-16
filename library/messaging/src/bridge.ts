@@ -1792,6 +1792,19 @@ export class MessagingBridge {
       guardMessagingReply(messagingReply, {
         canStart: () => this.accepts(entry, ref),
         checkStart: () => inbox.checkStart(ref, entry.taskSessionId),
+        ...(last.chatKind === "group" &&
+          last.qqQuotedSenderId && {
+            // taskInput appends exactly one harness record after the user's
+            // own text and files. Only the attribution on that record can age.
+            refreshInput: (input: AmspRecord[]) =>
+              inbox.quoteStillValid(ref)
+                ? input
+                : this.taskInput(
+                    entry,
+                    { ...last, qqQuotedSenderId: undefined },
+                    input.slice(0, -1),
+                  ),
+          }),
       });
     }
     try {
