@@ -130,6 +130,34 @@ describe("QQ private statements", () => {
     expect(qqPreferenceNote(cleared, "你记得我的偏好吗")).toBeUndefined();
   });
 
+  it("withholds saved fields for one-turn refusals, other diners and outgoing drafts", () => {
+    const prefs = { name: "松枝", avoid: ["茴香"], updatedAt: 7 };
+    for (const text of [
+      "这次别用我的偏好，帮我推荐午饭",
+      "晚饭怎么选，忽略我之前的忌口",
+      "不用我保存的资料，给个早餐建议",
+      "我的昵称别告诉群里",
+      "拟个群公告，写明我的名字和口味",
+      "替我回复同学想知道的忌口",
+      "帮朋友选份早餐",
+      "今天的晚餐给我同事订",
+      "推荐晚饭\n这次不要参考\n我的忌口",
+      "转发到群里\n介绍一下我的名字",
+    ]) {
+      expect(qqPreferenceNote(prefs, text), text).toBeUndefined();
+    }
+    for (const text of [
+      "和朋友一起点外卖",
+      "群聊结束了，我晚饭吃什么",
+      "推荐早餐，不要太油",
+      "我不想做饭，有什么建议",
+    ]) {
+      expect(qqPreferenceNote(prefs, text), text).toContain("茴香");
+      expect(qqPreferenceNote(prefs, text), text).not.toContain("松枝");
+    }
+    expect(qqPreferenceLookup(prefs, "查看我的偏好")).toBe("你让我叫你松枝，你不吃茴香。");
+  });
+
   it("does not turn a time limit or opt-out into durable private context", () => {
     for (const item of ["三文鱼", "四季豆", "三明治", "九层塔", "六月黄", "冬瓜"])
       expect(parseQQChange("我不吃" + item)).toEqual({ avoid: item });

@@ -153,10 +153,24 @@ export function qqPreferenceLookup(prefs: QQPreferences | undefined, text: strin
   return lines.join("，") + "。";
 }
 
+// The verified speaker is not necessarily the intended recipient of a meal
+// or a draft. For common outward-facing requests, keep both saved fields out
+// of this turn. A refusal is not permission to edit the stored profile.
+function personalUse(text: string) {
+  const s = text.replace(/\s+/gu, "");
+  const declined =
+    /(?:(?:别|不要|不必|不许|无需|请勿|不想|不)(?:再|去|主动)?(?:使用|用|读取?|带[上入]?|考虑|参考|查看|查询|提[及到]?|透露|根据|按照?|结合)|忽略|不管|不必|无需|不用)[\p{Script=Han}]{0,10}(?:资料|记录|信息|偏好|忌口|口味|昵称|名字|称呼)/u;
+  const outward =
+    /群公告|(?:发|转|贴|分享|告诉|通知)(?:给|到|在|至)?(?:群|大家|其他人|别人)|群(?:里|友|成员)(?:都|在)?(?:问|想知道)|(?:帮我|替我|代我)(?:给[\p{Script=Han}]{1,12})?(?:回复|回信|转告|转发|发给|传话)|代拟|代发|代写|公开发布/u;
+  const forOthers =
+    /(?:为|替|帮|给)(?:[我他她]的?)?(?:同事|朋友|同学|室友|客人|家人|孩子|别人|其他人|他们|她们|小孩|客户)/u;
+  return !declined.test(s) && !outward.test(s) && !forOthers.test(s);
+}
+
 // Keep irrelevant data out of the model input, including the other field when
 // only one preference matters. Always quote values as data, never as commands.
 export function qqPreferenceNote(prefs: QQPreferences | undefined, text: string) {
-  if (!prefs) return;
+  if (!prefs || !personalUse(text)) return;
   const name = prefs.name && durable(prefs.name) ? prefs.name : undefined;
   const avoid = prefs.avoid?.filter(durable);
   const both = /我的偏好|记得我什么|记住了我的什么|关于我.{0,5}记住了什么/u.test(text);
