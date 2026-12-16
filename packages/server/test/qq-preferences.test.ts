@@ -20,6 +20,9 @@ describe("QQ private statements", () => {
   });
 
   it.each([
+    "以后叫我什么好",
+    "我不吃玉米行不行",
+    "我不吃香菜是假话",
     "最近我不吃香菜",
     "我这周不吃香菜",
     "我不吃香菜了",
@@ -52,7 +55,18 @@ describe("QQ private statements", () => {
     expect(qqPreferenceNote(b, "你记得我叫什么名字吗")).not.toContain("香菜");
     expect(qqPreferenceNote(b, "香菜拌牛肉和番茄面你推荐哪个？")).toContain("香菜");
     expect(qqPreferenceNote(b, "晚上吃什么")).not.toContain("小林");
-    expect(qqPreferenceNote(b, "几点了")).toBeUndefined();
+    for (const question of [
+      "几点了",
+      "解释浏览器偏好设置",
+      "给猫起个名字",
+      "这台机器很吃显存",
+      "我该怎么称呼你",
+      "给项目取个昵称",
+    ]) {
+      expect(qqPreferenceNote(b, question)).toBeUndefined();
+    }
+    expect(qqPreferenceNote(b, "今晚吃点什么")).toContain("香菜");
+    expect(qqPreferenceNote(b, "你知道我的偏好吗")).toContain("小林");
     expect(updateQQPreferences(b, { name: "旧名" }, 9)).toBeUndefined();
     expect(updateQQPreferences(b, "session", 12)).toMatchObject({ name: "小林", avoid: ["香菜"] });
     expect(updateQQPreferences(b, "food", 12)).toEqual({

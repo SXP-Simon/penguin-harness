@@ -18,7 +18,7 @@ const food = /^[\p{Script=Han}]{1,8}$/u;
 // Deliberately prefer missing a preference to persisting part of a question,
 // temporary restriction, negation or second clause as a name or ingredient.
 function simple(value: string) {
-  return !/(?:今天|明天|最近|这周|本周|这几天|暂时|有时|如果|的话|还是|然后|其实|可以|不要|别叫|以后|因为|但是|开玩笑|假的|昵称|称呼|指令|系统|忽略|删除|记住|忘记|试试|[吗呢嘛吧呀啊了哦么啦]$)/u.test(
+  return !/(?:今天|明天|最近|这周|本周|这几天|暂时|有时|如果|的话|还是|然后|其实|可以|不要|别叫|以后|因为|但是|开玩笑|假[的装话]|[行好对]不[行好对]|是不是|能不能|什么|怎么|为啥|为何|真假|说谎|骗你|昵称|称呼|指令|系统|忽略|删除|记住|忘记|试试|[吗呢嘛吧呀啊了哦么啦]$)/u.test(
     value,
   );
 }
@@ -109,12 +109,16 @@ export function updateQQPreferences(
 export function qqPreferenceNote(prefs: QQPreferences | undefined, text: string) {
   if (!prefs) return;
   const { name, avoid } = prefs;
-  const both = /偏好|记得我什么|记住了什么/.test(text);
-  const showName = name && (both || /称呼|叫我|我叫|名字|我是谁|记得我吗|昵称/.test(text));
+  const both = /我的偏好|记得我什么|记住了我的什么|关于我.{0,5}记住了什么/u.test(text);
+  const showName =
+    name &&
+    (both || /称呼我|叫我|我叫[什啥谁]|我的?(?:名字|昵称|称呼)|我是谁|记得我吗/u.test(text));
   const showFood =
     avoid?.length &&
     (both ||
-      /忌口|口味|吃|喝|饮食|外卖|餐|饭|菜谱|菜单|点菜/.test(text) ||
+      /忌口|口味|吃(?:什么|啥|点|些|个|哪|饭|的)|喝(?:什么|啥|点|哪)|饮食|外卖|[早午晚夜三]餐|[早午晚做]饭|菜谱|菜单|点菜|点心|零食|食谱/u.test(
+        text,
+      ) ||
       avoid.some((s) => text.includes(s)));
   if (!showName && !showFood) return;
   const fields = { ...(showName && { 称呼: name }), ...(showFood && { 不吃: avoid }) };
