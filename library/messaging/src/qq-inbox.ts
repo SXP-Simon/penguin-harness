@@ -3,6 +3,9 @@ import { isQQStop, QQTurns } from "./qq-turns.js";
 
 const REQUEST_TTL_MS = 3_600_000;
 
+// A string is read-only context. A notice completes a private turn locally.
+type PrivateTurn = string | { notice: string };
+
 /** Installed per binding. Absence keeps the normal, single-Session bridge. */
 export interface QQChatPolicy {
   /** Process-local routing and quote authorizations never come from this replay filter. */
@@ -22,7 +25,7 @@ export interface QQChatPolicy {
     childId: string,
     text: string,
     sentAtMs?: number,
-  ): string | undefined;
+  ): PrivateTurn | undefined;
   /** A plain private command can switch the route and send a local acknowledgement. */
   privateCommand?(
     chatId: string,
@@ -182,7 +185,10 @@ export class QQInbox {
     }
   }
 
-  privateContext(sessionId: string, parts: readonly MessagingInboundMessage[]): string | undefined {
+  privateContext(
+    sessionId: string,
+    parts: readonly MessagingInboundMessage[],
+  ): PrivateTurn | undefined {
     const access = this.opts.policy.privateContext;
     if (!access) return;
     const statement = singleStatement(parts);
@@ -202,7 +208,7 @@ export class QQInbox {
       // A storage failure must not echo data in logs, claim a successful
       // write or throw out of a synchronous follow-up launch.
       this.opts.onError(new Error("Could not access QQ private preferences"));
-      return "本次无法读写私聊偏好。不要声称已保存、更改或清除。涉及偏好时，请如实告知。";
+      return { notice: "本次无法读写私聊偏好，请稍后再试。" };
     }
   }
 

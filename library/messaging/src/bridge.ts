@@ -1828,6 +1828,14 @@ export class MessagingBridge {
           // committed and a cancelled draft cannot change the next question.
           refreshInput: (input: AmspRecord[]) => {
             const note = inbox.privateContext(entry.taskSessionId, parts);
+            if (typeof note === "object") {
+              // The store already handled the operation. Send one reply on
+              // this child's chain, addressed to the original QQ message.
+              entry.sendChain = entry.sendChain.then(() =>
+                this.deliverNotice(entry, note.notice, messagingReply),
+              );
+              return null;
+            }
             return note ? [...input, userText(note, "harness")] : input;
           },
         }),
@@ -2661,7 +2669,7 @@ export class MessagingBridge {
     return null;
   }
 
-  /** One-line notice (approval waiting) to the last known chat; silent before one exists. */
+  /** One-line notice to the anchored message, or the last known chat for unanchored channels. */
   private async deliverNotice(
     entry: BridgeEntry,
     text: string,

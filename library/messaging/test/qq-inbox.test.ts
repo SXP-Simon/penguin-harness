@@ -140,6 +140,16 @@ describe("opt-in private context", () => {
     expect(access).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps a local receipt distinct from a read-only prompt", async () => {
+    const { send, flush, inbox } = setup(undefined, () => ({ notice: "saved" }));
+    send("update", direct);
+    await advance();
+    const [id, parts] = flush.mock.calls[0]!;
+    expect(inbox.privateContext(id, parts)).toEqual({ notice: "saved" });
+    send("不用了", direct);
+    expect(inbox.privateContext(id, parts)).toBeUndefined();
+  });
+
   it("does not admit mismatched identities, including a group posing as a DM", async () => {
     const { send, flush, reserve } = setup(undefined, vi.fn());
     send("a", { ...direct, senderId: "乙" });
@@ -180,7 +190,9 @@ describe("opt-in private context", () => {
     send("question", direct);
     await advance();
     const [id, parts] = flush.mock.calls[0]!;
-    expect(inbox.privateContext(id, parts)).toContain("无法读写");
+    expect(inbox.privateContext(id, parts)).toEqual({
+      notice: "本次无法读写私聊偏好，请稍后再试。",
+    });
     expect(onError).toHaveBeenCalledOnce();
     expect(onError.mock.calls[0]![0].message).not.toContain("sensitive");
   });
