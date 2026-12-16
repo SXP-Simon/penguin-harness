@@ -9,7 +9,7 @@ export interface QQChatPolicy {
   replay?: { has(ref: string): boolean; record(refs: string[]): void };
   quietMs: number;
   groupOpen(mentioned?: boolean, chatId?: string, sentAtMs?: number, stop?: boolean): boolean;
-  reserve(direct: boolean): boolean;
+  reserve(direct: boolean, chatId?: string): boolean;
   resolve(chatId: string): Promise<string>;
 }
 
@@ -130,7 +130,7 @@ export class QQInbox {
     const now = this.opts.now();
     const since = Math.min(now, last.qqSentAtMs ?? now);
     if (!Number.isFinite(since) || now - since >= REQUEST_TTL_MS) return;
-    if (!this.opts.policy.reserve(direct)) return;
+    if (!this.opts.policy.reserve(direct, chatId)) return;
     const req: Request = {
       refs: [...(waitRef ? [waitRef] : []), ...parts.map((p) => p.messageId)],
       // An explicit "好了" closes the batch and funds the reply. Its index

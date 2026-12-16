@@ -206,6 +206,46 @@ describe("QQ group hours", () => {
   });
 });
 
+describe("QQ group budgets", () => {
+  it("persists a capped group across reconnect without stealing other chats' allowance", async () => {
+    const f = await isolated((label) => ({
+      dailyTurns: 3,
+      groupRules: { [label]: { dailyTurns: 1 } },
+    }));
+    expect(f.policy.reserve(false, chat.chatId)).toBe(true);
+    const again = createQQPolicy({ ...f.deps, memoryDisabled: f.memoryDisabled, root: f.root })(
+      f.binding,
+    )!;
+    expect(again.reserve(false, chat.chatId)).toBe(false);
+    expect(again.reserve(false, "group:another")).toBe(true);
+    expect(again.reserve(true, "c2c:someone")).toBe(true);
+    expect(again.reserve(false, "group:another")).toBe(false);
+    const usage = f.deps.conversations.get("qq", "app", "usage:v1:binding")!;
+    expect(usage).toMatchObject({ dm: 1, group: 2 });
+    expect(JSON.stringify(usage)).not.toContain("private-openid");
+    f.advance(16 * 3600000);
+    expect(again.reserve(false, chat.chatId)).toBe(true);
+  });
+  it("allows an explicit zero cap and rejects invalid settings", async () => {
+    const f = await isolated((label) => ({ groupRules: { [label]: { dailyTurns: 0 } } }));
+    expect(f.policy.reserve(false, chat.chatId)).toBe(false);
+    expect(f.policy.reserve(true, "c2c:test")).toBe(true);
+    await expect(
+      isolated((label) => ({ groupRules: { [label]: { dailyTurns: -1 } } })),
+    ).rejects.toThrow(/qqbot.json/);
+  });
+  it("does not reset a damaged counter in the middle of the day", async () => {
+    const f = await isolated((label) => ({ groupRules: { [label]: { dailyTurns: 1 } } }));
+    f.deps.conversations.put("qq", "app", "usage:v1:binding", {
+      date: "1970-01-01",
+      group: 1,
+      dm: 0,
+      groupCounts: { bad: -1 },
+    });
+    expect(f.policy.reserve(false, chat.chatId)).toBe(false);
+  });
+});
+
 describe("QQ isolation during admission", () => {
   it("rejects a replacement binding even for the same account during a memory check", async () => {
     const f = await isolated();

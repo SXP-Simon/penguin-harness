@@ -13,6 +13,7 @@ type Hours = [number, number];
 type Schedule = Hours | Hours[];
 
 interface QQGroupRule {
+  dailyTurns?: number;
   groupHours?: Schedule;
   restHours?: Schedule;
   allowMentionsOutsideHours?: boolean;
@@ -63,12 +64,22 @@ function validRule(rule: QQGroupRule) {
     typeof rule === "object" &&
     !Array.isArray(rule) &&
     Object.keys(rule).every((key) =>
-      ["groupHours", "restHours", "allowMentionsOutsideHours"].includes(key),
+      ["groupHours", "restHours", "allowMentionsOutsideHours", "dailyTurns"].includes(key),
     ) &&
+    (rule.dailyTurns === undefined || integer(rule.dailyTurns, 0, 10000)) &&
     (rule.groupHours === undefined || schedule(rule.groupHours)) &&
     (rule.restHours === undefined || schedule(rule.restHours)) &&
     (rule.allowMentionsOutsideHours === undefined ||
       typeof rule.allowMentionsOutsideHours === "boolean")
+  );
+}
+
+function validCounts(counts: unknown): counts is Record<string, number> {
+  return (
+    !!counts &&
+    typeof counts === "object" &&
+    !Array.isArray(counts) &&
+    Object.entries(counts).every(([key, n]) => /^[a-f0-9]{10}$/.test(key) && integer(n, 0, 10000))
   );
 }
 
@@ -186,7 +197,7 @@ export function createQQPolicy(deps: Deps): NonNullable<MessagingBridgeDeps["qqP
     const groupLabel = (chatId: string) =>
       qqSessionDigest({ sessionId, accountId, chatId }, createdAt, agentId).slice(-10);
     deps.conversations.put("qq", accountId, marker, { boundAt: createdAt });
-    // Mainland China local days. Store a pair of aggregate counters per binding,
+    // Mainland China local days. Only explicitly capped groups need an extra counter,
     // with no message text, member identifier or credential. Reserve synchronously
     // before allocating a Session. Failed attempts also consume a turn.
     const local = () => new Date(deps.now() + 8 * 3_600_000);
@@ -215,7 +226,7 @@ export function createQQPolicy(deps: Deps): NonNullable<MessagingBridgeDeps["qqP
         // A reconnect after opening must not import the previous quiet period.
         return open(now) && (sentAtMs === undefined || open(Math.min(now, sentAtMs)));
       },
-      reserve(direct) {
+      reserve(direct, chatId) {
         const date = local().toISOString().slice(0, 10);
         const prev = deps.conversations.get("qq", accountId, key);
         const same = prev?.date === date;
@@ -223,8 +234,17 @@ export function createQQPolicy(deps: Deps): NonNullable<MessagingBridgeDeps["qqP
         const group = same ? prev.group : 0;
         if (!integer(dm, 0, 10000) || !integer(group, 0, 10000) || dm + group >= opt.dailyTurns)
           return false;
+        const counts = same && prev.groupCounts !== undefined ? prev.groupCounts : {};
+        if (!validCounts(counts)) return false;
+        const label = !direct && chatId && opt.groupRules ? groupLabel(chatId) : undefined;
+        const limit = label ? opt.groupRules?.[label]?.dailyTurns : undefined;
+        if (label && limit !== undefined && (counts[label] ?? 0) >= limit) return false;
+        const updated =
+          label && limit !== undefined ? { ...counts, [label]: (counts[label] ?? 0) + 1 } : counts;
+        // A rejected group must not use a slot from private or other chats.
         deps.conversations.put("qq", accountId, key, {
           date,
+          ...(Object.keys(updated).length && { groupCounts: updated }),
           dm: dm + Number(direct),
           group: group + Number(!direct),
         });
