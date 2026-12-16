@@ -14,6 +14,7 @@ interface QQTurnsOptions {
 const MAX_WAIT_MS = 120_000;
 const MAX_PARTS = 64;
 const MAX_PENDING = 256;
+const MAX_RECENT_SENDERS = 16_384;
 
 interface Pending {
   parts: MessagingInboundMessage[];
@@ -47,6 +48,7 @@ function controlOf(msg: MessagingInboundMessage) {
 /** One opted-in QQ connection, after message-id deduplication. */
 export class QQTurns {
   private readonly pending = new Map<string, Pending>();
+  private readonly latestSecond = new Map<string, number>();
   private closed = false;
 
   constructor(private readonly opts: QQTurnsOptions) {}
@@ -67,6 +69,26 @@ export class QQTurns {
       return;
     }
     const key = JSON.stringify([msg.chatKind, msg.chatId, sender]);
+    // A resumed gateway may deliver an earlier control after a newer draft or
+    // submission. Keep ordinary text in arrival order, even when delayed. QQ
+    // timestamps may have only second precision, so ties also use arrival order.
+    if (msg.qqSentAtMs === undefined) {
+      this.latestSecond.delete(key);
+    } else {
+      const second = Math.floor(msg.qqSentAtMs / 1000);
+      const prior = this.latestSecond.get(key);
+      if (prior !== undefined && second < prior) {
+        if (control) {
+          this.discard(undefined, msg.messageId);
+          return;
+        }
+      } else {
+        this.latestSecond.delete(key);
+        this.latestSecond.set(key, second);
+        if (this.latestSecond.size > MAX_RECENT_SENDERS)
+          this.latestSecond.delete(this.latestSecond.keys().next().value!);
+      }
+    }
     if (control === "cancel") {
       // A pending turn is itself the latest request. Do not revoke an older answer too.
       const pending = this.pending.get(key);
@@ -150,6 +172,7 @@ export class QQTurns {
     this.closed = true;
     for (const pending of this.pending.values()) clearTimeout(pending.timer);
     this.pending.clear();
+    this.latestSecond.clear();
   }
 
   private drop(key: string): void {

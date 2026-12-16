@@ -34,6 +34,38 @@ afterEach(() => {
 });
 
 describe("QQTurns", () => {
+  it("ignores earlier controls without discarding delayed ordinary text or lowering the clock", () => {
+    const { send, batches, cancel } = setup();
+    const first = send("第一条", { qqSentAtMs: 4_000 });
+    const delayed = send("迟到的补充", { qqSentAtMs: 1_000 });
+    send("等我发完", { qqSentAtMs: 2_000 });
+    send("不用了", { qqSentAtMs: 3_000 });
+    vi.advanceTimersByTime(500);
+    expect(batches()).toEqual([[first, delayed]]);
+    send("说错了，明天", { qqSentAtMs: 3_999 });
+    send("停止回复", { qqSentAtMs: 3_500 });
+    expect(cancel).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("compares only the same sender and chat, using arrival order within a second or without time", () => {
+    const { send, batches, cancel } = setup();
+    send("等我发完", { qqSentAtMs: 5_000 });
+    const first = send("第一段", { qqSentAtMs: 6_900 });
+    send("好了", { qqSentAtMs: 5_999 });
+    expect(batches()).toEqual([]);
+    const done = send("好了", { qqSentAtMs: 6_100 });
+    expect(batches()).toEqual([[first, { ...done, text: null }]]);
+    send("不用了", { qqSentAtMs: 1_000, senderId: "乙" });
+    send("不用了", { qqSentAtMs: 1_000, chatId: "group:B" });
+    send("不用了");
+    expect(cancel.mock.calls).toEqual([
+      ["group:A", "乙"],
+      ["group:B", "甲"],
+      ["group:A", "甲"],
+    ]);
+  });
+
   it("preserves arrival order, media handles and transcripts and resets the quiet window", () => {
     const { send, batches } = setup();
     const first = send("帮我看看");
