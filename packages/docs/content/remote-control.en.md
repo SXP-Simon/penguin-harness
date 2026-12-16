@@ -150,6 +150,7 @@ Create `qqbot.json` in the server's [data root](/configuration) (`PENGUIN_HOME`)
     "sessionId": "bound-session-id",
     "agentId": "qq-agent",
     "quietMs": 800,
+    "privatePreferences": false,
     "groupHours": [[9, 12], [18, 21]],
     "allowMentionsOutsideHours": false,
     "restHours": [23, 7],
@@ -176,6 +177,23 @@ Optional `groupRules` uses the last ten characters of the original group session
 
 - Group values for `groupHours` and `allowMentionsOutsideHours` override the corresponding defaults independently. Per-group rest adds to the binding-wide rest periods.
 - A group's `dailyTurns` is an additional cap. Zero blocks new tasks for that group. Counts begin when the cap is enabled, survive reconnects and reset at Beijing midnight. Refused group turns do not reduce the remaining total. In the example, the group may use at most 15 of the 100 turns. A turn can involve multiple model requests and variable fees.
+
+#### Keeping a name and food preferences in one direct chat
+
+`privatePreferences` is off by default. Set it to `true` in the example and reconnect to carry a person's stated name and foods to avoid into a new direct Session. Keep shared User Memory disabled. Tell participants what you store and how they can clear it.
+
+| Send separately in a direct chat | Effect |
+| --- | --- |
+| `以后叫我小林` | Save or replace one short name |
+| `我不吃香菜` | Add a food to avoid, up to eight. To correct a list, clear it and add each item separately |
+| `/新会话` | Start with an empty conversation and keep both preferences |
+| `忘记我的称呼`, `忘记我的忌口`, `忘记我的偏好` | Clear the name, the list or both and start a new Session |
+
+Only a limited set of complete Chinese sentences is recognized. Names can contain one to six Han characters or up to sixteen ASCII letters, digits, hyphens and underscores starting with a letter. A food can contain one to eight Han characters. Quotes, forwards, transcripts, attachments and batched messages cannot change preferences. Wait for one reply before sending the next statement. Switching and clearing get direct acknowledgements from the server and count toward the daily limit. Messages that reached QQ cannot be recalled. After opting in, direct messages without a source timestamp and those sent at or before the last switch command stay out of the new conversation.
+
+The local database holds these fields alongside the route. They are specific to the binding, dedicated Agent and direct chat. Groups, other direct chats and new bindings cannot look up these fields. Relevant turns can send the corresponding fields to the model. Keep these child Sessions separate from other channels. Disabling the feature uses a separate ordinary direct Session. Re-enabling it on the same binding can restore the earlier preferences. Clearing a preference leaves old Sessions, logs, backups and text previously sent to the model intact.
+
+#### Replays, stopping and quotes
 
 Isolated bindings keep digests of the last 512 handled message identifiers to filter replays across restarts. They contain no message text and cannot grant permission to reply. A new ID with the same text still counts as a new question. Older replays, crashes and delivery outcomes remain outside this guarantee.
 
