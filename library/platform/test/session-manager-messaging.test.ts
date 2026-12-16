@@ -57,6 +57,49 @@ function setup() {
 }
 
 describe("SessionManager.cancelMessagingReply", () => {
+  it("consumes local replies under the lock and continues the queue without a model turn", async () => {
+    const { manager, runs, send, published } = setup();
+    const handled: string[] = [];
+    const started: string[] = [];
+    const local = (ref: string) =>
+      manager.startTask(id, [userText(ref)], {
+        queueIfBusy: true,
+        messagingReply: guardMessagingReply(
+          { connectionId: "a", chatId: "c2c:a", isDirect: true, inboundMessageId: ref },
+          {
+            canStart: () => true,
+            checkStart: async () => ref !== "blocked",
+            refreshInput() {
+              handled.push(ref);
+              return null;
+            },
+            onQueuedStart() {
+              started.push(ref);
+            },
+          },
+        ),
+      });
+    await local("first");
+    expect(runs).toHaveLength(0);
+    expect(manager.messagingReplyOf(id)).toBeFalsy();
+    await send("busy");
+    for (const ref of ["recalled", "edit1", "blocked", "edit2"]) await local(ref);
+    manager.recallFollowUp(id, manager.pendingFollowUpsOf(id)[0]!.id);
+    await send("question");
+    expect(handled).toEqual(["first"]);
+    runs[0]!.finish();
+    await waitFor(() => runs.length === 2);
+    expect(handled).toEqual(["first", "edit1", "edit2"]);
+    expect(started).toEqual(["edit1", "edit2"]);
+    expect(runs.map((r) => r.text)).toEqual(["busy", "question"]);
+    await local("last");
+    runs[1]!.finish();
+    await waitFor(() => started.includes("last"));
+    expect(manager.statusOf(id)).toBe("idle");
+    expect(published.at(-1)).toBe(0);
+    expect(runs).toHaveLength(2);
+  });
+
   it("reports a web recall once and preserves the attachment recall store", async () => {
     const { manager, send } = setup();
     const events: string[] = [];

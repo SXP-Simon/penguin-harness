@@ -1997,10 +1997,12 @@ export class SessionManager {
     input: AmspRecord[],
     driver: string | null = null,
     messagingReply?: MessagingReplyRoute,
-  ): void {
+  ): boolean {
     // Every Task starts here — a retry, a queued follow-up, a background notice's delivery.
     assertNotStranded(entry);
-    input = messagingReplyGuard(messagingReply)?.refreshInput?.(input) ?? input;
+    const refreshed = messagingReplyGuard(messagingReply)?.refreshInput?.(input);
+    if (refreshed === null) return false;
+    input = refreshed ?? input;
     const ac = new AbortController();
     entry.runDriver = driver;
     if (messagingReply) entry.messagingReply = messagingReply;
@@ -2035,6 +2037,7 @@ export class SessionManager {
       .map((m) => m.payload.text)
       .join("\n");
     entry.running = this.drive(entry, gen, { userExcerpt, echo: input });
+    return true;
   }
 
   /**
@@ -2097,8 +2100,18 @@ export class SessionManager {
           this.publishState(entry, "idle");
           void this.startQueuedFollowUp(sessionId);
         } else if (next) {
-          this.launchTask(entry, next.input, next.driver ?? null, next.messagingReply);
+          const running = this.launchTask(
+            entry,
+            next.input,
+            next.driver ?? null,
+            next.messagingReply,
+          );
           guard?.onQueuedStart?.();
+          // A local reply has no drive().finally to drain the next turn.
+          if (!running) {
+            this.publishState(entry, "idle");
+            void this.startQueuedFollowUp(sessionId);
+          }
         } else void this.state.current?.startBackgroundNoticeTask(sessionId);
       });
     } catch (err) {

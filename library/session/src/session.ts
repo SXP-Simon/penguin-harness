@@ -297,8 +297,12 @@ interface ReplyGuard {
   canStart(): boolean;
   /** Read mutable policy only at launch, not just at admission. */
   checkStart?(): Promise<boolean>;
-  /** Let a queued task drop stale source metadata before publication and execution. */
-  refreshInput?(input: AmspRecord[]): AmspRecord[];
+  /**
+   * Refresh source metadata under the Session lock after the last policy check.
+   * Return null only when the bridge handled the turn locally. A queued turn
+   * still commits its replay marker but must not publish input or run the model.
+   */
+  refreshInput?(input: AmspRecord[]): AmspRecord[] | null;
   /** These notifications apply only to in-memory follow-ups. */
   onQueued?(): void;
   onQueuedStart?(): void;
