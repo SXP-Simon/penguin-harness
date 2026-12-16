@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { MessagingBindingRow } from "@prismshadow/penguin-library-messaging/repos/messaging-bindings";
 import { createQQPolicy, createQQReplay } from "../src/runtime/messaging/qq-policy.js";
-import { createQQSessionResolver } from "../src/runtime/messaging/qq-sessions.js";
+import { createQQSessionResolver, qqSessionDigest } from "../src/runtime/messaging/qq-sessions.js";
 import { sessionRow } from "./fixtures/session.js";
 import { makeTempRoot } from "./helpers.js";
 
@@ -125,7 +125,7 @@ function fixture() {
   };
 }
 
-async function isolated() {
+async function isolated(settings?: (label: string) => Record<string, unknown>) {
   const f = fixture();
   const root = await makeTempRoot();
   await writeFile(
@@ -138,6 +138,7 @@ async function isolated() {
         dailyTurns: 20,
         groupHours: [0, 24],
         quietMs: 0,
+        ...settings?.(qqSessionDigest(chat, f.binding.createdAt, "qq-only").slice(-10)),
       },
     ]),
   );
@@ -146,10 +147,64 @@ async function isolated() {
   return {
     ...f,
     memoryDisabled,
+    policy,
+    root,
     admit: () => policy.resolve(chat.chatId),
     routes: () => [...f.saved.values()].filter((state) => state.sessionId),
   };
 }
+
+describe("QQ group hours", () => {
+  const hour = 3600000;
+  it("keeps hard rest local to the selected group, even for explicit mentions and stops", async () => {
+    const f = await isolated((label) => ({
+      groupHours: [0, 0],
+      allowMentionsOutsideHours: true,
+      groupRules: {
+        [label]: {
+          restHours: [
+            [8, 9],
+            [13, 15],
+          ],
+        },
+      },
+    }));
+    expect(f.policy.groupOpen(true, chat.chatId)).toBe(false);
+    expect(f.policy.groupOpen(true, chat.chatId, undefined, true)).toBe(false);
+    expect(f.policy.groupOpen(true, "group:other")).toBe(true);
+    expect(f.policy.groupOpen(false, "group:other")).toBe(false);
+    f.advance(hour);
+    expect(f.policy.groupOpen(true, chat.chatId)).toBe(true);
+    expect(f.policy.groupOpen(true, chat.chatId, hour - 1)).toBe(false);
+    f.advance(4 * hour);
+    expect(f.policy.groupOpen(true, chat.chatId)).toBe(false);
+  });
+  it("allows a group to opt out of the mention exception but never out of global rest", async () => {
+    const f = await isolated((label) => ({
+      allowMentionsOutsideHours: true,
+      restHours: [22, 9],
+      groupRules: { [label]: { allowMentionsOutsideHours: false, groupHours: [10, 20] } },
+    }));
+    expect(f.policy.groupOpen(true, "group:other")).toBe(false);
+    f.advance(hour);
+    expect(f.policy.groupOpen(true, "group:other")).toBe(true);
+    expect(f.policy.groupOpen(true, chat.chatId)).toBe(false);
+    expect(f.policy.groupOpen(true, chat.chatId, undefined, true)).toBe(true);
+    f.advance(hour);
+    expect(f.policy.groupOpen(true, chat.chatId)).toBe(true);
+  });
+  it.each([
+    { restHours: [] },
+    { restHours: [0, 25] },
+    { groupRules: null },
+    { groupRules: [] },
+    { groupRules: { bad: {} } },
+    { groupRules: { abc1234567: { restHour: [9, 12] } } },
+    { groupRules: { abc1234567: { allowMentionsOutsideHours: "yes" } } },
+  ])("rejects an invalid rule %j", async (settings) => {
+    await expect(isolated(() => settings)).rejects.toThrow(/qqbot.json/);
+  });
+});
 
 describe("QQ isolation during admission", () => {
   it("rejects a replacement binding even for the same account during a memory check", async () => {

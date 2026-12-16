@@ -29,6 +29,13 @@ interface QQChat {
   chatId: string;
 }
 
+// The title shows a short local label. Only the full digest resolves a route.
+export function qqSessionDigest(chat: QQChat, boundAt: string, agentId: string) {
+  return createHash("sha256")
+    .update(JSON.stringify([chat.accountId, chat.sessionId, boundAt, agentId, chat.chatId]))
+    .digest("hex");
+}
+
 interface QQOwner {
   boundAt: string;
   parent: SessionRow;
@@ -152,11 +159,7 @@ export function createQQSessionResolver(
     const { parent, boundAt } = initial;
     // Conversation storage is shared by every saved binding for the same bot.
     // Include the binding's lifetime, and keep openids out of titles and keys.
-    const hash = createHash("sha256")
-      .update(
-        JSON.stringify([chat.accountId, chat.sessionId, boundAt, agentFor(parent), chat.chatId]),
-      )
-      .digest("hex");
+    const hash = qqSessionDigest(chat, boundAt, agentFor(parent));
     const key = `session:v1:${hash}`;
     const pending = opening.get(key);
     if (pending) return pending;

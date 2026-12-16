@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { MessagingBridgeDeps } from "@prismshadow/penguin-library-messaging/bridge";
-import { createQQSessionResolver } from "./qq-sessions.js";
+import { createQQSessionResolver, qqSessionDigest } from "./qq-sessions.js";
 
 type Deps = Parameters<typeof createQQSessionResolver>[0] & {
   root: string;
@@ -10,13 +10,22 @@ type Deps = Parameters<typeof createQQSessionResolver>[0] & {
 };
 
 type Hours = [number, number];
+type Schedule = Hours | Hours[];
+
+interface QQGroupRule {
+  groupHours?: Schedule;
+  restHours?: Schedule;
+  allowMentionsOutsideHours?: boolean;
+}
 
 interface QQSettings {
   projectId: string;
   sessionId: string;
   agentId: string;
   quietMs: number;
-  groupHours: Hours | Hours[];
+  groupHours: Schedule;
+  restHours?: Schedule;
+  groupRules?: Record<string, QQGroupRule>;
   allowMentionsOutsideHours?: boolean;
   dailyTurns: number;
 }
@@ -34,6 +43,35 @@ function interval(hours: unknown): hours is Hours {
   );
 }
 
+function schedule(value: unknown): value is Schedule {
+  return (
+    interval(value) ||
+    (Array.isArray(value) && value.length > 0 && value.length <= 24 && value.every(interval))
+  );
+}
+
+function contains(hours: Schedule | undefined, hour: number) {
+  if (!hours) return false;
+  return (interval(hours) ? [hours] : hours).some(([a, b]) =>
+    a <= b ? a <= hour && hour < b : a <= hour || hour < b,
+  );
+}
+
+function validRule(rule: QQGroupRule) {
+  return (
+    !!rule &&
+    typeof rule === "object" &&
+    !Array.isArray(rule) &&
+    Object.keys(rule).every((key) =>
+      ["groupHours", "restHours", "allowMentionsOutsideHours"].includes(key),
+    ) &&
+    (rule.groupHours === undefined || schedule(rule.groupHours)) &&
+    (rule.restHours === undefined || schedule(rule.restHours)) &&
+    (rule.allowMentionsOutsideHours === undefined ||
+      typeof rule.allowMentionsOutsideHours === "boolean")
+  );
+}
+
 function valid(s: Partial<QQSettings>) {
   return (
     !!s &&
@@ -42,11 +80,15 @@ function valid(s: Partial<QQSettings>) {
     integer(s.dailyTurns, 0, 10000) &&
     (s.allowMentionsOutsideHours === undefined ||
       typeof s.allowMentionsOutsideHours === "boolean") &&
-    (interval(s.groupHours) ||
-      (Array.isArray(s.groupHours) &&
-        s.groupHours.length > 0 &&
-        s.groupHours.length <= 24 &&
-        s.groupHours.every(interval)))
+    schedule(s.groupHours) &&
+    (s.restHours === undefined || schedule(s.restHours)) &&
+    (s.groupRules === undefined ||
+      (!!s.groupRules &&
+        typeof s.groupRules === "object" &&
+        !Array.isArray(s.groupRules) &&
+        Object.entries(s.groupRules).every(
+          ([id, rule]) => /^[a-f0-9]{10}$/.test(id) && validRule(rule),
+        )))
   );
 }
 
@@ -141,7 +183,8 @@ export function createQQPolicy(deps: Deps): NonNullable<MessagingBridgeDeps["qqP
         },
       },
     );
-    const intervals = interval(opt.groupHours) ? [opt.groupHours] : opt.groupHours;
+    const groupLabel = (chatId: string) =>
+      qqSessionDigest({ sessionId, accountId, chatId }, createdAt, agentId).slice(-10);
     deps.conversations.put("qq", accountId, marker, { boundAt: createdAt });
     // Mainland China local days. Store a pair of aggregate counters per binding,
     // with no message text, member identifier or credential. Reserve synchronously
@@ -154,12 +197,18 @@ export function createQQPolicy(deps: Deps): NonNullable<MessagingBridgeDeps["qqP
       resolve(chatId) {
         return resolve({ sessionId, accountId, chatId });
       },
-      groupOpen(mentioned, _chatId, sentAtMs, stop) {
-        if (stop || (opt.allowMentionsOutsideHours && mentioned === true)) return true;
+      groupOpen(mentioned, chatId, sentAtMs, stop) {
+        const rule = chatId ? opt.groupRules?.[groupLabel(chatId)] : undefined;
+        const exceptions = rule?.allowMentionsOutsideHours ?? opt.allowMentionsOutsideHours;
         const open = (at: number) => {
           const hour = new Date(at + 8 * 3_600_000).getUTCHours();
-          return intervals.some(([a, b]) =>
-            a <= b ? a <= hour && hour < b : a <= hour || hour < b,
+          // Hard rest applies even to mentions and stop commands. A group can
+          // add rest periods, never override binding-wide rest.
+          if (contains(opt.restHours, hour) || contains(rule?.restHours, hour)) return false;
+          return (
+            !!stop ||
+            (!!exceptions && mentioned === true) ||
+            contains(rule?.groupHours ?? opt.groupHours, hour)
           );
         };
         const now = deps.now();
