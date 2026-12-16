@@ -194,6 +194,8 @@ Only a limited set of complete Chinese sentences is recognized. Names can contai
 
 Messages such as “我不吃香菜别记” (do not save it), “我不吃芹菜到周末” (until the weekend) and “以后叫我小林两天” (for two days) stay in the current conversation without adding or replacing a preference. The checks cover common time limits, opt-outs, reported speech and questions. If an older release stored such values, you can inspect them with `查看我的偏好` and clear them using the table above. Flagged older values are excluded from preference context sent to the model.
 
+A one-turn request such as “这次别用我的偏好，晚饭吃什么？” skips both saved fields for that answer. The same precaution applies to common requests to choose food for someone else or draft a group announcement. This check uses a limited set of Chinese phrases. It cannot remove information already in the chat or supplied in the question. The profile remains available on the next personal request. A draft stays in the direct chat.
+
 If the same person sends a question in several plain text messages in one direct chat, the server selects relevant preferences when the answer starts. A dinner request followed by “something light” can include the food list alone. After “等我发完”, the server waits for “好了”. A batch containing a quote, forward, attachment, explicit correction or recognized save, switch or erase command gets no preference context. Send a change on its own and wait for confirmation.
 
 A short question about an existing record, such as “上次我让你怎么称呼我”, can receive a direct answer. Recommendations, compound requests and questions needing chat history still go to the model. Direct receipts do not enter the model history.
