@@ -118,6 +118,74 @@ describe("SessionManager.cancelMessagingReply", () => {
     expect(manager.pendingFollowUpCount(id)).toBe(0);
   });
 
+  it("checks the current policy at launch, including changes after queue admission", async () => {
+    const { manager, send, runs } = setup();
+    let allowed = false;
+    const checks: string[] = [];
+    const discards: string[] = [];
+    const deliver = (ref: string) =>
+      manager.startTask(id, [userText(ref)], {
+        queueIfBusy: true,
+        messagingReply: guardMessagingReply(
+          { chatId: "group-A", inboundMessageId: ref, connectionId: "a", isDirect: false },
+          {
+            canStart: () => true,
+            checkStart: async () => {
+              checks.push(ref);
+              if (ref === "error") throw new Error("settings unavailable");
+              return allowed;
+            },
+            onDiscard: () => {
+              discards.push(ref);
+            },
+          },
+        ),
+      });
+    await deliver("initial");
+    expect(runs).toHaveLength(0);
+    allowed = true;
+    await deliver("busy");
+    await deliver("queued");
+    await deliver("error");
+    await send("web");
+    expect(checks).toEqual(["initial", "busy"]);
+    allowed = false;
+    runs[0]!.finish();
+    await waitFor(() => runs.length === 2);
+    expect(runs.map((r) => r.text)).toEqual(["busy", "web"]);
+    expect(checks).toEqual(["initial", "busy", "queued", "error"]);
+    expect(discards).toEqual(["initial", "queued", "error"]);
+  });
+
+  it("checks cancellation again after an asynchronous policy read", async () => {
+    const { manager, send, runs } = setup();
+    let live = true;
+    let discarded = 0;
+    await send("busy");
+    await manager.startTask(id, [userText("cancelled")], {
+      queueIfBusy: true,
+      messagingReply: guardMessagingReply(
+        { chatId: "group-A", inboundMessageId: "late", connectionId: "a", isDirect: false },
+        {
+          canStart: () => live,
+          checkStart: async () => {
+            await Promise.resolve();
+            live = false;
+            return true;
+          },
+          onDiscard: () => {
+            discarded++;
+          },
+        },
+      ),
+    });
+    await send("next");
+    runs[0]!.finish();
+    await waitFor(() => runs.length === 2);
+    expect(runs.map((r) => r.text)).toEqual(["busy", "next"]);
+    expect(discarded).toBe(1);
+  });
+
   it("does not trigger core carry-over or abort the next run on a late cancellation", async () => {
     const { manager, runs, send } = setup();
     await send("running", "a", "1");

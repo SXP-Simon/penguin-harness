@@ -1788,7 +1788,11 @@ export class MessagingBridge {
         : undefined;
     if (entry.inbox && messagingReply) {
       const ref = last.messageId;
-      guardMessagingReply(messagingReply, { canStart: () => this.accepts(entry, ref) });
+      const inbox = entry.inbox;
+      guardMessagingReply(messagingReply, {
+        canStart: () => this.accepts(entry, ref),
+        checkStart: () => inbox.checkStart(ref, entry.taskSessionId),
+      });
     }
     try {
       // A caption is its message's text; an attachment sent with none carries no text at all.

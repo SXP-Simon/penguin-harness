@@ -295,6 +295,8 @@ export interface MessagingReplyRoute {
 /** Local lifecycle controls never enter the kernel's data-only runner contract. */
 interface ReplyGuard {
   canStart(): boolean;
+  /** Read mutable policy only at launch, not just at admission. */
+  checkStart?(): Promise<boolean>;
   onDiscard?(): void;
 }
 // The bridge and runner may resolve distinct session module instances. Share

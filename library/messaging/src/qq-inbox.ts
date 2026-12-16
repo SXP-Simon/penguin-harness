@@ -105,6 +105,21 @@ export class QQInbox {
     return !!ref && this.active(ref)?.sessionId === sessionId;
   }
 
+  async checkStart(ref: string, sessionId: string): Promise<boolean> {
+    const request = this.active(ref);
+    if (!request || request.sessionId !== sessionId) return false;
+    try {
+      await this.opts.policy.checkStart?.(request.chatId, sessionId);
+      return this.active(ref) === request;
+    } catch (error) {
+      if (this.requests.get(ref) === request) {
+        this.requests.delete(ref);
+        this.opts.onError(error);
+      }
+      return false;
+    }
+  }
+
   private active(ref: string): Request | undefined {
     const req = this.requests.get(ref);
     if (req && this.opts.now() - req.since >= REQUEST_TTL_MS) {

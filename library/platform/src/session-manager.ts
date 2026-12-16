@@ -1739,12 +1739,16 @@ export class SessionManager {
         return { sessionId: entry.sessionId, queued: true };
       }
       this.assertIdle(entry);
-      this.launchTask(
-        entry,
-        hooks.length > 0 ? await withPromptHooks(entry.session, input, hooks) : input,
-        opts?.driver ?? null,
-        opts?.messagingReply,
-      );
+      const ready = hooks.length > 0 ? await withPromptHooks(entry.session, input, hooks) : input;
+      const guard = messagingReplyGuard(opts?.messagingReply);
+      if (
+        (guard?.checkStart && !(await this.checkReplyPolicy(guard))) ||
+        guard?.canStart() === false
+      ) {
+        guard.onDiscard?.();
+        return { sessionId: entry.sessionId, queued: false };
+      }
+      this.launchTask(entry, ready, opts?.driver ?? null, opts?.messagingReply);
       return { sessionId: entry.sessionId, queued: false };
     });
   }
@@ -1965,6 +1969,18 @@ export class SessionManager {
     });
   }
 
+  /** A failed policy read must not run this task or strand the next one. */
+  private async checkReplyPolicy(
+    guard: NonNullable<ReturnType<typeof messagingReplyGuard>>,
+  ): Promise<boolean> {
+    try {
+      return (await guard.checkStart?.()) === true;
+    } catch {
+      this.log("[messaging] reply rejected because its policy check failed");
+      return false;
+    }
+  }
+
   /**
    * Shared task launch (fresh tasks, auto-started follow-ups and retries): flips to running
    * and drives the run, which echoes the input. Caller holds the session lock and has verified
@@ -2068,9 +2084,13 @@ export class SessionManager {
           this.publishState(entry, "idle");
         }
         const next = entry.followUps.shift();
-        // A deferred model switch may also have yielded to a disconnect.
-        if (messagingReplyGuard(next?.messagingReply)?.canStart() === false) {
-          messagingReplyGuard(next?.messagingReply)?.onDiscard?.();
+        // Both a deferred switch and the policy read may yield to a disconnect.
+        const guard = messagingReplyGuard(next?.messagingReply);
+        if (
+          (guard?.checkStart && !(await this.checkReplyPolicy(guard))) ||
+          guard?.canStart() === false
+        ) {
+          guard.onDiscard?.();
           this.publishState(entry, "idle");
           void this.startQueuedFollowUp(sessionId);
         } else if (next)
