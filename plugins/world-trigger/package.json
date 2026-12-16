@@ -18,10 +18,11 @@
   },
   "files": [
     "src",
+    "ifaces.json",
     "cli-ifaces.json"
   ],
   "scripts": {
-    "build": "node ../../scripts/penguin-kit.mjs build --project tsconfig.json --sources src --out cli-ifaces.json",
+    "build": "node ../../scripts/penguin-kit.mjs build --project tsconfig.card.json --sources src --out ifaces.json && node ../../scripts/penguin-kit.mjs build --project tsconfig.cli.json --sources src --out cli-ifaces.json",
     "test": "vitest run",
     "typecheck": "pnpm build && tsc --noEmit"
   },
