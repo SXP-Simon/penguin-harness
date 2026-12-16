@@ -53,6 +53,30 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+it.each(["direct", "group"] as const)(
+  "keeps forwarded context on a %s follow-up without assigning the envelope sender",
+  async (chatKind) => {
+    const { send, flush, cancel } = setup();
+    send("outer", { senderId: "乙", chatKind, qqMessageIndex: "REFIDX_outer" });
+    await advance();
+    send("等我发完", { chatKind });
+    send("> 不用了", {
+      chatKind,
+      qqHasQuote: true,
+      qqForwarded: true,
+      qqQuotedIndex: "REFIDX_outer",
+    });
+    send("谁写的？", { chatKind });
+    send("好了", { chatKind });
+    await advance();
+    expect(flush).toHaveBeenCalledTimes(2);
+    const last = flush.mock.calls[1]![1].at(-1)!;
+    expect(last).toMatchObject({ qqForwarded: true, qqHasQuote: true, senderId: "甲" });
+    expect(last.qqQuotedSenderId).toBeUndefined();
+    expect(cancel).not.toHaveBeenCalled();
+  },
+);
+
 describe("QQ replay persistence", () => {
   function recorder() {
     const refs = new Set<string>();

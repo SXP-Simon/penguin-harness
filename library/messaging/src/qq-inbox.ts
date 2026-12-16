@@ -155,7 +155,11 @@ export class QQInbox {
       }
       req.sessionId = sessionId;
       const quotes = parts.filter((p) => p.qqHasQuote || p.qqQuotedIndex);
-      if (quotes.length && !direct) {
+      if (parts.some((part) => part.qqForwarded)) {
+        // The task is built from the final part, often just "好了". Do not
+        // let one envelope or a second quote supply an author for the batch.
+        parts = [...parts.slice(0, -1), { ...last, qqHasQuote: true, qqForwarded: true }];
+      } else if (quotes.length && !direct) {
         // Resolve at submission time. A queued source may have failed, expired,
         // been cancelled or belonged to a deleted child Session in the meantime.
         const index = quotes.length === 1 ? quotes[0]?.qqQuotedIndex : undefined;
