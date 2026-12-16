@@ -279,9 +279,15 @@ describe("opt-in private QQ preferences", () => {
     const other = await policy.resolve("c2c:other");
     const group = await policy.resolve("group:member");
     const access = policy.privateContext!;
-    expect(access(dm, id, "以后叫我小林", 1)).toContain("保存");
-    expect(access(dm, id, "我不吃香菜", 2)).toContain("保存");
-    expect(access(dm, id, "我一直不吃蒜", 3)).toContain("保存");
+    expect(access(dm, id, "以后叫我小林", 1)).toEqual({
+      notice: "好，以后私聊就叫你小林，换个会话也记得。",
+    });
+    expect(access(dm, id, "我不吃香菜", 2)).toEqual({
+      notice: "这条忌口记下了，以后私聊推荐吃的会避开香菜。",
+    });
+    expect(access(dm, id, "我一直不吃蒜", 3)).toEqual({
+      notice: "这条忌口记下了，以后私聊推荐吃的会避开蒜。",
+    });
     expect(access(dm, id, "你应该怎么称呼我")).toContain("小林");
     expect(access(dm, id, "我有什么忌口")).toContain("蒜");
     expect(access(dm, id, "聊聊天")).toBeUndefined();
@@ -297,9 +303,11 @@ describe("opt-in private QQ preferences", () => {
     const { policy } = await isolated(() => ({ privatePreferences: true }));
     const id = await policy.resolve(dm);
     const access = policy.privateContext!;
-    expect(access(dm, id, "以后叫我小林")).toContain("未保存");
+    expect(access(dm, id, "以后叫我小林")).toEqual({ notice: expect.stringContaining("未保存") });
     access(dm, id, "以后叫我小林", 5);
-    expect(access(dm, id, "以后叫我老王", 4)).toContain("未保存");
+    expect(access(dm, id, "以后叫我老王", 4)).toEqual({
+      notice: expect.stringContaining("未保存"),
+    });
     expect(access(dm, id, "我叫什么")).toContain("小林");
     const failed = await policy.privateCommand!(dm, "忘记我的称呼", undefined, active);
     expect(failed).toMatchObject({ sessionId: id, rotated: false });
@@ -319,7 +327,9 @@ describe("opt-in private QQ preferences", () => {
     expect(next).not.toBe(id);
     expect(access(dm, next, "我叫什么")).toBeUndefined();
     expect(access(dm, next, "我有什么忌口")).toContain("香菜");
-    expect(access(dm, next, "以后叫我旧名", 2)).toContain("未保存");
+    expect(access(dm, next, "以后叫我旧名", 2)).toEqual({
+      notice: expect.stringContaining("未保存"),
+    });
     expect(() => access(dm, id, "我有什么忌口")).toThrow("route");
     expect((await policy.privateCommand!(dm, "忘记我的偏好", 4, active))?.rotated).toBe(true);
     expect(access(dm, await policy.resolve(dm), "我的偏好")).toBeUndefined();

@@ -235,9 +235,16 @@ export function createQQPolicy(deps: Deps): NonNullable<MessagingBridgeDeps["qqP
         if (!update) return qqPreferenceNote(prefs, text);
         const next =
           sentAtMs === undefined ? undefined : updateQQPreferences(prefs, update, sentAtMs);
-        if (!next) return "这条偏好未保存，可能已经过期或达到上限。不要声称已记住。";
+        if (!next) return { notice: "这条偏好未保存，消息可能过期或已达到保存上限。" };
         deps.conversations.put("qq", accountId, key, { ...state, preferences: next });
-        return "已为本人在本次绑定的私聊保存这条偏好，换私聊会话仍可使用，群聊不可见。简单回应即可。";
+        // Only the committed change is acknowledged. Do not echo any other
+        // profile field, earlier value or raw user message in this receipt.
+        return {
+          notice:
+            "name" in update
+              ? `好，以后私聊就叫你${update.name}，换个会话也记得。`
+              : `这条忌口记下了，以后私聊推荐吃的会避开${update.avoid}。`,
+        };
       },
       async privateCommand(
         chatId: string,
