@@ -3,7 +3,11 @@ import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { MessagingBindingRow } from "@prismshadow/penguin-library-messaging/repos/messaging-bindings";
 import { createQQPolicy, createQQReplay } from "../src/runtime/messaging/qq-policy.js";
-import { createQQSessionResolver, qqSessionDigest } from "../src/runtime/messaging/qq-sessions.js";
+import {
+  createQQSessionResolver,
+  qqSessionDigest,
+  qqPrivateRouteKey,
+} from "../src/runtime/messaging/qq-sessions.js";
 import { sessionRow } from "./fixtures/session.js";
 import { makeTempRoot } from "./helpers.js";
 
@@ -153,6 +157,87 @@ async function isolated(settings?: (label: string) => Record<string, unknown>) {
     routes: () => [...f.saved.values()].filter((state) => state.sessionId),
   };
 }
+
+describe("private QQ route lifetime", () => {
+  const dm = { ...chat, chatId: "c2c:alpha" };
+  const fresh = { reset: "session" as const, active: () => true, sentAtMs: 20 };
+  function setup() {
+    const f = fixture();
+    const handle = (on: boolean) =>
+      createQQSessionResolver(
+        { ...f.deps, agentId: "private" },
+        {
+          parent: f.parent,
+          boundAt: f.binding.createdAt,
+          privatePreferences: on,
+          checkMemory: async () => {},
+        },
+      );
+    const key = qqPrivateRouteKey(dm, f.binding.createdAt, "private");
+    const read = () => f.deps.conversations.get("qq", dm.accountId, key);
+    const seed = () =>
+      f.deps.conversations.put("qq", dm.accountId, key, {
+        ...read(),
+        preferences: { name: "小林", avoid: ["香菜"], updatedAt: 10 },
+      });
+    return { ...f, handle, read, seed, resolve: handle(true) };
+  }
+
+  it("separates modes without touching the two group routes", async () => {
+    const f = setup();
+    const first = await f.resolve(dm);
+    f.seed();
+    expect(await f.handle(false)(dm)).not.toBe(first);
+    expect(await f.handle(true)(dm)).toBe(first);
+    for (const chatId of ["group:g1", "group:g2"]) {
+      const group = { ...chat, chatId };
+      expect(await f.resolve(group)).toBe(await f.handle(false)(group));
+      await expect(f.resolve(group, fresh)).rejects.toThrow("disabled");
+      expect(() => qqPrivateRouteKey(group, "a", "b")).toThrow("private");
+    }
+    await expect(f.handle(false)(dm, fresh)).rejects.toThrow("disabled");
+    expect(f.read()?.preferences).toMatchObject({ name: "小林" });
+  });
+
+  it("moves only the two opted-in fields and rejects an earlier queued task", async () => {
+    const f = setup();
+    const first = await f.resolve(dm);
+    f.seed();
+    const next = await f.resolve(dm, fresh);
+    expect(next).not.toBe(first);
+    expect(f.read()?.preferences).toMatchObject({ name: "小林", avoid: ["香菜"] });
+    await expect(f.resolve(dm, { childId: first })).rejects.toThrow("queued");
+    f.rows.delete(next);
+    const replacement = await f.resolve(dm);
+    expect(replacement).not.toBe(next);
+    expect(f.read()?.preferences).toMatchObject({ name: "小林" });
+    const cleared = await f.resolve(dm, { ...fresh, reset: "name", sentAtMs: 21 });
+    expect(cleared).not.toBe(replacement);
+    expect(f.read()).toMatchObject({ sessionId: cleared });
+    expect(f.read()?.preferences).toEqual({ avoid: ["香菜"], updatedAt: 21, clearedAt: 21 });
+    expect(f.rows.has(first)).toBe(true);
+  });
+
+  it("never publishes a cancelled, stale or unbound rotation", async () => {
+    const f = setup();
+    await f.resolve(dm);
+    f.seed();
+    const prev = f.read();
+    await expect(f.resolve(dm, { ...fresh, sentAtMs: 9 })).rejects.toThrow("Stale");
+    let live = true;
+    f.creating.mockImplementationOnce(async () => {
+      live = false;
+    });
+    await expect(f.resolve(dm, { ...fresh, reset: "all", active: () => live })).rejects.toThrow(
+      "cancelled",
+    );
+    f.creating.mockImplementationOnce(async () => {
+      f.enabled.clear();
+    });
+    await expect(f.resolve(dm, fresh)).rejects.toThrow("binding");
+    expect(f.read()).toEqual(prev);
+  });
+});
 
 describe("QQ group hours", () => {
   const hour = 3600000;

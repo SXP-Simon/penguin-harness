@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { readQQPreferences, updateQQPreferences, type QQReset } from "./qq-preferences.js";
 import type {
   MessagingBindings,
   MessagingConversations,
@@ -43,6 +44,20 @@ interface QQOwner {
 
 interface QQIsolation extends QQOwner {
   checkMemory(): Promise<void>;
+  privatePreferences?: boolean;
+}
+
+interface QQRotation {
+  reset: QQReset;
+  sentAtMs: number;
+  active(): boolean;
+}
+
+// The opt-in mode has its own private trace, even when toggled off. A
+// group always uses the ordinary session key and never reads this profile.
+export function qqPrivateRouteKey(chat: QQChat, boundAt: string, agentId: string) {
+  if (!/^c2c:\S+$/.test(chat.chatId)) throw new Error("Expected a private QQ chat");
+  return "session:private:v1:" + qqSessionDigest(chat, boundAt, agentId);
 }
 
 // A first message allocates a runtime, a workspace and a sidebar row. Charge attempts
@@ -53,7 +68,7 @@ const CREATIONS_PER_MINUTE = 12;
 export function createQQSessionResolver(
   deps: QQSessionDeps,
   isolation?: QQIsolation,
-): (args: QQChat, start?: { childId: string }) => Promise<string> {
+): (args: QQChat, action?: { childId: string } | QQRotation) => Promise<string> {
   const { sessions, service, bindings, conversations } = deps;
   const agentFor = (parent: SessionRow) => deps.agentId?.trim() || parent.agentId;
   const opening = new Map<string, Promise<string>>();
@@ -113,11 +128,12 @@ export function createQQSessionResolver(
     return child;
   }
 
-  async function open(chat: QQChat, key: string, initial: QQOwner) {
+  async function open(chat: QQChat, key: string, initial: QQOwner, rotation?: QQRotation) {
     // Refuse before allocating a runtime. Only a new Session needs a second
     // memory check, since creation can outlive a change to the Agent config.
     if (isolation) await isolation.checkMemory();
     const { parent } = isolation ? owner(chat, initial) : initial;
+    if (rotation && !rotation.active()) throw new Error("Private QQ request cancelled");
     const now = deps.now();
     const recent = (attempts.get(chat.accountId) ?? []).filter((t) => now - t < 60_000);
     if (recent.length >= CREATIONS_PER_MINUTE) {
@@ -147,11 +163,31 @@ export function createQQSessionResolver(
     const { sessionId } = child;
     const kind = chat.chatId.startsWith("group:") ? "群聊" : "私聊";
     sessions.updateTitleIfNull(sessionId, `QQ ${kind} · ${key.slice(-10)}`);
-    conversations.put("qq", chat.accountId, key, { sessionId, createdAt: child.createdAt, key });
+    // Publish the route and retained fields in one storage operation. A
+    // reset must never leave the old trace attached to a cleared profile.
+    let preferences;
+    if (isolation?.privatePreferences && chat.chatId.startsWith("c2c:")) {
+      const previous = conversations.get("qq", chat.accountId, key);
+      if (previous && previous.key !== key) throw new Error("Invalid private QQ route");
+      preferences = readQQPreferences(previous?.preferences);
+      if (rotation) {
+        if (!rotation.active()) throw new Error("Private QQ request cancelled");
+        preferences = updateQQPreferences(preferences, rotation.reset, rotation.sentAtMs);
+        if (!preferences) throw new Error("Stale private QQ request");
+      }
+    }
+    conversations.put("qq", chat.accountId, key, {
+      sessionId,
+      createdAt: child.createdAt,
+      key,
+      ...(preferences && { preferences }),
+    });
     return sessionId;
   }
 
-  return async (chat, start) => {
+  return async (chat, action) => {
+    const start = action && "childId" in action ? action : undefined;
+    const rotation = action && "reset" in action ? action : undefined;
     if (!/^(?:c2c|group):\S+$/.test(chat.chatId)) throw new Error("Invalid QQ chat identity");
     // The socket's lifetime, not a replacement binding found after an await,
     // determines which conversation we are allowed to look up.
@@ -159,18 +195,23 @@ export function createQQSessionResolver(
     const { parent, boundAt } = initial;
     // Conversation storage is shared by every saved binding for the same bot.
     // Include the binding's lifetime, and keep openids out of titles and keys.
-    const hash = qqSessionDigest(chat, boundAt, agentFor(parent));
-    const key = `session:v1:${hash}`;
+    const personal = isolation?.privatePreferences && chat.chatId.startsWith("c2c:");
+    if (rotation && !personal) throw new Error("Private QQ preferences are disabled");
+    const key = personal
+      ? qqPrivateRouteKey(chat, boundAt, agentFor(parent))
+      : "session:v1:" + qqSessionDigest(chat, boundAt, agentFor(parent));
     // A queued task may only use its original route. Never join a new
     // allocation or repair a missing route on its behalf.
     const pending = opening.get(key);
+    if (pending && rotation) throw new Error("Private QQ Session is opening");
     if (!start && pending) return pending;
     const state = conversations.get("qq", chat.accountId, key);
     const child =
       state?.key === key && typeof state.sessionId === "string"
         ? sessions.findById(state.sessionId)
         : null;
-    if (child && child.createdAt === state?.createdAt) {
+    if (rotation && child) checkChild(parent, child);
+    if (!rotation && child && child.createdAt === state?.createdAt) {
       if (start && child.sessionId !== start.childId)
         throw new Error("QQ chat no longer routes to the queued Session");
       if (isolation) {
@@ -192,7 +233,7 @@ export function createQQSessionResolver(
     }
     if (start) throw new Error("QQ chat Session is no longer available");
     // A deleted Session has no row. Replace just its mapping on the next message.
-    const work = open(chat, key, initial);
+    const work = open(chat, key, initial, rotation);
     opening.set(key, work);
     try {
       return await work;
