@@ -239,6 +239,75 @@ describe("private QQ route lifetime", () => {
   });
 });
 
+describe("opt-in private QQ preferences", () => {
+  const dm = "c2c:member";
+  const active = () => true;
+  it("stays absent by default and rejects invalid opt-ins", async () => {
+    const { policy } = await isolated();
+    expect(policy.privateContext).toBeUndefined();
+    expect(policy.privateCommand).toBeUndefined();
+    await expect(isolated(() => ({ privatePreferences: "yes" }))).rejects.toThrow("qqbot.json");
+  });
+  it("only lets the original current private route read or write", async () => {
+    const { policy, binding, saved } = await isolated(() => ({ privatePreferences: true }));
+    const id = await policy.resolve(dm);
+    const other = await policy.resolve("c2c:other");
+    const group = await policy.resolve("group:member");
+    const access = policy.privateContext!;
+    expect(access(dm, id, "以后叫我小林", 1)).toContain("保存");
+    expect(access(dm, id, "我不吃香菜", 2)).toContain("保存");
+    expect(access(dm, id, "我一直不吃蒜", 3)).toContain("保存");
+    expect(access(dm, id, "你应该怎么称呼我")).toContain("小林");
+    expect(access(dm, id, "我有什么忌口")).toContain("蒜");
+    expect(access(dm, id, "聊聊天")).toBeUndefined();
+    expect(access("c2c:other", other, "我有什么忌口")).toBeUndefined();
+    expect(() => access(dm, other, "以后叫我张三", 4)).toThrow("route");
+    expect(() => access("group:member", group, "我有什么忌口")).toThrow("private");
+    expect(await policy.privateCommand!("group:member", "/新会话", 4, active)).toBeUndefined();
+    expect([...saved.keys()].join(" ")).not.toContain("member");
+    binding.createdAt = "another";
+    expect(() => access(dm, id, "你应该怎么称呼我")).toThrow("binding");
+  });
+  it("never reports storage on missing time or an outdated edit", async () => {
+    const { policy } = await isolated(() => ({ privatePreferences: true }));
+    const id = await policy.resolve(dm);
+    const access = policy.privateContext!;
+    expect(access(dm, id, "以后叫我小林")).toContain("未保存");
+    access(dm, id, "以后叫我小林", 5);
+    expect(access(dm, id, "以后叫我老王", 4)).toContain("未保存");
+    expect(access(dm, id, "我叫什么")).toContain("小林");
+    const failed = await policy.privateCommand!(dm, "忘记我的称呼", undefined, active);
+    expect(failed).toMatchObject({ sessionId: id, rotated: false });
+    expect(failed?.notice).toContain("未完成");
+    expect(access(dm, id, "我叫什么")).toContain("小林");
+  });
+  it("retires earlier traces when forgetting one field, without copying old turns", async () => {
+    const { policy } = await isolated(() => ({ privatePreferences: true }));
+    const id = await policy.resolve(dm);
+    const access = policy.privateContext!;
+    access(dm, id, "以后叫我小林", 1);
+    access(dm, id, "我不吃香菜", 2);
+    const cmd = await policy.privateCommand!(dm, "忘记我的称呼", 3, active);
+    expect(cmd?.rotated).toBe(true);
+    expect(cmd?.notice).not.toContain("小林");
+    const next = await policy.resolve(dm);
+    expect(next).not.toBe(id);
+    expect(access(dm, next, "我叫什么")).toBeUndefined();
+    expect(access(dm, next, "我有什么忌口")).toContain("香菜");
+    expect(access(dm, next, "以后叫我旧名", 2)).toContain("未保存");
+    expect(() => access(dm, id, "我有什么忌口")).toThrow("route");
+    expect((await policy.privateCommand!(dm, "忘记我的偏好", 4, active))?.rotated).toBe(true);
+    expect(access(dm, await policy.resolve(dm), "我的偏好")).toBeUndefined();
+  });
+  it("requires shared memory to stay off for a private command", async () => {
+    const { policy, memoryDisabled, routes } = await isolated(() => ({ privatePreferences: true }));
+    const id = await policy.resolve(dm);
+    memoryDisabled.mockResolvedValue(false);
+    await expect(policy.privateCommand!(dm, "/新会话", 1, active)).rejects.toThrow("Memory");
+    expect(routes().map((x) => x.sessionId)).toEqual([id]);
+  });
+});
+
 describe("QQ group hours", () => {
   const hour = 3600000;
   it("keeps hard rest local to the selected group, even for explicit mentions and stops", async () => {

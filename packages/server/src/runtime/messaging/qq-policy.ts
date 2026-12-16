@@ -2,7 +2,14 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { MessagingBridgeDeps } from "@prismshadow/penguin-library-messaging/bridge";
-import { createQQSessionResolver, qqSessionDigest } from "./qq-sessions.js";
+import { createQQSessionResolver, qqSessionDigest, qqPrivateRouteKey } from "./qq-sessions.js";
+import {
+  parseQQChange,
+  parseQQReset,
+  qqPreferenceNote,
+  readQQPreferences,
+  updateQQPreferences,
+} from "./qq-preferences.js";
 
 type Deps = Parameters<typeof createQQSessionResolver>[0] & {
   root: string;
@@ -23,6 +30,7 @@ interface QQSettings {
   projectId: string;
   sessionId: string;
   agentId: string;
+  privatePreferences?: boolean;
   quietMs: number;
   groupHours: Schedule;
   restHours?: Schedule;
@@ -87,6 +95,7 @@ function valid(s: Partial<QQSettings>) {
   return (
     !!s &&
     [s.projectId, s.sessionId, s.agentId].every((v) => typeof v === "string" && v.trim()) &&
+    (s.privatePreferences === undefined || typeof s.privatePreferences === "boolean") &&
     integer(s.quietMs, 0, 5000) &&
     integer(s.dailyTurns, 0, 10000) &&
     (s.allowMentionsOutsideHours === undefined ||
@@ -186,6 +195,7 @@ export function createQQPolicy(deps: Deps): NonNullable<MessagingBridgeDeps["qqP
       {
         boundAt: createdAt,
         parent: { ...parent },
+        privatePreferences: opt.privatePreferences === true,
         async checkMemory() {
           if ((await deps.memoryDisabled(opt.projectId, agentId)) !== true)
             throw new Error(
@@ -194,6 +204,69 @@ export function createQQPolicy(deps: Deps): NonNullable<MessagingBridgeDeps["qqP
         },
       },
     );
+    const privatePolicy = {
+      // The synchronous launch callback runs after the final binding, Agent
+      // memory and child checks. Never update a replacement route or a group.
+      privateContext(chatId: string, childId: string, text: string, sentAtMs?: number) {
+        const chat = { sessionId, accountId, chatId };
+        const key = qqPrivateRouteKey(chat, createdAt, agentId);
+        const binding = deps.bindings.findEnabled(sessionId);
+        const child = deps.sessions.findById(childId);
+        if (
+          binding?.channel !== "qq" ||
+          binding.accountId !== accountId ||
+          binding.createdAt !== createdAt ||
+          !child ||
+          child.agentId !== agentId ||
+          child.projectId !== opt.projectId
+        )
+          throw new Error("Inactive private QQ binding");
+        const state = deps.conversations.get("qq", accountId, key);
+        if (
+          state?.key !== key ||
+          state.sessionId !== childId ||
+          state.createdAt !== child.createdAt
+        )
+          throw new Error("Private QQ route changed");
+        const prefs = readQQPreferences(state.preferences);
+        const update = parseQQChange(text);
+        if (!update) return qqPreferenceNote(prefs, text);
+        const next =
+          sentAtMs === undefined ? undefined : updateQQPreferences(prefs, update, sentAtMs);
+        if (!next) return "这条偏好未保存，可能已经过期或达到上限。不要声称已记住。";
+        deps.conversations.put("qq", accountId, key, { ...state, preferences: next });
+        return "已为本人在本次绑定的私聊保存这条偏好，换私聊会话仍可使用，群聊不可见。简单回应即可。";
+      },
+      async privateCommand(
+        chatId: string,
+        text: string,
+        sentAtMs: number | undefined,
+        active: () => boolean,
+      ) {
+        const reset = parseQQReset(text);
+        if (!reset || !chatId.startsWith("c2c:")) return;
+        const chat = { sessionId, accountId, chatId };
+        try {
+          if (sentAtMs === undefined) throw new Error("Unknown QQ command time");
+          const id = await resolve(chat, { reset, sentAtMs, active });
+          const notice =
+            reset === "session"
+              ? "已开启新会话，保留本次绑定的私聊偏好。"
+              : "已清除" +
+                { name: "称呼", food: "忌口", all: "私聊偏好" }[reset] +
+                "并开启新会话。历史聊天记录仍保留。";
+          return { sessionId: id, notice, rotated: true };
+        } catch (err) {
+          if (!active()) throw err;
+          // Do not let a failed local command turn into a model claim of success.
+          return {
+            sessionId: await resolve(chat),
+            notice: "本次操作未完成，请稍后重试。",
+            rotated: false,
+          };
+        }
+      },
+    };
     const groupLabel = (chatId: string) =>
       qqSessionDigest({ sessionId, accountId, chatId }, createdAt, agentId).slice(-10);
     deps.conversations.put("qq", accountId, marker, { boundAt: createdAt });
@@ -204,6 +277,7 @@ export function createQQPolicy(deps: Deps): NonNullable<MessagingBridgeDeps["qqP
     const key = "usage:v1:" + sessionId;
     return {
       replay: createQQReplay(deps.conversations, accountId, sessionId, createdAt),
+      ...(opt.privatePreferences && privatePolicy),
       quietMs: opt.quietMs,
       resolve(chatId) {
         return resolve({ sessionId, accountId, chatId });
