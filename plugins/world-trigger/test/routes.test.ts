@@ -1,0 +1,74 @@
+import { expect, test } from "vitest";
+import { digest } from "../src/delivery.js";
+import { Routes } from "../src/routes.js";
+
+const key = digest(["qq", "q", "group", "same", null]);
+const eventId = digest(["message.created", key, "m"]);
+const deliveryId = digest(["agent", "ask", eventId]);
+const packet = {
+  consumer: "agent",
+  subscription: "ask",
+  deliveryId,
+  event: {
+    channel: { platform: "qq", bot: "q", kind: "group", peer: "same", topic: null },
+    version: 1,
+    type: "message.created",
+    eventId,
+    key,
+    messageId: "m",
+    sender: "a",
+    mentioned: true,
+    self: false,
+    text: "/new",
+  },
+};
+const spec = {
+  name: "dev",
+  consumer: "agent",
+  subscription: "ask",
+  match: "mention",
+  session: "s1",
+  key,
+  back: "origin",
+} as const;
+function setup(back: "none" | "origin" = "origin") {
+  const r = new Routes(":memory:");
+  r.set({ ...spec, back });
+  return r;
+}
+test("explain is read only, repeated plans are suppressed, chat text cannot move a binding", () => {
+  const r = setup();
+  expect(r.explain("dev", packet).action).toBe("would_run");
+  expect(r.plan("dev", packet)).toMatchObject({ session: "s1", revision: 1 });
+  expect(r.plan("dev", packet)).toMatchObject({ reason: "duplicate" });
+  expect(r.preview(deliveryId)).toEqual({ action: "check_world_reply", eventId });
+  r.close();
+});
+test("stale writers and results cannot cross a move or recreate", () => {
+  const r = setup();
+  r.plan("dev", packet);
+  r.replace("dev", "s1", 1, "s2");
+  expect(() => r.replace("dev", "s2", 1)).toThrow("stale_binding");
+  expect(r.preview(deliveryId).reason).toBe("stale_binding");
+  r.replace("dev", "s2", 2);
+  expect(r.set(spec).revision).toBe(3);
+  expect(r.preview(deliveryId).reason).toBe("stale_binding");
+  r.close();
+});
+test("retired sessions cannot be reassigned to another source and failed moves roll back", () => {
+  const r = setup();
+  r.set({ ...spec, key: digest(["other"]), name: "other", session: "s3" });
+  expect(() => r.replace("dev", "s1", 1, "s3")).toThrow("another_channel");
+  expect(r.list()[0]?.session).toBe("s1");
+  r.replace("dev", "s1", 1);
+  expect(() => r.replace("other", "s3", 1, "s1")).toThrow("another_channel");
+  r.close();
+});
+test("mention rules ignore ordinary and self, no back still schedules internal work", () => {
+  const r = setup("none");
+  for (const change of [{ self: true }, { mentioned: false }])
+    expect(r.plan("dev", { ...packet, event: { ...packet.event, ...change } }).action).toBe("skip");
+  expect(r.plan("dev", packet).action).toBe("would_run");
+  expect(r.preview(deliveryId).reason).toBe("no_auto_reply");
+  r.close();
+});
