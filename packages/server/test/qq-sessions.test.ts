@@ -298,6 +298,92 @@ describe("private QQ route lifetime", () => {
 describe("opt-in private QQ preferences", () => {
   const dm = "c2c:member";
   const active = () => true;
+  async function pauseProfile() {
+    const f = await isolated(() => ({ privatePreferences: true }));
+    const original = await f.policy.resolve(dm);
+    f.policy.privateContext!(dm, original, "以后叫我青芒", 1);
+    f.policy.privateContext!(dm, original, "我不吃香菜", 2);
+    f.policy.close!();
+    const reopen = async (enabled: boolean) => {
+      f.advance(10);
+      await writeFile(
+        join(f.root, "qqbot.json"),
+        JSON.stringify([
+          {
+            sessionId: f.binding.sessionId,
+            projectId: f.parent.projectId,
+            agentId: "qq-only",
+            privatePreferences: enabled,
+            dailyTurns: 0,
+            groupHours: [0, 24],
+            quietMs: 0,
+          },
+        ]),
+      );
+      return createQQPolicy({ ...f.deps, root: f.root, memoryDisabled: f.memoryDisabled })(
+        f.binding,
+      )!;
+    };
+    return { ...f, original, reopen, paused: await reopen(false) };
+  }
+  it("only permits erasure while paused and detaches both traces without exposing retained fields", async () => {
+    const f = await pauseProfile();
+    const p = f.paused;
+    expect(p.privateContext).toBeUndefined();
+    expect(p.privateBatchContext).toBeUndefined();
+    const ordinary = await p.resolve(dm);
+    expect(ordinary).not.toBe(f.original);
+    const before = structuredClone(f.saved);
+    for (const text of ["我不吃蒜", "查看我的偏好", "/新会话"])
+      expect(await p.privateCommand!(dm, text, 11, active)).toBeUndefined();
+    expect(await p.privateCommand!("group:member", "忘记我的偏好", 11, active)).toBeUndefined();
+    expect(f.saved).toEqual(before);
+    const erased = await p.privateCommand!(dm, "忘记我的称呼", 12, active);
+    expect(erased?.rotated).toBe(true);
+    expect(erased?.notice).not.toMatch(/青芒|香菜/);
+    expect(erased?.sessionId).not.toBe(ordinary);
+    expect(p.privateOpen!(dm, 12)).toBe(false);
+    expect(p.privateOpen!(dm, 13)).toBe(true);
+    expect(f.routes().every((r) => !r.preferences)).toBe(true);
+    p.close!();
+    const resumed = await f.reopen(true);
+    const id = await resumed.resolve(dm);
+    expect([f.original, ordinary, erased?.sessionId]).not.toContain(id);
+    expect(resumed.privateContext!(dm, id, "查看我的偏好")).toEqual({
+      notice: "还没保存称呼，你不吃香菜。",
+    });
+  });
+  it("can erase the remaining suspended field after reactivation at the daily cap", async () => {
+    const f = await pauseProfile();
+    const capped = { pending: false };
+    const erase = f.paused.privateCommand!;
+    expect(await erase("c2c:other", "忘记我的偏好", 11, active, { pending: true })).toBeUndefined();
+    expect((await erase(dm, "忘记我的忌口", 12, active, capped))?.rotated).toBe(true);
+    f.paused.close!();
+    const resumed = await f.reopen(true);
+    expect(await resumed.privateCommand!(dm, "忘记我的忌口", 21, active, capped)).toBeUndefined();
+    const result = await resumed.privateCommand!(dm, "忘记我的称呼", 22, active, capped);
+    expect(result?.rotated).toBe(true);
+    expect(resumed.privateContext!(dm, result!.sessionId, "查看我的偏好")).toEqual({
+      notice: "还没保存称呼，还没保存忌口。",
+    });
+  });
+  it("keeps the retained route when a suspended erase is cancelled during admission", async () => {
+    const f = await pauseProfile();
+    let current = true;
+    f.creating.mockImplementationOnce(async () => {
+      current = false;
+    });
+    await expect(f.paused.privateCommand!(dm, "忘记我的偏好", 12, () => current)).rejects.toThrow(
+      "cancelled",
+    );
+    f.paused.close!();
+    const resumed = await f.reopen(true);
+    expect(await resumed.resolve(dm)).toBe(f.original);
+    expect(resumed.privateContext!(dm, f.original, "查看我的偏好")).toEqual({
+      notice: "你让我叫你青芒，你不吃香菜。",
+    });
+  });
   it("stays absent by default and rejects invalid opt-ins", async () => {
     const { policy } = await isolated();
     expect(policy.privateContext).toBeUndefined();

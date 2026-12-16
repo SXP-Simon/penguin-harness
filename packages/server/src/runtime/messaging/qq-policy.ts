@@ -2,7 +2,12 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { MessagingBridgeDeps } from "@prismshadow/penguin-library-messaging/bridge";
-import { createQQSessionResolver, qqSessionDigest, qqPrivateRouteKey } from "./qq-sessions.js";
+import {
+  createQQSessionResolver,
+  qqSessionDigest,
+  qqPrivateRouteKey,
+  qqOrdinaryRouteKey,
+} from "./qq-sessions.js";
 import {
   parseQQChange,
   parseQQReset,
@@ -191,13 +196,18 @@ export function createQQPolicy(deps: Deps): NonNullable<MessagingBridgeDeps["qqP
     const agentId = opt.agentId.trim();
     if (!parent || parent.projectId !== opt.projectId || parent.agentId === agentId)
       throw new Error("QQ policy requires a dedicated Agent in the same Project");
+    const history = deps.conversations.get("qq", accountId, marker);
+    const enabled = opt.privatePreferences === true;
+    const same = history?.boundAt === createdAt;
+    const guardDM = enabled || (same && history.dmSince !== undefined);
     let connected = true;
     const resolve = createQQSessionResolver(
       { ...deps, agentId },
       {
         boundAt: createdAt,
         parent: { ...parent },
-        privatePreferences: opt.privatePreferences === true,
+        privatePreferences: enabled,
+        eraseRetained: guardDM && !enabled,
         async checkMemory() {
           if ((await deps.memoryDisabled(opt.projectId, agentId)) !== true)
             throw new Error(
@@ -268,7 +278,7 @@ export function createQQPolicy(deps: Deps): NonNullable<MessagingBridgeDeps["qqP
         capped?: { pending: boolean },
       ) {
         const reset = parseQQReset(text);
-        if (!reset || !chatId.startsWith("c2c:")) return;
+        if (!reset || !chatId.startsWith("c2c:") || (!enabled && reset === "session")) return;
         const chat = { sessionId, accountId, chatId };
         // Never allocate an empty route for a stranger or repeatedly switch
         // sessions after the daily limit. A still queued write can be revoked
@@ -277,11 +287,18 @@ export function createQQPolicy(deps: Deps): NonNullable<MessagingBridgeDeps["qqP
           if (reset === "session") return;
           const key = qqPrivateRouteKey(chat, createdAt, agentId);
           const state = deps.conversations.get("qq", accountId, key);
-          if (state?.key !== key || !state.sessionId) return;
+          // A partial erase while paused detaches the Session. Its remaining
+          // field can still be erased even before the next opted-in message.
+          if (state?.key !== key) return;
           const prefs = readQQPreferences(state.preferences);
+          if (
+            !state.sessionId &&
+            (prefs?.clearedAt === undefined || state.resetAtMs !== prefs.clearedAt)
+          )
+            return;
           const name = reset !== "food" && !!prefs?.name;
           const food = reset !== "name" && !!prefs?.avoid?.length;
-          if (!name && !food && !capped.pending) return;
+          if (!name && !food && !(enabled && state.sessionId && capped.pending)) return;
         }
         try {
           if (sentAtMs === undefined) throw new Error("Unknown QQ command time");
@@ -306,16 +323,11 @@ export function createQQPolicy(deps: Deps): NonNullable<MessagingBridgeDeps["qqP
     };
     const groupLabel = (chatId: string) =>
       qqSessionDigest({ sessionId, accountId, chatId }, createdAt, agentId).slice(-10);
-    // No preferences cross an opt-in change, a new binding or a new Agent.
     // Keep a time boundary across ordinary reconnects so genuine pending
     // events still qualify. Groups never consult a private route.
-    const history = deps.conversations.get("qq", accountId, marker);
-    const enabled = opt.privatePreferences === true;
-    const same = history?.boundAt === createdAt;
     const mode = createHash("sha256")
       .update(JSON.stringify([agentId, enabled]))
       .digest("hex");
-    const guardDM = enabled || (same && history.dmSince !== undefined);
     const dmSince =
       same && history.mode === mode && integer(history.dmSince, 0, Number.MAX_SAFE_INTEGER)
         ? history.dmSince
@@ -326,8 +338,8 @@ export function createQQPolicy(deps: Deps): NonNullable<MessagingBridgeDeps["qqP
     });
     function privateOpen(chatId: string, sentAtMs?: number) {
       if (!connected || !integer(sentAtMs, dmSince, Number.MAX_SAFE_INTEGER)) return false;
-      if (!enabled) return true;
-      const key = qqPrivateRouteKey({ sessionId, accountId, chatId }, createdAt, agentId);
+      const route = enabled ? qqPrivateRouteKey : qqOrdinaryRouteKey;
+      const key = route({ sessionId, accountId, chatId }, createdAt, agentId);
       const state = deps.conversations.get("qq", accountId, key);
       if (!state) return true;
       if (state.key !== key) return false;
@@ -343,8 +355,15 @@ export function createQQPolicy(deps: Deps): NonNullable<MessagingBridgeDeps["qqP
     const key = "usage:v1:" + sessionId;
     return {
       replay: createQQReplay(deps.conversations, accountId, sessionId, createdAt),
-      ...(enabled && privatePolicy),
-      ...(guardDM && { privateOpen }),
+      ...(enabled && {
+        privateContext: privatePolicy.privateContext,
+        privateBatchContext: privatePolicy.privateBatchContext,
+      }),
+      ...(guardDM && {
+        privateOpen,
+        isErase: privatePolicy.isErase,
+        privateCommand: privatePolicy.privateCommand,
+      }),
       close() {
         connected = false;
       },
