@@ -327,8 +327,7 @@ describe("normalizeDispatch", () => {
     // against and makes no claim about its shape, so whatever the platform put there
     // reaches the model exactly as it arrived — the trim is the only edit.
     expect(mentioning?.content).toBe("summarize what <@!member_2> said");
-    // ...and a group message left with nothing but the stripped mention reads as no text,
-    // which the bridge answers with the text-only notice instead of starting a run on it.
+    // A bare mention has its own response. A non-text attachment, quote or card does not.
     expect(
       normalizeDispatch({
         op: 0,
@@ -339,8 +338,32 @@ describe("normalizeDispatch", () => {
           group_openid: GROUP_OPENID,
           author: { member_openid: "member_1" },
         },
-      })?.content,
-    ).toBe("");
+      }),
+    ).toMatchObject({ content: "", mentionOnly: true });
+    for (const extra of [
+      { message_type: 103 },
+      { message_type: 3 },
+      { attachments: [{ content_type: "voice" }] },
+      { msg_elements: [{ content: "context" }] },
+    ]) {
+      const evt = normalizeDispatch({
+        op: 0,
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: { id: "other", content: " ", group_openid: GROUP_OPENID, ...extra },
+      });
+      expect(evt?.mentionOnly).toBeUndefined();
+    }
+  });
+
+  it("preserves the RFC3339 origin and rejects malformed timestamps or absent payloads", () => {
+    const t = "C2C_MESSAGE_CREATE";
+    const d = { id: "timed", author: { user_openid: USER_OPENID } };
+    expect(
+      normalizeDispatch({ op: 0, t, d: { ...d, timestamp: "2026-12-01T10:00:00+08:00" } })
+        ?.sentAtMs,
+    ).toBe(Date.parse("2026-12-01T02:00:00Z"));
+    expect(normalizeDispatch({ op: 0, t, d: { ...d, timestamp: "invalid" } })).toBeNull();
+    expect(normalizeDispatch({ op: 0, t, d: null })).toBeNull();
   });
 
   it("reads attachments, giving a scheme-less URL https and dropping one it cannot fetch", () => {

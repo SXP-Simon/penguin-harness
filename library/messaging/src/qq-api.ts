@@ -97,6 +97,12 @@ export type QQChatKind = "c2c" | "group";
  * also the send endpoint's path segment, so it doubles as the chat id.
  */
 export interface QQInboundEvent {
+  /** The current user's message index. Never a passive reply id or auth token. */
+  messageIndex?: string;
+  quotedIndex?: string;
+  mentionOnly?: boolean;
+  /** QQ's RFC3339 message timestamp, in milliseconds. A resumed dispatch can be old. */
+  sentAtMs?: number;
   kind: QQChatKind;
   /** `author.user_openid` for a single chat, `group_openid` for a group. */
   openid: string;
@@ -112,11 +118,15 @@ export interface QQInboundEvent {
   senderOpenid?: string;
   /** What the message carries besides text (images, files, video, voice); absent when nothing. */
   attachments?: QQAttachment[];
+  /** A nonempty attachment payload survived only as text, with no usable attachment handle. */
+  attachmentsUnavailable?: boolean;
   /**
    * The text of the message this one quotes (`message_type` 103), when the platform sent it.
    * The quoted message's own attachments are not carried: they are not this message's.
    */
   quoted?: string;
+  /** QQ marked this as a quotation but supplied no readable original text. */
+  quoteMissing?: boolean;
 }
 
 /**
@@ -126,7 +136,7 @@ export interface QQInboundEvent {
  * fetches are what the Agent actually gets.
  */
 export interface QQAttachment {
-  /** Download URL, already carrying a scheme (the platform sometimes omits it). */
+  /** Absolute download URL, or "" for transcript-only voice, which is never downloaded. */
   url: string;
   filename?: string;
   contentType?: string;
@@ -845,7 +855,10 @@ class GatewaySession {
     } catch {
       return;
     }
-    if (typeof frame.s === "number") this.seq = frame.s;
+    if (frame == null) return;
+    if (frame.op === OP.DISPATCH && typeof frame.s === "number") {
+      this.seq = Math.max(this.seq ?? frame.s, frame.s);
+    }
     switch (frame.op) {
       case OP.HELLO: {
         const interval = (frame.d as { heartbeat_interval?: number } | undefined)
@@ -1041,37 +1054,64 @@ export function normalizeDispatch(frame: QQGatewayFrame): QQInboundEvent | null 
     | {
         id?: string;
         content?: string;
+        timestamp?: string;
         group_openid?: string;
         author?: { user_openid?: string; member_openid?: string };
         message_type?: number;
+        ark_data?: unknown;
         attachments?: unknown;
         msg_elements?: unknown;
+        message_scene?: { ext?: unknown };
       }
     | undefined;
-  if (d === undefined || typeof d.id !== "string" || d.id === "") return null;
+  if (d == null || typeof d.id !== "string" || d.id.trim() === "") return null;
+  const sentAtMs = typeof d.timestamp === "string" ? Date.parse(d.timestamp) : undefined;
+  if (d.timestamp !== undefined && !Number.isFinite(sentAtMs)) return null;
   // The platform strips the "@bot" prefix but not the space it sat in.
   const content = typeof d.content === "string" ? d.content.trim() : "";
   const attachments = attachmentsOf(d.attachments);
   const quoted = d.message_type === 103 ? quotedTextOf(d.msg_elements) : "";
   const extras = {
+    ...(sentAtMs !== undefined ? { sentAtMs } : {}),
     ...(attachments.length > 0 ? { attachments } : {}),
+    ...(Array.isArray(d.attachments) && d.attachments.length && !attachments.length
+      ? { attachmentsUnavailable: true }
+      : {}),
     ...(quoted !== "" ? { quoted } : {}),
+    ...(d.message_type === 103 && quoted === "" ? { quoteMissing: true } : {}),
   };
   if (frame.t === "C2C_MESSAGE_CREATE") {
     const openid = d.author?.user_openid;
-    if (typeof openid !== "string" || openid === "") return null;
+    if (typeof openid !== "string" || openid.trim() === "") return null;
     return { kind: "c2c", openid, messageId: d.id, content, senderOpenid: openid, ...extras };
   }
   if (frame.t === "GROUP_AT_MESSAGE_CREATE") {
     const openid = d.group_openid;
-    if (typeof openid !== "string" || openid === "") return null;
+    if (typeof openid !== "string" || openid.trim() === "") return null;
     const sender = d.author?.member_openid;
+    const messageIndex = sceneIndex(d.message_scene?.ext, "msg_idx=");
+    const quotedIndex =
+      d.message_type === 103 &&
+      quoted &&
+      Array.isArray(d.msg_elements) &&
+      d.msg_elements.length === 1
+        ? sceneIndex(d.message_scene?.ext, "ref_msg_idx=")
+        : null;
     return {
+      ...(messageIndex ? { messageIndex } : {}),
+      ...(quotedIndex ? { quotedIndex } : {}),
       kind: "group",
       openid,
       messageId: d.id,
       content,
-      ...(typeof sender === "string" && sender !== "" ? { senderOpenid: sender } : {}),
+      ...(content === "" &&
+      d.ark_data == null &&
+      (d.message_type == null || d.message_type === 0) &&
+      (d.attachments == null || (Array.isArray(d.attachments) && d.attachments.length === 0)) &&
+      (d.msg_elements == null || (Array.isArray(d.msg_elements) && d.msg_elements.length === 0))
+        ? { mentionOnly: true }
+        : {}),
+      ...(typeof sender === "string" && sender.trim() !== "" ? { senderOpenid: sender } : {}),
       ...extras,
     };
   }
@@ -1079,25 +1119,26 @@ export function normalizeDispatch(frame: QQGatewayFrame): QQInboundEvent | null 
 }
 
 /**
- * The platform's `attachments` array, reduced. An entry with no URL is unusable and dropped;
- * a URL without a scheme (`//host/path`, which older payloads carry) gets `https:`, and a
+ * The platform's `attachments` array, reduced. A transcript needs no download URL.
+ * A URL without a scheme (`//host/path`, which older payloads carry) gets `https:`, and a
  * scheme other than http(s) is dropped rather than handed to fetch.
  */
 function attachmentsOf(raw: unknown): QQAttachment[] {
   if (!Array.isArray(raw)) return [];
   const out: QQAttachment[] = [];
   for (const item of raw as Array<Record<string, unknown>>) {
+    if (item == null || typeof item !== "object") continue;
     const rawUrl = typeof item?.url === "string" ? item.url.trim() : "";
-    if (rawUrl === "") continue;
     const url = rawUrl.startsWith("//") ? `https:${rawUrl}` : rawUrl;
-    if (!/^https?:\/\//i.test(url)) continue;
     const str = (v: unknown): string | undefined =>
       typeof v === "string" && v !== "" ? v : undefined;
     const filename = str(item.filename);
     const contentType = str(item.content_type);
     const asrText = str(item.asr_refer_text)?.trim();
+    const downloadable = /^https?:\/\//i.test(url);
+    if (!downloadable && !(contentType === "voice" && asrText)) continue;
     out.push({
-      url,
+      url: downloadable ? url : "",
       ...(filename !== undefined ? { filename } : {}),
       ...(contentType !== undefined ? { contentType } : {}),
       ...(typeof item.size === "number" ? { size: item.size } : {}),
@@ -1105,6 +1146,16 @@ function attachmentsOf(raw: unknown): QQAttachment[] {
     });
   }
   return out;
+}
+
+// Match the full key, preserve trailing '=' padding, and ignore every other
+// extension (in particular auth_token). Ambiguity disables visible quoting.
+function sceneIndex(ext: unknown, key: string): string | null {
+  if (!Array.isArray(ext)) return null;
+  const matches = ext.filter((s): s is string => typeof s === "string" && s.startsWith(key));
+  if (matches.length !== 1) return null;
+  const idx = matches[0]!.slice(key.length);
+  return /^REFIDX_[A-Za-z0-9_+/-]{1,504}={0,2}$/.test(idx) ? idx : null;
 }
 
 /** The quoted message's text out of `msg_elements`; "" when there is none. */

@@ -590,6 +590,36 @@ describe("the QQ gateway session", () => {
     }
   });
 
+  it("does not rewind the resume sequence on a replayed dispatch", async () => {
+    stubQQ();
+    const h = harnessOf();
+    const conn = await h.open();
+    try {
+      const socket = h.sockets[0]!;
+      handshake(socket, "resumable");
+      socket.deliver({
+        op: OP_DISPATCH,
+        t: "C2C_MESSAGE_CREATE",
+        s: 12,
+        d: { id: "new", author: { user_openid: "u" } },
+      });
+      socket.deliver({
+        op: OP_DISPATCH,
+        t: "C2C_MESSAGE_CREATE",
+        s: 9,
+        d: { id: "old", author: { user_openid: "u" } },
+      });
+      socket.drop(4009);
+      await waitFor(() => h.sockets.length === 2);
+      h.sockets[1]!.deliver({ op: OP_HELLO, d: { heartbeat_interval: 45_000 } });
+      expect(h.sockets[1]!.frames(OP_RESUME)[0]).toMatchObject({
+        d: { session_id: "resumable", seq: 12 },
+      });
+    } finally {
+      conn.close();
+    }
+  });
+
   it("resumes after a drop that keeps the session, and re-identifies after one that does not", async () => {
     stubQQ();
     const h = harnessOf();
