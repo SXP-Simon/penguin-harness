@@ -151,6 +151,7 @@ export interface QQAttachment {
  * see the module doc.
  */
 export interface QQSendArgs {
+  referenceIndex?: string;
   kind: QQChatKind;
   openid: string;
   /**
@@ -192,13 +193,13 @@ export interface QQBotClient {
    */
   checkCredentials(): Promise<void>;
   /** Sends one passive reply — text, markdown or (with `fileInfo`) rich media — into a single chat or a group. */
-  sendMessage(args: QQSendArgs): Promise<void>;
+  sendMessage(args: QQSendArgs, assertActive?: () => void): Promise<void>;
   /**
    * Registers a file with the platform and returns its `file_info`. Costs no reply slot: it
    * is an upload, not a message. A refusal is a {@link QQApiError} carrying the platform's
    * code (850019 unsupported format, 850031 over the size limit, 40093002 daily volume…).
    */
-  uploadFile(args: QQUploadFileArgs): Promise<string>;
+  uploadFile(args: QQUploadFileArgs, assertActive?: () => void): Promise<string>;
 }
 
 export interface QQGatewayHandlers {
@@ -380,12 +381,12 @@ interface QQErrorBody {
  * markdown-to-text fallback stops at these rather than spending one to learn nothing.
  */
 export const QQ_BODY_INDEPENDENT_SEND_CODES: ReadonlySet<number> = new Set([
-  40034128, 40034005, 304103, 40034024, 40034105, 40054013,
+  40034128, 40034005, 304103, 40034024, 40034105, 40054013, 40054005,
 ]);
 
 export function qqSendErrorText(errCode: number | undefined, message: string): string {
   if (errCode === 40034128) {
-    return `${message} — QQ allows only a few replies to one message, within minutes of it`;
+    return `${message} — QQ allows only a few replies to one message, within 60 minutes of it`;
   }
   if (errCode === 40034005 || errCode === 304103 || errCode === 40034024) {
     return `${message} — the QQ message being replied to has expired`;
@@ -414,6 +415,7 @@ export class QQApiError extends MessagingChannelError {
     message: string,
     readonly code: number | undefined,
     recovers = false,
+    readonly httpStatus?: number,
   ) {
     super(message, recovers);
     this.name = "QQApiError";
@@ -509,9 +511,14 @@ function createProductionClient(
     payload: Record<string, unknown>,
     what: string,
     timeoutMs = CALL_TIMEOUT_MS,
+    assertActive?: () => void,
     retry = true,
   ): Promise<unknown> => {
+    assertActive?.();
     const token = await tokens.get();
+    // The account can be disabled, the run cancelled, or the anchor expire during
+    // either token exchange. Recheck before every authenticated request, including 401s.
+    assertActive?.();
     let res: Response;
     try {
       res = await fetch(`${QQ_API_BASE}${path}`, {
@@ -534,7 +541,7 @@ function createProductionClient(
       // or a clock further off than the refresh margin covers. Drop it and replay ONCE, so
       // a genuinely revoked credential still surfaces as an error instead of looping.
       tokens.invalidate();
-      if (retry) return post(path, payload, what, timeoutMs, false);
+      if (retry) return post(path, payload, what, timeoutMs, assertActive, false);
     }
     const errCode = body?.err_code ?? body?.code;
     const detail = qqSendErrorText(errCode, body?.message ?? `HTTP ${res.status}`);
@@ -544,6 +551,7 @@ function createProductionClient(
       `${what} failed: ${detail}${errCode !== undefined ? ` (code ${errCode})` : ""}`,
       errCode,
       httpStatusRecovers(res.status),
+      res.status,
     );
   };
 
@@ -576,7 +584,10 @@ function createProductionClient(
     async checkCredentials(): Promise<void> {
       await tokens.get();
     },
-    async sendMessage(args: QQSendArgs): Promise<void> {
+    async sendMessage(args: QQSendArgs, assertActive?: () => void): Promise<void> {
+      if (!args.msgId?.trim() || !Number.isSafeInteger(args.msgSeq) || args.msgSeq < 1) {
+        throw new Error("A QQ passive reply requires a message id and sequence");
+      }
       const path =
         args.kind === "group"
           ? `/v2/groups/${encodeURIComponent(args.openid)}/messages`
@@ -588,6 +599,8 @@ function createProductionClient(
           path,
           { msg_type: 7, media: { file_info: args.fileInfo }, ...ids },
           "Message send",
+          CALL_TIMEOUT_MS,
+          assertActive,
         );
         return;
       }
@@ -600,16 +613,25 @@ function createProductionClient(
           // 0 = plain text, 2 = markdown.
           msg_type: markdown === undefined ? 0 : 2,
           ...(markdown !== undefined ? { markdown: { content: markdown } } : {}),
+          ...(args.kind === "group" && args.referenceIndex
+            ? { message_reference: { message_id: args.referenceIndex } }
+            : {}),
           ...ids,
         },
         "Message send",
+        CALL_TIMEOUT_MS,
+        assertActive,
       );
     },
-    uploadFile: (args: QQUploadFileArgs): Promise<string> =>
+    uploadFile: (args: QQUploadFileArgs, assertActive?: () => void): Promise<string> =>
       uploadQQMedia(
         {
-          post: (path, payload, timeoutMs) => post(path, payload, "Upload", timeoutMs),
-          put,
+          post: (path, payload, timeoutMs) =>
+            post(path, payload, "Upload", timeoutMs, assertActive),
+          put: (url, bytes) => {
+            assertActive?.();
+            return put(url, bytes);
+          },
         },
         args,
         uploadTuning,

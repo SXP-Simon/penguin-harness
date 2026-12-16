@@ -293,6 +293,23 @@ describe("the QQ OpenAPI send", () => {
     });
   });
 
+  it("uses a separate visible quote index only for group reply text", async () => {
+    const calls = stubQQ();
+    const bot = createQQTransport().createClient(CREDS);
+    const referenceIndex = "REFIDX_demo==";
+    await bot.sendMessage({ ...args, kind: "group", referenceIndex });
+    await bot.sendMessage({ ...args, kind: "group", referenceIndex, markdown: "## test" });
+    await bot.sendMessage({ ...args, referenceIndex });
+    const requests = calls.filter((c) => c.url.includes("/v2/")).map((c) => JSON.parse(c.body));
+    for (const req of requests.slice(0, 2))
+      expect(req).toMatchObject({
+        msg_id: args.msgId,
+        msg_seq: args.msgSeq,
+        message_reference: { message_id: referenceIndex },
+      });
+    expect(requests[2]).not.toHaveProperty("message_reference");
+  });
+
   it("posts a markdown reply as msg_type 2, with `content` emptied as the platform requires", async () => {
     const calls = stubQQ();
     const bot = createQQTransport().createClient(CREDS);
@@ -361,6 +378,40 @@ describe("the QQ OpenAPI send", () => {
       "/app/getAppAccessToken",
       "/v2/users/user_openid_aaa/messages",
     ]);
+  });
+
+  it("never posts an unanchored send or replays one after the binding closed", async () => {
+    let closed = false;
+    const calls = stubQQ((call) => {
+      if (!call.url.includes("/v2/")) return null;
+      closed = true;
+      return jsonResponse({ code: 11244 }, 401);
+    });
+    const bot = createQQTransport().createClient(CREDS);
+    await expect(bot.sendMessage({ ...args, msgId: " " })).rejects.toThrow(/passive reply/);
+    await expect(bot.sendMessage({ ...args, msgSeq: 0 })).rejects.toThrow(/passive reply/);
+    expect(calls).toHaveLength(0);
+    await expect(
+      bot.sendMessage(args, () => {
+        if (closed) throw new Error("binding closed");
+      }),
+    ).rejects.toThrow("binding closed");
+    expect(calls.filter((call) => call.url.includes("/v2/"))).toHaveLength(1);
+  });
+
+  it("rechecks media authorization after acquiring the token", async () => {
+    let expired = false;
+    const calls = stubQQ((call) => {
+      if (call.url.endsWith("/app/getAppAccessToken")) expired = true;
+      return null;
+    });
+    const bot = createQQTransport().createClient(CREDS);
+    await expect(
+      bot.sendMessage({ ...args, fileInfo: "registered" }, () => {
+        if (expired) throw new Error("anchor expired");
+      }),
+    ).rejects.toThrow("anchor expired");
+    expect(calls.filter((call) => call.url.includes("/v2/"))).toEqual([]);
   });
 
   it("leads the one failure this product can provoke with the rule behind it", async () => {
