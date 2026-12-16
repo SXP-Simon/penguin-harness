@@ -49,7 +49,10 @@ import {
   MESSAGING_TEST_MESSAGE,
   MESSAGING_UNSUPPORTED_NOTICE,
 } from "@prismshadow/penguin-library-messaging/bridge";
-import type { MessagingClient } from "@prismshadow/penguin-library-messaging/connector";
+import type {
+  MessagingClient,
+  MessagingInboundMessage,
+} from "@prismshadow/penguin-library-messaging/connector";
 import {
   MessagingMediaTooLargeError,
   MessagingUnsupportedError,
@@ -1109,14 +1112,62 @@ describe("the passive-reply ledger's lifetime", () => {
     const fake = new FakeQQTransport();
     const connector = new QQConnector(fake, { tailFlushMs: TAIL_MS, ...opts });
     const client = await connector.createClient(CONFIG);
-    const connection = await connector.connect(CONFIG, { onMessage: () => {} });
-    return { fake, connector, client, connection, gateway: fake.lastGateway() };
+    const inbound: MessagingInboundMessage[] = [];
+    const failures: unknown[] = [];
+    const connection = await connector.connect(CONFIG, {
+      onMessage(msg) {
+        inbound.push(msg);
+      },
+      onSendFailed(err) {
+        failures.push(err);
+      },
+    });
+    return { fake, connector, client, connection, gateway: fake.lastGateway(), inbound, failures };
   }
 
   /** Spends every immediate slot of a single chat's budget, leaving only the reserved one. */
   async function spendImmediate(client: Pick<MessagingClient, "sendText">) {
     for (const text of ["a", "b", "c"]) await client.sendText(CHAT, text);
   }
+
+  it("preserves quote-only context and missing quotes without assigning an author, and uses ASR without a download", async () => {
+    const { fake, inbound, gateway } = await connected();
+    const event = (id: string, d: object) =>
+      normalizeDispatch({
+        op: 0,
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: { id, group_openid: GROUP_OPENID, author: { member_openid: "sender" }, ...d },
+      })!;
+    await gateway.fire(
+      event("quote", {
+        message_type: 103,
+        content: " ",
+        msg_elements: [{ content: "quoted\nwords" }],
+      }),
+    );
+    await gateway.fire(
+      event("missing", { message_type: 103, content: "什么意思？", msg_elements: [null, {}] }),
+    );
+    await gateway.fire(
+      event("voice", {
+        attachments: [null, { content_type: "voice", asr_refer_text: "  听得到吗？  " }],
+      }),
+    );
+    expect(inbound[0]?.text).toBe("> quoted\n> words\n\n[发送者未附加文字]");
+    expect(inbound[1]?.text).toContain("引用缺失");
+    expect(inbound[1]?.text).toMatch(/\n\n什么意思？$/);
+    await gateway.fire(
+      event("unreadable", { content: "别回了", attachments: [{ content_type: "voice" }] }),
+    );
+    expect(inbound[3]?.qqHasAttachments).toBe(true);
+    expect(inbound[2]).toMatchObject({
+      text: "听得到吗？",
+      qqHasAttachments: true,
+      files: [],
+      images: [],
+    });
+    expect(fake.downloads).toEqual([]);
+  });
 
   it("a redelivered msg_id is not fresh budget", async () => {
     const { fake, client, gateway } = await connected();

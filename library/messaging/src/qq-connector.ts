@@ -247,16 +247,20 @@ function inboundMediaOf(
       });
     }
   }
-  const own = [evt.content, ...transcripts].filter((part) => part !== "").join("\n");
-  // The quote is context for words the sender wrote, never a message of its own.
-  const quote =
-    own !== "" && evt.quoted !== undefined
-      ? `${evt.quoted
+  const own = [evt.content, ...transcripts].filter((part) => part.trim() !== "").join("\n");
+  // QQ supplies quoted text without a reliable author. Keep it separate from the
+  // sender's own words, even in a quote-only group mention or a media caption.
+  const quoted = evt.quoteMissing ? "[引用缺失，无法确认原文或作者]" : evt.quoted;
+  const text =
+    quoted === undefined
+      ? own || null
+      : quoted
           .split("\n")
           .map((line) => `> ${line}`)
-          .join("\n")}\n\n`
-      : "";
-  return { text: own !== "" ? `${quote}${own}` : null, images, files };
+          .join("\n") +
+        "\n\n" +
+        (own || "[发送者未附加文字]");
+  return { text, images, files };
 }
 
 /** Narrows a stored config document; throws a readable error on a malformed one. */
@@ -433,6 +437,15 @@ export class QQConnector implements MessagingChannelConnector {
           chatId: qqChatIdOf(evt.kind, evt.openid),
           chatKind: evt.kind === "c2c" ? "direct" : "group",
           messageId: qqReplyRefOf(evt.kind, evt.openid, evt.messageId),
+          // The only group dispatch currently accepted is GROUP_AT_MESSAGE_CREATE.
+          ...(evt.kind === "group" ? { qqGroupMention: true } : {}),
+          ...(evt.quoted !== undefined || evt.quoteMissing ? { qqHasQuote: true } : {}),
+          ...(evt.mentionOnly ? { mentionOnly: true } : {}),
+          ...(evt.messageIndex ? { qqMessageIndex: evt.messageIndex } : {}),
+          ...(evt.quotedIndex ? { qqQuotedIndex: evt.quotedIndex } : {}),
+          ...(evt.attachments?.length || evt.attachmentsUnavailable
+            ? { qqHasAttachments: true }
+            : {}),
           ...inboundMediaOf(this.transport, evt),
           ...(evt.senderOpenid !== undefined
             ? { senderId: evt.senderOpenid, senderName: evt.senderOpenid }

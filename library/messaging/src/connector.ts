@@ -79,6 +79,15 @@ export interface MessagingInboundFile {
 
 /** One inbound chat message, normalized across channels. */
 export interface MessagingInboundMessage {
+  /** Also true for QQ voice converted to a text-only transcript. */
+  qqHasAttachments?: boolean;
+  qqGroupMention?: boolean;
+  qqHasQuote?: boolean;
+  qqMessageIndex?: string;
+  qqQuotedIndex?: string;
+  qqQuotedSenderId?: string;
+  /** A bare call to the bot. Unsupported attachments must not set this flag. */
+  mentionOnly?: boolean;
   /**
    * Channel-scoped chat id, and the reply target for direct chats. Opaque to the bridge, for
    * the same reason `messageId` is: the connector both mints it here and consumes it in
