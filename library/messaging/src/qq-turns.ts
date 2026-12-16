@@ -25,6 +25,12 @@ interface Pending {
   waitRef?: string;
 }
 
+export function isQQStop(text?: string | null): boolean {
+  return (
+    !!text && /^(?:不用了|别回了|停止回复|上一条发错了[，,]忽略吧)[。！!.]?$/.test(text.trim())
+  );
+}
+
 // QQ renders a quote as a Markdown block above the answer. Never search inside the
 // message for instructions. Even an ASR-only event can look exactly like typed text.
 function controlOf(msg: MessagingInboundMessage) {
@@ -39,7 +45,7 @@ function controlOf(msg: MessagingInboundMessage) {
     return;
   const text = msg.text?.trim().replace(/[。！!.]$/, "");
   if (!text) return;
-  if (/^(?:不用了|别回了|停止回复|上一条发错了[，,]忽略吧)$/.test(text)) return "cancel";
+  if (isQQStop(msg.text)) return "cancel";
   if (text === "等我发完") return "wait";
   if (text === "好了") return "done";
   if (/^(?:我?说错了|打错了|哦不(?=[，,] *是))[，,] *\S.*$/.test(text)) return "correct";

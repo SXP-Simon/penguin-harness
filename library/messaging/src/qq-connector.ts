@@ -302,11 +302,25 @@ export class QQConnector implements MessagingChannelConnector {
     const connection = await this.transport.openGateway(creds, {
       onMessage: async (evt: QQInboundEvent) => {
         if (closed) return;
+        const chatId = qqChatIdOf(evt.kind, evt.openid);
+        if (evt.kind === "group" && handlers.acceptQQGroup) {
+          // Only the sender's own typed text can be a stop command. A quoted
+          // stop or a caption on an attachment cannot bypass group hours.
+          const plain =
+            evt.senderOpenid?.trim() &&
+            !evt.quoted &&
+            !evt.quoteMissing &&
+            !evt.attachments?.length &&
+            !evt.attachmentsUnavailable
+              ? evt.content
+              : undefined;
+          if (!handlers.acceptQQGroup(chatId, evt.sentAtMs, plain)) return;
+        }
         const ref = qqReplyRefOf(evt.kind, evt.openid, evt.messageId);
         const ledger = this.noteInbound(creds.appId, owner, handlers.onSendFailed, ref, evt);
         if (!ledger) return;
         await handlers.onMessage({
-          chatId: qqChatIdOf(evt.kind, evt.openid),
+          chatId,
           chatKind: evt.kind === "c2c" ? "direct" : "group",
           messageId: ref,
           ...(evt.sentAtMs !== undefined ? { qqSentAtMs: ledger.sentAt } : {}),

@@ -1,5 +1,5 @@
 import type { MessagingInboundMessage } from "./connector.js";
-import { QQTurns } from "./qq-turns.js";
+import { isQQStop, QQTurns } from "./qq-turns.js";
 
 const REQUEST_TTL_MS = 3_600_000;
 
@@ -8,7 +8,7 @@ export interface QQChatPolicy {
   /** Process-local routing and quote authorizations never come from this replay filter. */
   replay?: { has(ref: string): boolean; record(refs: string[]): void };
   quietMs: number;
-  groupOpen(mentioned?: boolean): boolean;
+  groupOpen(mentioned?: boolean, chatId?: string, sentAtMs?: number, stop?: boolean): boolean;
   reserve(direct: boolean): boolean;
   resolve(chatId: string): Promise<string>;
 }
@@ -65,6 +65,11 @@ export class QQInbox {
     });
   }
 
+  acceptGroup(chatId: string, sentAtMs?: number, plainText?: string): boolean {
+    // This connector currently accepts only GROUP_AT_MESSAGE_CREATE.
+    return !this.closed && this.opts.policy.groupOpen(true, chatId, sentAtMs, isQQStop(plainText));
+  }
+
   handled(ref: string): boolean {
     return this.opts.policy.replay?.has(ref) ?? false;
   }
@@ -86,7 +91,8 @@ export class QQInbox {
     try {
       this.turns.offer(
         msg,
-        msg.chatKind === "direct" || this.opts.policy.groupOpen(msg.qqGroupMention),
+        msg.chatKind === "direct" ||
+          this.opts.policy.groupOpen(msg.qqGroupMention, msg.chatId, msg.qqSentAtMs),
       );
     } catch (error) {
       this.opts.onError(error);
@@ -113,7 +119,11 @@ export class QQInbox {
     const { chatId, messageId: ref } = last;
     const direct = last.chatKind === "direct";
     const open = () =>
-      direct || this.opts.policy.groupOpen(parts.every((p) => p.qqGroupMention === true));
+      direct ||
+      this.opts.policy.groupOpen(
+        parts.every((p) => p.qqGroupMention === true),
+        chatId,
+      );
     if (this.requests.has(ref) || !open()) return;
     // The last event funds the reply. Quiet time and time spent in transit
     // count against that same passive window, before allocating a daily turn.

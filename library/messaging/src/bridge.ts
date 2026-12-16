@@ -1462,7 +1462,9 @@ export class MessagingBridge {
       this.inboundMemoryOf(row.sessionId, row.channel).remember(row.lastInboundMessageId);
     }
     try {
+      const inbox = entry.inbox;
       const connection = await connector.connect(row.config, {
+        ...(inbox && { acceptQQGroup: inbox.acceptGroup.bind(inbox) }),
         onMessage: (msg) => this.onInbound(entry, msg),
         onReady: () => this.setStatus(entry, { state: "connected" }),
         onError: (err) => this.recordConnectionFailure(entry, err),

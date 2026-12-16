@@ -154,10 +154,17 @@ export function createQQPolicy(deps: Deps): NonNullable<MessagingBridgeDeps["qqP
       resolve(chatId) {
         return resolve({ sessionId, accountId, chatId });
       },
-      groupOpen(mentioned) {
-        if (opt.allowMentionsOutsideHours && mentioned === true) return true;
-        const hour = local().getUTCHours();
-        return intervals.some(([a, b]) => (a <= b ? a <= hour && hour < b : a <= hour || hour < b));
+      groupOpen(mentioned, _chatId, sentAtMs, stop) {
+        if (stop || (opt.allowMentionsOutsideHours && mentioned === true)) return true;
+        const open = (at: number) => {
+          const hour = new Date(at + 8 * 3_600_000).getUTCHours();
+          return intervals.some(([a, b]) =>
+            a <= b ? a <= hour && hour < b : a <= hour || hour < b,
+          );
+        };
+        const now = deps.now();
+        // A reconnect after opening must not import the previous quiet period.
+        return open(now) && (sentAtMs === undefined || open(Math.min(now, sentAtMs)));
       },
       reserve(direct) {
         const date = local().toISOString().slice(0, 10);

@@ -173,6 +173,8 @@ export interface MessagingInboundMessage {
 export type MessagingOmittedPart = "video" | "audio" | "voice" | "folder";
 
 export interface MessagingConnectorHandlers {
+  /** Opt-in QQ group intake, before reply anchors, deduplication or chat records. */
+  acceptQQGroup?(chatId: string, sentAtMs?: number, plainText?: string): boolean;
   onMessage(msg: MessagingInboundMessage): void | Promise<void>;
   /** The connection completed a handshake (may fire again after an automatic reconnect). */
   onReady?(): void;
