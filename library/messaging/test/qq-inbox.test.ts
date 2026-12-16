@@ -13,7 +13,7 @@ function gate() {
   return { ready, open };
 }
 
-function setup() {
+function setup(replay?: { has(ref: string): boolean; record(refs: string[]): void }) {
   const groupOpen = vi.fn(() => true);
   const reserve = vi.fn((_direct: boolean) => true);
   const resolve = vi.fn(async (chat: string) => "session-" + chat);
@@ -23,7 +23,7 @@ function setup() {
   const cancel = vi.fn<(id: string | undefined, ref: string) => void>();
   const onError = vi.fn();
   const inbox = new QQInbox({
-    policy: { quietMs: 500, groupOpen, reserve, resolve },
+    policy: { quietMs: 500, groupOpen, reserve, resolve, ...(replay && { replay }) },
     now: Date.now,
     flush,
     cancel,
@@ -51,6 +51,72 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.useRealTimers();
+});
+
+describe("QQ replay persistence", () => {
+  function recorder() {
+    const refs = new Set<string>();
+    return {
+      ...setup({ has: (id) => refs.has(id), record: (ids) => ids.forEach((id) => refs.add(id)) }),
+      refs,
+    };
+  }
+
+  it("includes the initial control and the whole admitted batch, never an unfinished draft", async () => {
+    const { send, refs, inbox, flush } = recorder();
+    const wait = send("等我发完");
+    const text = send("here");
+    const repeat = send("等我发完");
+    expect(inbox.handled(repeat)).toBe(true);
+    expect(inbox.handled(wait)).toBe(false);
+    const end = send("好了");
+    await advance();
+    expect(refs).toEqual(new Set([wait, text, repeat, end]));
+    expect(flush).toHaveBeenCalledTimes(1);
+    const pending = send("not processed");
+    inbox.close();
+    expect(refs.has(pending)).toBe(false);
+  });
+  it("remembers explicit cancellations, expired drafts and a dropped in-flight request", async () => {
+    const { send, refs, flush } = recorder();
+    const ids = [send("等我发完"), send("sensitive"), send("不用了")];
+    expect(refs).toEqual(new Set(ids));
+    ids.push(send("等我发完"), send("timed out"));
+    await advance(121000);
+    expect(refs).toEqual(new Set(ids));
+    const busy = gate();
+    flush.mockReturnValueOnce(busy.ready);
+    ids.push(send("in flight"));
+    await advance();
+    ids.push(send("停止回复"));
+    expect(refs).toEqual(new Set(ids));
+    busy.open();
+    await advance();
+    expect(flush).toHaveBeenCalledTimes(1);
+  });
+  it("does not durably discard failed preparations or failed dispatch", async () => {
+    const { send, refs, resolve, flush, onError } = recorder();
+    resolve.mockRejectedValueOnce(Error("setup"));
+    flush.mockRejectedValueOnce(Error("rejected"));
+    send("a");
+    await advance();
+    send("b");
+    await advance();
+    expect(refs.size).toBe(0);
+    expect(onError).toHaveBeenCalledTimes(2);
+  });
+  it("reports persistence failure without revoking the admitted reply", async () => {
+    const { send, inbox, onError } = setup({
+      has: () => false,
+      record() {
+        throw Error("disk");
+      },
+    });
+    const id = send("done");
+    await advance();
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(inbox.allows(id, "session-A")).toBe(true);
+  });
 });
 
 it("can identify the author of a quoted question inside an explicit wait, with a different closing ref", async () => {

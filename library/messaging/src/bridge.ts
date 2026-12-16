@@ -1456,10 +1456,8 @@ export class MessagingBridge {
         .get(row.sessionId)
         .subscribe((evt) => this.observe(entry, evt));
     }
-    // Before the stream can hand over its first event: the binding row's watermark is the
-    // only thing that outlived the previous process, and a channel opening a connection is
-    // exactly when it replays what it never saw acknowledged. Without this, the first
-    // message of a re-enabled binding can be one the last server already ran.
+    // Seed the last accepted id before any replay. Isolated QQ bindings also
+    // check a bounded history of id digests for multi-message restarts.
     if (row.lastInboundMessageId !== null) {
       this.inboundMemoryOf(row.sessionId, row.channel).remember(row.lastInboundMessageId);
     }
@@ -1650,7 +1648,11 @@ export class MessagingBridge {
    */
   private isRedelivery(entry: BridgeEntry, msg: MessagingInboundMessage): boolean {
     if (msg.messageId === "") return false;
-    if (!this.inboundMemoryOf(entry.sessionId, entry.channel).check(msg.messageId)) return false;
+    if (
+      !entry.inbox?.handled(msg.messageId) &&
+      !this.inboundMemoryOf(entry.sessionId, entry.channel).check(msg.messageId)
+    )
+      return false;
     this.log(`[messaging] ${entry.channel} redelivered message, ignored`);
     return true;
   }

@@ -5,6 +5,8 @@ const REQUEST_TTL_MS = 3_600_000;
 
 /** Installed per binding. Absence keeps the normal, single-Session bridge. */
 export interface QQChatPolicy {
+  /** Process-local routing and quote authorizations never come from this replay filter. */
+  replay?: { has(ref: string): boolean; record(refs: string[]): void };
   quietMs: number;
   groupOpen(mentioned?: boolean): boolean;
   reserve(direct: boolean): boolean;
@@ -13,6 +15,7 @@ export interface QQChatPolicy {
 
 interface Request {
   indices: string[];
+  refs: string[];
   chatId: string;
   sender: string | null;
   sessionId?: string;
@@ -44,7 +47,8 @@ export class QQInbox {
       quietMs: opts.policy.quietMs,
       now: opts.now,
       onError: opts.onError,
-      flush: (parts) => this.enqueue(parts),
+      flush: (parts, waitRef) => this.enqueue(parts, waitRef),
+      discarded: (refs) => this.record(refs),
       cancel: (chatId, sender) => {
         let last: string | undefined;
         for (const [ref, req] of this.requests) {
@@ -55,9 +59,24 @@ export class QQInbox {
         if (!req) return;
         this.requests.delete(last);
         req.stopWaiting?.();
+        this.record(req.refs);
         opts.cancel(req.sessionId, last);
       },
     });
+  }
+
+  handled(ref: string): boolean {
+    return this.opts.policy.replay?.has(ref) ?? false;
+  }
+
+  private record(refs: string[]): void {
+    if (this.closed) return;
+    try {
+      this.opts.policy.replay?.record(refs);
+    } catch (error) {
+      // A bookkeeping error must not revoke an already admitted task's reply.
+      this.opts.onError(error);
+    }
   }
 
   offer(msg: MessagingInboundMessage): void {
@@ -88,7 +107,7 @@ export class QQInbox {
     return req;
   }
 
-  private async enqueue(parts: MessagingInboundMessage[]): Promise<void> {
+  private async enqueue(parts: MessagingInboundMessage[], waitRef?: string): Promise<void> {
     if (this.closed) return;
     const last = parts.at(-1)!;
     const { chatId, messageId: ref } = last;
@@ -98,6 +117,7 @@ export class QQInbox {
     if (this.requests.has(ref) || !open()) return;
     if (!this.opts.policy.reserve(direct)) return;
     const req: Request = {
+      refs: [...(waitRef ? [waitRef] : []), ...parts.map((p) => p.messageId)],
       // An explicit "好了" closes the batch and funds the reply. Its index
       // cannot replace the indices of the questions people will actually quote.
       indices: parts.flatMap((p) => (p.qqMessageIndex ? [p.qqMessageIndex] : [])),
@@ -150,6 +170,9 @@ export class QQInbox {
         ];
       }
       await this.opts.flush(sessionId, parts);
+      // Commit only after the bridge has admitted the batch, not on arrival.
+      // A failed resolution or failed dispatch may still be retried.
+      if (this.requests.get(ref) === req) this.record(req.refs);
       // startTask can be waiting on a load or a lock when cancellation arrives.
       if (!this.allows(ref, sessionId)) this.opts.cancel(sessionId, ref);
     };

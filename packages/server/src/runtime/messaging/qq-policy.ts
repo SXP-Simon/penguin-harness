@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { MessagingBridgeDeps } from "@prismshadow/penguin-library-messaging/bridge";
@@ -49,6 +50,49 @@ function valid(s: Partial<QQSettings>) {
   );
 }
 
+// A binding-wide ring of digests. QQ reply refs already scope a gateway id
+// by direct/group and chat. Retain no payload, reply credentials or raw openid.
+// This is admission deduplication, not a durable outbox or a delivery receipt.
+const QQ_REPLAY_LIMIT = 512;
+export function createQQReplay(
+  conversations: Deps["conversations"],
+  accountId: string,
+  sessionId: string,
+  boundAt: string,
+) {
+  const key = "replay:v1:" + sessionId;
+  const saved = conversations.get("qq", accountId, key);
+  const previous = saved?.boundAt === boundAt ? saved.digests : [];
+  if (
+    !Array.isArray(previous) ||
+    previous.length > QQ_REPLAY_LIMIT ||
+    !previous.every((x) => typeof x === "string" && /^[a-f0-9]{64}$/.test(x))
+  )
+    throw new Error("Invalid QQ replay history");
+  const seen = new Set<string>(previous);
+  const digest = (ref: string) =>
+    createHash("sha256")
+      .update(JSON.stringify([accountId, sessionId, boundAt, ref]))
+      .digest("hex");
+  return {
+    has(ref: string) {
+      return seen.has(digest(ref));
+    },
+    record(refs: string[]) {
+      let changed = false;
+      for (const ref of refs) {
+        if (!ref) continue;
+        const id = digest(ref);
+        if (seen.has(id)) continue;
+        seen.add(id);
+        changed = true;
+        if (seen.size > QQ_REPLAY_LIMIT) seen.delete(seen.values().next().value!);
+      }
+      if (changed) conversations.put("qq", accountId, key, { boundAt, digests: [...seen] });
+    },
+  };
+}
+
 // The policy applies only to opted-in QQ bindings. A malformed file must never
 // downgrade isolation silently. Other channels keep working even on parse errors.
 export function createQQPolicy(deps: Deps): NonNullable<MessagingBridgeDeps["qqPolicy"]> {
@@ -92,6 +136,7 @@ export function createQQPolicy(deps: Deps): NonNullable<MessagingBridgeDeps["qqP
     const local = () => new Date(deps.now() + 8 * 3_600_000);
     const key = "usage:v1:" + sessionId;
     return {
+      replay: createQQReplay(deps.conversations, accountId, sessionId, createdAt),
       quietMs: opt.quietMs,
       async resolve(chatId) {
         // A UI edit can enable Agent-wide user memory after connecting.

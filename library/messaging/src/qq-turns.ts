@@ -4,7 +4,9 @@ import { MESSAGING_INBOUND_OPEN_MAX_MS } from "./inbound-bundles.js";
 interface QQTurnsOptions {
   quietMs: number;
   now: () => number;
-  flush: (parts: MessagingInboundMessage[]) => Promise<void>;
+  flush: (parts: MessagingInboundMessage[], waitRef?: string) => Promise<void>;
+  /** Controls and discarded drafts must not affect a newer turn on replay. */
+  discarded?: (refs: string[]) => void;
   cancel: (chatId: string, senderId: string) => void;
   onError: (error: unknown) => void;
 }
@@ -19,6 +21,7 @@ interface Pending {
   timer: ReturnType<typeof setTimeout>;
   waiting: boolean;
   overflowed?: boolean;
+  waitRef?: string;
 }
 
 // QQ renders a quote as a Markdown block above the answer. Never search inside the
@@ -66,8 +69,10 @@ export class QQTurns {
     const key = JSON.stringify([msg.chatKind, msg.chatId, sender]);
     if (control === "cancel") {
       // A pending turn is itself the latest request. Do not revoke an older answer too.
-      if (this.pending.has(key)) this.drop(key);
+      const pending = this.pending.get(key);
+      if (pending) this.drop(key);
       else this.cancel(msg.chatId, sender);
+      this.discard(pending, msg.messageId);
       return;
     }
 
@@ -76,6 +81,7 @@ export class QQTurns {
     // After a suspended process wakes, an inbound event can beat the expiry callback.
     if (prev?.waiting && now >= prev.deadline) {
       this.drop(key);
+      this.discard(prev);
       prev = undefined;
     }
     if (prev?.waiting) {
@@ -84,13 +90,16 @@ export class QQTurns {
         this.drop(key);
         if (prev.parts.length) {
           // The completion event supplies the newest reply anchor, but no prompt text.
-          void this.dispatch([...prev.parts, { ...msg, text: null }]);
-        }
-      } else if (control !== "wait" && !prev.overflowed) {
+          void this.dispatch([...prev.parts, { ...msg, text: null }], prev.waitRef);
+        } else this.discard(prev, msg.messageId);
+      } else if (control === "wait" || prev.overflowed) {
+        this.discard(undefined, msg.messageId);
+      } else {
         if (prev.parts.length < MAX_PARTS) {
           prev.parts.push(msg);
         } else {
           // Do not answer an incomplete request, including just its tail.
+          this.discard(prev, msg.messageId);
           prev.parts.length = 0;
           prev.overflowed = true;
           this.opts.onError(new Error("QQ waiting turn exceeded the message limit"));
@@ -118,11 +127,20 @@ export class QQTurns {
       : (prev?.deadline ?? now + MESSAGING_INBOUND_OPEN_MAX_MS);
     const delay = waiting ? MAX_WAIT_MS : Math.max(0, Math.min(this.opts.quietMs, deadline - now));
     const timer = setTimeout(() => {
+      const current = this.pending.get(key);
+      if (current?.timer !== timer) return;
       this.pending.delete(key);
       // Expire an unfinished explicit wait silently. Only the sender may release it.
-      if (!waiting) void this.dispatch(parts);
+      if (waiting) this.discard(current);
+      else void this.dispatch(parts);
     }, delay);
-    this.pending.set(key, { parts, deadline, timer, waiting });
+    this.pending.set(key, {
+      parts,
+      deadline,
+      timer,
+      waiting,
+      ...(waiting && { waitRef: msg.messageId }),
+    });
     // An explicit correction of an already dispatched query supersedes its answer.
     // Within a burst keep both messages, in order, for the model to interpret.
     if (!prev && control === "correct") this.cancel(msg.chatId, sender);
@@ -149,9 +167,17 @@ export class QQTurns {
     }
   }
 
-  private async dispatch(parts: MessagingInboundMessage[]): Promise<void> {
+  private discard(pending?: Pending, ref?: string): void {
+    if (!this.opts.discarded) return;
+    const ids = pending?.parts.map((p) => p.messageId) ?? [];
+    if (pending?.waitRef) ids.push(pending.waitRef);
+    if (ref) ids.push(ref);
+    this.opts.discarded(ids);
+  }
+
+  private async dispatch(parts: MessagingInboundMessage[], waitRef?: string): Promise<void> {
     try {
-      await this.opts.flush(parts);
+      await this.opts.flush(parts, waitRef);
     } catch (error) {
       this.opts.onError(error);
     }

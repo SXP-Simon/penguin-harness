@@ -1,7 +1,51 @@
 import { describe, expect, it, vi } from "vitest";
 import type { MessagingBindingRow } from "@prismshadow/penguin-library-messaging/repos/messaging-bindings";
+import { createQQReplay } from "../src/runtime/messaging/qq-policy.js";
 import { createQQSessionResolver } from "../src/runtime/messaging/qq-sessions.js";
 import { sessionRow } from "./fixtures/session.js";
+
+describe("QQ binding replay state", () => {
+  function start() {
+    let saved: Record<string, unknown> | null = null;
+    const put = vi.fn(
+      (_channel: string, _account: string, _key: string, state: Record<string, unknown>) => {
+        saved = state;
+      },
+    );
+    return {
+      reopen: (account = "bot", sid = "session", boundAt = "t") =>
+        createQQReplay({ get: () => saved, put }, account, sid, boundAt),
+      put,
+      damage() {
+        saved = { boundAt: "t", digests: ["not-a-digest"] };
+      },
+    };
+  }
+  it("scopes digests by account, session, lifetime and chat, without storing raw references", () => {
+    const { reopen, put } = start();
+    const ref = "group:hidden-openid:m1";
+    const initial = reopen();
+    initial.record([ref, ref, ""]);
+    initial.record([ref]);
+    expect(put).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(put.mock.calls)).not.toContain("hidden-openid");
+    expect(reopen().has(ref)).toBe(true);
+    expect(reopen().has("c2c:hidden-openid:m1")).toBe(false);
+    expect(reopen("bot", "other").has(ref)).toBe(false);
+    expect(reopen("other").has(ref)).toBe(false);
+    expect(reopen("bot", "session", "new").has(ref)).toBe(false);
+  });
+  it("bounds remembered ids and refuses damaged state for a matching binding", () => {
+    const f = start();
+    f.reopen().record(Array.from({ length: 513 }, (_, i) => "ref" + i));
+    const again = f.reopen();
+    expect(again.has("ref0")).toBe(false);
+    expect(again.has("ref1")).toBe(true);
+    expect(again.has("ref512")).toBe(true);
+    f.damage();
+    expect(() => f.reopen()).toThrow(/replay/);
+  });
+});
 
 const chat = { sessionId: "binding", accountId: "app", chatId: "group:private-openid" };
 
