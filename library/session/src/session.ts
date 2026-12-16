@@ -284,8 +284,36 @@ export interface RecallStore {
   files: RecallableFile[];
 }
 
+/** In-process routing metadata. Never included in the prompt, trace or public task state. */
+export interface MessagingReplyRoute {
+  connectionId: string;
+  chatId: string;
+  isDirect: boolean;
+  inboundMessageId: string;
+}
+
+/** Local lifecycle controls never enter the kernel's data-only runner contract. */
+interface ReplyGuard {
+  canStart(): boolean;
+  onDiscard?(): void;
+}
+const replyGuards = new WeakMap<MessagingReplyRoute, ReplyGuard>();
+
+export function guardMessagingReply(
+  route: MessagingReplyRoute,
+  guard: ReplyGuard,
+): MessagingReplyRoute {
+  replyGuards.set(route, guard);
+  return route;
+}
+
+export function messagingReplyGuard(route?: MessagingReplyRoute): ReplyGuard | undefined {
+  return route && replyGuards.get(route);
+}
+
 /** One queued follow-up task (`queueIfBusy`): the task input, held until the session is idle. */
 export interface QueuedFollowUp {
+  messagingReply?: MessagingReplyRoute;
   /** Recall handle (PendingFollowUpInfo.id), assigned at queue time. */
   id: string;
   input: AmspRecord[];
@@ -707,6 +735,7 @@ export interface RuntimeEntry {
    * and once someone else steers the run. Read by SessionDrivers.runDriverOf.
    */
   runDriver?: string | null;
+  messagingReply?: MessagingReplyRoute;
   /**
    * The running Task's input messages, held from launch until the run ends. The engine
    * writes these exact envelopes to the Trace only after the session bootstrap (MCP

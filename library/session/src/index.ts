@@ -17,6 +17,8 @@
  * - `./repos` (and per-file) - the storing components.
  */
 export {
+  guardMessagingReply,
+  messagingReplyGuard,
   SessionIndex,
   SessionDrivers,
   SessionOrigins,
@@ -45,6 +47,7 @@ export type {
   PendingApproval,
   PendingSteeringEntry,
   QueuedFollowUp,
+  MessagingReplyRoute,
   RecallStore,
   RecallableFile,
   RunOpts,
