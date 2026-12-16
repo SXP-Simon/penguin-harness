@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MessagingInboundMessage } from "../src/connector.js";
-import { QQInbox } from "../src/qq-inbox.js";
+import { QQInbox, type QQChatPolicy } from "../src/qq-inbox.js";
 
 const hour = 3_600_000;
 const advance = (ms = 500) => vi.advanceTimersByTimeAsync(ms);
@@ -13,7 +13,10 @@ function gate() {
   return { ready, open };
 }
 
-function setup(replay?: { has(ref: string): boolean; record(refs: string[]): void }) {
+function setup(
+  replay?: { has(ref: string): boolean; record(refs: string[]): void },
+  privateContext?: QQChatPolicy["privateContext"],
+) {
   const groupOpen = vi.fn(() => true);
   const reserve = vi.fn((_direct: boolean) => true);
   const resolve = vi.fn(async (chat: string) => "session-" + chat);
@@ -23,7 +26,14 @@ function setup(replay?: { has(ref: string): boolean; record(refs: string[]): voi
   const cancel = vi.fn<(id: string | undefined, ref: string) => void>();
   const onError = vi.fn();
   const inbox = new QQInbox({
-    policy: { quietMs: 500, groupOpen, reserve, resolve, ...(replay && { replay }) },
+    policy: {
+      quietMs: 500,
+      groupOpen,
+      reserve,
+      resolve,
+      ...(replay && { replay }),
+      ...(privateContext && { privateContext }),
+    },
     now: Date.now,
     flush,
     cancel,
@@ -76,6 +86,69 @@ it.each(["direct", "group"] as const)(
     expect(cancel).not.toHaveBeenCalled();
   },
 );
+
+describe("opt-in private context", () => {
+  const direct = { chatKind: "direct" as const, chatId: "c2c:甲", senderId: "甲", qqSentAtMs: 0 };
+  it("accesses only plain, active input on its admitted child", async () => {
+    const access = vi.fn(() => "private note");
+    const { send, flush, inbox } = setup(undefined, access);
+    send("statement", direct);
+    await advance();
+    const [id, parts] = flush.mock.calls[0]!;
+    expect(access).not.toHaveBeenCalled();
+    expect(inbox.privateContext("wrong", parts)).toBeUndefined();
+    expect(inbox.privateContext(id, parts)).toBe("private note");
+    expect(access).toHaveBeenCalledWith(direct.chatId, id, "statement", 0);
+    send("不用了", direct);
+    expect(inbox.privateContext(id, parts)).toBeUndefined();
+    expect(access).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not admit mismatched identities, including a group posing as a DM", async () => {
+    const { send, flush, reserve } = setup(undefined, vi.fn());
+    send("a", { ...direct, senderId: "乙" });
+    send("b", { ...direct, senderId: undefined });
+    send("c", { ...direct, chatKind: "group" });
+    send("d", { ...direct, chatId: "group:甲" });
+    await advance();
+    expect(reserve).not.toHaveBeenCalled();
+    expect(flush).not.toHaveBeenCalled();
+  });
+
+  it("never opens the private store for groups, quotes, attachments or ambiguous batches", async () => {
+    const access = vi.fn();
+    const { send, flush, inbox } = setup(undefined, access);
+    send("question", { chatId: "group:群" });
+    for (const more of [
+      { qqHasQuote: true },
+      { qqHasAttachments: true },
+      { qqForwarded: true },
+      { qqQuotedIndex: "x" },
+    ]) {
+      send("question", { ...direct, ...more });
+      await advance();
+    }
+    send("statement", direct);
+    send("说错了，撤回", direct);
+    await advance();
+    expect(flush.mock.calls).toHaveLength(6);
+    for (const [id, parts] of flush.mock.calls)
+      expect(inbox.privateContext(id, parts)).toBeUndefined();
+    expect(access).not.toHaveBeenCalled();
+  });
+
+  it("does not let a failing lookup report success, include private data or stall a queue", async () => {
+    const { send, flush, inbox, onError } = setup(undefined, () => {
+      throw Error("sensitive detail");
+    });
+    send("question", direct);
+    await advance();
+    const [id, parts] = flush.mock.calls[0]!;
+    expect(inbox.privateContext(id, parts)).toContain("无法读写");
+    expect(onError).toHaveBeenCalledOnce();
+    expect(onError.mock.calls[0]![0].message).not.toContain("sensitive");
+  });
+});
 
 describe("QQ replay persistence", () => {
   function recorder() {

@@ -13,6 +13,41 @@ export interface QQChatPolicy {
   resolve(chatId: string): Promise<string>;
   /** Verify the existing route again after queueing. Never provision a replacement. */
   checkStart?(chatId: string, childId: string): Promise<void>;
+  /** Optional, synchronous and called only when a verified private turn launches. */
+  privateContext?(
+    chatId: string,
+    childId: string,
+    text: string,
+    sentAtMs?: number,
+  ): string | undefined;
+}
+
+function isOwnDM(msg: MessagingInboundMessage): boolean {
+  return (
+    msg.chatKind === "direct" && !!msg.senderId?.trim() && msg.chatId === "c2c:" + msg.senderId
+  );
+}
+
+// Do not learn from a quote, an ASR transcript, an attachment caption, or
+// the tail of a correction. The connector supplies the identity, never text.
+function singleStatement(parts: readonly MessagingInboundMessage[]) {
+  const msg = parts[0];
+  if (
+    parts.length !== 1 ||
+    !msg ||
+    !isOwnDM(msg) ||
+    !msg.text?.trim() ||
+    msg.qqForwarded ||
+    msg.qqHasQuote ||
+    msg.qqQuotedIndex ||
+    msg.qqQuotedSenderId ||
+    msg.qqHasAttachments ||
+    msg.images?.length ||
+    msg.files?.length ||
+    msg.omitted?.length
+  )
+    return;
+  return { text: msg.text, sentAtMs: msg.qqSentAtMs };
 }
 
 interface Request {
@@ -90,6 +125,12 @@ export class QQInbox {
 
   offer(msg: MessagingInboundMessage): void {
     if (this.closed || !msg.messageId) return;
+    if (
+      this.opts.policy.privateContext &&
+      (msg.chatKind === "direct" || msg.chatId.startsWith("c2c:")) &&
+      !isOwnDM(msg)
+    )
+      return;
     // Check both when the message arrives and when its batch closes. A quiet
     // period or an explicit wait can straddle either end of a group window.
     try {
@@ -119,6 +160,30 @@ export class QQInbox {
         this.opts.onError(error);
       }
       return false;
+    }
+  }
+
+  privateContext(sessionId: string, parts: readonly MessagingInboundMessage[]): string | undefined {
+    const access = this.opts.policy.privateContext;
+    if (!access) return;
+    const statement = singleStatement(parts);
+    if (!statement) return;
+    const msg = parts[0]!;
+    const req = this.active(msg.messageId);
+    if (
+      !req ||
+      req.sessionId !== sessionId ||
+      req.chatId !== msg.chatId ||
+      req.sender !== msg.senderId
+    )
+      return;
+    try {
+      return access(req.chatId, sessionId, statement.text, statement.sentAtMs);
+    } catch {
+      // A storage failure must not echo data in logs, claim a successful
+      // write or throw out of a synchronous follow-up launch.
+      this.opts.onError(new Error("Could not access QQ private preferences"));
+      return "本次无法读写私聊偏好。不要声称已保存、更改或清除。涉及偏好时，请如实告知。";
     }
   }
 

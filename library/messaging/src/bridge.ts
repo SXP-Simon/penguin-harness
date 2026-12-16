@@ -1821,6 +1821,14 @@ export class MessagingBridge {
             this.recordDeliveryFailure(entry, err, "inbound", "messaging_inbound_failed");
           }
         },
+        ...(last.chatKind === "direct" && {
+          // Refresh only after admission, so an earlier queued edit has
+          // committed and a cancelled draft cannot change the next question.
+          refreshInput: (input: AmspRecord[]) => {
+            const note = inbox.privateContext(entry.taskSessionId, parts);
+            return note ? [...input, userText(note, "harness")] : input;
+          },
+        }),
         ...(last.chatKind === "group" &&
           last.qqQuotedSenderId && {
             // taskInput appends exactly one harness record after the user's
