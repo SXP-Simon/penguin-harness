@@ -1,0 +1,40 @@
+import { expect, test } from "vitest";
+import { delivery, digest } from "../src/delivery.js";
+
+const channel = { platform: "qq", bot: "q1", kind: "private", peer: "same", topic: null };
+const key = digest(["qq", "q1", "private", "same", null]);
+const eventId = digest(["message.created", key, "m1"]);
+const event = {
+  version: 1,
+  type: "message.created",
+  channel,
+  key,
+  eventId,
+  messageId: "m1",
+  sender: "same",
+  self: false,
+  mentioned: false,
+  text: "synthetic private text",
+};
+const packet = {
+  consumer: "reader",
+  subscription: "s1",
+  deliveryId: digest(["reader", "s1", eventId]),
+  event,
+};
+
+test("validate the source without copying text into routing state", () => {
+  expect(delivery(packet).key).toBe(key);
+  expect(JSON.stringify(delivery(packet))).not.toContain("synthetic");
+});
+test("a group cannot inherit the private key", () => {
+  expect(() =>
+    delivery({ ...packet, event: { ...event, channel: { ...channel, kind: "group" } } }),
+  ).toThrow("source_mismatch");
+});
+test("reject a replacement subscription, missing evidence or version drift", () => {
+  expect(() => delivery({ ...packet, subscription: "s2" })).toThrow("delivery_mismatch");
+  for (const change of [{ mentioned: null }, { version: 2 }, { sender: "" }]) {
+    expect(() => delivery({ ...packet, event: { ...event, ...change } })).toThrow();
+  }
+});
