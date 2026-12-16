@@ -253,6 +253,49 @@ it("treats only a stand-alone explicit correction as a replacement", async () =>
 });
 
 describe("QQInbox", () => {
+  it("rejects a gateway anchor expiring during quiet time before reserving a turn", async () => {
+    const { send, reserve, resolve, starts, inbox } = setup();
+    send("迟到的问题", { qqSentAtMs: 500 - hour });
+    await advance();
+    expect(reserve).not.toHaveBeenCalled();
+    expect(resolve).not.toHaveBeenCalled();
+    send("等我发完", { qqSentAtMs: 0 });
+    send("新问题", { qqSentAtMs: 100 });
+    const done = send("好了", { qqSentAtMs: 300 });
+    await advance(0);
+    expect(starts()).toEqual([["session-A", done]]);
+    await advance(hour - 201);
+    expect(inbox.allows(done, "session-A")).toBe(true);
+    await advance(1);
+    expect(inbox.allows(done, "session-A")).toBe(false);
+  });
+
+  it("expires a delayed preparation on gateway time without reviving stale controls on replay", async () => {
+    const seen = new Set<string>();
+    const { send, inbox, resolve, starts, onError } = setup({
+      has: (id) => seen.has(id),
+      record: (ids) => ids.forEach((id) => seen.add(id)),
+    });
+    const slow = gate();
+    resolve.mockImplementationOnce(async () => {
+      await slow.ready;
+      return "session-A";
+    });
+    send("慢任务", { qqSentAtMs: 2_000 - hour });
+    await advance();
+    const next = send("下一条", { qqSentAtMs: 0 });
+    const stop = send("不用了", { qqSentAtMs: -1_000 });
+    expect(inbox.handled(stop)).toBe(true);
+    await advance(1_499);
+    expect(starts()).toEqual([]);
+    await advance(1);
+    expect(starts()).toEqual([["session-A", next]]);
+    expect(onError).toHaveBeenCalledTimes(1);
+    slow.open();
+    await advance(0);
+    expect(starts()).toEqual([["session-A", next]]);
+  });
+
   it("serializes preparation per chat, while another chat passes a slow download", async () => {
     const { send, resolve, flush, starts } = setup();
     const slow = gate();

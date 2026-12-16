@@ -115,6 +115,11 @@ export class QQInbox {
     const open = () =>
       direct || this.opts.policy.groupOpen(parts.every((p) => p.qqGroupMention === true));
     if (this.requests.has(ref) || !open()) return;
+    // The last event funds the reply. Quiet time and time spent in transit
+    // count against that same passive window, before allocating a daily turn.
+    const now = this.opts.now();
+    const since = Math.min(now, last.qqSentAtMs ?? now);
+    if (!Number.isFinite(since) || now - since >= REQUEST_TTL_MS) return;
     if (!this.opts.policy.reserve(direct)) return;
     const req: Request = {
       refs: [...(waitRef ? [waitRef] : []), ...parts.map((p) => p.messageId)],
@@ -123,12 +128,21 @@ export class QQInbox {
       indices: parts.flatMap((p) => (p.qqMessageIndex ? [p.qqMessageIndex] : [])),
       chatId,
       sender: last.senderId?.trim() ? last.senderId : direct ? chatId : null,
-      since: this.opts.now(),
+      since,
     };
-    for (const [id, prev] of this.requests) {
-      if (this.requests.size < 2048 && req.since - prev.since < REQUEST_TTL_MS) break;
-      this.requests.delete(id);
-      prev.stopWaiting?.();
+    // Receipt order no longer implies expiry order. Reclaim expired slots
+    // before evicting a live one at capacity.
+    if (this.requests.size >= 2048) {
+      for (const [id, prev] of this.requests) {
+        if (now - prev.since < REQUEST_TTL_MS) continue;
+        this.requests.delete(id);
+        prev.stopWaiting?.();
+      }
+      if (this.requests.size >= 2048) {
+        const oldest = this.requests.keys().next().value!;
+        this.requests.get(oldest)?.stopWaiting?.();
+        this.requests.delete(oldest);
+      }
     }
     this.requests.set(ref, req);
     const previous = this.chains.get(chatId) ?? Promise.resolve();
