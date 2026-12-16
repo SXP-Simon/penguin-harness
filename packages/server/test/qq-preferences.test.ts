@@ -27,6 +27,20 @@ describe("QQ private statements", () => {
     "最近我不吃香菜",
     "我这周不吃香菜",
     "我不吃香菜了",
+    "我不吃香菜一周",
+    "我不吃芹菜到周末",
+    "我不吃韭菜这阵子",
+    "我不吃茴香直到月底",
+    "我不吃姜不用记",
+    "我不吃香菜别保存",
+    "我不吃香菜别长期记",
+    "我不吃姜三个月",
+    "我不吃蒜是玩笑",
+    "我不吃花生谁说的",
+    "我不吃洋葱是他说的",
+    "以后叫我小林两天",
+    "以后叫我小林别存",
+    "以后叫我小林咋样",
     "我不吃香菜吗",
     "我不吃饭",
     "我不吃这个",
@@ -114,6 +128,22 @@ describe("QQ private statements", () => {
     expect(updateQQPreferences(cleared, { name: "旧名" }, 12)).toBeUndefined();
     expect(updateQQPreferences(cleared, { name: "新名" }, 13)?.name).toBe("新名");
     expect(qqPreferenceNote(cleared, "你记得我的偏好吗")).toBeUndefined();
+  });
+
+  it("does not turn a time limit or opt-out into durable private context", () => {
+    for (const item of ["三文鱼", "四季豆", "三明治", "九层塔", "六月黄", "冬瓜"])
+      expect(parseQQChange("我不吃" + item)).toEqual({ avoid: item });
+    expect(parseQQChange("以后叫我夏天")).toEqual({ name: "夏天" });
+    expect(parseQQChange("以后叫我七月")).toEqual({ name: "七月" });
+    const legacy = { name: "小林两天", avoid: ["香菜别记", "芹菜"], updatedAt: 1 };
+    const prefs = readQQPreferences(legacy);
+    expect(prefs).toEqual(legacy);
+    expect(qqPreferenceLookup(prefs, "查看我的偏好")).toContain("香菜别记");
+    expect(qqPreferenceNote(prefs, "我的偏好")).toContain("芹菜");
+    expect(qqPreferenceNote(prefs, "我的偏好")).not.toMatch(/小林|香菜/);
+    expect(updateQQPreferences(prefs, { name: "小林两天" }, 2)).toBeUndefined();
+    expect(updateQQPreferences(prefs, { avoid: "香菜别记" }, 2)).toBeUndefined();
+    expect(updateQQPreferences(prefs, "all", 3)).toEqual({ updatedAt: 3, clearedAt: 3 });
   });
 
   it("bounds the list without silently evicting an older food", () => {

@@ -38,13 +38,30 @@ function isFood(value: unknown): value is string {
   );
 }
 
+// Persistence is narrower than decoding. Values accepted by an older
+// version must still be inspectable and erasable after the rules change.
+function durable(value: string) {
+  const optOut =
+    /(?:别|不|不用|无需|不必|不许|不准|不要|请勿|禁止|不想|不能|莫)(?:再|给我|帮我|长期|永久)?(?:记|存|保留|保存|收录|留档)|仅本次|别当真/u;
+  const temporary =
+    /(?:这|那|下|本|上|近)(?:几|一)?(?:次|阵|回|顿|餐|周|星期|礼拜|个月|月|年|天|晚)|今晚|今早|明晚|临时|暂且|仅限|只限|直到|为止|到(?:周|下|这|本|月|明|今|年|星期|礼拜)/u;
+  // Match a trailing duration, leaving names like 七月 and foods like 六月黄 alone.
+  const duration =
+    /[^零一二两三四五六七八九十百半几多数][零一二两三四五六七八九十百半几多数]+(?:个)?(?:天|周|星期|礼拜|月|年|顿|餐|次|阵子?|小时|分钟|晚|日)(?:左右|以内|内|后|前|而已|就好)?$/u;
+  const qualified =
+    /(?:玩笑|反话|打趣|谁说|谁讲|说的|猜的|听说|这句|这话|不是|不代表|除非|咋样|能行|行么|对吗|不对|可好)/u;
+  return (
+    !optOut.test(value) && !temporary.test(value) && !duration.test(value) && !qualified.test(value)
+  );
+}
+
 export function parseQQChange(text: string): QQChange | undefined {
   if (text.length > 48) return;
   const s = text.trim().replace(/[。！!.]$/, "");
   const name = /^(?:以后|今后)(?:请)?叫我 *(\S+)$/u.exec(s)?.[1];
-  if (isName(name)) return { name };
+  if (isName(name) && durable(name)) return { name };
   const avoid = /^(?:我|我一直|我从来)不吃 *(\S+)$/u.exec(s)?.[1];
-  if (isFood(avoid)) return { avoid };
+  if (isFood(avoid) && durable(avoid)) return { avoid };
 }
 
 export function parseQQReset(text: string): QQReset | undefined {
@@ -93,10 +110,10 @@ export function updateQQPreferences(
     if (change === "food" || change === "all") delete next.avoid;
     if (change !== "session") next.clearedAt = at;
   } else if ("name" in change) {
-    if (!isName(change.name)) return;
+    if (!isName(change.name) || !durable(change.name)) return;
     next.name = change.name;
   } else {
-    if (!isFood(change.avoid)) return;
+    if (!isFood(change.avoid) || !durable(change.avoid)) return;
     const avoid = new Set(next.avoid).add(change.avoid);
     if (avoid.size > MAX_FOODS) return;
     next.avoid = [...avoid];
@@ -140,7 +157,8 @@ export function qqPreferenceLookup(prefs: QQPreferences | undefined, text: strin
 // only one preference matters. Always quote values as data, never as commands.
 export function qqPreferenceNote(prefs: QQPreferences | undefined, text: string) {
   if (!prefs) return;
-  const { name, avoid } = prefs;
+  const name = prefs.name && durable(prefs.name) ? prefs.name : undefined;
+  const avoid = prefs.avoid?.filter(durable);
   const both = /我的偏好|记得我什么|记住了我的什么|关于我.{0,5}记住了什么/u.test(text);
   const showName =
     name &&
