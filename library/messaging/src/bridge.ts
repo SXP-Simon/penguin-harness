@@ -116,6 +116,7 @@ import { recallStoreOf } from "./recall.js";
 import {
   type MessagingChannelConnector,
   type MessagingClient,
+  type MessagingConnection,
   type MessagingInboundFile,
   type MessagingInboundImage,
   type MessagingInboundMessage,
@@ -1098,7 +1099,7 @@ interface BridgeEntry {
   connector: MessagingChannelConnector;
   config: Record<string, unknown>;
   status: MessagingRuntimeStatus;
-  connection: { close(): void } | null;
+  connection: MessagingConnection | null;
   unsubscribe: (() => void) | null;
   /** Cached outbound client (created lazily from `config`). */
   client: MessagingClient | null;
