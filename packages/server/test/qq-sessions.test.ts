@@ -299,6 +299,29 @@ describe("opt-in private QQ preferences", () => {
     binding.createdAt = "another";
     expect(() => access(dm, id, "你应该怎么称呼我")).toThrow("binding");
   });
+  it("anchors a lookup to the active DM and keeps suggestions as model tasks", async () => {
+    const { policy } = await isolated(() => ({ privatePreferences: true }));
+    const id = await policy.resolve(dm);
+    const other = await policy.resolve("c2c:other");
+    const access = policy.privateContext!;
+    access(dm, id, "以后叫我暮云", 1);
+    access(dm, id, "我不吃花生", 2);
+    await policy.privateCommand!(dm, "/新会话", 3, active);
+    const next = await policy.resolve(dm);
+    expect(() => access(dm, id, "查看我的偏好")).toThrow("route");
+    expect(() => access(dm, other, "查看我的偏好")).toThrow("route");
+    expect(access(dm, next, "上次我让你叫我什么")).toEqual({ notice: "你让我叫你暮云。" });
+    expect(access(dm, next, "我的晚餐吃什么")).toContain("花生");
+    expect(access(dm, next, "我的晚餐吃什么")).not.toContain("暮云");
+    expect(access("c2c:other", other, "查看我的偏好")).toEqual({
+      notice: "还没保存称呼，还没保存忌口。",
+    });
+    await policy.privateCommand!(dm, "忘记我的称呼", 4, active);
+    expect(access(dm, await policy.resolve(dm), "查看我的偏好")).toEqual({
+      notice: "还没保存称呼，你不吃花生。",
+    });
+  });
+
   it("allows only an existing owner's local erasure after the daily limit", async () => {
     const { policy, rows } = await isolated(() => ({ privatePreferences: true, dailyTurns: 0 }));
     const capped = { pending: false };

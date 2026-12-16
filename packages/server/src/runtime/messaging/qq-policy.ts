@@ -6,6 +6,7 @@ import { createQQSessionResolver, qqSessionDigest, qqPrivateRouteKey } from "./q
 import {
   parseQQChange,
   parseQQReset,
+  qqPreferenceLookup,
   qqPreferenceNote,
   readQQPreferences,
   updateQQPreferences,
@@ -232,7 +233,10 @@ export function createQQPolicy(deps: Deps): NonNullable<MessagingBridgeDeps["qqP
           throw new Error("Private QQ route changed");
         const prefs = readQQPreferences(state.preferences);
         const update = parseQQChange(text);
-        if (!update) return qqPreferenceNote(prefs, text);
+        if (!update) {
+          const notice = qqPreferenceLookup(prefs, text);
+          return notice ? { notice } : qqPreferenceNote(prefs, text);
+        }
         const next =
           sentAtMs === undefined ? undefined : updateQQPreferences(prefs, update, sentAtMs);
         if (!next) return { notice: "这条偏好未保存，消息可能过期或已达到保存上限。" };
