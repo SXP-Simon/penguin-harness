@@ -298,6 +298,39 @@ export async function removeAttachments(files: string[]): Promise<void> {
   await Promise.all(files.map((f) => fs.rm(f, { force: true }).catch(() => {})));
 }
 
+/** Revoke only scratch files written for an unstarted QQ turn. A later file
+ * replacement, edit or path redirect belongs to someone else. Fail closed. */
+export async function pendingAttachmentCleanup(files: readonly string[]): Promise<() => void> {
+  async function fingerprint(file: string) {
+    const stat = await fs.lstat(file, { bigint: true });
+    if (!stat.isFile()) return null;
+    const resolved = await fs.realpath(file);
+    return JSON.stringify([
+      resolved,
+      ...[stat.dev, stat.ino, stat.size, stat.ctimeNs, stat.mtimeNs].map(String),
+    ]);
+  }
+  const records = await Promise.all(
+    files.map(async (file) => ({
+      file,
+      key: await fingerprint(file).catch(() => null),
+    })),
+  );
+  let used = false;
+  return () => {
+    if (used) return;
+    used = true;
+    for (const { file, key } of records) {
+      if (key)
+        void fingerprint(file)
+          .then((current) => {
+            if (current === key) return fs.unlink(file);
+          })
+          .catch(() => {});
+    }
+  };
+}
+
 /** Result of a write batch: the Prompt to run, plus the paths written so the caller can undo them if the Task never starts. */
 export interface AttachedFiles {
   input: AmspRecord[];
