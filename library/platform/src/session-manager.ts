@@ -1714,6 +1714,7 @@ export class SessionManager {
           recall: opts.recall ?? recallStoreOf(input),
           ...(opts.driver !== undefined ? { driver: opts.driver } : {}),
         });
+        messagingReplyGuard(opts.messagingReply)?.onQueued?.();
         return { sessionId: entry.sessionId, queued: true };
       }
       if (
@@ -1733,6 +1734,7 @@ export class SessionManager {
           ...(opts.driver !== undefined ? { driver: opts.driver } : {}),
         });
         entry.lastActivityMs = Date.now();
+        messagingReplyGuard(opts.messagingReply)?.onQueued?.();
         // Re-publish the current state so subscribers pick up the new queued count (the
         // input itself is published when the follow-up actually starts).
         this.publishState(entry, this.statusOf(entry.sessionId));
@@ -2094,9 +2096,10 @@ export class SessionManager {
           guard.onDiscard?.();
           this.publishState(entry, "idle");
           void this.startQueuedFollowUp(sessionId);
-        } else if (next)
+        } else if (next) {
           this.launchTask(entry, next.input, next.driver ?? null, next.messagingReply);
-        else void this.state.current?.startBackgroundNoticeTask(sessionId);
+          guard?.onQueuedStart?.();
+        } else void this.state.current?.startBackgroundNoticeTask(sessionId);
       });
     } catch (err) {
       this.log(`[followup] auto-start failed: ${err instanceof Error ? err.message : String(err)}`);

@@ -22,6 +22,7 @@ interface Request {
   sender: string | null;
   sessionId?: string;
   quotedRef?: string;
+  queue?: "pending" | "started";
   since: number;
   stopWaiting?: () => void;
 }
@@ -119,6 +120,19 @@ export class QQInbox {
       }
       return false;
     }
+  }
+
+  queued(ref: string): void {
+    const req = this.active(ref);
+    if (req && !req.queue) req.queue = "pending";
+  }
+
+  queuedStart(ref: string): boolean {
+    const req = this.active(ref);
+    if (req?.queue !== "pending") return false;
+    req.queue = "started";
+    this.record(req.refs);
+    return true;
   }
 
   quoteStillValid(ref: string): boolean {
@@ -225,9 +239,9 @@ export class QQInbox {
         ];
       }
       await this.opts.flush(sessionId, parts);
-      // Commit only after the bridge has admitted the batch, not on arrival.
-      // A failed resolution or failed dispatch may still be retried.
-      if (this.requests.get(ref) === req) this.record(req.refs);
+      // A busy Session keeps a follow-up only in memory. Its synchronous
+      // launch callback owns the durable commit, even if it already ran.
+      if (this.requests.get(ref) === req && !req.queue) this.record(req.refs);
       // startTask can be waiting on a load or a lock when cancellation arrives.
       if (!this.allows(ref, sessionId)) this.opts.cancel(sessionId, ref);
     };

@@ -1786,12 +1786,26 @@ export class MessagingBridge {
             inboundMessageId: last.messageId,
           }
         : undefined;
+    let queued = false;
     if (entry.inbox && messagingReply) {
       const ref = last.messageId;
       const inbox = entry.inbox;
       guardMessagingReply(messagingReply, {
         canStart: () => this.accepts(entry, ref),
         checkStart: () => inbox.checkStart(ref, entry.taskSessionId),
+        onQueued: () => {
+          queued = true;
+          inbox.queued(ref);
+        },
+        onQueuedStart: () => {
+          if (!this.live(entry) || !inbox.queuedStart(ref)) return;
+          try {
+            this.deps.repo.recordInboundWatermark(entry.sessionId, entry.channel, ref);
+          } catch (err) {
+            // The task already started. A bookkeeping failure is not a reason to run it again.
+            this.recordDeliveryFailure(entry, err, "inbound", "messaging_inbound_failed");
+          }
+        },
         ...(last.chatKind === "group" &&
           last.qqQuotedSenderId && {
             // taskInput appends exactly one harness record after the user's
@@ -1865,7 +1879,7 @@ export class MessagingBridge {
       // the channel's replay of that message a complete no-op. Written here, a throw above
       // skips it and the replay runs the message instead: at-least-once rather than a
       // silent swallow. A message delivered in several parts marks its newest one.
-      if (!this.live(entry)) return;
+      if (queued || !this.accepts(entry, last.messageId)) return;
       const newest = [...parts].reverse().find((p) => p.messageId !== "");
       this.deps.repo.recordInboundWatermark(
         entry.sessionId,

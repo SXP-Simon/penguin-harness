@@ -129,6 +129,27 @@ describe("QQ replay persistence", () => {
     expect(refs.size).toBe(0);
     expect(onError).toHaveBeenCalledTimes(2);
   });
+  it("defers every member of a queued batch until its actual launch, once", async () => {
+    const record = vi.fn();
+    const { inbox, send, flush } = setup({ has: () => false, record });
+    flush.mockImplementation(async (_id, parts) => {
+      inbox.queued(parts.at(-1)!.messageId);
+    });
+    const first = send("first");
+    const last = send("last");
+    await advance();
+    expect(record).not.toHaveBeenCalled();
+    expect(inbox.queuedStart(last)).toBe(true);
+    expect(inbox.queuedStart(last)).toBe(false);
+    expect(record.mock.calls).toEqual([[[first, last]]]);
+    const cancelled = send("withdraw");
+    await advance();
+    send("不用了");
+    expect(inbox.queuedStart(cancelled)).toBe(false);
+    expect(record.mock.calls.flat(2)).toContain(cancelled);
+    inbox.close();
+  });
+
   it("reports persistence failure without revoking the admitted reply", async () => {
     const { send, inbox, onError } = setup({
       has: () => false,

@@ -299,6 +299,9 @@ interface ReplyGuard {
   checkStart?(): Promise<boolean>;
   /** Let a queued task drop stale source metadata before publication and execution. */
   refreshInput?(input: AmspRecord[]): AmspRecord[];
+  /** These notifications apply only to in-memory follow-ups. */
+  onQueued?(): void;
+  onQueuedStart?(): void;
   onDiscard?(): void;
 }
 // The bridge and runner may resolve distinct session module instances. Share
