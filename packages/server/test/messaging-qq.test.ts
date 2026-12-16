@@ -1312,6 +1312,111 @@ describe("the passive-reply ledger's lifetime", () => {
     again.close();
   });
 
+  it("stops an upload and the text queued behind it on close, and ignores late gateway events", async () => {
+    const { fake, client, connection, connector, gateway } = await connected();
+    let start!: () => void;
+    let finish!: (fileInfo: string) => void;
+    const started = new Promise<void>((resolve) => {
+      start = resolve;
+    });
+    const uploaded = new Promise<string>((resolve) => {
+      finish = resolve;
+    });
+    const bot = fake.clients[0]!;
+    bot.uploadFile = () => {
+      start();
+      return uploaded;
+    };
+    await gateway.fire(c2cText("go", "pending"));
+    const replyRef = CHAT + ":pending";
+    const pending = client.sendFile(CHAT, { replyRef, fileName: "x", data: Buffer.from("x") });
+    const text = client.replyText(replyRef, "queued");
+    await started;
+    connection.close();
+    const next = await connector.connect(CONFIG, { onMessage: () => {} });
+    await gateway.fire(c2cText("stale", "stale"));
+    await fake.lastGateway().fire(c2cText("replayed", "pending"));
+    await fake.lastGateway().fire(c2cText("fresh", "fresh"));
+    finish("file_info");
+    await expect(pending).rejects.toThrow(/only accepts replies/);
+    await expect(text).rejects.toThrow(/only accepts replies/);
+    await expect(client.replyText(replyRef, "replayed")).rejects.toThrow();
+    await expect(client.replyText(CHAT + ":stale", "stale")).rejects.toThrow();
+    await client.replyText(CHAT + ":fresh", "ok");
+    await pastTheTail();
+    expect(fake.allSends()).toMatchObject([{ msgId: "fresh", msgSeq: 1 }]);
+    next.close();
+  });
+
+  it("does not fall back to another upload or a plain send after expiry", async () => {
+    let clock = Date.now();
+    const { fake, client, gateway } = await connected({ now: () => clock });
+    await gateway.fire(c2cText("picture", "picture"));
+    let uploads = 0;
+    fake.refuseUpload = () => {
+      uploads++;
+      clock += QQ_PASSIVE_WINDOW_MS;
+      return new QQApiError("unsupported format", 850019);
+    };
+    await expect(
+      client.sendImage(CHAT, { fileName: "image.webp", data: Buffer.from("x") }),
+    ).rejects.toThrow(/only accepts replies/);
+    expect(uploads).toBe(1);
+    await gateway.fire(c2cText("markdown", "md"));
+    let sends = 0;
+    fake.clients[0]!.sendMessage = async () => {
+      sends++;
+      clock += QQ_PASSIVE_WINDOW_MS;
+      throw new QQApiError("bad markdown", 40054001);
+    };
+    await expect(client.replyText(CHAT + ":md", "markdown", { markdown: true })).rejects.toThrow(
+      /only accepts replies/,
+    );
+    await pastTheTail();
+    expect(sends).toBe(1);
+  });
+
+  it("does not retry a credential refusal as plain text", async () => {
+    const { fake, client, gateway } = await connected();
+    await gateway.fire(c2cText("markdown", "markdown"));
+    fake.failMarkdownSend = new QQApiError("bad credentials", 11244, false, 401);
+    await expect(client.replyText(CHAT + ":markdown", "test", { markdown: true })).rejects.toThrow(
+      "bad credentials",
+    );
+    expect(fake.allSends()).toHaveLength(0);
+  });
+
+  it("honors an early platform refusal of an anchor without disabling a different one", async () => {
+    const { fake, client, gateway } = await connected();
+    await gateway.fire(c2cText("first", "first"));
+    await gateway.fire(c2cText("second", "second"));
+    fake.failMarkdownSend = new QQApiError("limit", 40034128);
+    await expect(client.replyText(CHAT + ":first", "refused", { markdown: true })).rejects.toThrow(
+      "limit",
+    );
+    await expect(client.replyText(CHAT + ":first", "again")).rejects.toThrow(
+      /only accepts replies/,
+    );
+    await client.replyText(CHAT + ":second", "fresh");
+    expect(fake.allSends()).toMatchObject([{ msgId: "second", msgSeq: 1, content: "fresh" }]);
+  });
+
+  it("does not retry a routed C2C tail on the next message from the same user", async () => {
+    const { fake, client, gateway, failures } = await connected();
+    await gateway.fire(c2cText("go", "first"));
+    await spendImmediate(client);
+    await client.replyText(CHAT + ":first", "private tail");
+    fake.failSend = "refused";
+    await pastTheTail();
+    fake.failSend = null;
+    await gateway.fire(c2cText("new request", "second"));
+    await client.replyText(CHAT + ":second", "fresh");
+    await pastTheTail();
+    expect(failures).toHaveLength(1);
+    expect(fake.allSends().map((s) => s.content)).toEqual(["a", "b", "c", "fresh"]);
+    expect(fake.allSends().at(-1)).toMatchObject({ msgId: "second", msgSeq: 1 });
+  });
+
   it("a flush that fails keeps its text for the next inbound message's budget", async () => {
     const { fake, client, gateway } = await connected();
     await gateway.fire(c2cText("go", "msg_fail"));
