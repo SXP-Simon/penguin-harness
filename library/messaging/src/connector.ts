@@ -79,6 +79,8 @@ export interface MessagingInboundFile {
 
 /** One inbound chat message, normalized across channels. */
 export interface MessagingInboundMessage {
+  /** QQ gateway time, capped at receipt. Absent on older transports. */
+  qqSentAtMs?: number;
   /** Also true for QQ voice converted to a text-only transcript. */
   qqHasAttachments?: boolean;
   qqGroupMention?: boolean;

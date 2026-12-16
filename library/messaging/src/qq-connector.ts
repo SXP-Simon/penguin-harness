@@ -299,11 +299,13 @@ export class QQConnector implements MessagingChannelConnector {
       onMessage: async (evt: QQInboundEvent) => {
         if (closed) return;
         const ref = qqReplyRefOf(evt.kind, evt.openid, evt.messageId);
-        if (!this.noteInbound(creds.appId, owner, handlers.onSendFailed, ref, evt)) return;
+        const ledger = this.noteInbound(creds.appId, owner, handlers.onSendFailed, ref, evt);
+        if (!ledger) return;
         await handlers.onMessage({
           chatId: qqChatIdOf(evt.kind, evt.openid),
           chatKind: evt.kind === "c2c" ? "direct" : "group",
           messageId: ref,
+          ...(evt.sentAtMs !== undefined ? { qqSentAtMs: ledger.sentAt } : {}),
           // The only group dispatch currently accepted is GROUP_AT_MESSAGE_CREATE.
           ...(evt.kind === "group" ? { qqGroupMention: true } : {}),
           ...(evt.quoted !== undefined || evt.quoteMissing ? { qqHasQuote: true } : {}),
@@ -361,17 +363,17 @@ export class QQConnector implements MessagingChannelConnector {
     onSendFailed: QQReplyLedger["onSendFailed"],
     ref: string,
     evt: QQInboundEvent,
-  ): boolean {
+  ): QQReplyLedger | undefined {
     const now = this.now();
     const { kind, openid, messageId } = evt;
     const key = JSON.stringify([appId, ref]);
     // Keep a bounded replay guard even after close, cancellation or expiry. Older
     // transports may have no timestamp. A future timestamp must not extend the window.
-    if (!messageId.trim() || this.ledgers.has(key) || this.seen.has(key)) return false;
+    if (!messageId.trim() || this.ledgers.has(key) || this.seen.has(key)) return;
     this.seen.add(key);
     if (this.seen.size > QQ_MAX_LEDGERS) this.seen.delete(this.seen.keys().next().value!);
     const sentAt = Math.min(now, evt.sentAtMs ?? now);
-    if (!Number.isFinite(sentAt) || now - sentAt >= QQ_PASSIVE_WINDOW_MS) return false;
+    if (!Number.isFinite(sentAt) || now - sentAt >= QQ_PASSIVE_WINDOW_MS) return;
 
     // Dispatch order is not timestamp order. Scan the whole map, at most once a minute.
     if (now >= this.nextSweep) {
@@ -384,7 +386,7 @@ export class QQConnector implements MessagingChannelConnector {
     }
     if (this.ledgers.size >= QQ_MAX_LEDGERS) {
       onSendFailed?.(new Error("QQ passive reply capacity reached"));
-      return false;
+      return;
     }
     const chatKey = JSON.stringify([appId, qqChatIdOf(kind, openid)]);
     const previous = this.latest.get(chatKey);
@@ -408,7 +410,7 @@ export class QQConnector implements MessagingChannelConnector {
     };
     this.ledgers.set(key, ledger);
     // A delayed event can still fund its own reply, never displace a newer probe target.
-    if (previous && previous.sentAt > sentAt) return true;
+    if (previous && previous.sentAt > sentAt) return ledger;
     this.latest.set(chatKey, ledger);
     // Preserve the older unthreaded C2C API's failed-tail retry, once, and only
     // within the same connection. Routed output, probes and files are never moved.
@@ -426,7 +428,7 @@ export class QQConnector implements MessagingChannelConnector {
       ledger.markdown = previous.markdown;
       this.flushQueued(ledger);
     }
-    return true;
+    return ledger;
   }
 
   private repliable(ledger: QQReplyLedger): boolean {
