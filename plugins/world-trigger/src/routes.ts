@@ -21,7 +21,19 @@ export class Routes {
     // imports, but SQLite is available only as a prefix-only builtin.
     const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
     this.db = new DatabaseSync(file, { timeout: 2000 });
-    this.db.exec(`
+    try {
+      this.change(() => {
+        const tag = this.db.prepare("PRAGMA application_id").get()?.application_id;
+        const version = this.db.prepare("PRAGMA user_version").get()?.user_version;
+        if (tag === 0x57545247) {
+          check(version === 1, "unsupported_trigger_schema");
+          return;
+        }
+        const occupied = this.db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get();
+        check(tag === 0 && version === 0 && !occupied, "not_a_trigger_database");
+        this.db.exec(`
+      PRAGMA application_id=0x57545247;
+      PRAGMA user_version=1;
       CREATE TABLE IF NOT EXISTS bindings (
         name TEXT PRIMARY KEY, source TEXT UNIQUE, session TEXT UNIQUE, spec TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS owners (session TEXT PRIMARY KEY, source TEXT NOT NULL);
@@ -29,6 +41,11 @@ export class Routes {
       CREATE TABLE IF NOT EXISTS plans (
         delivery TEXT PRIMARY KEY, rule TEXT NOT NULL, rev INTEGER NOT NULL, event TEXT NOT NULL);
     `);
+      });
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
   }
 
   close() {
