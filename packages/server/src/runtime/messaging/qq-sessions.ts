@@ -128,7 +128,13 @@ export function createQQSessionResolver(
     return child;
   }
 
-  async function open(chat: QQChat, key: string, initial: QQOwner, rotation?: QQRotation) {
+  async function open(
+    chat: QQChat,
+    key: string,
+    initial: QQOwner,
+    original: Record<string, unknown> | null,
+    rotation?: QQRotation,
+  ) {
     // Refuse before allocating a runtime. Only a new Session needs a second
     // memory check, since creation can outlive a change to the Agent config.
     if (isolation) await isolation.checkMemory();
@@ -160,6 +166,15 @@ export function createQQSessionResolver(
     const expected: QQDestination = { ...row, approvalMode: "deny-all" };
     if (isolation) await isolation.checkMemory();
     const child = recheck(chat, initial, expected);
+    // A reconnect gets a different resolver. Its new child may already be
+    // live by the time this creation resumes. Keep that newer route intact.
+    const previous = conversations.get("qq", chat.accountId, key);
+    if (
+      previous?.sessionId !== original?.sessionId ||
+      previous?.createdAt !== original?.createdAt ||
+      previous?.key !== original?.key
+    )
+      throw new Error("QQ chat route changed during creation");
     const { sessionId } = child;
     const kind = chat.chatId.startsWith("group:") ? "群聊" : "私聊";
     sessions.updateTitleIfNull(sessionId, `QQ ${kind} · ${key.slice(-10)}`);
@@ -167,7 +182,6 @@ export function createQQSessionResolver(
     // reset must never leave the old trace attached to a cleared profile.
     let preferences;
     if (isolation?.privatePreferences && chat.chatId.startsWith("c2c:")) {
-      const previous = conversations.get("qq", chat.accountId, key);
       if (previous && previous.key !== key) throw new Error("Invalid private QQ route");
       preferences = readQQPreferences(previous?.preferences);
       if (rotation) {
@@ -233,7 +247,7 @@ export function createQQSessionResolver(
     }
     if (start) throw new Error("QQ chat Session is no longer available");
     // A deleted Session has no row. Replace just its mapping on the next message.
-    const work = open(chat, key, initial, rotation);
+    const work = open(chat, key, initial, state, rotation);
     opening.set(key, work);
     try {
       return await work;

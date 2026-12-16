@@ -218,6 +218,24 @@ describe("private QQ route lifetime", () => {
     expect(f.rows.has(first)).toBe(true);
   });
 
+  it("keeps a newer connection's route if an old allocation finishes last", async () => {
+    const f = setup();
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    f.creating.mockImplementationOnce(async () => {
+      started.resolve();
+      await finish.promise;
+    });
+    const late = f.resolve(dm);
+    await started.promise;
+    const current = await f.handle(true)(dm);
+    f.seed();
+    finish.resolve();
+    await expect(late).rejects.toThrow("changed during creation");
+    expect(await f.resolve(dm)).toBe(current);
+    expect(f.read()?.preferences).toMatchObject({ name: "小林" });
+  });
+
   it("never publishes a cancelled, stale or unbound rotation", async () => {
     const f = setup();
     await f.resolve(dm);
