@@ -85,6 +85,8 @@ export interface MessagingInboundMessage {
   qqHasAttachments?: boolean;
   qqGroupMention?: boolean;
   qqHasQuote?: boolean;
+  /** A forwarded chat can have several speakers even inside a single quote. */
+  qqForwarded?: boolean;
   qqMessageIndex?: string;
   qqQuotedIndex?: string;
   qqQuotedSenderId?: string;

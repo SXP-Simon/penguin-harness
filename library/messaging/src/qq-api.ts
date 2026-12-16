@@ -33,6 +33,7 @@
  */
 import { userAgent } from "@prismshadow/penguin-core";
 import { WebSocket } from "undici";
+import { readQQQuote } from "./qq-quote.js";
 import {
   MessagingChannelError,
   MessagingConnectionClosedError,
@@ -125,6 +126,8 @@ export interface QQInboundEvent {
    * The quoted message's own attachments are not carried: they are not this message's.
    */
   quoted?: string;
+  /** Forwarded chat records contain display labels, not verified identities. */
+  forwarded?: boolean;
   /** QQ marked this as a quotation but supplied no readable original text. */
   quoteMissing?: boolean;
 }
@@ -1090,17 +1093,18 @@ export function normalizeDispatch(frame: QQGatewayFrame): QQInboundEvent | null 
   const sentAtMs = typeof d.timestamp === "string" ? Date.parse(d.timestamp) : undefined;
   if (d.timestamp !== undefined && !Number.isFinite(sentAtMs)) return null;
   // The platform strips the "@bot" prefix but not the space it sat in.
-  const content = typeof d.content === "string" ? d.content.trim() : "";
+  const body = typeof d.content === "string" ? d.content.trim() : "";
+  const content = d.message_type === 102 ? "" : body;
   const attachments = attachmentsOf(d.attachments);
-  const quoted = d.message_type === 103 ? quotedTextOf(d.msg_elements) : "";
+  const quote = readQQQuote(d.message_type, d.msg_elements, body);
   const extras = {
     ...(sentAtMs !== undefined ? { sentAtMs } : {}),
     ...(attachments.length > 0 ? { attachments } : {}),
     ...(Array.isArray(d.attachments) && d.attachments.length && !attachments.length
       ? { attachmentsUnavailable: true }
       : {}),
-    ...(quoted !== "" ? { quoted } : {}),
-    ...(d.message_type === 103 && quoted === "" ? { quoteMissing: true } : {}),
+    ...(quote?.text ? { quoted: quote.text } : quote ? { quoteMissing: true } : {}),
+    ...(quote?.forwarded ? { forwarded: true } : {}),
   };
   if (frame.t === "C2C_MESSAGE_CREATE") {
     const openid = d.author?.user_openid;
@@ -1112,13 +1116,7 @@ export function normalizeDispatch(frame: QQGatewayFrame): QQInboundEvent | null 
     if (typeof openid !== "string" || openid.trim() === "") return null;
     const sender = d.author?.member_openid;
     const messageIndex = sceneIndex(d.message_scene?.ext, "msg_idx=");
-    const quotedIndex =
-      d.message_type === 103 &&
-      quoted &&
-      Array.isArray(d.msg_elements) &&
-      d.msg_elements.length === 1
-        ? sceneIndex(d.message_scene?.ext, "ref_msg_idx=")
-        : null;
+    const quotedIndex = quote?.single ? sceneIndex(d.message_scene?.ext, "ref_msg_idx=") : null;
     return {
       ...(messageIndex ? { messageIndex } : {}),
       ...(quotedIndex ? { quotedIndex } : {}),
@@ -1178,14 +1176,4 @@ function sceneIndex(ext: unknown, key: string): string | null {
   if (matches.length !== 1) return null;
   const idx = matches[0]!.slice(key.length);
   return /^REFIDX_[A-Za-z0-9_+/-]{1,504}={0,2}$/.test(idx) ? idx : null;
-}
-
-/** The quoted message's text out of `msg_elements`; "" when there is none. */
-function quotedTextOf(raw: unknown): string {
-  if (!Array.isArray(raw)) return "";
-  return (raw as Array<{ content?: unknown }>)
-    .flatMap((el) =>
-      typeof el?.content === "string" && el.content.trim() !== "" ? [el.content.trim()] : [],
-    )
-    .join("\n");
 }

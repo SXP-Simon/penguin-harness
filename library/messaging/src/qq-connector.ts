@@ -151,7 +151,11 @@ function inboundMediaOf(
   const own = [evt.content, ...transcripts].filter((part) => part.trim() !== "").join("\n");
   // QQ supplies quoted text without a reliable author. Keep it separate from the
   // sender's own words, even in a quote-only group mention or a media caption.
-  const quoted = evt.quoteMissing ? "[引用缺失，无法确认原文或作者]" : evt.quoted;
+  const quoted = evt.quoteMissing
+    ? evt.forwarded
+      ? "[转发记录无法展开，请补充关键原文]"
+      : "[引用缺失，无法确认原文或作者]"
+    : evt.quoted;
   const text =
     quoted === undefined
       ? own || null
@@ -309,6 +313,7 @@ export class QQConnector implements MessagingChannelConnector {
           // The only group dispatch currently accepted is GROUP_AT_MESSAGE_CREATE.
           ...(evt.kind === "group" ? { qqGroupMention: true } : {}),
           ...(evt.quoted !== undefined || evt.quoteMissing ? { qqHasQuote: true } : {}),
+          ...(evt.forwarded ? { qqForwarded: true } : {}),
           ...(evt.mentionOnly ? { mentionOnly: true } : {}),
           ...(evt.messageIndex ? { qqMessageIndex: evt.messageIndex } : {}),
           ...(evt.quotedIndex ? { qqQuotedIndex: evt.quotedIndex } : {}),
