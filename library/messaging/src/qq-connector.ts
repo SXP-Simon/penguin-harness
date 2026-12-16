@@ -230,8 +230,8 @@ interface QQReplyLedger {
   bot: QQBotClient | null;
   timer: ReturnType<typeof setTimeout> | null;
   onSendFailed: MessagingConnectorHandlers["onSendFailed"];
-  /** Check and spend slots in the same queue, including uploads and markdown retries. */
-  chain: Promise<void>;
+  /** Absent only until the first outbound enqueue, including uploads and carried tails. */
+  chain?: Promise<void>;
 }
 
 export interface QQConnectorOpts {
@@ -344,6 +344,18 @@ export class QQConnector implements MessagingChannelConnector {
       ...(handlers.onError ? { onError: handlers.onError } : {}),
     });
     return {
+      releaseUnstarted: (refs) => {
+        if (closed) return;
+        for (const ref of refs) {
+          const key = JSON.stringify([creds.appId, ref]);
+          const ledger = this.ledgers.get(key);
+          // The chain is set synchronously, before a queued send spends its first slot.
+          if (!ledger || ledger.owner !== owner || ledger.chain || !this.repliable(ledger))
+            continue;
+          this.dropLedger(key, ledger);
+          this.seen.delete(key);
+        }
+      },
       close: () => {
         if (closed) return;
         closed = true;
@@ -425,7 +437,6 @@ export class QQConnector implements MessagingChannelConnector {
       bot: null,
       timer: null,
       onSendFailed,
-      chain: Promise.resolve(),
     };
     this.ledgers.set(key, ledger);
     // A delayed event can still fund its own reply, never displace a newer probe target.
@@ -661,7 +672,7 @@ export class QQConnector implements MessagingChannelConnector {
    * the failure, and one failed send must not poison the chat's later ones.
    */
   private chain(ledger: QQReplyLedger, run: () => Promise<void>): Promise<void> {
-    const result = ledger.chain.then(run);
+    const result = (ledger.chain ?? Promise.resolve()).then(run);
     ledger.chain = result.catch(() => {});
     return result;
   }

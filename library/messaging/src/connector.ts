@@ -201,6 +201,8 @@ export interface MessagingConnectorHandlers {
 
 /** A live inbound event stream; `close` ends it (idempotent). */
 export interface MessagingConnection {
+  /** Before close, allow redelivery of explicitly withdrawn, unstarted work only. */
+  releaseUnstarted?(refs: readonly string[]): void;
   close(): void;
 }
 
