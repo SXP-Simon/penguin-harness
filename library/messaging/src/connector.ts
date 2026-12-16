@@ -331,6 +331,8 @@ export type MessagingSendNote = string;
 
 /** One file on its way out to a chat: the bytes, plus the name the chat should show. */
 export interface MessagingOutboundFile {
+  /** Original passive-reply anchor, for channels where files spend a reply slot. */
+  replyRef?: string;
   /** Display name — the base name of the Workspace-relative path the reply mentioned. */
   fileName: string;
   data: Buffer;
@@ -338,6 +340,8 @@ export interface MessagingOutboundFile {
 
 /** How one outbound text should be rendered. Absent throughout means plain text. */
 export interface MessagingSendOptions {
+  /** With a known group message index, show the passive reply as a quote. */
+  qqQuote?: boolean;
   /**
    * Read the text as Markdown and render it in whatever this channel's markup is.
    *
@@ -363,6 +367,8 @@ export interface MessagingSendOptions {
 
 /** Outbound half of one bound account. Every method throws on failure with a readable reason. */
 export interface MessagingClient {
+  /** Drop any buffered segments for this one passive-reply anchor. */
+  cancelReply?(replyRef: string): void;
   /** Credential check (used by the test endpoint); resolving means the config signs in. */
   checkCredentials(): Promise<MessagingAccountInfo | null>;
   /** Sends a text message into a chat by chat id; resolves a MessagingSendNote when it degraded. */

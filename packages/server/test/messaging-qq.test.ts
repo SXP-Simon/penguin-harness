@@ -76,6 +76,7 @@ import type { QQConnectorOpts } from "@prismshadow/penguin-library-messaging/qq-
 import {
   QQ_PASSIVE_WINDOW_MS,
   QQ_REPLY_BUDGET,
+  QQ_TAIL_MAX_CHARS,
   QQConnector,
   parseQQChatId,
   qqChatIdOf,
@@ -1167,6 +1168,110 @@ describe("the passive-reply ledger's lifetime", () => {
       images: [],
     });
     expect(fake.downloads).toEqual([]);
+  });
+
+  it("uses gateway time for both the window and the latest probe, independent of delivery order", async () => {
+    let clock = Date.now();
+    const { fake, client, gateway, inbound } = await connected({ now: () => clock });
+    expect(QQ_PASSIVE_WINDOW_MS).toBe(3_600_000);
+    const old = { ...c2cText("old", "m_old"), sentAtMs: clock - 59 * 60_000 };
+    const current = { ...c2cText("new", "m_new"), sentAtMs: clock };
+    await gateway.fire(current);
+    await gateway.fire(old);
+    await gateway.fire({ ...old, messageId: "expired", sentAtMs: clock - QQ_PASSIVE_WINDOW_MS });
+    await client.replyText(`${CHAT}:m_old`, "still authorized");
+    await gateway.fire(old);
+    await client.sendText(CHAT, "test", { probe: true });
+    clock += 60_000;
+    await gateway.fire({ ...old, sentAtMs: clock });
+    await gateway.fire(c2cText("replay without timestamp", "expired"));
+    await expect(client.replyText(`${CHAT}:m_old`, "expired")).rejects.toThrow(
+      /only accepts replies/,
+    );
+    await expect(client.replyText(`${CHAT}:expired`, "late")).rejects.toThrow(
+      /only accepts replies/,
+    );
+    expect(inbound.map((msg) => msg.text)).toEqual(["new", "old"]);
+    expect(fake.allSends().map((s) => s.msgId)).toEqual(["m_old", "m_new"]);
+  });
+
+  it("never borrows a newer group member's quota for text, media, approval or a failed tail", async () => {
+    const { fake, client, gateway, inbound, failures } = await connected();
+    const group = qqChatIdOf("group", GROUP_OPENID);
+    const first = {
+      kind: "group" as const,
+      openid: GROUP_OPENID,
+      content: "go",
+      messageId: "a",
+      senderOpenid: "one",
+    };
+    await gateway.fire(first);
+    await gateway.fire({ ...first, messageId: "b", senderOpenid: "two" });
+    await gateway.fire(first);
+    expect(inbound.map((msg) => msg.senderId)).toEqual(["one", "two"]);
+    const ref = inbound[0]!.messageId;
+    const file = { fileName: "a.txt", data: Buffer.from("a"), replyRef: ref };
+    await expect(client.sendFile(CHAT, file)).rejects.toThrow(/only accepts replies/);
+    await expect(
+      client.sendFile(group, { ...file, replyRef: group + ":missing" }),
+    ).rejects.toThrow();
+    await client.sendFile(group, file);
+    await Promise.all(
+      ["a1", "a2", MESSAGING_APPROVAL_NOTICE, "end"].map((text) => client.replyText(ref, text)),
+    );
+    fake.failSend = "failed final slot";
+    await pastTheTail();
+    fake.failSend = null;
+    expect(failures).toHaveLength(1);
+    await gateway.fire({ ...first, messageId: "c", senderOpenid: "three" });
+    await expect(client.replyText(ref, "too many")).rejects.toThrow(/only accepts replies/);
+    await expect(client.sendFile(group, file)).rejects.toBeInstanceOf(MessagingUnsupportedError);
+    await client.replyText(inbound[1]!.messageId, "b");
+    await pastTheTail();
+    expect(fake.clients[0]!.uploads).toHaveLength(1);
+    expect(fake.allSends().map(({ msgId, msgSeq }) => [msgId, msgSeq])).toEqual([
+      ["a", 1],
+      ["a", 2],
+      ["a", 3],
+      ["a", 4],
+      ["b", 1],
+    ]);
+    expect(fake.allSends()[3]!.content).toBe(MESSAGING_APPROVAL_NOTICE);
+  });
+
+  it("serializes concurrent text, bounds the tail, and refuses probes once the final slot is reserved", async () => {
+    const { fake, client, gateway } = await connected();
+    await gateway.fire(c2cText("go", "burst"));
+    const ref = CHAT + ":burst";
+    await Promise.all(
+      ["a", "b", "c", "x".repeat(QQ_TAIL_MAX_CHARS), MESSAGING_APPROVAL_NOTICE].map((body) =>
+        client.replyText(ref, body),
+      ),
+    );
+    await expect(client.sendText(CHAT, "probe", { probe: true })).rejects.toThrow();
+    await pastTheTail();
+    await expect(client.replyText(ref, "over budget")).rejects.toThrow();
+    expect(fake.allSends().map((s) => s.msgSeq)).toEqual([1, 2, 3, 4]);
+    const tail = fake.allSends()[3]!.content;
+    expect(tail.length).toBeLessThanOrEqual(QQ_TAIL_MAX_CHARS);
+    expect(tail).toContain("前略");
+    expect(tail.endsWith(MESSAGING_APPROVAL_NOTICE)).toBe(true);
+  });
+
+  it("cancels only the selected tail, even when the gateway replays that message", async () => {
+    const { fake, client, gateway } = await connected();
+    for (const id of ["a", "b"]) {
+      await gateway.fire(c2cText("go", id));
+      for (const text of ["first", "second", "third", id + " tail"])
+        await client.replyText(CHAT + ":" + id, text);
+    }
+    client.cancelReply!(CHAT + ":a");
+    await gateway.fire(c2cText("go", "a"));
+    await pastTheTail();
+    await expect(client.replyText(CHAT + ":a", "cancelled")).rejects.toThrow();
+    expect(fake.allSends().filter((s) => s.msgSeq === 4)).toMatchObject([
+      { msgId: "b", content: "b tail" },
+    ]);
   });
 
   it("a redelivered msg_id is not fresh budget", async () => {

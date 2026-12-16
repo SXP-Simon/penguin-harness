@@ -1,92 +1,16 @@
 /**
- * QQ messaging connector — the third implementation of the MessagingChannelConnector seam,
- * and the first one whose platform will not let a bot speak freely. It owns everything
- * QQ-specific: the config document's shape (App ID + App Secret), the transport behind it
- * (injectable for tests — see qq-api.ts), the reduction of the two subscribed gateway
- * events to the bridge's normalized inbound shape, and — the part with no counterpart on
- * the other two channels — the PASSIVE REPLY BUDGET.
+ * QQ accepts a limited number of passive replies per inbound message. A msg_id
+ * authorizes a reply, but does not render a quote. The bridge passes the original
+ * reply ref for run output, notices and media. Only chat-addressed sends (including
+ * the test button) can use the newest message in the chat.
  *
- * ## Why this file has a budget in it
- *
- * QQ has two ways to send a message and this product can only use one of them. A PASSIVE
- * REPLY carries the `msg_id` of an inbound message, and the platform allows a small,
- * fixed number of them per inbound message inside a short window (see
- * QQ_REPLY_BUDGET / QQ_PASSIVE_WINDOW_MS). An ACTIVE message carries no `msg_id`, is rate
- * limited per bot and per relationship, is capped at a thousand a day, and fails outright
- * for any user who has turned bot pushes off in their QQ client — a switch this product
- * cannot see, ask about, or work around. So every send here is a passive reply, and the
- * budget is not an optimization: past it the platform answers 40034128 and the message is
- * simply gone.
- *
- * The bridge's outbound model does not fit that shape on its own. It relays EVERY
- * completed assistant message of a run as its own chat message, and one run routinely
- * completes more of them than QQ will accept. So this connector reconciles the two:
- *
- *   - The first `budget - 1` messages of an inbound message's answer go out immediately,
- *     one per completed assistant message, exactly as on Feishu and Telegram. The chat
- *     follows the run as it happens for as long as the budget can afford to.
- *   - Everything after that accumulates in a tail buffer, which is sent as ONE combined
- *     message using the reserved final slot. Dropping the end of a reply is the worst
- *     failure available here, so nothing is ever dropped — it is combined.
- *   - The tail is flushed after a short quiet period (QQ_TAIL_FLUSH_MS). This connector
- *     cannot see run boundaries — the seam deliberately does not show it any — and quiet
- *     is the honest local proxy for "the answer is finished". The delay applies only to
- *     runs that overflowed the budget in the first place.
- *   - The approval notice competes for the same budget, and it must not lose: a run
- *     blocked on approval will not produce another message until a human acts, so a notice
- *     that waited for the run to finish would wait forever. It is therefore an ordinary
- *     send — it takes an immediate slot when one is free, and otherwise joins the tail,
- *     whose quiet timer fires a second later precisely because the run has gone quiet
- *     waiting for the approval. Either way it arrives.
- *   - Once the final slot is spent, further messages keep accumulating and are flushed by
- *     the next inbound message, whose `msg_id` carries a fresh budget — that is the only new
- *     budget that ever exists — provided the message they were written for has not itself
- *     expired in the meantime (see noteInbound).
- *   - A chat's accounting lives no longer than the connection that opened it. Closing the
- *     gateway — the unbind, or the restart a credential change makes — forgets that
- *     account's ledgers, so nothing withheld can arrive in a chat the binding has stopped
- *     answering; and a chat left quiet past the window is swept when the map next grows.
- *
- * ## Why an undeliverable reply throws instead of vanishing
- *
- * With no fundable slot — no inbound message yet, the window closed, or the budget spent
- * with the tail already flushed — a send THROWS rather than silently returning. QQ offers
- * no push this product may use, so the honest report is that the reply did not arrive, and
- * the bridge turns that into one error record (the error recorder collapses a storm of the
- * same code into one row per window, so a conversation driven from the web UI does not
- * flood it). Silence would be worse in both directions: the "send test message" button
- * would claim a delivery that never happened, and a user watching QQ for an answer would
- * have nothing to explain its absence.
- *
- * ## Why `replyText` and `sendText` do the same thing here
- *
- * On Feishu and Telegram a reply-to is a visible relation — the chat renders a quote header
- * — which is why the bridge threads a run's first message onto the inbound one and sends
- * the rest plainly. On QQ `msg_id` is an authorization anchor, not a quote: a passive reply
- * renders exactly like any other message. So both seam methods resolve to the same
- * operation, and the bridge's threading choice is invisible here rather than wrong.
- *
- * ## Media
- *
- * Both directions carry it, through the platform's own rich-media API rather than anything
- * this server has to host.
- *
- * INBOUND: a message's `attachments` become the bridge's image and file handles — fetched
- * lazily, under the bridge's caps, from the platform's signed download links. A voice
- * recording is read as the platform's own transcript (`asr_refer_text`), the way WeChat's is:
- * nothing downstream decodes audio, and one with no transcript reads as no text at all, which
- * the bridge answers with its not-supported notice. A quoted message's text rides above the
- * reply as a blockquote.
- *
- * OUTBOUND: the bytes are registered (qq-upload.ts, which costs no slot) and then sent as a
- * `msg_type: 7` passive reply, which costs ONE slot from the same ledger the text draws on.
- * A file may take any slot while nothing is withheld for the final one; once text is waiting
- * there, the file does not get to push it out to a later message. A file that cannot be sent
- * for want of a slot, or that the platform refuses, is never dropped silently: a one-line
- * note joins the tail (so the chat hears about it as soon as a slot exists), and the failure
- * is also thrown so the bridge files its error record — see sendMedia.
+ * The first budget - 1 messages go out immediately. A short quiet timer combines
+ * further text into the last slot, including any approval notice while the run is
+ * waiting on a person. Uploads cost no slots, but their media messages do. A failed
+ * file leaves a note alongside the text if a slot remains. Deferred send failures
+ * reach the bridge via onSendFailed.
  */
-import { MESSAGING_TEXT_CHUNK_CHARS, chunkMessagingText } from "./bridge.js";
+import { MESSAGING_TEXT_CHUNK_CHARS } from "./bridge.js";
 import type { MessagingTuning } from "./bridge.js";
 import { MessagingMediaTooLargeError, MessagingUnsupportedError, sniffImageMime } from "./media.js";
 import type {
@@ -99,7 +23,6 @@ import type {
   MessagingOutboundFile,
   MessagingSendOptions,
 } from "./connector.js";
-import { chunkMarkdown } from "./markdown.js";
 import type {
   QQAttachment,
   QQBotClient,
@@ -121,11 +44,7 @@ export interface QQBindingConfig extends Record<string, unknown> {
   appSecret: string;
 }
 
-/**
- * How many passive replies one inbound message funds, per chat scene. These are the
- * platform's numbers and they are NOT the same on both sides: a single chat allows 4, a
- * group 5.
- */
+/** Conservative group allowance even when a bot administrator has a higher quota. */
 export const QQ_REPLY_BUDGET: Record<QQChatKind, number> = { c2c: 4, group: 5 };
 
 /**
@@ -136,17 +55,8 @@ export const QQ_REPLY_BUDGET: Record<QQChatKind, number> = { c2c: 4, group: 5 };
  */
 export const QQ_MIN_REPLY_BUDGET = Math.min(...Object.values(QQ_REPLY_BUDGET));
 
-/**
- * How long an inbound message stays repliable.
- *
- * The platform's own documentation contradicts itself here: the single-chat overview says
- * 60 minutes while the `msg_id` parameter table on the same page says 5, and the group
- * pages say 5 in both places. 5 minutes is the number every normative table agrees on, so
- * it is the one this product designs against — treating the window as short can only cost
- * a reply that would have been delivered, while treating it as long costs replies that are
- * silently rejected.
- */
-export const QQ_PASSIVE_WINDOW_MS = 5 * 60_000;
+/** QQ's message overview and changelog specify one hour for both C2C and group replies. */
+export const QQ_PASSIVE_WINDOW_MS = 60 * 60_000;
 
 /**
  * How long the tail waits for the run to say something else before it is sent.
@@ -157,25 +67,16 @@ export const QQ_PASSIVE_WINDOW_MS = 5 * 60_000;
  */
 export const QQ_TAIL_FLUSH_MS = 1500;
 
-/**
- * Ceiling on the withheld tail's size. It exists only as a bound — one run's output is
- * finite — and when it is hit the OLDEST buffered text is dropped, never the newest: the
- * end of an answer is its conclusion, and the elision marker says what happened.
- */
-export const QQ_TAIL_MAX_CHARS = 20_000;
+/** Keep the conclusion (including any approval request) within a single final slot. */
+export const QQ_TAIL_MAX_CHARS = MESSAGING_TEXT_CHUNK_CHARS;
+const QQ_TAIL_ELIDED = "…(earlier part omitted 前略)…\n\n";
 
-/** Marker left in place of buffered text dropped by the tail ceiling (bilingual, like the other chat notices). */
-const QQ_TAIL_ELIDED = "…(earlier part omitted 前略)…";
+/** Bound both live accounting and a separate replay cache for closed or expired anchors. */
+const QQ_MAX_LEDGERS = 16_384;
 
-/**
- * The refusal for a send with nothing to reply to. A bare Error on purpose: it drops
- * something the chat was meant to receive and has no way to say so (the message that would
- * carry the reason is the message being refused), so the error record is the only place it
- * can be noticed — which is what `unexpected` is for.
- */
 function noRepliableMessage(): Error {
   return new Error(
-    "QQ only accepts replies to a message sent from QQ, within a few minutes of it — send the bot a message in QQ and it will answer",
+    "QQ only accepts replies to a recent QQ message with a remaining reply slot (60 minutes) — send the bot a new message in QQ",
   );
 }
 
@@ -307,50 +208,25 @@ function qqReplyRefOf(kind: QQChatKind, openid: string, messageId: string): stri
   return `${qqChatIdOf(kind, openid)}:${messageId}`;
 }
 
-/** Reads a reply ref back to its chat (the message id is not needed: see the module doc). */
-function chatOfReplyRef(ref: string): { kind: QQChatKind; openid: string } {
-  const cut = ref.lastIndexOf(":");
-  if (cut <= 0) throw new Error(`malformed qq reply ref "${ref}"`);
-  return parseQQChatId(ref.slice(0, cut));
-}
-
-/**
- * One chat's passive-reply state: which inbound message is currently repliable, how much
- * of its budget is spent, and what is waiting for the reserved final slot.
- *
- * Kept per chat rather than per message on purpose. A reply always anchors to the NEWEST
- * inbound message of its chat, because that is the one furthest from expiring; an older
- * message's remaining budget is worth nothing next to a window that may have minutes left.
- */
+/** Only the owning gateway may release a ledger, even across an overlapping restart. */
 interface QQReplyLedger {
-  /** The bot this chat belongs to — what a closing connection matches its own ledgers on. */
+  messageIndex?: string;
+  owner: symbol;
   appId: string;
   kind: QQChatKind;
   openid: string;
-  /** The message replies anchor to; null before the bot has ever been messaged here. */
-  msgId: string | null;
-  /** When it arrived (the window is measured from here). */
-  receivedAt: number;
-  /** Replies already sent against `msgId` — also the next `msg_seq`, which must never repeat. */
+  msgId: string;
+  sentAt: number;
+  active: boolean;
   spent: number;
-  /** Text withheld for the reserved final slot. */
-  tail: string[];
-  /**
-   * Whether the withheld tail goes out as Markdown. The binding's own preference, carried
-   * on the chat rather than on each body: it is one saved setting and it does not change
-   * within a run, while the tail is combined into a single message that needs one answer.
-   */
+  tail: string;
+  /** Only failed chat-addressed C2C text can be retried with the same user, once. */
+  canCarry: boolean;
   markdown: boolean;
-  /**
-   * The client the last send used, which is the one a deferred flush uses too. Held here
-   * rather than passed in: a flush can be triggered by an INBOUND event, whose path has no
-   * outbound client of its own, and minting one there would open a second token cache for
-   * the same bot. Null until this chat has sent something — and a tail cannot exist before
-   * then, so a flush never finds it null.
-   */
   bot: QQBotClient | null;
   timer: ReturnType<typeof setTimeout> | null;
-  /** Sends are serialised per chat: `msg_seq` must increase in the order the platform sees them. */
+  onSendFailed: MessagingConnectorHandlers["onSendFailed"];
+  /** Check and spend slots in the same queue, including uploads and markdown retries. */
   chain: Promise<void>;
 }
 
@@ -368,14 +244,11 @@ export class QQConnector implements MessagingChannelConnector {
    */
   readonly replyBudget = QQ_MIN_REPLY_BUDGET;
 
-  /**
-   * Passive-reply state per `(appId, chat)`. It lives on the connector rather than on a
-   * client, because the two halves that need it arrive separately: inbound events come
-   * through `connect`, and sends through the client `createClient` hands the bridge. The
-   * account is part of the key so two bindings on different bots can never spend each
-   * other's budget.
-   */
+  /** One independent quota and sequence per (bot, scene, chat, original message). */
   private readonly ledgers = new Map<string, QQReplyLedger>();
+  private readonly latest = new Map<string, QQReplyLedger>();
+  private readonly seen = new Set<string>();
+  private nextSweep = 0;
   private readonly tailFlushMs: number;
   private readonly now: () => number;
 
@@ -390,14 +263,6 @@ export class QQConnector implements MessagingChannelConnector {
   async createClient(config: Record<string, unknown>): Promise<MessagingClient> {
     const creds = qqConfigOf(config);
     const bot = this.transport.createClient(creds);
-    const deliver = (
-      chatId: string,
-      text: string,
-      opts: MessagingSendOptions | undefined,
-    ): Promise<void> => {
-      const { kind, openid } = parseQQChatId(chatId);
-      return this.enqueue(creds, bot, kind, openid, text, opts?.markdown === true);
-    };
     const client = {
       async checkCredentials(): Promise<null> {
         await bot.checkCredentials();
@@ -407,12 +272,13 @@ export class QQConnector implements MessagingChannelConnector {
         return null;
       },
       sendText: (chatId: string, text: string, opts?: MessagingSendOptions) =>
-        deliver(chatId, text, opts),
-      // Same operation as sendText: `msg_id` is an authorization anchor on QQ, not a
-      // visible quote, so there is no threading to honour (see the module doc).
-      replyText: (ref: string, text: string, opts?: MessagingSendOptions) => {
-        const { kind, openid } = chatOfReplyRef(ref);
-        return this.enqueue(creds, bot, kind, openid, text, opts?.markdown === true);
+        this.enqueue(creds, bot, chatId, undefined, text, opts),
+      replyText: (ref: string, text: string, opts?: MessagingSendOptions) =>
+        this.enqueue(creds, bot, undefined, ref, text, opts),
+      cancelReply: (ref: string) => {
+        const key = JSON.stringify([creds.appId, ref]);
+        const ledger = this.ledgers.get(key);
+        if (ledger) this.dropLedger(key, ledger);
       },
       sendImage: (chatId: string, file: MessagingOutboundFile) =>
         this.sendMedia(creds, bot, chatId, file, true),
@@ -427,16 +293,17 @@ export class QQConnector implements MessagingChannelConnector {
     handlers: MessagingConnectorHandlers,
   ): Promise<MessagingConnection> {
     const creds = qqConfigOf(config);
+    const owner = Symbol();
+    let closed = false;
     const connection = await this.transport.openGateway(creds, {
       onMessage: async (evt: QQInboundEvent) => {
-        // The ledger learns of the new message BEFORE the bridge does: this is the moment
-        // fresh budget exists, and anything the previous message could not fund goes out
-        // on it, ahead of whatever this message's own answer will be.
-        this.noteInbound(creds, evt);
+        if (closed) return;
+        const ref = qqReplyRefOf(evt.kind, evt.openid, evt.messageId);
+        if (!this.noteInbound(creds.appId, owner, handlers.onSendFailed, ref, evt)) return;
         await handlers.onMessage({
           chatId: qqChatIdOf(evt.kind, evt.openid),
           chatKind: evt.kind === "c2c" ? "direct" : "group",
-          messageId: qqReplyRefOf(evt.kind, evt.openid, evt.messageId),
+          messageId: ref,
           // The only group dispatch currently accepted is GROUP_AT_MESSAGE_CREATE.
           ...(evt.kind === "group" ? { qqGroupMention: true } : {}),
           ...(evt.quoted !== undefined || evt.quoteMissing ? { qqHasQuote: true } : {}),
@@ -457,163 +324,155 @@ export class QQConnector implements MessagingChannelConnector {
     });
     return {
       close: () => {
+        if (closed) return;
+        closed = true;
+        for (const [key, ledger] of this.ledgers) {
+          if (ledger.owner === owner) this.dropLedger(key, ledger);
+        }
         connection.close();
-        // A ledger exists only because THIS gateway delivered an inbound message, and a
-        // passive reply may not outlive the binding that earned it: without this, a tail
-        // withheld a second ago is sent into the chat after the user turned the connection
-        // off, and a tail from before a disable is carried onto the first message after a
-        // re-enable. Closing the gateway alone leaves both, because the ledgers hang off
-        // the connector rather than off the connection.
-        this.dropLedgers(creds.appId);
       },
     };
   }
 
-  // —— The passive-reply budget ————————————————————————————————————————————
-
-  private ledgerKey(appId: string, kind: QQChatKind, openid: string): string {
-    return `${appId}:${kind}:${openid}`;
-  }
-
-  private ledgerFor(appId: string, kind: QQChatKind, openid: string): QQReplyLedger {
-    const key = this.ledgerKey(appId, kind, openid);
-    let ledger = this.ledgers.get(key);
-    if (ledger === undefined) {
-      // Every chat the bot is ever messaged in opens a ledger, each able to hold
-      // QQ_TAIL_MAX_CHARS — so the map is swept whenever it is about to grow. Nothing past
-      // the reply window can be replied to at all (see repliable), which makes an expired
-      // ledger's whole content unusable: its budget funds nothing, and its tail would be
-      // dropped by the next noteInbound anyway.
-      this.evictExpired();
-      ledger = {
-        appId,
-        kind,
-        openid,
-        msgId: null,
-        receivedAt: 0,
-        spent: 0,
-        tail: [],
-        markdown: false,
-        bot: null,
-        timer: null,
-        chain: Promise.resolve(),
-      };
-      this.ledgers.set(key, ledger);
+  private ledgerFor(appId: string, chatId?: string, ref?: string): QQReplyLedger {
+    const ledger =
+      ref === undefined
+        ? this.latest.get(JSON.stringify([appId, chatId]))
+        : this.ledgers.get(JSON.stringify([appId, ref]));
+    if (!ledger || (chatId !== undefined && chatId !== qqChatIdOf(ledger.kind, ledger.openid))) {
+      throw noRepliableMessage();
     }
     return ledger;
   }
 
-  /** Clears a ledger's pending flush and forgets it. */
   private dropLedger(key: string, ledger: QQReplyLedger): void {
     if (ledger.timer !== null) clearTimeout(ledger.timer);
+    const chatKey = JSON.stringify([ledger.appId, qqChatIdOf(ledger.kind, ledger.openid)]);
+    if (this.latest.get(chatKey) === ledger) this.latest.delete(chatKey);
+    ledger.active = false;
+    ledger.tail = "";
+    ledger.bot = null;
     this.ledgers.delete(key);
   }
 
-  /** Forgets every ledger of one credential set — the connection's close (see connect). */
-  private dropLedgers(appId: string): void {
-    for (const [key, ledger] of this.ledgers) {
-      if (ledger.appId === appId) this.dropLedger(key, ledger);
+  private noteInbound(
+    appId: string,
+    owner: symbol,
+    onSendFailed: QQReplyLedger["onSendFailed"],
+    ref: string,
+    evt: QQInboundEvent,
+  ): boolean {
+    const now = this.now();
+    const { kind, openid, messageId } = evt;
+    const key = JSON.stringify([appId, ref]);
+    // Keep a bounded replay guard even after close, cancellation or expiry. Older
+    // transports may have no timestamp. A future timestamp must not extend the window.
+    if (!messageId.trim() || this.ledgers.has(key) || this.seen.has(key)) return false;
+    this.seen.add(key);
+    if (this.seen.size > QQ_MAX_LEDGERS) this.seen.delete(this.seen.keys().next().value!);
+    const sentAt = Math.min(now, evt.sentAtMs ?? now);
+    if (!Number.isFinite(sentAt) || now - sentAt >= QQ_PASSIVE_WINDOW_MS) return false;
+
+    // Dispatch order is not timestamp order. Scan the whole map, at most once a minute.
+    if (now >= this.nextSweep) {
+      this.nextSweep = now + 60_000;
+      for (const [oldKey, old] of this.ledgers) {
+        if (now - old.sentAt < QQ_PASSIVE_WINDOW_MS) continue;
+        if (old.tail && old.timer !== null) old.onSendFailed?.(noRepliableMessage());
+        this.dropLedger(oldKey, old);
+      }
     }
+    if (this.ledgers.size >= QQ_MAX_LEDGERS) {
+      onSendFailed?.(new Error("QQ passive reply capacity reached"));
+      return false;
+    }
+    const chatKey = JSON.stringify([appId, qqChatIdOf(kind, openid)]);
+    const previous = this.latest.get(chatKey);
+    const ledger: QQReplyLedger = {
+      ...(evt.messageIndex ? { messageIndex: evt.messageIndex } : {}),
+      owner,
+      appId,
+      kind,
+      openid,
+      msgId: messageId,
+      sentAt,
+      active: true,
+      spent: 0,
+      tail: "",
+      canCarry: kind === "c2c",
+      markdown: false,
+      bot: null,
+      timer: null,
+      onSendFailed,
+      chain: Promise.resolve(),
+    };
+    this.ledgers.set(key, ledger);
+    // A delayed event can still fund its own reply, never displace a newer probe target.
+    if (previous && previous.sentAt > sentAt) return true;
+    this.latest.set(chatKey, ledger);
+    // Preserve the older unthreaded C2C API's failed-tail retry, once, and only
+    // within the same connection. Routed output, probes and files are never moved.
+    if (
+      previous?.owner === owner &&
+      previous.canCarry &&
+      previous.tail &&
+      previous.spent >= QQ_REPLY_BUDGET[kind] &&
+      this.repliable(previous)
+    ) {
+      ledger.tail = previous.tail;
+      previous.tail = "";
+      ledger.canCarry = false;
+      ledger.bot = previous.bot;
+      ledger.markdown = previous.markdown;
+      this.flushQueued(ledger);
+    }
+    return true;
   }
 
-  /**
-   * Forgets every ledger whose anchor message is past the reply window. An unanchored one
-   * is left alone: it holds no budget to lose, and the client that just created it is
-   * holding the object.
-   */
-  private evictExpired(): void {
-    for (const [key, ledger] of this.ledgers) {
-      if (ledger.msgId === null) continue;
-      if (this.now() - ledger.receivedAt <= QQ_PASSIVE_WINDOW_MS) continue;
-      this.dropLedger(key, ledger);
-    }
-  }
-
-  /**
-   * A new inbound message: fresh budget, and the moment a withheld tail can finally go out.
-   *
-   * A tail is carried onto the new budget only while the message it was written for is
-   * still inside its own window. Past that it is dropped — the one place anything is — and
-   * deliberately: text withheld longer than the platform's whole reply window is no longer
-   * an answer to anything the user still has in view, and delivering it as the first thing
-   * they see after saying "hi" would read as the bot malfunctioning. The loss is bounded by
-   * the same window everything else on this channel is.
-   */
-  private noteInbound(creds: QQCredentials, evt: QQInboundEvent): void {
-    const ledger = this.ledgerFor(creds.appId, evt.kind, evt.openid);
-    // A REDELIVERY is not new budget. The platform repeats a `msg_id` to guarantee delivery
-    // (see qqReplyRefOf) and the bridge's dedupe runs downstream of this, so a repeat lands
-    // here mid-run — re-anchoring to the id already held would reset `spent` to zero and
-    // make the next reply reuse a (msg_id, msg_seq) pair the platform has already accepted,
-    // which it REFUSES (40054005) rather than deduplicates. Every remaining message of the
-    // run would be rejected: half an answer, then silence. Nothing below may run for it,
-    // the pending flush included — it is already scheduled against this same anchor.
-    if (ledger.msgId === evt.messageId) return;
-    if (ledger.timer !== null) {
-      clearTimeout(ledger.timer);
-      ledger.timer = null;
-    }
-    const carry = ledger.tail.length > 0 && this.repliable(ledger);
-    if (!carry) ledger.tail = [];
-    ledger.msgId = evt.messageId;
-    ledger.receivedAt = this.now();
-    ledger.spent = 0;
-    if (carry) this.scheduleFlush(ledger, 0);
-  }
-
-  /** True while `ledger.msgId` can still be replied to at all. */
   private repliable(ledger: QQReplyLedger): boolean {
-    return ledger.msgId !== null && this.now() - ledger.receivedAt <= QQ_PASSIVE_WINDOW_MS;
+    return ledger.active && this.now() - ledger.sentAt < QQ_PASSIVE_WINDOW_MS;
   }
 
-  /**
-   * One outbound body. Sends immediately while an ordinary slot is free, otherwise
-   * withholds it for the reserved final slot; throws when the chat has no repliable
-   * message at all, which is the one thing QQ gives no way around (see the module doc).
-   */
+  private assertActive(ledger: QQReplyLedger): void {
+    if (!this.repliable(ledger)) throw noRepliableMessage();
+  }
+
   private async enqueue(
     creds: QQCredentials,
     bot: QQBotClient,
-    kind: QQChatKind,
-    openid: string,
+    chatId: string | undefined,
+    ref: string | undefined,
     text: string,
-    markdown: boolean,
+    opts?: MessagingSendOptions,
   ): Promise<void> {
-    const ledger = this.ledgerFor(creds.appId, kind, openid);
-    ledger.bot = bot;
-    ledger.markdown = markdown;
-    if (!this.repliable(ledger)) {
-      // `async` so this is a rejection rather than a synchronous throw: the seam's methods
-      // are typed as promises, and a caller that only attaches `.catch` — as any caller
-      // reasonably may — would never see a throw raised before the promise exists.
-      throw noRepliableMessage();
-    }
-    const budget = QQ_REPLY_BUDGET[kind];
-    if (ledger.spent < budget - 1) {
-      await this.chain(ledger, () => this.sendNow(ledger, text, markdown));
-      return;
-    }
-    this.withhold(ledger, text);
-    // The final slot is only spendable once. Past it the tail waits for the next inbound
-    // message rather than being sent into a rejection.
-    if (ledger.spent < budget) this.scheduleFlush(ledger, this.tailFlushMs);
+    const ledger = this.ledgerFor(creds.appId, chatId, ref);
+    const budget = QQ_REPLY_BUDGET[ledger.kind];
+    const markdown = opts?.markdown === true;
+    // Approval notices can run concurrently with relay sends. Checking the budget
+    // outside this chain would admit multiple callers into the same final slot.
+    await this.chain(ledger, async () => {
+      this.assertActive(ledger);
+      if (ledger.spent >= budget) throw noRepliableMessage();
+      if (opts?.probe && ledger.tail) throw noRepliableMessage();
+      if (ref !== undefined || opts?.probe) ledger.canCarry = false;
+      ledger.bot = bot;
+      if ((!ledger.tail && ledger.spent < budget - 1) || opts?.probe) {
+        const quote =
+          ref !== undefined &&
+          opts?.qqQuote === true &&
+          !opts.probe &&
+          ledger.kind === "group" &&
+          ledger.spent === 0;
+        await this.sendNow(ledger, text, markdown, quote);
+        return;
+      }
+      ledger.markdown = markdown;
+      this.withhold(ledger, text);
+      this.scheduleFlush(ledger);
+    });
   }
 
-  /**
-   * One outbound file: register the bytes, then spend one slot on the `msg_type: 7` message.
-   *
-   * Runs on the chat's send chain, so the slot check and the sequence number it reserves are
-   * exactly as ordered as a text send's, and a text queued behind a slow upload waits for it
-   * rather than overtaking. The slot is checked BEFORE the upload: a file with nowhere to go
-   * is not worth the transfer.
-   *
-   * Every way this can fail leaves a note in the chat and throws. The note is the user's half
-   * (a file the reply promised and that never came would otherwise be a silent absence — the
-   * bridge files its record under the Project, not in the chat); the throw is the operator's
-   * (see the bridge's messagingFilesNotSentRecords). A full ledger is a
-   * {@link MessagingUnsupportedError}, because the platform's reply cap is a standing shape
-   * of the channel that nothing is broken by; a platform refusal rethrows as it came.
-   */
+  /** Uploads share the text queue. Neither the registration nor a failed upload costs a slot. */
   private async sendMedia(
     creds: QQCredentials,
     bot: QQBotClient,
@@ -621,36 +480,38 @@ export class QQConnector implements MessagingChannelConnector {
     file: MessagingOutboundFile,
     asImage: boolean,
   ): Promise<void> {
-    const { kind, openid } = parseQQChatId(chatId);
-    const ledger = this.ledgerFor(creds.appId, kind, openid);
-    ledger.bot = bot;
-    if (!this.repliable(ledger)) throw noRepliableMessage();
+    const ledger = this.ledgerFor(creds.appId, chatId, file.replyRef);
+    const { kind, openid } = ledger;
     await this.chain(ledger, async () => {
-      // Re-checked inside the chain: the window may have closed while this waited its turn.
-      if (!this.repliable(ledger)) throw noRepliableMessage();
+      this.assertActive(ledger);
+      ledger.canCarry = false;
+      ledger.bot = bot;
       const budget = QQ_REPLY_BUDGET[kind];
-      if (ledger.tail.length > 0 || ledger.spent >= budget) {
+      if (ledger.tail || ledger.spent >= budget) {
         const reason = `QQ allows only ${budget} replies to one message and none is free`;
         this.noteMediaNotSent(ledger, file.fileName, reason);
         throw new MessagingUnsupportedError(`${reason} for a file`);
       }
       try {
         const fileType = qqFileTypeOf(file.fileName, asImage);
-        const upload = (type: QQFileType): Promise<string> =>
-          bot.uploadFile({
-            kind,
-            openid,
-            fileType: type,
-            fileName: file.fileName,
-            data: file.data,
-          });
+        const upload = (type: QQFileType): Promise<string> => {
+          this.assertActive(ledger);
+          return bot.uploadFile(
+            {
+              kind,
+              openid,
+              fileType: type,
+              fileName: file.fileName,
+              data: file.data,
+            },
+            () => this.assertActive(ledger),
+          );
+        };
         let fileInfo: string;
         try {
           fileInfo = await upload(fileType);
         } catch (err) {
-          // A picture format the platform will not show as a picture (it lists png and jpg;
-          // gif and webp are accepted on some accounts and not others) still goes out as a
-          // file card — better the file than a refusal.
+          // Register an unsupported picture as a generic file, if still authorized.
           if (
             !(err instanceof QQApiError) ||
             err.code !== QQ_UNSUPPORTED_FORMAT_CODE ||
@@ -660,17 +521,7 @@ export class QQConnector implements MessagingChannelConnector {
           }
           fileInfo = await upload(4);
         }
-        // Reserved before the await, as sendNow does: a rejected send has still consumed its
-        // sequence number and a repeated pair is refused rather than retried.
-        ledger.spent += 1;
-        await bot.sendMessage({
-          kind,
-          openid,
-          content: "",
-          msgId: ledger.msgId!,
-          msgSeq: ledger.spent,
-          fileInfo,
-        });
+        await this.sendBody(ledger, { content: "", fileInfo });
       } catch (err) {
         this.noteMediaNotSent(
           ledger,
@@ -682,105 +533,105 @@ export class QQConnector implements MessagingChannelConnector {
     });
   }
 
-  /** Leaves the chat a one-line account of a file that did not arrive, as a withheld text. */
   private noteMediaNotSent(ledger: QQReplyLedger, fileName: string, reason: string): void {
+    if (!this.repliable(ledger) || ledger.spent >= QQ_REPLY_BUDGET[ledger.kind]) return;
     this.withhold(ledger, mediaNotSentNote(fileName, reason));
-    if (ledger.spent < QQ_REPLY_BUDGET[ledger.kind]) this.scheduleFlush(ledger, this.tailFlushMs);
+    this.scheduleFlush(ledger);
   }
 
-  /** Appends to the withheld tail, dropping from the FRONT if the ceiling is reached. */
   private withhold(ledger: QQReplyLedger, text: string): void {
-    ledger.tail.push(text);
-    let total = ledger.tail.reduce((n, part) => n + part.length + 2, 0);
-    while (total > QQ_TAIL_MAX_CHARS && ledger.tail.length > 1) {
-      const dropped = ledger.tail.shift();
-      total -= (dropped?.length ?? 0) + 2;
-      if (ledger.tail[0] !== QQ_TAIL_ELIDED) ledger.tail.unshift(QQ_TAIL_ELIDED);
+    const combined = ledger.tail ? `${ledger.tail}\n\n${text}` : text;
+    if (combined.length <= QQ_TAIL_MAX_CHARS) {
+      ledger.tail = combined;
+      return;
     }
+    // The last slot cannot be split across another message's budget. Mark the
+    // omission and keep the conclusion, without starting halfway through a surrogate.
+    let start = combined.length - QQ_TAIL_MAX_CHARS + QQ_TAIL_ELIDED.length;
+    if (/[\uDC00-\uDFFF]/.test(combined.charAt(start))) start++;
+    ledger.tail = QQ_TAIL_ELIDED + combined.slice(start);
   }
 
-  private scheduleFlush(ledger: QQReplyLedger, delayMs: number): void {
+  private scheduleFlush(ledger: QQReplyLedger): void {
     if (ledger.timer !== null) clearTimeout(ledger.timer);
-    ledger.timer = setTimeout(() => {
-      ledger.timer = null;
-      void this.chain(ledger, () => this.flush(ledger)).catch(() => {});
-    }, delayMs);
-    // A pending flush must never be the reason the process cannot exit.
+    const remaining = ledger.sentAt + QQ_PASSIVE_WINDOW_MS - this.now();
+    ledger.timer = setTimeout(
+      () => {
+        ledger.timer = null;
+        this.flushQueued(ledger);
+      },
+      remaining <= this.tailFlushMs ? 0 : this.tailFlushMs,
+    );
     ledger.timer.unref?.();
   }
 
-  /**
-   * Spends the reserved final slot on everything withheld, as one message. A combined tail
-   * over the channel's size cap is chunked as usual and only its FIRST chunk is sent — the
-   * rest returns to the tail, to ride the next inbound message's budget rather than a
-   * rejection.
-   */
-  private async flush(ledger: QQReplyLedger): Promise<void> {
-    if (ledger.tail.length === 0) return;
-    if (!this.repliable(ledger) || ledger.spent >= QQ_REPLY_BUDGET[ledger.kind]) return;
-    const combined = ledger.tail.join("\n\n");
-    // Chunked the same way the bridge chunks a reply, so the cut lands where the document
-    // has a boundary rather than through a construct (see markdown.ts chunkMarkdown).
-    const chunks = ledger.markdown
-      ? chunkMarkdown(combined, MESSAGING_TEXT_CHUNK_CHARS)
-      : chunkMessagingText(combined);
-    const head = chunks[0];
-    if (head === undefined) {
-      ledger.tail = [];
-      return;
-    }
-    ledger.tail = chunks.slice(1);
+  private flushQueued(ledger: QQReplyLedger): void {
+    void this.chain(ledger, async () => {
+      if (!ledger.tail) return;
+      const text = ledger.tail;
+      ledger.tail = "";
+      try {
+        await this.sendNow(ledger, text, ledger.markdown);
+      } catch (err) {
+        if (ledger.canCarry && this.repliable(ledger)) ledger.tail = text;
+        if (ledger.active) ledger.onSendFailed?.(err);
+      }
+    });
+  }
+
+  /** Reserve the sequence before each attempt, including markdown fallback and media. */
+  private async sendBody(
+    ledger: QQReplyLedger,
+    body: { content: string; markdown?: string; fileInfo?: string; referenceIndex?: string },
+  ): Promise<void> {
+    this.assertActive(ledger);
+    if (!ledger.bot || ledger.spent >= QQ_REPLY_BUDGET[ledger.kind]) throw noRepliableMessage();
+    ledger.spent++;
     try {
-      await this.sendNow(ledger, head, ledger.markdown);
+      await ledger.bot.sendMessage(
+        {
+          kind: ledger.kind,
+          openid: ledger.openid,
+          msgId: ledger.msgId,
+          msgSeq: ledger.spent,
+          ...body,
+        },
+        () => this.assertActive(ledger),
+      );
     } catch (err) {
-      // The slot is spent (sendNow reserves the sequence number before the wire) but the
-      // TEXT is not lost: `head` goes back to the front of the tail, so the next inbound
-      // message's budget carries it. Anything withheld while the send was in flight was
-      // appended to that same array and keeps its place behind it.
-      ledger.tail.unshift(head);
+      if (
+        err instanceof QQApiError &&
+        err.code !== undefined &&
+        QQ_BODY_INDEPENDENT_SEND_CODES.has(err.code)
+      ) {
+        // The platform has stronger information about this anchor than the local clock.
+        ledger.spent = QQ_REPLY_BUDGET[ledger.kind];
+        ledger.canCarry = false;
+      }
       throw err;
     }
   }
 
-  /**
-   * One real send: the next `msg_seq` against the ledger's anchor message, as Markdown when
-   * the binding asked for it and as plain text if the platform refuses that.
-   *
-   * The fallback costs a SLOT here, which it does on no other channel: a repeated
-   * `(msg_id, msg_seq)` pair is refused rather than deduplicated, so the retry must carry a
-   * fresh sequence number and that number is one of the four an inbound message funds. It is
-   * still the right trade — a reply the reader never sees is worse than a reply that spent
-   * an extra slot — but it is only taken while a slot remains, and never for a refusal that
-   * was not about the body in the first place (see QQ_BODY_INDEPENDENT_SEND_CODES): those
-   * would fail identically as text and burn the slot reserved for the withheld tail.
-   */
-  private async sendNow(ledger: QQReplyLedger, text: string, markdown: boolean): Promise<void> {
-    const msgId = ledger.msgId;
-    const bot = ledger.bot;
-    if (msgId === null || bot === null) return;
-    const send = (body: Partial<{ markdown: string }>): Promise<void> => {
-      // Reserved before the await: a rejected send has still consumed its sequence number,
-      // and reusing one is refused by the platform (40054005) rather than retried.
-      ledger.spent += 1;
-      return bot.sendMessage({
-        kind: ledger.kind,
-        openid: ledger.openid,
-        content: text,
-        ...body,
-        msgId,
-        msgSeq: ledger.spent,
-      });
-    };
-    if (!markdown) return send({});
-    try {
-      await send({ markdown: qqMarkdownOf(text) });
-      return;
-    } catch (err) {
-      if (!(err instanceof QQApiError)) throw err;
-      if (err.code !== undefined && QQ_BODY_INDEPENDENT_SEND_CODES.has(err.code)) throw err;
-      if (ledger.spent >= QQ_REPLY_BUDGET[ledger.kind]) throw err;
+  private async sendNow(
+    ledger: QQReplyLedger,
+    text: string,
+    markdown: boolean,
+    quote = false,
+  ): Promise<void> {
+    const reference = quote && ledger.messageIndex ? { referenceIndex: ledger.messageIndex } : {};
+    if (markdown) {
+      try {
+        await this.sendBody(ledger, { content: text, markdown: qqMarkdownOf(text), ...reference });
+        return;
+      } catch (err) {
+        if (!(err instanceof QQApiError) || err.recovers || err.code === undefined) throw err;
+        // Changing the body cannot fix a credential refusal. The transport has
+        // already retried an expired token once.
+        if (err.httpStatus === 401 || err.httpStatus === 403) throw err;
+        if (ledger.spent >= QQ_REPLY_BUDGET[ledger.kind]) throw err;
+      }
     }
-    await send({});
+    await this.sendBody(ledger, { content: text, ...reference });
   }
 
   /**
