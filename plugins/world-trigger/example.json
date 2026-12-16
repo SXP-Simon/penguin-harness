@@ -1,0 +1,23 @@
+{
+  "consumer": "agent",
+  "subscription": "ask",
+  "deliveryId": "a3a33c5d4420d62b0fee95b54a5d1cfaa39599686a94c7787bf7511892d9925f",
+  "event": {
+    "version": 1,
+    "type": "message.created",
+    "channel": {
+      "platform": "qq",
+      "bot": "qq1",
+      "kind": "group",
+      "peer": "same",
+      "topic": null
+    },
+    "key": "cab85917d63ea2bfce30e876a46cbb14d4262f6e3d24dc54380edc3a810519c5",
+    "eventId": "d20dc385a8d85beb5bd688f89c8090656a88d895e6ffd016384daf6ee6632eef",
+    "messageId": "m1",
+    "sender": "alice",
+    "self": false,
+    "mentioned": true,
+    "text": "几点集合？"
+  }
+}
