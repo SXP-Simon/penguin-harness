@@ -481,6 +481,20 @@ describe("qq binding routes and the passive reply budget", () => {
 
   // —— Routes ——————————————————————————————————————————————————————————————
 
+  it("gives a different QQ account a fresh binding lifetime, including A to B to A", () => {
+    const repo = t.deps.messagingRepo;
+    const save = (accountId: string) =>
+      repo.upsert({ sessionId: SID, channel: "qq", accountId, config: { appId: accountId } });
+    const before = save(APP_ID);
+    repo.upsert({ sessionId: SID2, channel: "qq", accountId: APP_ID, config: { appId: APP_ID } });
+    expect(save(APP_ID).createdAt).toBe(before.createdAt);
+    const second = save("other-qq-app");
+    const again = save(APP_ID);
+    expect(Date.parse(second.createdAt)).toBeGreaterThan(Date.parse(before.createdAt));
+    expect(Date.parse(again.createdAt)).toBeGreaterThan(Date.parse(second.createdAt));
+    expect(save(APP_ID).createdAt).toBe(again.createdAt);
+  });
+
   it("PUT saves the pair only (secret masked, App ID as the account, disabled, no gateway)", async () => {
     const res = await api.put(BASE(SID), { appId: APP_ID, appSecret: APP_SECRET });
     expect(res.status).toBe(200);
