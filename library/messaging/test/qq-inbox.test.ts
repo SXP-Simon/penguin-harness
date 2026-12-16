@@ -255,6 +255,23 @@ describe("QQ replay persistence", () => {
     expect(refs.size).toBe(0);
     expect(onError).toHaveBeenCalledTimes(2);
   });
+  it("makes a recalled batch unavailable to late replies, quotes and reconnect retries", async () => {
+    const { inbox, send, flush, refs } = recorder();
+    flush.mockImplementation(async (_id, parts) => inbox.queued(parts.at(-1)!.messageId));
+    const wait = send("等我发完");
+    const first = send("private draft", { qqMessageIndex: "q1" });
+    const end = send("好了");
+    await advance();
+    const query = send("quote", { senderId: "乙", qqQuotedIndex: "q1", qqHasQuote: true });
+    await advance();
+    expect(inbox.quoteStillValid(query)).toBe(true);
+    inbox.recalled(end);
+    expect(refs).toEqual(new Set([wait, first, end]));
+    expect(inbox.allows(end, "session-A")).toBe(false);
+    expect(inbox.quoteStillValid(query)).toBe(false);
+    expect(inbox.close()).toEqual([query]);
+  });
+
   it("defers every member of a queued batch until its actual launch, once", async () => {
     const record = vi.fn();
     const { inbox, send, flush } = setup({ has: () => false, record });

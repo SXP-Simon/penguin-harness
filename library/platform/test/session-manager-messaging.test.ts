@@ -57,6 +57,31 @@ function setup() {
 }
 
 describe("SessionManager.cancelMessagingReply", () => {
+  it("reports a web recall once and preserves the attachment recall store", async () => {
+    const { manager, send } = setup();
+    const events: string[] = [];
+    await send("busy");
+    await manager.startTask(id, [userText("draft")], {
+      queueIfBusy: true,
+      messagingReply: guardMessagingReply(
+        { connectionId: "a", chatId: "c2c:a", isDirect: true, inboundMessageId: "ref" },
+        {
+          canStart: () => true,
+          onRecalled: () => {
+            events.push("recalled");
+          },
+          onDiscard: () => {
+            events.push("discard");
+          },
+        },
+      ),
+    });
+    const [pending] = manager.pendingFollowUpsOf(id);
+    expect(manager.recallFollowUp(id, pending!.id).recall.text).toBe("draft");
+    expect(() => manager.recallFollowUp(id, pending!.id)).toThrow();
+    expect(events).toEqual(["recalled"]);
+    expect(manager.pendingFollowUpCount(id)).toBe(0);
+  });
   it("withdraws only the matching route and broadcasts once, preserving queue order", async () => {
     const { manager, runs, published, send } = setup();
     await send("busy", "a", "1");

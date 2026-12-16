@@ -302,6 +302,8 @@ interface ReplyGuard {
   /** These notifications apply only to in-memory follow-ups. */
   onQueued?(): void;
   onQueuedStart?(): void;
+  /** The composer now owns the recalled files. Do not run discard cleanup. */
+  onRecalled?(): void;
   onDiscard?(): void;
 }
 // The bridge and runner may resolve distinct session module instances. Share

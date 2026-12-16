@@ -1812,6 +1812,7 @@ export class MessagingBridge {
           queued = true;
           inbox.queued(ref);
         },
+        onRecalled: () => inbox.recalled(ref),
         onQueuedStart: () => {
           if (!this.live(entry) || !inbox.queuedStart(ref)) return;
           try {

@@ -2505,6 +2505,7 @@ export class SessionManager {
       );
     }
     entry.followUps.splice(i, 1);
+    messagingReplyGuard(queued.messagingReply)?.onRecalled?.();
     entry.lastActivityMs = Date.now();
     this.publishState(entry, entry.status);
     return { recall: queued.recall };

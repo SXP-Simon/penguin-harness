@@ -218,6 +218,14 @@ export class QQInbox {
     if (req && !req.queue) req.queue = "pending";
   }
 
+  /** A web recall is final, unlike the loss of a queue on disconnect. */
+  recalled(ref: string): void {
+    const req = this.requests.get(ref);
+    if (req?.queue !== "pending") return;
+    this.requests.delete(ref);
+    this.record(req.refs);
+  }
+
   queuedStart(ref: string): boolean {
     const req = this.active(ref);
     if (req?.queue !== "pending") return false;
