@@ -26,12 +26,15 @@ export interface QQChatPolicy {
     text: string,
     sentAtMs?: number,
   ): PrivateTurn | undefined;
+  /** Recognize only an owner's explicit erase, never a chat or session switch. */
+  isErase?(text: string): boolean;
   /** A plain private command can switch the route and send a local acknowledgement. */
   privateCommand?(
     chatId: string,
     text: string,
     sentAtMs: number | undefined,
     active: () => boolean,
+    capped?: { pending: boolean },
   ): Promise<{ sessionId: string; notice: string; rotated: boolean } | undefined>;
 }
 
@@ -286,7 +289,9 @@ export class QQInbox {
     const now = this.opts.now();
     const since = Math.min(now, last.qqSentAtMs ?? now);
     if (!Number.isFinite(since) || now - since >= REQUEST_TTL_MS) return;
-    if (!this.opts.policy.reserve(direct, chatId)) return;
+    const statement = this.opts.policy.privateCommand && singleStatement(parts);
+    const reserved = this.opts.policy.reserve(direct, chatId);
+    if (!reserved && (!statement || !this.opts.policy.isErase?.(statement.text))) return;
     const req: Request = {
       refs: [...(waitRef ? [waitRef] : []), ...parts.map((p) => p.messageId)],
       // An explicit "好了" closes the batch and funds the reply. Its index
@@ -321,7 +326,15 @@ export class QQInbox {
         return;
       }
       const active = () => this.active(ref) === req;
-      const statement = this.opts.policy.privateCommand && singleStatement(parts);
+      // Only this DM's earlier queue can contain a write not yet visible
+      // to the store. Re-evaluate it after the preceding admissions settle.
+      const capped = reserved
+        ? undefined
+        : {
+            pending: [...this.requests.values()].some(
+              (r) => r.chatId === chatId && r.queue === "pending",
+            ),
+          };
       const command =
         statement &&
         (await this.opts.policy.privateCommand!(
@@ -329,7 +342,14 @@ export class QQInbox {
           statement.text,
           statement.sentAtMs,
           active,
+          capped,
         ));
+      // A refusal or a policy mismatch must never fall through to a model
+      // task, even if isErase mistakenly accepted an ordinary message.
+      if (!reserved && !command?.notice?.trim()) {
+        this.requests.delete(ref);
+        return;
+      }
       if (command?.rotated) {
         this.revokePrevious(chatId, req);
         // A failed acknowledgement must not repeat an already committed reset.

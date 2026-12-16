@@ -17,6 +17,7 @@ function setup(
   replay?: { has(ref: string): boolean; record(refs: string[]): void },
   privateContext?: QQChatPolicy["privateContext"],
   privateCommand?: QQChatPolicy["privateCommand"],
+  isErase?: QQChatPolicy["isErase"],
 ) {
   const groupOpen = vi.fn(() => true);
   const reserve = vi.fn((_direct: boolean) => true);
@@ -35,6 +36,7 @@ function setup(
       ...(replay && { replay }),
       ...(privateContext && { privateContext }),
       ...(privateCommand && { privateCommand }),
+      ...(isErase && { isErase }),
     },
     now: Date.now,
     flush,
@@ -208,6 +210,24 @@ describe("private commands", () => {
           notice: "done",
           rotated: true,
         };
+  it("never turns a declined or malformed over-budget command into an ordinary task", async () => {
+    const local = vi.fn(async (_chat: string, text: string) =>
+      text === "none" ? undefined : { sessionId: "cleared", notice: " ", rotated: false },
+    );
+    const { reserve, resolve, flush, send } = setup(undefined, undefined, local, () => true);
+    reserve.mockReturnValue(false);
+    send("none", dm);
+    await advance();
+    send("empty", dm);
+    await advance();
+    send("quoted", { ...dm, qqHasQuote: true });
+    send("group", { chatId: "group:甲" });
+    await advance();
+    expect(local).toHaveBeenCalledTimes(2);
+    expect(resolve).not.toHaveBeenCalled();
+    expect(flush).not.toHaveBeenCalled();
+  });
+
   it("revokes only earlier requests in the same DM and acknowledges locally", async () => {
     const { send, inbox, cancel, starts } = setup(undefined, undefined, command);
     const a = send("old", dm);
