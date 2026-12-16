@@ -1,0 +1,204 @@
+import type { MessagingInboundMessage } from "./connector.js";
+import { QQTurns } from "./qq-turns.js";
+
+const REQUEST_TTL_MS = 3_600_000;
+
+/** Installed per binding. Absence keeps the normal, single-Session bridge. */
+export interface QQChatPolicy {
+  quietMs: number;
+  groupOpen(mentioned?: boolean): boolean;
+  reserve(direct: boolean): boolean;
+  resolve(chatId: string): Promise<string>;
+}
+
+interface Request {
+  indices: string[];
+  chatId: string;
+  sender: string | null;
+  sessionId?: string;
+  since: number;
+  stopWaiting?: () => void;
+}
+
+interface InboxOptions {
+  policy: QQChatPolicy;
+  now: () => number;
+  flush: (sessionId: string, parts: MessagingInboundMessage[]) => Promise<void>;
+  cancel: (sessionId: string | undefined, ref: string) => void;
+  onError: (error: unknown) => void;
+}
+
+/**
+ * A single gateway may serve many Sessions. Serialize *admission* per chat,
+ * including delayed media, without waiting for unrelated chats or model output.
+ * Authorization is positive: a removed, expired or unknown reference cannot send.
+ */
+export class QQInbox {
+  private readonly turns: QQTurns;
+  private readonly requests = new Map<string, Request>();
+  private readonly chains = new Map<string, Promise<void>>();
+  private closed = false;
+
+  constructor(private readonly opts: InboxOptions) {
+    this.turns = new QQTurns({
+      quietMs: opts.policy.quietMs,
+      now: opts.now,
+      onError: opts.onError,
+      flush: (parts) => this.enqueue(parts),
+      cancel: (chatId, sender) => {
+        let last: string | undefined;
+        for (const [ref, req] of this.requests) {
+          if (req.chatId === chatId && req.sender === sender) last = ref;
+        }
+        if (last === undefined) return;
+        const req = this.active(last);
+        if (!req) return;
+        this.requests.delete(last);
+        req.stopWaiting?.();
+        opts.cancel(req.sessionId, last);
+      },
+    });
+  }
+
+  offer(msg: MessagingInboundMessage): void {
+    if (this.closed || !msg.messageId) return;
+    // Check both when the message arrives and when its batch closes. A quiet
+    // period or an explicit wait can straddle either end of a group window.
+    try {
+      this.turns.offer(
+        msg,
+        msg.chatKind === "direct" || this.opts.policy.groupOpen(msg.qqGroupMention),
+      );
+    } catch (error) {
+      this.opts.onError(error);
+    }
+  }
+
+  allows(ref: string | null | undefined, sessionId: string): boolean {
+    return !!ref && this.active(ref)?.sessionId === sessionId;
+  }
+
+  private active(ref: string): Request | undefined {
+    const req = this.requests.get(ref);
+    if (req && this.opts.now() - req.since >= REQUEST_TTL_MS) {
+      this.requests.delete(ref);
+      req.stopWaiting?.();
+      return;
+    }
+    return req;
+  }
+
+  private async enqueue(parts: MessagingInboundMessage[]): Promise<void> {
+    if (this.closed) return;
+    const last = parts.at(-1)!;
+    const { chatId, messageId: ref } = last;
+    const direct = last.chatKind === "direct";
+    const open = () =>
+      direct || this.opts.policy.groupOpen(parts.every((p) => p.qqGroupMention === true));
+    if (this.requests.has(ref) || !open()) return;
+    if (!this.opts.policy.reserve(direct)) return;
+    const req: Request = {
+      // An explicit "好了" closes the batch and funds the reply. Its index
+      // cannot replace the indices of the questions people will actually quote.
+      indices: parts.flatMap((p) => (p.qqMessageIndex ? [p.qqMessageIndex] : [])),
+      chatId,
+      sender: last.senderId?.trim() ? last.senderId : direct ? chatId : null,
+      since: this.opts.now(),
+    };
+    for (const [id, prev] of this.requests) {
+      if (this.requests.size < 2048 && req.since - prev.since < REQUEST_TTL_MS) break;
+      this.requests.delete(id);
+      prev.stopWaiting?.();
+    }
+    this.requests.set(ref, req);
+    const previous = this.chains.get(chatId) ?? Promise.resolve();
+    const prepare = async () => {
+      const sessionId = await this.opts.policy.resolve(chatId);
+      if (this.active(ref) !== req) return;
+      if (!open()) {
+        this.requests.delete(ref);
+        return;
+      }
+      req.sessionId = sessionId;
+      const quotes = parts.filter((p) => p.qqHasQuote || p.qqQuotedIndex);
+      if (quotes.length && !direct) {
+        // Resolve at submission time. A queued source may have failed, expired,
+        // been cancelled or belonged to a deleted child Session in the meantime.
+        const index = quotes.length === 1 ? quotes[0]?.qqQuotedIndex : undefined;
+        const sources: Request[] = [];
+        const now = this.opts.now();
+        if (index)
+          for (const source of this.requests.values()) {
+            if (source === req) break;
+            if (
+              source.sessionId === sessionId &&
+              source.chatId === chatId &&
+              source.indices.includes(index) &&
+              now - source.since < REQUEST_TTL_MS
+            )
+              sources.push(source);
+          }
+        const author = sources.length === 1 ? sources[0]?.sender : undefined;
+        parts = [
+          ...parts.slice(0, -1),
+          {
+            ...last,
+            qqHasQuote: true,
+            ...(index && { qqQuotedIndex: index }),
+            ...(author && { qqQuotedSenderId: author }),
+          },
+        ];
+      }
+      await this.opts.flush(sessionId, parts);
+      // startTask can be waiting on a load or a lock when cancellation arrives.
+      if (!this.allows(ref, sessionId)) this.opts.cancel(sessionId, ref);
+    };
+    const work = previous.then(async () => {
+      if (this.active(ref) !== req) return;
+      const stopped = new Promise<void>((done) => {
+        req.stopWaiting = () => {
+          clearTimeout(timer);
+          done();
+        };
+      });
+      // A stuck download must not keep a cancelled or expired lane pinned.
+      // Late resolution is still gated by this request's identity and allows().
+      const timer = setTimeout(
+        () => {
+          if (this.requests.get(ref) !== req) return;
+          this.requests.delete(ref);
+          req.stopWaiting?.();
+          try {
+            this.opts.cancel(req.sessionId, ref);
+          } catch (err) {
+            this.opts.onError(err);
+          }
+          this.opts.onError(new Error("QQ preparation exceeded the reply window"));
+        },
+        Math.max(0, req.since + REQUEST_TTL_MS - this.opts.now()),
+      );
+      timer.unref?.();
+      try {
+        await Promise.race([prepare(), stopped]);
+      } finally {
+        clearTimeout(timer);
+        delete req.stopWaiting;
+      }
+    });
+    const tail = work.catch((error) => {
+      if (this.requests.get(ref) === req) this.requests.delete(ref);
+      this.opts.onError(error);
+    });
+    this.chains.set(chatId, tail);
+    await tail;
+    if (this.chains.get(chatId) === tail) this.chains.delete(chatId);
+  }
+
+  close(): void {
+    this.closed = true;
+    this.turns.close();
+    for (const pending of this.requests.values()) pending.stopWaiting?.();
+    this.requests.clear();
+    this.chains.clear();
+  }
+}
