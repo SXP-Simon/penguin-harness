@@ -1451,6 +1451,9 @@ importers:
       '@penguinharness/use-bento-slides':
         specifier: workspace:*
         version: link:../../plugins/use-bento-slides
+      '@penguinharness/world-trigger':
+        specifier: workspace:*
+        version: link:../../plugins/world-trigger
       '@prismshadow/a2ui':
         specifier: workspace:*
         version: link:../a2ui

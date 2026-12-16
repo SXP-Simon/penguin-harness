@@ -4,9 +4,15 @@
   "private": true,
   "description": "Route World IM deliveries without owning bot connections",
   "type": "module",
+  "exports": {
+    "./cli": "./src/cli.ts",
+    "./package.json": "./package.json"
+  },
+  "files": ["src", "cli-ifaces.json"],
   "scripts": {
+    "build": "node ../../scripts/penguin-kit.mjs build --project tsconfig.json --sources src --out cli-ifaces.json",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "pnpm build && tsc --noEmit"
   },
   "devDependencies": {
     "@prismshadow/penguin-core": "workspace:*",

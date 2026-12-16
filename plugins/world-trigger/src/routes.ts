@@ -1,4 +1,4 @@
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import { check, delivery, identifier } from "./delivery.js";
 
 type Rule = {
@@ -17,6 +17,9 @@ type Binding = Rule & { revision: number };
 export class Routes {
   private readonly db: DatabaseSync;
   constructor(file: string) {
+    // Resolve lazily. The CLI bundler strips the node: prefix from static
+    // imports, but SQLite is available only as a prefix-only builtin.
+    const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
     this.db = new DatabaseSync(file, { timeout: 2000 });
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS bindings (
