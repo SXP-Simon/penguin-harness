@@ -1,5 +1,8 @@
 import { expect, test, vi } from "vitest";
 import { Hooks } from "../src/hooks.js";
+import { controls, request } from "../src/control.js";
+import { Worker } from "../src/worker.js";
+import { once } from "node:events";
 import { Manager } from "../src/manager.js";
 import { scopeIdentity } from "../src/delivery.js";
 
@@ -38,6 +41,54 @@ function api() {
   const preview = () => m.preview(root.on);
   return { m, hooks, a, b, rows, call, create, preview };
 }
+
+test("only the admin can inspect and change account assignments via the versioned protocol", async () => {
+  const { m, hooks, a, b, create } = api();
+  const admin = "a".repeat(40),
+    bearer = "b".repeat(40),
+    agent = "c".repeat(40);
+  const server = controls(
+    new Worker(m, async () => {
+      throw Error("unexpected");
+    }),
+    admin,
+    { s: bearer },
+    agent,
+  );
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const port = (server.address() as { port: number }).port;
+  const ls = { op: "account.ls" as const, account: "qq1" };
+  try {
+    for (const token of [bearer, agent]) {
+      await expect(request(ls, port, token)).rejects.toThrow("denied");
+    }
+    const { selection } = (await request(ls, port, admin)) as { selection: string };
+    const edit = { ...account, op: "account.set" as const, selection };
+    for (const token of [bearer, agent])
+      await expect(request(edit, port, token)).rejects.toThrow("denied");
+    await expect(request({ ...edit, session: "s" } as typeof edit, port, admin)).rejects.toThrow(
+      "unexpected_option",
+    );
+    expect(await request(edit, port, admin)).toMatchObject({ name: "team", version: 1 });
+    await expect(request(edit, port, admin)).rejects.toThrow("selection_changed");
+    const toggle = { op: "account.pause" as const, name: "team", key: a.key, version: 1 };
+    await expect(request(toggle, port, bearer)).rejects.toThrow("denied");
+    expect(await request(toggle, port, admin)).toMatchObject({ version: 2 });
+    expect(hooks.accounts.pending().map((s) => s.key)).toEqual([b.key]);
+    expect(
+      await request({ ...toggle, op: "account.resume", version: 2 }, port, admin),
+    ).toMatchObject({ version: 3 });
+    expect(await request({ op: "account.ls" }, port, admin)).toHaveLength(1);
+    expect(await request({ op: "ls" }, port, bearer)).toEqual([]);
+    expect(create).not.toHaveBeenCalled();
+    await request({ op: "rm", name: "team", version: 3 }, port, admin);
+    expect(await request({ op: "account.ls" }, port, admin)).toEqual([]);
+  } finally {
+    server.close();
+    hooks.close();
+  }
+});
 
 test("enrolment requires the current host, reviewed set, stable keys and explicit group opt-in", async () => {
   const { m, hooks, a, b, preview, create, call } = api();

@@ -2,8 +2,12 @@ import { createServer } from "node:http";
 import { check, identifier } from "./delivery.js";
 import { positive, type SetHook } from "./manager.js";
 import type { Worker } from "./worker.js";
+import type { AccountEdit } from "./accounts.js";
 
 export type Request =
+  | { op: "account.ls"; account?: string }
+  | ({ op: "account.set" } & AccountEdit)
+  | { op: "account.pause" | "account.resume"; name: string; version: number; key: string }
   | {
       op: "ls";
       scope?: string;
@@ -92,7 +96,36 @@ export function controls(
       return worker.current(p.event === undefined ? undefined : identifier(p.event), session);
     }
     check(!session, "denied");
+    const only = (...keys: string[]) =>
+      check(
+        Object.keys(p).every((k) => k === "op" || keys.includes(k)),
+        "unexpected_option",
+      );
     switch (p.op) {
+      case "account.ls":
+        only("account");
+        return p.account === undefined
+          ? manager.hooks.accounts.list()
+          : manager.preview(identifier(p.account));
+      case "account.set":
+        only("account", "agent", "name", "selection", "version", "back");
+        identifier(p.name);
+        check(
+          typeof p.selection === "string" && /^[a-f0-9]{64}$/.test(p.selection),
+          "invalid_selection",
+        );
+        check(p.back === undefined || p.back === "none" || p.back === "origin", "invalid_return");
+        return manager.enroll(p);
+      case "account.pause":
+      case "account.resume":
+        only("name", "version", "key");
+        check(typeof p.key === "string" && /^[a-f0-9]{64}$/.test(p.key), "invalid_scope_id");
+        return manager.toggle(
+          identifier(p.name),
+          positive(p.version),
+          p.key,
+          p.op === "account.resume",
+        );
       case "set": {
         if (p.scope === undefined) {
           check(
@@ -147,9 +180,14 @@ export function controls(
     const current =
       conversation && req.url === "/v1/current" && agent !== undefined && key === agent;
     const tool = agent !== undefined && key === agent && (req.url === "/v1/hook" || current);
+    const account = key === admin && req.url === "/v3/hook";
     if (
       req.method !== "POST" ||
-      (!current && req.url !== "/v1/hook" && req.url !== "/im/hook" && req.url !== "/v2/hook") ||
+      (!account &&
+        !current &&
+        req.url !== "/v1/hook" &&
+        req.url !== "/im/hook" &&
+        req.url !== "/v2/hook") ||
       req.headers.origin ||
       req.headers["content-type"] !== "application/json" ||
       (key !== admin && !session && !tool)
@@ -164,6 +202,11 @@ export function controls(
         parts.push(part);
       }
       const input = JSON.parse(Buffer.concat(parts).toString());
+      if (!tool)
+        check(
+          (typeof input?.op === "string" && input.op.startsWith("account.")) === account,
+          "unknown_operation",
+        );
       if (req.url === "/v2/hook")
         check(
           input?.op === "set" || (input?.op === "ls" && input.status === true),
@@ -210,7 +253,8 @@ export async function request(
         input.emit !== undefined ||
         input.markdown !== undefined ||
         input.split !== undefined));
-  const res = await fetch("http://127.0.0.1:" + port + (v2 ? "/v2/hook" : "/im/hook"), {
+  const path = input.op.startsWith("account.") ? "/v3/hook" : v2 ? "/v2/hook" : "/im/hook";
+  const res = await fetch("http://127.0.0.1:" + port + path, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: "Bearer " + token },
     redirect: "error",
