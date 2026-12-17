@@ -143,6 +143,15 @@ export interface CliCommandContext<M extends CliCommandMessages = CliCommandMess
   stderr: CliCommandStream;
   /** This invocation's exit code (default 0; a thrown error is 1). Does not stop the command. */
   exit(code: number): void;
+  /** Verify an existing IM Session, or allocate a fresh one without submitting a Task. */
+  imSession?(input: {
+    port: number;
+    projectId: string;
+    agentId: string;
+    workspace: string;
+    sessionId: string;
+    rotate: boolean;
+  }): Promise<{ sessionId: string }>;
   /** A non-interactive turn with optional verified inline image inputs. */
   runTextTask?(input: {
     port: number;

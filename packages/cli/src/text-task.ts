@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import type { CliCommandContext } from "@prismshadow/penguin-core/cli";
 import { ServerClient, resolveConnection, type Messages } from "@prismshadow/penguin-server/cli";
 import { createServerSession, getSessionInfo } from "./server-session.js";
@@ -5,6 +6,55 @@ import { SessionStream, watchTask } from "./server-task.js";
 
 type Run = NonNullable<CliCommandContext["runTextTask"]>;
 
+async function isolatedClient(t: Messages, port: number, projectId: string, agentId: string) {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error("invalid_port");
+  const client = new ServerClient(
+    await resolveConnection({ server: "http://localhost:" + port, autoStart: false }, t),
+    t,
+  );
+  const { agents } = await client.request<{ agents: Record<string, unknown>[] }>(
+    "GET",
+    "/api/projects/" + encodeURIComponent(projectId) + "/agents",
+  );
+  const agent = agents.find((a) => a.agentId === agentId);
+  if (
+    !agent ||
+    ["tool", "plugin", "vaultKey", "hook", "memory", "skill", "schedule", "workbench"].some(
+      (k) => agent[k + "Count"] !== 0,
+    )
+  )
+    throw Error("isolated_agent_required");
+
+  return client;
+}
+
+// Check the source before allocation. Creating a Session never copies history
+// and never submits a prompt, even if the previous Session is still running.
+export function localIMSession(t: Messages): NonNullable<CliCommandContext["imSession"]> {
+  return async ({ port, projectId, agentId, workspace, sessionId, rotate }) => {
+    const client = await isolatedClient(t, port, projectId, agentId);
+    const prior = await getSessionInfo(client, sessionId);
+    const valid = (s: typeof prior) =>
+      s.projectId === projectId &&
+      s.agentId === agentId &&
+      s.approvalMode === "deny-all" &&
+      resolve(s.workspace) === resolve(workspace);
+    if (!valid(prior) || prior.sessionId !== sessionId) throw Error("unsafe_session");
+    if (!rotate) return { sessionId };
+    const next = await createServerSession(client, {
+      projectId,
+      agentId,
+      workspace: prior.workspace,
+      modelId: prior.modelId,
+      provider: prior.provider,
+      approvalMode: "deny-all",
+      source: "cli",
+    });
+    if (!valid(next) || !next.sessionId || next.sessionId === sessionId)
+      throw Error("unsafe_session");
+    return { sessionId: next.sessionId };
+  };
+}
 // Keep credentials, approval policy and SSE handling in the host. No shell,
 // command-line text, caller inheritance, queued follow-ups or partial answers.
 export function localTextTask(t: Messages): Run {
@@ -28,23 +78,7 @@ export function localTextTask(t: Messages): Run {
       )
     )
       throw Error("invalid_inline_image");
-    if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error("invalid_port");
-    const client = new ServerClient(
-      await resolveConnection({ server: "http://localhost:" + port, autoStart: false }, t),
-      t,
-    );
-    const { agents } = await client.request<{ agents: Record<string, unknown>[] }>(
-      "GET",
-      "/api/projects/" + encodeURIComponent(projectId) + "/agents",
-    );
-    const agent = agents.find((a) => a.agentId === agentId);
-    if (
-      !agent ||
-      ["tool", "plugin", "vaultKey", "hook", "memory", "skill", "schedule", "workbench"].some(
-        (k) => agent[k + "Count"] !== 0,
-      )
-    )
-      throw Error("isolated_agent_required");
+    const client = await isolatedClient(t, port, projectId, agentId);
     const session = sessionId
       ? await getSessionInfo(client, sessionId)
       : await createServerSession(client, {
