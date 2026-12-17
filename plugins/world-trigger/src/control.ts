@@ -21,10 +21,19 @@ export function imPort(port = process.env.PENGUIN_IM_PORT ?? "17474") {
 
 // Session grants cannot name another Session, grant themselves access or
 // reconfigure routes. They can rotate only from an authorized live input.
-export function controls(worker: Worker, admin: string, grants: Record<string, string> = {}) {
+export function controls(
+  worker: Worker,
+  admin: string,
+  grants: Record<string, string> = {},
+  agent?: string,
+) {
   secret(admin);
   const serviceTokens = new Set([process.env.WORLD_TOKEN, process.env.PENGUIN_API_TOKEN]);
   check(!serviceTokens.has(admin), "separate_service_tokens");
+  if (agent !== undefined) {
+    check(secret(agent) !== admin && !serviceTokens.has(agent), "separate_service_tokens");
+    serviceTokens.add(agent);
+  }
   check(grants && typeof grants === "object" && !Array.isArray(grants), "invalid_grant");
   const sessions = new Map<string, string>();
   for (const [session, token] of Object.entries(grants)) {
@@ -88,12 +97,13 @@ export function controls(worker: Worker, admin: string, grants: Record<string, s
     }
     const key = /^Bearer ([A-Za-z0-9_-]+)$/.exec(req.headers.authorization ?? "")?.[1];
     const session = key ? sessions.get(key) : undefined;
+    const tool = agent !== undefined && key === agent && req.url === "/v1/hook";
     if (
       req.method !== "POST" ||
       (req.url !== "/v1/hook" && req.url !== "/im/hook") ||
       req.headers.origin ||
       req.headers["content-type"] !== "application/json" ||
-      (key !== admin && !session)
+      (key !== admin && !session && !tool)
     )
       return send(403, { error: "denied" });
     try {
@@ -105,6 +115,17 @@ export function controls(worker: Worker, admin: string, grants: Record<string, s
         parts.push(part);
       }
       const input = JSON.parse(Buffer.concat(parts).toString());
+      if (tool) {
+        check(
+          input?.op === "rotate" &&
+            input.current === true &&
+            typeof input.event === "string" &&
+            /^[a-f0-9]{64}$/.test(input.event) &&
+            Object.keys(input).length === 3,
+          "denied",
+        );
+        return send(200, { result: await worker.agentRotate(input.event) });
+      }
       const result = await handle(input, session);
       send(200, { result });
     } catch (err) {

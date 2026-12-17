@@ -5,7 +5,7 @@ import type { Hook } from "./hooks.js";
 import { Manager, incoming, admitted, type Input, type Feed } from "./manager.js";
 
 type Audit = (status: string, hook?: string) => void;
-type Active = { input: Input; feed: Feed; hook: Hook; result?: Hook };
+type Active = { input: Input; feed: Feed; hook: Hook; result?: Hook; approvedUntil?: number };
 type Observation = { eventId: string; sender: string; text: string; at: number };
 const receipt = (f: Feed) => ({ consumer: f.consumer, subscription: f.subscription });
 
@@ -89,6 +89,38 @@ export class Worker {
     this.rotating.set(input.eventId, work);
     return work;
   }
+  // A configured tool process alone cannot rotate. Only the host can approve
+  // one native call from this exact Task. The public event id is not a grant.
+  private async approve(a: Active, eventId: string) {
+    if (
+      eventId !== a.input.eventId ||
+      this.active.get(eventId) !== a ||
+      a.approvedUntil !== undefined
+    )
+      return false;
+    try {
+      const current = await this.context(a.hook.session);
+      if (
+        current.eventId !== eventId ||
+        this.active.get(eventId) !== a ||
+        a.approvedUntil !== undefined
+      )
+        return false;
+      a.approvedUntil = this.now() + 10000;
+      this.audit("agent_approved", a.hook.name);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  async agentRotate(eventId: string) {
+    const a = this.active.get(eventId);
+    check(a && a.approvedUntil && a.approvedUntil > this.now() && !this.stopped, "denied");
+    a.approvedUntil = 0;
+    await this.current(eventId, a.hook.session);
+    this.audit("agent_rotated", a.hook.name);
+    return { rotated: true };
+  }
   // Only a currently running Task can delegate --current. No historical
   // event lookup and no guesses based on the most recent active Session.
   async context(session: string) {
@@ -163,7 +195,15 @@ export class Worker {
         /* A normal Task needs no control grant. */
       }
       failure = "task_failed";
-      const result = await this.run({ ...this.manager.target, sessionId: h.session, ...prompt });
+      const a = this.active.get(e.eventId);
+      const result = await this.run({
+        ...this.manager.target,
+        sessionId: h.session,
+        ...prompt,
+        ...(a?.hook.id === h.id
+          ? { approveCurrentRotation: (id: string) => this.approve(a, id) }
+          : {}),
+      });
       // Close the delegation window before resolving a late reply. A command
       // already submitted by this Task must settle before the version check.
       if (this.active.get(e.eventId)?.hook.id === h.id) this.active.delete(e.eventId);

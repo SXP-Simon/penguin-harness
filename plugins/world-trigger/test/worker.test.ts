@@ -9,6 +9,84 @@ import { Worker } from "../src/worker.js";
 import type { Runner } from "../src/dispatch.js";
 
 const target = { projectId: "p", agentId: "a", workspace: ".", port: 7364 };
+
+test("a tool grant requires the native approval for the exact current Task and is consumed once", async () => {
+  const admin = "a".repeat(48),
+    agent = "r".repeat(48);
+  let action = "before";
+  let previous: (() => Promise<boolean>) | undefined;
+  let port = 0;
+  const post = async (body: object) => {
+    const r = await fetch("http://127.0.0.1:" + port + "/v1/hook", {
+      method: "POST",
+      headers: { authorization: "Bearer " + agent, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    return r.json();
+  };
+  const seen: unknown[] = [];
+  const { worker, hooks, m, push, cycle, expire, replies, audit, session } = fixture(
+    async ({ sessionId, text, approveCurrentRotation: approve }) => {
+      const event = JSON.parse(text).origin.eventId;
+      const intent = { op: "rotate", current: true, event };
+      if (!approve) {
+        seen.push("no grant");
+        return { sessionId: sessionId!, text: "regular" };
+      }
+      seen.push(
+        await post(intent),
+        await approve("another"),
+        await approve(event),
+        await approve(event),
+      );
+      previous = () => approve(event);
+      seen.push(await post({ ...intent, name: "chat" }));
+      if (action === "expire") expire();
+      seen.push(await post(intent), await post(intent));
+      return { sessionId: sessionId!, text: "late" };
+    },
+  );
+  expect(() => controls(worker, admin, {}, admin)).toThrow("separate_service_tokens");
+  expect(() => controls(worker, admin, { s1: agent }, agent)).toThrow("invalid_grant");
+  const service = controls(worker, admin, {}, agent);
+  service.listen(0, "127.0.0.1");
+  await once(service, "listening");
+  port = (service.address() as AddressInfo).port;
+  const denied = { error: "denied" };
+  try {
+    await m.set(chat);
+    await m.set(notes);
+    for (const op of ["ls", "set", "rm", "rotate"]) expect(await post({ op })).toEqual(denied);
+    await expect(request({ op: "ls" }, port, agent)).rejects.toThrow("denied");
+    for (const extra of [{ original: false }, { canRotate: false }]) {
+      push("no" + seen.length, "please switch", extra);
+      await cycle();
+    }
+    expect(seen.splice(0)).toEqual(["no grant", "no grant"]);
+    for (action of ["expire", "success"]) {
+      push(action, "我们重新开个对话吧");
+      await cycle();
+      expect(seen.splice(0)).toEqual([
+        denied,
+        false,
+        true,
+        false,
+        denied,
+        action === "success" ? { result: { rotated: true } } : denied,
+        denied,
+      ]);
+      expect(await previous!()).toBe(false);
+    }
+    expect(hooks.get("chat")).toMatchObject({ session: "s3", version: 2 });
+    expect(hooks.get("notes")).toMatchObject({ session: "s2", version: 1 });
+    expect(session.mock.calls.filter(([x]) => x.rotate)).toHaveLength(1);
+    expect(audit.filter((x) => x === "agent_rotated")).toHaveLength(1);
+    expect(replies).toEqual(["regular", "regular", "late"]);
+  } finally {
+    service.close();
+    hooks.close();
+  }
+});
 const chat = { name: "chat", scope: "qq1/dev", session: "s1", back: "origin" } as const;
 const notes = {
   name: "notes",

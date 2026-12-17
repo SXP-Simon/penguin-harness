@@ -163,6 +163,8 @@ export interface CliCommandContext<M extends CliCommandMessages = CliCommandMess
     modelId?: string;
     text: string;
     images?: string[];
+    /** Native tool approval only. Opens a one-use grant for this Task, never on text output. */
+    approveCurrentRotation?(eventId: string): Promise<boolean>;
   }): Promise<{ sessionId: string; text: string }>;
   /** Who runs it (the server host). */
   caller?: CliCommandCaller;
