@@ -815,13 +815,20 @@ export abstract class QQTransportHandle {
   abstract transport: Opaque<"QQTransport", QQTransport>;
 }
 
-/** A receiver may run one connection. Credentials, outbound methods, error
+/** A receiver may run one connection. Credentials, arbitrary sends, error
  * payloads, attachment URLs and quoted material stay in the messaging layer. */
+export interface QQReceiverObserver extends QQGatewayHandlers {
+  owns?(event: Parameters<QQGatewayHandlers["onMessage"]>[0]): boolean;
+  onOwned?(
+    event: Parameters<QQGatewayHandlers["onMessage"]>[0],
+    reply: (text: string) => Promise<void>,
+  ): void;
+}
 export interface QQGatewayReceiver {
   accepts(appId: string): boolean;
   open(
     appId: string,
-    dial: (observer: QQGatewayHandlers) => Promise<QQGatewayConnection>,
+    dial: (observer: QQReceiverObserver) => Promise<QQGatewayConnection>,
   ): Promise<QQGatewayConnection>;
 }
 
@@ -845,6 +852,7 @@ export function withQQReceivers(
       return owners[0]!.open(creds.appId, (observer) => {
         if (dialed) return Promise.reject(new Error("qq_already_dialed"));
         dialed = true;
+        let client: ReturnType<QQTransport["createClient"]> | undefined;
         return transport.openGateway(creds, {
           onReady() {
             legacy.onReady?.();
@@ -856,16 +864,27 @@ export function withQQReceivers(
           },
           onMessage(event) {
             const { kind, openid, messageId, content, senderOpenid } = event;
-            void Promise.resolve()
-              .then(() =>
-                observer.onMessage({
+            const inbound = { kind, openid, messageId, content, senderOpenid };
+            if (observer.owns?.(inbound)) {
+              // Never fall through to the old bridge after an exclusive claim.
+              let spent = false;
+              const until = Date.now() + 60000;
+              observer.onOwned?.(inbound, async (text) => {
+                if (spent || Date.now() >= until) throw Error("qq_reply_expired");
+                spent = true;
+                client ??= transport.createClient(creds);
+                await client.sendMessage({
                   kind,
                   openid,
-                  messageId,
-                  content,
-                  senderOpenid,
-                }),
-              )
+                  msgId: messageId,
+                  msgSeq: 1,
+                  content: text,
+                });
+              });
+              return;
+            }
+            void Promise.resolve()
+              .then(() => observer.onMessage(inbound))
               .catch(() => {});
             return legacy.onMessage(event);
           },

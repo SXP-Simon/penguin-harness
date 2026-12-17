@@ -12,6 +12,8 @@ type Inbound = {
 };
 type Connection = { close(): void };
 type Dial = (observer: {
+  owns(event: Inbound): boolean;
+  onOwned(event: Inbound, reply: (text: string) => Promise<void>): void;
   onMessage(event: Inbound): void;
   onReady(): void;
   onError(): void;
@@ -22,7 +24,8 @@ export type Receiver = {
 };
 export type Runtime = {
   server: Server;
-  accept(event: Inbound): void;
+  owns?(event: Inbound): boolean;
+  accept(event: Inbound, reply?: (text: string) => Promise<void>): void;
   state(value: "idle" | "ready" | "connecting" | "interrupted"): void;
 };
 
@@ -61,6 +64,16 @@ export function ownGateway(appId: string, runtime: Runtime): Receiver {
       runtime.state("connecting");
       try {
         wire = await dial({
+          owns(event) {
+            return current !== handle || runtime.owns?.(event) === true;
+          },
+          onOwned(event, reply) {
+            if (current === handle)
+              runtime.accept(event, async (text) => {
+                if (current !== handle) throw Error("receiver_stopped");
+                await reply(text);
+              });
+          },
           onReady() {
             if (current === handle) runtime.state("ready");
           },

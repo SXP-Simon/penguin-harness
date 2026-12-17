@@ -3,6 +3,34 @@ import type { QQGatewayHandlers, QQTransport } from "../src/qq-api.js";
 import { withQQReceivers, type QQGatewayReceiver } from "../src/qq-connector.js";
 
 const config = { appId: "test", appSecret: "fake-secret" };
+test("only a claimed chat suppresses legacy and can spend one original message", async () => {
+  const { base, receiver, observer } = setup();
+  const sendMessage = vi.fn(async () => {});
+  vi.mocked(base.createClient).mockReturnValue({
+    sendMessage,
+    checkCredentials: vi.fn(),
+    uploadFile: vi.fn(),
+  });
+  const onOwned = vi.fn();
+  Object.assign(observer, { owns: (e: typeof event) => e.openid === "room", onOwned });
+  const legacy = { onMessage: vi.fn() };
+  await withQQReceivers(base, [receiver]).openGateway(config, legacy);
+  const handlers = vi.mocked(base.openGateway).mock.calls[0]![1];
+  await handlers.onMessage({ ...event });
+  await handlers.onMessage({ ...event, openid: "other" });
+  expect(legacy.onMessage).toHaveBeenCalledTimes(1);
+  expect(legacy.onMessage).toHaveBeenCalledWith({ ...event, openid: "other" });
+  const reply = onOwned.mock.calls[0]![1];
+  await reply("ok");
+  await expect(reply("twice")).rejects.toThrow("expired");
+  expect(sendMessage).toHaveBeenCalledExactlyOnceWith({
+    kind: "group",
+    openid: "room",
+    msgId: "one",
+    msgSeq: 1,
+    content: "ok",
+  });
+});
 const event = {
   kind: "group" as const,
   openid: "room",
