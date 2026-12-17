@@ -16,6 +16,8 @@ await agentLab(world, trigger, async ({ chat, study, api, hook, history, create 
   await feishuHost(world, async ({ requests, inject, legacy }) => {
     const scope = "fs1/team/thread/42";
     const list = async (name) => (await hook({ op: "ls" })).find((h) => h.name === name);
+    const status = async (name) =>
+      (await hook({ op: "ls", status: true })).find((h) => h.name === name)?.activity.counts;
     const send = {
       op: "set",
       name: "report",
@@ -53,6 +55,13 @@ await agentLab(world, trigger, async ({ chat, study, api, hook, history, create 
     assert.equal(requests[0].data.msg_type, "interactive");
     assert.match(requests[0].data.content, /A42/);
     await until(async () => (await completed(chat)) === 1);
+    await until(async () => (await status("chat")).replied === 1);
+    await until(async () => (await status("chat")).task_completed === 1);
+    await until(async () => (await status("notes")).observed === 1);
+    const counts = await status("chat");
+    assert.equal(counts.task_attempted, 1);
+    assert.equal(counts.task_completed, 1);
+    assert.equal((await status("notes")).task_attempted, undefined);
     console.log("pass: complete public answer to original thread only");
     await inject(42, "om_switch", "/new");
     const next = await until(async () => {
@@ -62,6 +71,8 @@ await agentLab(world, trigger, async ({ chat, study, api, hook, history, create 
     await inject(42, "om_switch", "/new");
     assert.notEqual(next, chat);
     assert.equal(await completed(next), 0);
+    await until(async () => (await status("chat")).rotated === 1);
+    assert.equal((await status("chat")).replied, undefined);
     assert.equal((await list("notes")).session, study);
     assert.equal((await list("report")).session, user);
     console.log("pass: /new rotates chat once without invoking a model");
@@ -75,11 +86,16 @@ await agentLab(world, trigger, async ({ chat, study, api, hook, history, create 
     assert.equal(report.data.msg_type, "text");
     assert.match(report.data.content, /B72/);
     assert.doesNotMatch(report.data.content, /A42|旁听/);
+    await until(async () => (await status("report")).sent === 1);
+    assert.equal((await status("report")).task_attempted, undefined);
+    const summary = JSON.stringify(await hook({ op: "ls", status: true }));
+    assert.doesNotMatch(summary, /A42|B72|旁听|om_42|om_43|oc_report/);
     assert.equal(await completed(study), 0);
     assert.equal((await list("chat")).version, 2);
     assert.equal(legacy.length, 0);
     await hook({ op: "rm", name: "report", version: 1 });
     assert.equal(await list("report"), undefined);
+    assert.equal(await status("report"), undefined);
     await task(user, "请只回复：撤销后 C73");
     await until(async () => (await completed(user)) === 2);
     assert.equal(requests.length, 2);
