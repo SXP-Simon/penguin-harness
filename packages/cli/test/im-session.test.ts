@@ -98,6 +98,16 @@ test("IM verifies the original session before creating a fresh one for the same 
       approvalMode: "deny-all",
       workspace: old.workspace,
     });
+    const fromUser = server.addSession({ approvalMode: "deny-all", source: "user" });
+    await manage({ ...request, sessionId: fromUser.sessionId, rotate: true });
+    expect(server.requests.filter((x) => x.method === "POST").at(-1)?.body).not.toHaveProperty(
+      "source",
+    );
+    const task = server.addSession({ approvalMode: "deny-all", source: "cli", archived: true });
+    await manage({ ...request, sessionId: task.sessionId, rotate: true });
+    expect(server.requests.filter((x) => x.method === "POST").at(-1)?.body).toMatchObject({
+      source: "cli",
+    });
     Object.assign(server.agents[0]!, { toolCount: 1 });
     await expect(manage({ ...request, rotate: true })).rejects.toThrow("isolated_agent_required");
   } finally {

@@ -63,7 +63,9 @@ export function localIMSession(t: Messages): NonNullable<CliCommandContext["imSe
       modelId: prior.modelId,
       provider: prior.provider,
       approvalMode: mode,
-      ...(outputOnly ? {} : { source: "cli" as const }),
+      // Keep a normal, visible conversation in the user's session picker.
+      // A background CLI conversation remains a background conversation.
+      ...(outputOnly || canObserve(prior) ? {} : { source: "cli" as const }),
     });
     if (!valid(next) || !next.sessionId || next.sessionId === sessionId)
       throw Error("unsafe_session");
