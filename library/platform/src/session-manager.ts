@@ -1610,6 +1610,7 @@ export class SessionManager {
     sessionId: string,
     input: AmspRecord[],
     opts?: {
+      initialTitle?: string;
       queueIfBusy?: boolean;
       interrupt?: boolean;
       steerIfBusy?: boolean;
@@ -1706,6 +1707,7 @@ export class SessionManager {
         entry,
         hooks.length > 0 ? await withPromptHooks(entry.session, input, hooks) : input,
         opts?.driver ?? null,
+        opts?.initialTitle,
       );
       return { sessionId: entry.sessionId, queued: false };
     });
@@ -1936,7 +1938,12 @@ export class SessionManager {
    * `driver` is the signed-in person who started this run, null for a run nobody started; it
    * holds until the run ends (drive's finally) or someone else steers it (steerRunning).
    */
-  private launchTask(entry: RuntimeEntry, input: AmspRecord[], driver: string | null = null): void {
+  private launchTask(
+    entry: RuntimeEntry,
+    input: AmspRecord[],
+    driver: string | null = null,
+    initialTitle?: string,
+  ): void {
     // Every Task starts here — a retry, a queued follow-up, a background notice's delivery.
     assertNotStranded(entry);
     const ac = new AbortController();
@@ -1961,16 +1968,20 @@ export class SessionManager {
       approve,
       signal: ac.signal,
     });
-    // This call's input user text is the whole title source: drive persists its first
+    // An explicit initial title keeps the input out of both title paths.
+    // Otherwise the input user text is the whole title source: drive persists its first
     // words as the immediate fallback and hands it to the LLM as the generation material
     // (user input only — generation never waits for model output; a switch's context from
     // prompt-hooks.ts is the harness's text, not the user's).
-    const userExcerpt = input
-      .filter(isPlainText("user"))
-      .filter((m) => m.payload.sender !== "harness")
-      .map((m) => m.payload.text)
-      .join("\n");
-    entry.running = this.drive(entry, gen, { userExcerpt, echo: input });
+    const userExcerpt =
+      initialTitle !== undefined
+        ? ""
+        : input
+            .filter(isPlainText("user"))
+            .filter((m) => m.payload.sender !== "harness")
+            .map((m) => m.payload.text)
+            .join("\n");
+    entry.running = this.drive(entry, gen, { userExcerpt, initialTitle, echo: input });
   }
 
   /**
@@ -3211,7 +3222,7 @@ export class SessionManager {
   private async drive(
     entry: RuntimeEntry,
     gen: AsyncGenerator<AmspRecord>,
-    titleSource?: { userExcerpt: string; echo?: readonly AmspRecord[] },
+    titleSource?: { userExcerpt: string; initialTitle?: string; echo?: readonly AmspRecord[] },
   ): Promise<void> {
     // The run's log opens before anything of it is published: the input echo included, which
     // is the run's as much as what the generator yields. Every caller flips the status in the
@@ -3225,10 +3236,16 @@ export class SessionManager {
       modelId: entry.modelId,
     };
     // Title policy fires at run start, from the user input alone: the generator persists
-    // the input's first words as an immediate fallback and issues the LLM replacement
+    // the requested initial label or uses the input's first words as an immediate
+    // fallback. Only the latter issues the LLM replacement
     // request without waiting for any model output (maybeGenerate self-guards: manual
     // renames are final, one generation in flight per session).
-    if (titleSource?.userExcerpt.trim()) {
+    if (titleSource?.initialTitle !== undefined) {
+      this.deps.titles?.maybeGenerate(ctx, entry.session, {
+        fallbackText: "",
+        initialTitle: titleSource.initialTitle,
+      });
+    } else if (titleSource?.userExcerpt.trim()) {
       this.deps.titles?.maybeGenerate(ctx, entry.session, {
         fallbackText: titleSource.userExcerpt,
         material: { userText: titleSource.userExcerpt, assistantText: "" },
@@ -4019,6 +4036,7 @@ export abstract class Sessions {
     sessionId: string,
     input: AmspRecord[],
     opts?: {
+      initialTitle?: string;
       queueIfBusy?: boolean;
       interrupt?: boolean;
       steerIfBusy?: boolean;
