@@ -56,6 +56,10 @@ await groupProbe(world, credentials, [
 
 普通群消息仅供观察，不交给原桥回复。通过 `world watch qq/dev --event message` 临时观察，或另建观察订阅。回复和媒体消费者只能使用 mention。全量帧按 [AstrBot 的结构化点名判定](https://github.com/AstrBotDevs/AstrBot/blob/a3f2be5fc81fd75d316166a5110af7ee8ba8f800/astrbot/core/platform/sources/qqofficial/qqofficial_platform_adapter.py#L1065-L1099) 参考实现，正文写账号名不算点名。
 
+### 语音转写验证
+
+QQ 语音附件的 asr_refer_text 可通过 media.read 读取。模拟测试覆盖 voice 与 audio/silk、没有录音链接、纯空白、无关文件伪装成转写、多段顺序和每段最多 8000 个 UTF-16 码元。空白或缺失保留空位，供 Trigger 提示用户补文字。回环用例同时验证其他消费者和确认后的原消费者都不能读取。未进行真机录音，不能据此判断账号的转写可用率或准确率。
+
 ### 接收范围与模型验证
 
 - 附件最多取前四项。图片按文件头识别 PNG、JPEG、GIF、WebP，每张最多 2 MiB。文本文件只读 UTF-8，最大 32 KiB，支持 text/*、txt、md、csv、json。下载只允许指定 HTTPS 域名，不跟随重定向。

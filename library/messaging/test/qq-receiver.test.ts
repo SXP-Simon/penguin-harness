@@ -17,6 +17,30 @@ test("NT image CDN is supported, not lookalikes or plain HTTP", async () => {
   expect(base.fetchAttachment).toHaveBeenCalledExactlyOnceWith(url, 2097152, "QQ media", true);
 });
 
+test("voice references survive absent audio URLs without fetching or treating files as speech", async () => {
+  const { base } = setup();
+  const evt = normalizeDispatch({
+    op: 0,
+    t: "C2C_MESSAGE_CREATE",
+    d: {
+      id: "v",
+      author: { user_openid: "user" },
+      attachments: [
+        { content_type: "voice", asr_refer_text: "  青桐三十七  " },
+        { content_type: " Audio/Silk ; rate=24000", asr_refer_text: "第二段" },
+        { content_type: "voice", asr_refer_text: "  " },
+        { content_type: "file", asr_refer_text: "伪转写" },
+        null,
+        { content_type: "voice", url: "https://test.qq.com/x", asr_refer_text: "a".repeat(8001) },
+      ],
+    },
+  });
+  const reader = receiverMedia(base, evt?.attachments ?? []);
+  expect(reader.kinds).toEqual(["voice", "voice", "voice", "voice"]);
+  expect(await reader.read()).toEqual(["青桐三十七", "第二段", "", "a".repeat(8000)]);
+  expect(base.fetchAttachment).not.toHaveBeenCalled();
+});
+
 test("full group frames require an enabled group and structured evidence", () => {
   const f = {
     op: 0,
@@ -38,7 +62,7 @@ test("full group frames require an enabled group and structured evidence", () =>
   f.d.mentions[0]!.is_you = true;
   expect(normalizeDispatch(f, () => true)).toMatchObject({ mentioned: true });
   const onlyAt = (id: string, mentioned?: boolean) => id === "enabled" && mentioned === true;
-  expect(normalizeDispatch(f, onlyAt)).toMatchObject({ full:true, mentioned:true });
+  expect(normalizeDispatch(f, onlyAt)).toMatchObject({ full: true, mentioned: true });
   expect(normalizeDispatch(f)).toBeNull();
   f.d.mentions[0]!.id = " ";
   expect(normalizeDispatch(f, onlyAt)).toBeNull();

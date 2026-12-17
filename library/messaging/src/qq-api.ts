@@ -131,7 +131,7 @@ export interface QQInboundEvent {
  * fetches are what the Agent actually gets.
  */
 export interface QQAttachment {
-  /** Download URL, already carrying a scheme (the platform sometimes omits it). */
+  /** Download URL with scheme. Empty only for voice references without an audio link. */
   url: string;
   filename?: string;
   contentType?: string;
@@ -1114,7 +1114,7 @@ export function normalizeDispatch(
 }
 
 /**
- * The platform's `attachments` array, reduced. An entry with no URL is unusable and dropped;
+ * Voice text is inline, so a recording URL is optional. Other media require a URL;
  * a URL without a scheme (`//host/path`, which older payloads carry) gets `https:`, and a
  * scheme other than http(s) is dropped rather than handed to fetch.
  */
@@ -1122,15 +1122,20 @@ function attachmentsOf(raw: unknown): QQAttachment[] {
   if (!Array.isArray(raw)) return [];
   const out: QQAttachment[] = [];
   for (const item of raw as Array<Record<string, unknown>>) {
+    if (!item || typeof item !== "object") continue;
     const rawUrl = typeof item?.url === "string" ? item.url.trim() : "";
-    if (rawUrl === "") continue;
     const url = rawUrl.startsWith("//") ? `https:${rawUrl}` : rawUrl;
-    if (!/^https?:\/\//i.test(url)) continue;
+    if (url && !/^https?:\/\//i.test(url)) continue;
     const str = (v: unknown): string | undefined =>
       typeof v === "string" && v !== "" ? v : undefined;
     const filename = str(item.filename);
-    const contentType = str(item.content_type);
-    const asrText = str(item.asr_refer_text)?.trim();
+    const type = str(item.content_type);
+    const mime = type?.split(";")[0]?.trim().toLowerCase();
+    const voice = mime === "voice" || mime?.startsWith("audio/");
+    if (!url && !voice) continue;
+    const asrText = voice ? str(item.asr_refer_text)?.trim() : undefined;
+    // Canonical voice never produces a download handle in the legacy bridge.
+    const contentType = voice && (!url || asrText || mime === "voice") ? "voice" : type;
     out.push({
       url,
       ...(filename !== undefined ? { filename } : {}),

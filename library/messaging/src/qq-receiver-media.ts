@@ -6,7 +6,7 @@ import { sniffImageMime } from "./media.js";
 export function receiverMedia(transport: QQTransport, input: QQAttachment[]) {
   const items = input.slice(0, 4);
   const kinds = items.map((a) => {
-    const mime = a.contentType?.split(";")[0]?.toLowerCase();
+    const mime = a.contentType?.split(";")[0]?.trim().toLowerCase();
     if (mime === "voice" || mime?.startsWith("audio/")) return "voice";
     if (mime?.startsWith("image/")) return "image";
     if (mime?.startsWith("text/") || /\.(txt|md|csv|json)$/i.test(a.filename ?? "")) return "file";

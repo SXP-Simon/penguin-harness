@@ -42,11 +42,10 @@ const frame = (socket, t, s, extra = {}) =>
                 { content_type: "image/jpeg", url: "https://test.qpic.cn/x?secret" },
                 {
                   content_type: "voice",
-                  url: "https://test.qq.com/audio",
                   asr_refer_text: "语音文本",
                 },
                 { content_type: "file", url: "https://test.qq.com/text", filename: "private.txt" },
-                { content_type: "voice", url: "https://test.qq.com/no-transcript" },
+                { content_type: "audio/silk", asr_refer_text: "  " },
               ],
             }
           : {}),
@@ -145,6 +144,8 @@ await host(world, { appId, channels }, async ({ transport, call }) => {
       "",
     ]);
     assert.equal(downloads.length, 2);
+    const request = { ...dm, eventId: second.event.eventId, deliveryId: second.deliveryId };
+    await assert.rejects(call("media.read", { ...request, consumer: "foreign" }));
     assert.equal(first.event.text, "group");
     assert.equal(second.event.text, "dm");
     assert.notEqual(first.event.key, second.event.key);
@@ -156,6 +157,8 @@ await host(world, { appId, channels }, async ({ transport, call }) => {
     await until(() => received.length === 4);
     assert.equal(await call("inbox.pull", group), null);
     assert.deepEqual(await call("inbox.pull", dm), second);
+    await call("inbox.ack", request);
+    await assert.rejects(call("media.read", request), /no_media_access/);
     assert.equal((await call("status")).gaps, 1);
     assert.equal((await call("status")).connection, "ready");
     const limited = { ...group, on: "qq/limited", subscription: "limited" };
