@@ -26,6 +26,7 @@ export function controls(
   admin: string,
   grants: Record<string, string> = {},
   agent?: string,
+  conversation = false,
 ) {
   secret(admin);
   const serviceTokens = new Set([process.env.WORLD_TOKEN, process.env.PENGUIN_API_TOKEN]);
@@ -105,10 +106,12 @@ export function controls(
     }
     const key = /^Bearer ([A-Za-z0-9_-]+)$/.exec(req.headers.authorization ?? "")?.[1];
     const session = key ? sessions.get(key) : undefined;
-    const tool = agent !== undefined && key === agent && req.url === "/v1/hook";
+    const current =
+      conversation && req.url === "/v1/current" && agent !== undefined && key === agent;
+    const tool = agent !== undefined && key === agent && (req.url === "/v1/hook" || current);
     if (
       req.method !== "POST" ||
-      (req.url !== "/v1/hook" && req.url !== "/im/hook" && req.url !== "/v2/hook") ||
+      (!current && req.url !== "/v1/hook" && req.url !== "/im/hook" && req.url !== "/v2/hook") ||
       req.headers.origin ||
       req.headers["content-type"] !== "application/json" ||
       (key !== admin && !session && !tool)
@@ -125,6 +128,13 @@ export function controls(
       const input = JSON.parse(Buffer.concat(parts).toString());
       if (req.url === "/v2/hook") check(input?.op === "set", "unknown_operation");
       if (tool) {
+        if (current) {
+          try {
+            return send(200, { result: await worker.agentAction(input) });
+          } catch {
+            return send(400, { error: "denied" });
+          }
+        }
         check(
           input?.op === "rotate" &&
             input.current === true &&

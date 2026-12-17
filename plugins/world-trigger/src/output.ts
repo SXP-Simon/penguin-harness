@@ -71,7 +71,7 @@ export class Output {
           subscription: feed.subscription,
           deliveryId: event.deliveryId,
           eventId: event.eventId,
-          ...(cap.maxMessages > 1 ? { idempotencyKey: id } : {}),
+          ...(!explicit && cap.maxMessages > 1 ? { idempotencyKey: id } : {}),
         })) as { replied: string };
         check(r?.replied === event.eventId, "wrong_receipt");
       } else {

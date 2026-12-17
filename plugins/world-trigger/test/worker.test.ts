@@ -557,3 +557,128 @@ test("replayed quotes, model output, self events, unauthorized users and ambiguo
   expect(hooks.get("chat")?.version).toBe(1);
   hooks.close();
 });
+
+test("conversation actions use the current task once, bind approved text and suppress auto reply", async () => {
+  const admin = "x".repeat(42),
+    agent = "y".repeat(42);
+  let port = 0;
+  const post = async (body: unknown, token = agent) => {
+    const r = await fetch("http://127.0.0.1:" + port + "/v1/current", {
+      method: "POST",
+      headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    return r.json();
+  };
+  const seen: unknown[] = [];
+  let last: unknown;
+  const { worker, m, hooks, push, cycle, replies, audit } = fixture(
+    async ({ sessionId, text, approveCurrentAction: approve, approveCurrentRotation: rotate }) => {
+      const event = JSON.parse(text).origin.eventId;
+      const inspect = { op: "inspect" as const, event };
+      const reply = { op: "reply" as const, event, text: "approved" };
+      last = reply;
+      seen.push(
+        await post(inspect, admin),
+        await post(inspect),
+        await approve!(inspect),
+        await post(inspect),
+        await post(inspect),
+        await approve!(inspect),
+        await approve!({ ...reply, event: "a".repeat(64) }),
+        await approve!(reply),
+        await post({ ...reply, scope: "other" }),
+        await post({ ...reply, text: "modified" }),
+        await rotate!(event),
+        await post(reply),
+        await post(reply),
+        await approve!(reply),
+      );
+      return { sessionId: sessionId!, text: "should not auto send" };
+    },
+  );
+  const server = controls(worker, admin, {}, agent, true);
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  port = (server.address() as AddressInfo).port;
+  const denied = { error: "denied" };
+  try {
+    await m.set(chat);
+    push("action", "reply now");
+    await cycle();
+    expect(seen).toEqual([
+      denied,
+      denied,
+      true,
+      {
+        result: { kind: "group", match: "mention", automatic: "final", reply: true, rotate: true },
+      },
+      denied,
+      false,
+      false,
+      true,
+      denied,
+      denied,
+      false,
+      { result: { replied: true } },
+      denied,
+      false,
+    ]);
+    expect(await post(last)).toEqual(denied);
+    expect(audit).toContain("agent_replied");
+    expect(replies).toEqual(["approved"]);
+  } finally {
+    server.close();
+    hooks.close();
+  }
+});
+
+test("an expired, inactive or replaced grant cannot send or switch to automatic output", async () => {
+  for (const mode of ["expired", "rebound", "ended", "each", "no_origin"]) {
+    const seen: unknown[] = [];
+    let last: unknown;
+    const { worker, m, hooks, push, cycle, replies, expire } = fixture(
+      async ({ sessionId, text, approveCurrentAction: approve }) => {
+        const event = JSON.parse(text).origin.eventId;
+        const reply = { op: "reply" as const, event, text: "explicit" };
+        last = reply;
+        seen.push(await approve!(reply));
+        if (mode === "expired") expire();
+        if (mode === "rebound") await m.set({ ...chat, session: "s3", version: 1 });
+        if (mode !== "ended") seen.push(await worker.agentAction(reply).catch(() => "denied"));
+        return { sessionId: sessionId!, text: "late" };
+      },
+    );
+    try {
+      if (mode === "each") {
+        const orig = m.call;
+        vi.spyOn(m, "call").mockImplementation(async (a, v) => {
+          const data = await orig(a, v);
+          return a === "ls"
+            ? {
+                ...(data as object),
+                output: {
+                  origin: { on: ["mention"], maxMessages: 4, maxChars: 1500, markdown: false },
+                },
+              }
+            : data;
+        });
+      }
+      await m.set({
+        ...chat,
+        ...(mode === "each"
+          ? { emit: "each" as const }
+          : mode === "no_origin"
+            ? { back: "none" as const }
+            : {}),
+      });
+      push(mode, "explicit");
+      await cycle();
+      if (mode === "ended") seen.push(await worker.agentAction(last).catch(() => "denied"));
+      expect(seen).toEqual([!["each", "no_origin"].includes(mode), "denied"]);
+      expect(replies).toEqual([]);
+    } finally {
+      hooks.close();
+    }
+  }
+});

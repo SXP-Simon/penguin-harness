@@ -1,4 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { CurrentGrants, actionOf, type CurrentAction } from "./current-action.js";
 import { check } from "./delivery.js";
 import { commands } from "./command-map.js";
 import { Output, type Watch } from "./output.js";
@@ -9,7 +10,14 @@ import type { Hook } from "./hooks.js";
 import { Manager, incoming, admitted, type Input, type Feed } from "./manager.js";
 
 type Audit = (status: string, hook?: string) => void;
-type Active = { input: Input; feed: Feed; hook: Hook; result?: Hook; approvedUntil?: number };
+type Active = {
+  input: Input;
+  feed: Feed;
+  hook: Hook;
+  result?: Hook;
+  grants: CurrentGrants;
+  sent?: boolean;
+};
 type Observation = { eventId: string; sender: string; text: string; at: number };
 const receipt = (f: Feed) => ({ consumer: f.consumer, subscription: f.subscription });
 
@@ -102,32 +110,78 @@ export class Worker {
   }
   // A configured tool process alone cannot rotate. Only the host can approve
   // one native call from this exact Task. The public event id is not a grant.
-  private async approve(a: Active, eventId: string) {
-    if (
-      eventId !== a.input.eventId ||
-      this.active.get(eventId) !== a ||
-      a.approvedUntil !== undefined
-    )
-      return false;
+  private async approve(
+    a: Active,
+    eventId: string,
+    action: CurrentAction | { op: "rotate" } = { op: "rotate" },
+  ) {
+    if (eventId !== a.input.eventId || this.active.get(eventId) !== a) return false;
     try {
+      if (action.op !== "rotate") actionOf(action);
+      if (action.op === "reply" && (!(await this.canReply(a)) || action.event !== eventId))
+        return false;
       const current = await this.context(a.hook.session);
       if (
         current.eventId !== eventId ||
         this.active.get(eventId) !== a ||
-        a.approvedUntil !== undefined
+        !a.grants.approve(action, this.now())
       )
         return false;
-      a.approvedUntil = this.now() + 10000;
       this.audit("agent_approved", a.hook.name);
       return true;
     } catch {
       return false;
     }
   }
+  private async canReply(a: Active) {
+    return (
+      a.hook.back === "origin" &&
+      plan(a.hook).emit !== "each" &&
+      (await this.refresh(a.feed, a.input))?.replyAvailable === true
+    );
+  }
+  async agentAction(value: unknown) {
+    const action = actionOf(value);
+    const a = this.active.get(action.event);
+    check(a && !this.stopped, "denied");
+    a.grants.take(action, this.now());
+    const current = () =>
+      this.active.get(action.event) === a && !this.stopped && this.hooks.matches(a.hook);
+    const valid = async () =>
+      current() && (await this.context(a.hook.session)).eventId === action.event;
+    const reply = await this.canReply(a);
+    check(await valid(), "denied");
+    if (action.op === "inspect") {
+      this.audit("agent_inspected", a.hook.name);
+      return {
+        kind: a.input.kind,
+        match: a.hook.on,
+        automatic: plan(a.hook).emit,
+        reply,
+        rotate: true,
+      };
+    }
+    check(reply, "denied");
+    const count = await this.output.route(
+      a.hook,
+      { taskId: action.event, index: 1, text: action.text, final: true },
+      current,
+      {
+        event: a.input,
+        feed: a.feed,
+        check: async () => (await this.canReply(a)) && (await valid()),
+      },
+      true,
+    );
+    check(count === 1, "denied");
+    a.sent = true;
+    this.audit("agent_replied", a.hook.name);
+    return { replied: true };
+  }
   async agentRotate(eventId: string) {
     const a = this.active.get(eventId);
-    check(a && a.approvedUntil && a.approvedUntil > this.now() && !this.stopped, "denied");
-    a.approvedUntil = 0;
+    check(a && !this.stopped, "denied");
+    a.grants.take({ op: "rotate" }, this.now());
     await this.current(eventId, a.hook.session);
     this.audit("agent_rotated", a.hook.name);
     return { rotated: true };
@@ -178,7 +232,7 @@ export class Worker {
     try {
       const h = this.manager.candidate(e);
       if (h.on !== feed.match) return;
-      await this.rotate({ input: e, feed, hook: h });
+      await this.rotate({ input: e, feed, hook: h, grants: new CurrentGrants() });
       this.audit("rotated", h.name);
     } catch {
       this.hooks.refuseRotation(e.eventId);
@@ -224,7 +278,7 @@ export class Worker {
       if (!this.hooks.matches(h) || this.stopped) throw Error("stale_hook");
       try {
         if (this.manager.candidate(e).id === h.id)
-          this.active.set(e.eventId, { hook: h, feed: f, input: e });
+          this.active.set(e.eventId, { hook: h, feed: f, input: e, grants: new CurrentGrants() });
       } catch {
         /* A normal Task needs no control grant. */
       }
@@ -236,7 +290,11 @@ export class Worker {
         ...prompt,
         ...(policy.emit === "each" ? { onPublicText: each } : {}),
         ...(a?.hook.id === h.id
-          ? { approveCurrentRotation: (id: string) => this.approve(a, id) }
+          ? {
+              approveCurrentRotation: (id: string) => this.approve(a, id),
+              approveCurrentAction: (action: CurrentAction) =>
+                this.approve(a, action.event, action),
+            }
           : {}),
       });
       // Close the delegation window before resolving a late reply. A command
@@ -250,13 +308,19 @@ export class Worker {
       check(!failed, "unconfirmed");
       failure = "reply_check_failed";
       const fresh = await this.refresh(f, e);
-      if (policy.emit === "final" && fresh?.replyAvailable && this.hooks.matches(h)) {
+      if (
+        !a?.grants.replying &&
+        policy.emit === "final" &&
+        fresh?.replyAvailable &&
+        this.hooks.matches(h)
+      ) {
         failure = "reply_unconfirmed";
         await publish(result.text, true);
       }
       this.hooks.finish(h, e.eventId, !!fresh, false);
-      if (sent) return;
-      if (!fresh) this.audit("input_expired", h.name);
+      if (sent || a?.sent) return;
+      if (a?.grants.replying) this.audit("agent_reply_unconfirmed", h.name);
+      else if (!fresh) this.audit("input_expired", h.name);
       else if (!this.hooks.matches(h)) this.audit("stale_hook", h.name);
       else if (h.back === "origin" && !fresh.replyAvailable)
         this.audit("reply_not_available", h.name);

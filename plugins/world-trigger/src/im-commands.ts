@@ -114,7 +114,13 @@ export function registerIM(
       try {
         unlock = workerLock(resolve(o.db));
         life = lifetime();
-        server = controls(worker, admin, grants, process.env.WORLD_AGENT_TOKEN);
+        server = controls(
+          worker,
+          admin,
+          grants,
+          process.env.WORLD_AGENT_TOKEN,
+          process.env.WORLD_AGENT_PROFILE === "conversation",
+        );
         server.listen(port, "127.0.0.1");
         await once(server, "listening");
         life.ready(port);
