@@ -82,6 +82,9 @@ test("real CLI parser + protected operator service, reverse lookup, versioned ch
   try {
     const scope = "fs1/team/thread/42";
     const set = "set chat --scope " + scope + " --session s1";
+    await expect(cli(set + " --scope-id bad")).rejects.toThrow("invalid_selection");
+    await expect(cli(set + " --scope-id " + "a".repeat(64))).rejects.toThrow("scope_mismatch");
+    expect(await cli("ls")).toEqual([]);
     expect(await cli(set + " --back origin")).toMatchObject({
       version: 1,
       on: "mention",

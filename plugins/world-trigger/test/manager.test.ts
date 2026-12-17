@@ -52,6 +52,21 @@ const fixture = () => {
   );
   return { hooks, session, manager };
 };
+test("a stale picker cannot bind a new occupant of the same address or even inspect a session", async () => {
+  const { hooks, manager, session } = fixture();
+  try {
+    await expect(manager.set(spec, digest(["old"]))).rejects.toThrow("scope_mismatch");
+    expect(session).not.toHaveBeenCalled();
+    expect(hooks.list()).toHaveLength(0);
+    const h = await manager.set(spec, key);
+    await expect(
+      manager.set({ ...spec, version: 1, session: "s2" }, digest(["old"])),
+    ).rejects.toThrow("scope_mismatch");
+    expect(hooks.get(spec.name)).toEqual(h);
+  } finally {
+    hooks.close();
+  }
+});
 test("rename follows the stable key, never a new occupant of the old path", async () => {
   const hooks = new Hooks(":memory:", "p");
   let current = { ...row, on: String(row.on) };

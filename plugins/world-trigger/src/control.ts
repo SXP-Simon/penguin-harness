@@ -12,7 +12,7 @@ export type Request =
       current?: boolean;
       status?: boolean;
     }
-  | ({ op: "set" } & Omit<SetHook, "scope"> & { scope?: string })
+  | ({ op: "set" } & Omit<SetHook, "scope"> & { scope?: string | { on: string; key: string } })
   | { op: "rm"; name: string; version: number }
   | { op: "rotate"; name?: string; version?: number; current?: boolean; event?: string };
 
@@ -105,7 +105,22 @@ export function controls(
           return worker.watches?.refresh(next) ?? next;
         }
         if (p.on === "none") check(worker.watches, "output_host_required");
-        const h = await manager.set({ ...p, scope: p.scope });
+        // Old hosts reject a non-string path. Never let an optional top-level
+        // field turn a checked selection into an unchecked name on downgrade.
+        const selected = typeof p.scope === "string" ? undefined : p.scope;
+        if (typeof p.scope !== "string")
+          check(
+            selected &&
+              typeof selected.on === "string" &&
+              typeof selected.key === "string" &&
+              /^[a-f0-9]{64}$/.test(selected.key) &&
+              Object.keys(selected).length === 2,
+            "invalid_selection",
+          );
+        const h = await manager.set(
+          { ...p, scope: typeof p.scope === "string" ? p.scope : p.scope.on },
+          selected?.key,
+        );
         return worker.watches?.refresh(h) ?? h;
       }
       case "rm": {
@@ -189,7 +204,7 @@ export async function request(
   const v2 =
     (input.op === "ls" && input.status === true) ||
     (input.op === "set" &&
-      (input.scope === undefined ||
+      (typeof input.scope !== "string" ||
         input.on === "none" ||
         input.back === "scope" ||
         input.emit !== undefined ||

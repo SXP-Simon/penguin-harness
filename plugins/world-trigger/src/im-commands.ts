@@ -45,6 +45,7 @@ export function registerIM(
     .command("set <name>")
     .description("Configure a binding, or change only its session with --session and --if-version")
     .option("--scope <path>")
+    .option("--scope-id <key>", "Require the same destination returned by world ls")
     .requiredOption("--session <id>")
     .option("--on <event>", "mention (default), message or none")
     .option("--back <target>", "none (default), origin or scope")
@@ -66,7 +67,7 @@ export function registerIM(
       return invoke({
         op: "set",
         name,
-        scope: o.scope,
+        scope: o.scopeId === undefined ? o.scope : { on: o.scope, key: o.scopeId },
         session: o.session,
         on: o.on ?? "mention",
         back: o.back ?? "none",

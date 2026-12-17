@@ -144,8 +144,11 @@ export class Manager {
       }).catch(() => {});
     }
   }
-  async set(o: SetHook) {
-    return this.apply(o, await this.resource(o.scope));
+  async set(o: SetHook, expectedKey?: string) {
+    const row = await this.resource(o.scope);
+    // The picker may have stayed open while an alias was reassigned.
+    check(expectedKey === undefined || row.key === expectedKey, "scope_mismatch");
+    return this.apply(o, row);
   }
   // Changing only the session must preserve the stored source and policy.
   // The alias could already belong to a different conversation. Resolve by
