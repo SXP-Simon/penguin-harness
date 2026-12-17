@@ -93,7 +93,8 @@ export async function host(world, config, run, feishuConfig) {
       assert.equal(packet.simulated, false);
       return packet.data;
     };
-    await run({ receiver, transport, call, feishu });
+    const { sdk } = tree.api("FeishuSdkProvider", "feishuSdk");
+    await run({ receiver, transport, call, feishu, sdk });
   } finally {
     tree?.dispose();
     resources.disposeAll();
