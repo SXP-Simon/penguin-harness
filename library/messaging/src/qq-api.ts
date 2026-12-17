@@ -26,12 +26,11 @@
  *      made Feishu a long connection and Telegram a long poll. So this seam opens a
  *      WebSocket, identifies with the group-and-C2C intent, heartbeats, and resumes.
  *
- * A THIRD property does not live here but is worth naming from the transport, because it
- * is the reason `QQSendArgs` has no "just send" shape: QQ has no free outbound. Every send
- * this product makes is a PASSIVE REPLY carrying the `msg_id` of an inbound message, and
- * that is a budget — see qq-connector.ts, which owns the accounting.
+ * QQSendArgs is exclusively for replies with an inbound msg_id. Proactive
+ * text is a separate, permission-gated operation for the World receiver.
  */
 import { userAgent } from "@prismshadow/penguin-core";
+import { qqAccess, type QQAccess } from "./qq-proactive.js";
 import { WebSocket } from "undici";
 import {
   MessagingChannelError,
@@ -181,7 +180,7 @@ export interface QQSendArgs {
 export type QQUploadFileArgs = QQUploadArgs;
 
 /** OpenAPI half of the seam, bound to one credential pair. Every method throws on failure with a readable reason. */
-export interface QQBotClient {
+export interface QQBotClient extends Partial<QQAccess> {
   /**
    * Credential check: exchanges the App ID / App Secret for an access token. The platform
    * has no cheaper "who am I" call — and no call at all that identifies the bot by name —
@@ -576,6 +575,7 @@ function createProductionClient(
 
   return {
     tokens,
+    ...qqAccess(QQ_API_BASE, tokens, userAgent),
     async checkCredentials(): Promise<void> {
       await tokens.get();
     },
