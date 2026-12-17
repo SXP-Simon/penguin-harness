@@ -122,7 +122,19 @@ export async function hookHost({ trigger, port, projectId, agentId, workspace, c
   }
   async function invoke(args, token = env.PENGUIN_IM_TOKEN) {
     const { stdout } = await promisify(execFile)(process.execPath, [cli, "im", "hook", ...args], {
-      env: { ...env, PENGUIN_IM_TOKEN: token },
+      // A client only needs the address of the worker and its own grant.
+      cwd: root,
+      env: {
+        PATH: process.env.PATH,
+        SystemRoot: process.env.SystemRoot,
+        HOME: root,
+        USERPROFILE: root,
+        TEMP: root,
+        TMP: root,
+        PENGUIN_HOME: join(root, "client"),
+        PENGUIN_IM_PORT: local,
+        PENGUIN_IM_TOKEN: token,
+      },
       windowsHide: true,
       timeout: 30000,
     }).catch(() => {

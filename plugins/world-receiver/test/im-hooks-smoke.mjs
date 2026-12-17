@@ -85,10 +85,14 @@ await host(world, { appId, alias: "qq1", channels }, async ({ receiver }) => {
       const count = (status) => log.filter((x) => x.status === status).length;
       const wait = async (status, n) =>
         until(() => {
-          if (log.some((x) => /failed|unavailable/.test(x.status)))
-            throw Error("unexpected " + log.at(-1).status);
+          const failure = log.find((x) =>
+            /failed|unavailable|unconfirmed|timeout|incomplete|expired|unsafe_session|session_busy|reply_not_available/.test(
+              x.status,
+            ),
+          );
+          if (failure) throw Error("unexpected " + failure.status);
           return count(status) >= n;
-        });
+        }, 55000);
       console.log("3 hooks ready, reverse lookups and observer grant checked");
       assert.equal(await deliver("four", "silent", "outside", false), null);
       await deliver("four", "at4", "four");
