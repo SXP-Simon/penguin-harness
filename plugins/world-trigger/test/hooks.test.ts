@@ -115,6 +115,23 @@ test("separate claims by hook, one reply and no stale completions after rotate",
   expect(h.finish(next, "fresh", true)).toBe(false);
   h.close();
 });
+test("a new holder of the same name cannot read a previous rotation", async () => {
+  const h = new Hooks(":memory:", "p");
+  h.set(chat);
+  const next = await h.rotate("chat", 1, async () => "s3", "old");
+  h.set({ ...chat, key: "b".repeat(64), scope: "qq1/other", session: "s4" }, next.version);
+  await expect(h.rotate("chat", 3, async () => "forbidden", "old")).rejects.toThrow(
+    "wrong_rotation",
+  );
+  h.remove("chat", 3);
+  const other = h.set(chat);
+  await expect(h.rotate("chat", other.version, async () => "forbidden", "old")).rejects.toThrow(
+    "wrong_rotation",
+  );
+  expect(h.get("chat")).toEqual(other);
+  h.close();
+});
+
 test("failed allocation and concurrent changes leave the current binding intact", async () => {
   const h = new Hooks(":memory:", "p");
   const a = h.set(chat);

@@ -246,7 +246,13 @@ export class Hooks {
         if (previous) {
           check(previous.state === "completed", "rotation_unconfirmed");
           const result: Hook = JSON.parse(String(previous.result));
-          check(result.name === name, "wrong_rotation");
+          // A name may have been rebound to a different scope or recreated.
+          // Its new owner must not receive a previous Session's identifier.
+          const current = this.get(name);
+          check(
+            result.name === name && current?.id === result.id && current.key === result.key,
+            "wrong_rotation",
+          );
           return { previous: result };
         }
       }
