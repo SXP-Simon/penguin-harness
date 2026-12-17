@@ -81,6 +81,71 @@ test("an in-flight creation cannot overwrite a fixed conversation, and unbinding
   expect(h.list()).toEqual([pinned]);
   h.close();
 });
+test("pausing one topic leaves both pending and in-flight creation in the other intact", async () => {
+  const h = new Hooks(":memory:", "p");
+  install(h);
+  const [a, b] = h.accounts.pending();
+  h.accounts.toggle("team", 1, b!.key);
+  const active = await h.accounts.allocate(a!, async () => {
+    h.accounts.toggle("team", 2, b!.key, { epoch: "world", seq: 12 });
+    return "s_topic_a";
+  });
+  expect(active).toMatchObject({
+    managedBy: "team",
+    session: "s_topic_a",
+    key: a!.key,
+    after: a!.after,
+  });
+  const make = vi.fn(async () => "never");
+  await expect(h.accounts.allocate(b!, make)).rejects.toThrow("stale_account");
+  expect(make).not.toHaveBeenCalled();
+  expect(h.accounts.pending()).toMatchObject([{ key: b!.key, after: { epoch: "world", seq: 12 } }]);
+  expect(h.accounts.find("team")?.version).toBe(3);
+  h.close();
+});
+
+test("a sibling pause cannot strand an allocated Session, but pausing its own topic revokes it", async () => {
+  const h = new Hooks(":memory:", "p");
+  install(h);
+  const [a, b] = h.accounts.pending();
+  await h.accounts.allocate(a!, async () => {
+    h.accounts.toggle("team", 1, b!.key);
+    return "kept";
+  });
+  h.accounts.toggle("team", 2, b!.key, { epoch: "world", seq: 10 });
+  const resumed = h.accounts.pending()[0]!;
+  await expect(
+    h.accounts.allocate(resumed, async () => {
+      h.accounts.toggle("team", 3, b!.key);
+      h.accounts.toggle("team", 4, b!.key, { epoch: "world", seq: 20 });
+      return "revoked";
+    }),
+  ).rejects.toThrow("stale_account");
+  expect(h.list().map((h) => h.session)).toEqual(["kept"]);
+  expect(h.accounts.pending()[0]?.after.seq).toBe(20);
+  h.close();
+});
+
+test("a replacement account policy revokes preserved sibling approvals too", async () => {
+  const h = new Hooks(":memory:", "p");
+  install(h);
+  const [a, b] = h.accounts.pending();
+  h.accounts.toggle("team", 1, b!.key);
+  await expect(
+    h.accounts.allocate(a!, async () => {
+      install(h, { version: 2, back: "none" });
+      return "superseded";
+    }),
+  ).rejects.toThrow("stale_account");
+  expect(h.list()).toHaveLength(0);
+  expect(h.accounts.pending()).toHaveLength(0);
+  expect(h.accounts.preview(catalog, "ema").scopes.map((s) => s.state)).toEqual([
+    "allocating",
+    "paused",
+  ]);
+  h.close();
+});
+
 test("restart preserves separate pending, committed and uncertain allocations without retry", async () => {
   const dir = mkdtempSync(join(tmpdir(), "account-rule-"));
   try {

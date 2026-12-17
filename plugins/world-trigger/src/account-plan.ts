@@ -66,6 +66,9 @@ export type AccountRule = {
 };
 export type Entry = {
   after?: Cursor;
+  // The rule version that authorized the current allocation. Older v3
+  // entries inherit the rule version until a sibling changes independently.
+  approvedAt?: number;
   key: string;
   scope: string;
   state: "pending" | "allocating" | "managed" | "paused";

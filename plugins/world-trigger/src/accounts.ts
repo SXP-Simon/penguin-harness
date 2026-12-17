@@ -74,6 +74,8 @@ export class Accounts {
       const e = rule.entries.find((row) => row.key === key);
       if (!e || e.state === "paused") continue;
       e.state = "paused";
+      delete e.approvedAt;
+      delete e.after;
       this.save(rule);
     }
   }
@@ -165,6 +167,14 @@ export class Accounts {
         e.state = "paused";
         delete e.after;
       }
+      // A sibling may be waiting for its first input or for a Session POST
+      // to return. Keep that approval, without reviving this entry's old
+      // activation after a pause/resume. Full account edits rebuild entries.
+      for (const other of rule.entries) {
+        if (other !== e && (other.state === "pending" || other.state === "allocating"))
+          other.approvedAt ??= rule.version;
+      }
+      delete e.approvedAt;
       rule.version = this.access.next(name);
       this.save(rule);
       return rule;
@@ -177,7 +187,7 @@ export class Accounts {
           ? [
               {
                 name,
-                version,
+                version: e.approvedAt ?? version,
                 back,
                 key: e.key,
                 scope: e.scope,
@@ -192,8 +202,12 @@ export class Accounts {
   private transition(p: Pending, from: Entry["state"], to: Entry["state"]) {
     const rule = this.find(p.name),
       entry = rule?.entries.find((e) => e.key === p.key);
-    check(rule && rule.version === p.version && entry?.state === from, "stale_account");
+    check(
+      rule && entry?.state === from && (entry.approvedAt ?? rule.version) === p.version,
+      "stale_account",
+    );
     entry.state = to;
+    if (to === "managed") delete entry.approvedAt;
     this.save(rule);
     return rule;
   }
