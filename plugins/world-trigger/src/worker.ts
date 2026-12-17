@@ -1,5 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { check } from "./delivery.js";
+import { commands } from "./command-map.js";
 import { taskInput, type Runner } from "./dispatch.js";
 import type { Hook } from "./hooks.js";
 import { Manager, incoming, admitted, type Input, type Feed } from "./manager.js";
@@ -22,6 +23,7 @@ export class Worker {
     private readonly run: Runner,
     private readonly audit: Audit = () => {},
     private readonly now: () => number = Date.now,
+    private readonly resolveCommand = commands(),
   ) {}
   private get hooks() {
     return this.manager.hooks;
@@ -274,7 +276,7 @@ export class Worker {
     // queued turn. An observer's copy cannot invoke the Task Hook a second time.
     const e = busy ? pending[1] : head;
     if (!e) return;
-    if (e.text.trim() === "/new") {
+    if (this.resolveCommand(e.text) === "hook.rotate.current") {
       await this.control(f, e);
       await this.ack(f, e);
       return;

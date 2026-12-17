@@ -5,6 +5,7 @@ import type { CliCommandContext } from "@prismshadow/penguin-core/cli";
 import { Hooks } from "./hooks.js";
 import { Manager } from "./manager.js";
 import { Worker } from "./worker.js";
+import { commands } from "./command-map.js";
 import { lifetime, workerLock } from "./lifetime.js";
 import { check, identifier } from "./delivery.js";
 import { controls, imPort, request, secret, type Request } from "./control.js";
@@ -85,6 +86,7 @@ export function registerIM(
       const admin = secret(process.env.PENGUIN_IM_TOKEN);
       const port = imPort();
       const grants = JSON.parse(process.env.PENGUIN_IM_GRANTS ?? "{}");
+      const resolveCommand = commands(process.env.PENGUIN_IM_COMMANDS);
       const target = {
         projectId: identifier(o.projectId),
         agentId: identifier(o.agentId),
@@ -96,6 +98,8 @@ export function registerIM(
         new Manager(hooks, target, ctx.imSession),
         ctx.runTextTask,
         (status, hook) => ctx.stderr.write(JSON.stringify({ status, hook }) + "\n"),
+        Date.now,
+        resolveCommand,
       );
       let life: ReturnType<typeof lifetime> | undefined;
       let unlock: (() => void) | undefined;
