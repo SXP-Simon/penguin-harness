@@ -73,6 +73,9 @@ export function hookPlan(env: NodeJS.ProcessEnv) {
     PENGUIN_IM_PORT: control,
     PENGUIN_IM_TOKEN: token,
     ...agentEnv,
+    ...(env.PENGUIN_IM_COMMANDS !== undefined
+      ? { PENGUIN_IM_COMMANDS: env.PENGUIN_IM_COMMANDS }
+      : {}),
     ...(env.PENGUIN_IM_GRANTS ? { PENGUIN_IM_GRANTS: env.PENGUIN_IM_GRANTS } : {}),
   };
   return { args, env: childEnv, port: Number(control) };

@@ -77,6 +77,9 @@ test("the worker only receives local connection data, not platform or API secret
   expect(plan.args.slice(1, 3)).toEqual(["im", "serve"]);
   expect(plan.env.PENGUIN_IM_TOKEN).toBe(env.WORLD_HOOK_TOKEN);
   expect(plan.env.PENGUIN_WORLD_MANAGED).toBe("1");
+  const mapping = JSON.stringify({ "/fresh": "hook.rotate.current" });
+  expect(hookPlan({ ...env, PENGUIN_IM_COMMANDS: mapping }).env.PENGUIN_IM_COMMANDS).toBe(mapping);
+  expect(plan.env.PENGUIN_IM_COMMANDS).toBeUndefined();
   for (const k of ["PENGUIN_API_TOKEN", "PENGUIN_WORLD_QQ", "NODE_OPTIONS"])
     expect(plan.env[k]).toBeUndefined();
   for (const override of [
