@@ -1,4 +1,5 @@
 import { gateway } from "./gateway.js";
+import { accessPolicy, type Channel, type Access, type Change } from "./qq-access.js";
 import type { Server } from "node:http";
 
 type Inbound = {
@@ -14,6 +15,8 @@ type Inbound = {
 };
 type Connection = { close(): void };
 type Dial = (observer: {
+  onAccess?(client: Access): void;
+  onPermission?(change: Change): void;
   receivesGroup(openid: string, mentioned?: boolean): boolean;
   owns(event: Inbound): boolean;
   onOwned(
@@ -31,6 +34,8 @@ export type Receiver = {
   open(id: string, dial: Dial): Promise<Connection>;
 };
 export type Runtime = {
+  access?(client: Access): void;
+  permission?(change: Change): void;
   receivesGroup?(openid: string, mentioned?: boolean): boolean;
   server: Server;
   owns?(event: Inbound): boolean;
@@ -42,35 +47,45 @@ export type Runtime = {
   state(value: "idle" | "ready" | "connecting" | "interrupted"): void;
 };
 
-export function ownGateway(appId: string, runtime: Runtime): Receiver {
-  return gateway<Parameters<Dial>[0]>(appId, runtime, (current) => ({
-    receivesGroup: (openid, mentioned) =>
-      current() && runtime.receivesGroup?.(openid, mentioned) === true,
-    owns(event) {
-      return !current() || runtime.owns?.(event) === true;
-    },
-    onMedia(event, read) {
-      if (current()) runtime.accept(event, undefined, read);
-    },
-    onOwned(event, reply, read) {
-      if (current())
-        runtime.accept(
-          event,
-          async (text) => {
-            if (!current()) throw Error("receiver_stopped");
-            await reply(text);
-          },
-          read,
-        );
-    },
-    onReady() {
-      if (current()) runtime.state("ready");
-    },
-    onError() {
-      if (current()) runtime.state("interrupted");
-    },
-    onMessage(event) {
-      if (current()) runtime.accept(event);
-    },
-  }));
+export function ownGateway(
+  appId: string,
+  runtime: Runtime,
+  channels: readonly Channel[] = [],
+): Receiver {
+  return gateway<Parameters<Dial>[0]>(appId, runtime, (current) => {
+    const { reset, ...hooks } = accessPolicy(appId, channels, current, runtime);
+    return {
+      ...hooks,
+      receivesGroup: (openid, mentioned) =>
+        current() && runtime.receivesGroup?.(openid, mentioned) === true,
+      owns(event) {
+        return !current() || runtime.owns?.(event) === true;
+      },
+      onMedia(event, read) {
+        if (current()) runtime.accept(event, undefined, read);
+      },
+      onOwned(event, reply, read) {
+        if (current())
+          runtime.accept(
+            event,
+            async (text) => {
+              if (!current()) throw Error("receiver_stopped");
+              await reply(text);
+            },
+            read,
+          );
+      },
+      onReady() {
+        reset();
+        if (current()) runtime.state("ready");
+      },
+      onError() {
+        reset();
+        if (current()) runtime.state("interrupted");
+      },
+      onMessage(event) {
+        if (current()) runtime.accept(event);
+      },
+    };
+  });
 }
