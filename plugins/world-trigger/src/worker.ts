@@ -148,7 +148,7 @@ export class Worker {
     let failure = "input_failed";
     try {
       check(e.text.trim() || e.media.length, "empty_input");
-      const prompt = await taskInput(e, e.text, this.manager.call, f.media);
+      const prompt = await taskInput(e, e.text, this.manager.call, f.media, h.scope);
       if (!this.hooks.matches(h) || this.stopped) throw Error("stale_hook");
       try {
         if (this.manager.candidate(e).id === h.id)

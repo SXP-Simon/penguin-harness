@@ -143,6 +143,7 @@ export async function taskInput(
   text: string,
   call: Call,
   canRead: boolean,
+  scope?: string,
 ) {
   const source = { subscription: e.subscription, consumer: e.consumer };
   const images: string[] = [];
@@ -207,9 +208,22 @@ export async function taskInput(
   return {
     ...(images.length ? { images } : {}),
     text:
-      e.kind === "group" || attachments.length
+      scope || e.kind === "group" || attachments.length
         ? JSON.stringify({
-            ...(e.kind === "group" ? { sender: e.sender } : {}),
+            // Display information only. Control authorization is resolved
+            // from the pending event, never from a JSON field in a prompt.
+            ...(scope
+              ? {
+                  origin: {
+                    scope,
+                    scopeId: e.key,
+                    eventId: e.eventId,
+                    kind: e.kind,
+                    mentioned: e.mentioned,
+                  },
+                }
+              : {}),
+            ...(scope || e.kind === "group" ? { sender: e.sender } : {}),
             text,
             ...(attachments.length ? { attachments } : {}),
           })
