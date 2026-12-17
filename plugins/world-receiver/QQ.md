@@ -1,4 +1,4 @@
-# QQ 收件、原消息回复与验证
+# QQ 收件、原消息回复、主动文本与验证
 
 ## 在 Penguin 配置三条消息绑定
 
@@ -33,7 +33,10 @@
 | 配置 | 只影响本范围的行为 |
 | --- | --- |
 | receive | 群默认 mention。all 接纳已由平台投递的普通消息，不能代替群主开通权限。私聊省略此项 |
-| exclusive | 开启后占用指定会话的点名与私聊输入。未配 reply 时只收不发，旧 QQ 处理器不会再答。无 Hook 时该范围也可能保持静默 |
+| exclusive | 开启后占用指定会话的点名与私聊输入。未配 reply 时不回复该事件，旧 QQ 处理器不会再答。无 Hook 时该范围也可能保持静默 |
+| permissions | 布尔值。单独设为 true 只查询和感知，不能主动发言 |
+| send | 布尔值。默认关闭。true 同时开启权限查询，不能和 permissions 为 false 同用 |
+| targetOpenid | 可选，仅本机配置。用于重启后尚无入站事件时解析目标，必须能复算出同一个 peer |
 | reply | 自动开启独占。只把有效原事件的一次回复许可交给指定订阅。取消 Hook 时不会自动归还给旧处理器 |
 | controllers | 默认空。仅原始私聊或直接点名的发言者有机会执行控制命令。引用、附件、回放和正文自报身份都不能授权 |
 | recent | 可选的 World 最近消息缓存，0 或缺省关闭。1 到 100 为条数，最长一小时，解绑时清除。它和每条 observe 挂载的短期缓存相互独立 |
@@ -43,6 +46,21 @@
 **上线前核对**　用 `world status --json` 确认 ready。上述组合应为 qq-origin-reply。逐群检查 `world ls <scope> --json` 的 exclusive、events、actions 和可用的 reply 描述。先检查 4 人群没有 reply，再用专用测试会话建立挂载。共享只读模式下旧连接器仍可能回复，单独设置 --observe 不能关闭旧连接器。
 
 **回退**　先停止托管的 Worker 或手动 im serve，再调整或移除本机专用范围配置并重启 Receiver。恢复旧路径前先核对其是否会处理真实消息。不要删除旧 Session 和历史。下文保留了按开发阶段记录的实测结果。
+
+## 主动文本与权限
+
+需要 World W69 及以上、当前插件和同分支的 messaging 一起运行。已有配置不会自动增加外发权限。先为对照群设置 `"permissions":true`，只在需要发送的目标增加 `"send":true`。这两个选项均放在对应的 channels 项中，不改变 `receive`、`reply` 或 `exclusive`。私聊同理，使用 `kind: "private"`。开启了主动出口时，单 QQ 服务的 `world status` 模式为 `qq-proactive`。
+
+1. 用 `world ls qq1/group5 --json` 核对目标和 key。只配置指纹时，接收端要先见到一次对应的可信入站或权限事件。原始目标仅驻留内存。需要冷启动就发送时，可单独配置本地目标，勿把该值提交到仓库。
+2. 用 `world ls qq1/group5 --permissions --scope-id <key> --json` 主动刷新。`localSend` 表示本地许可，`proactive` 表示平台允许、拒绝或未知。`receive` 是平台群收件范围，不能扩大本地设置。群和私聊的详情分别见腾讯[群内状态](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_bot_state.get.html)和[用户信息](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_info.get.html)。这里不返回用户资料或群管理权。
+3. 一次性正文走 [World CLI 标准输入](https://github.com/SXP-Simon/world-im/blob/feat/cli-events/SCOPES.md#qq-主动发送)。持续推送仅在确有需要时按 [Trigger 独立输出](https://github.com/SXP-Simon/penguin-harness/blob/feat/world-trigger/plugins/world-trigger/IM-HOOK.md#qq-独立输出) 绑定专用 Session。两种方式都不能绕过逐次平台复查。原事件回复继续走单独的 reply 许可。
+4. 关闭时先移除独立输出挂载，再删除该目标的 `send`，保留 `permissions: true` 可继续只读观察。移除两个开关时一并移除 `targetOpenid`。重新加载后再核对 `actions`。
+
+**动态变化**　网关[主动开关](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_bot_proactive_msg_change.html)与[接收范围](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_bot_recv_scope_change.html)分别更新。兼容群和私聊的 RECEIVE、REJECT 与移除通知。连接失效、解绑或权限变更会使未使用的发送资格失效。撤回通知无法取消已交给平台的请求。断线可能漏事件，普通 ls 是快照，发送时另查。已知拒绝后如错过恢复通知，先显式刷新。
+
+**发送边界**　仅提交一条纯文本，不携带 msg_id、event_id 或回复序号。取得成功状态和非空消息标识才确认。拒绝、限流、审核中、失联都不自动重试。查询本地上限为每实例群每分钟 30 次、私聊每秒 10 次。主动外发每类每分钟 30 条，私聊另限每秒 5 条，每目标每分钟 20 条、滚动 24 小时 1000 条。这些内存保护不会跨实例或重启合并，平台可能更早拒绝。
+
+**离线复核**　在仓库根目录编译 messaging 和插件后，运行 `node plugins/world-receiver/test/qq-smoke.mjs ../world-im`。回环使用真实插件、内核和 WebSocket 协议，QQ HTTPS 为模拟响应。覆盖同标识群私聊、重连、撤权、接收范围和查询拒绝后的零额外发送。
 
 ## 兼容的路径设置
 
