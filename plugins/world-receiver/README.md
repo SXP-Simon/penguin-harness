@@ -9,14 +9,14 @@ Penguin Server                          │
   WorldReceiver ── 启停与端口 ── World 运行时 ── QQ 网关或模拟输入
                                         │
                             独立订阅 → 投递 → Trigger
-                                             会话选择与回传预演
+                                             预演或运行 Task → 原消息回复
 ```
 
 | 责任 | 实现 |
 | --- | --- |
 | 谁启动、谁关闭 | 本组件通过内核的资源表协调，同一资源表内的重叠启动复用一个监听，最后一次释放时关闭连接 |
 | 地址、消息来源、去重和动作限制 | World 运行时。交互式 watch 只看在线事件，需要确认进度时另建订阅 |
-| 是否唤醒、交给谁、要不要回 | [Trigger #2](https://github.com/SXP-Simon/penguin-harness/pull/2) 等消费者。这里没有创建任务、调用模型或发送消息 |
+| 是否唤醒、交给谁、要不要回 | [Trigger #2](https://github.com/SXP-Simon/penguin-harness/pull/2) 等消费者负责会话和任务。QQ 默认只读，[开启独占回复](QQ.md)后由原网关执行一次受限回执 |
 
 ## 复跑
 

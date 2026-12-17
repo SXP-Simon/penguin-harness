@@ -13,9 +13,9 @@ import { acquire } from "./receiver.js";
         title: "World Receiver",
         titleZh: "World 接收端",
         descriptionZh:
-          "由 Penguin Server 托管 World。管理员可启用离线演练，或指定一个 QQ 账号和会话范围供本机只读订阅。",
-        shortDescription: "Host World locally for simulations or scoped QQ subscriptions.",
-        shortDescriptionZh: "托管模拟接收端或指定范围的 QQ 只读订阅。",
+          "由 Penguin Server 托管 World。QQ 订阅默认只读。管理员可逐个会话交给指定消费者回复，接管后该会话原桥停止应答。",
+        shortDescription: "Host World locally with opt-in replies to original QQ messages.",
+        shortDescriptionZh: "托管模拟接收端或 QQ 订阅，可逐会话开启原消息回复。",
         category: "office-productivity",
         preinstall: false,
         preinstallExistingProjects: false,
