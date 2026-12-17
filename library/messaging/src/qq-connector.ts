@@ -8,13 +8,11 @@
  *
  * ## Why this file has a budget in it
  *
- * QQ has two ways to send a message and this product can only use one of them. A PASSIVE
+ * The legacy bridge sends passive replies only. A PASSIVE
  * REPLY carries the `msg_id` of an inbound message, and the platform allows a small,
  * fixed number of them per inbound message inside a short window (see
- * QQ_REPLY_BUDGET / QQ_PASSIVE_WINDOW_MS). An ACTIVE message carries no `msg_id`, is rate
- * limited per bot and per relationship, is capped at a thousand a day, and fails outright
- * for any user who has turned bot pushes off in their QQ client — a switch this product
- * cannot see, ask about, or work around. So every send here is a passive reply, and the
+ * QQ_REPLY_BUDGET / QQ_PASSIVE_WINDOW_MS). Only a separately configured receiver
+ * can request proactive output via QQAccess. The bridge's passive
  * budget is not an optimization: past it the platform answers 40034128 and the message is
  * simply gone.
  *
@@ -819,6 +817,7 @@ export abstract class QQTransportHandle {
 /** A receiver may run one connection. Credentials, arbitrary sends, error
  * payloads, attachment URLs and quoted material stay in the messaging layer. */
 export interface QQReceiverObserver extends QQGatewayHandlers {
+  onAccess?(access: import("./qq-proactive.js").QQAccess): void;
   onMedia?(event: QQInboundEvent, read: () => Promise<string[]>): void;
   owns?(event: Parameters<QQGatewayHandlers["onMessage"]>[0]): boolean;
   onOwned?(
@@ -862,6 +861,17 @@ export function withQQReceivers(
           onReady() {
             legacy.onReady?.();
             observer.onReady?.();
+            if (observer.onAccess) {
+              client ??= transport.createClient(creds);
+              if (client.permissions && client.sendProactive)
+                observer.onAccess({
+                  permissions: client.permissions.bind(client),
+                  sendProactive: client.sendProactive.bind(client),
+                });
+            }
+          },
+          onPermission(change) {
+            observer.onPermission?.(change);
           },
           onError(error) {
             legacy.onError?.(error);

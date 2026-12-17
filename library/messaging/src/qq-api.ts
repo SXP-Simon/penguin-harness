@@ -31,6 +31,7 @@
  */
 import { userAgent } from "@prismshadow/penguin-core";
 import { qqAccess, type QQAccess } from "./qq-proactive.js";
+import { permissionChange, type QQPermissionChange } from "./qq-permission-events.js";
 import { WebSocket } from "undici";
 import {
   MessagingChannelError,
@@ -198,6 +199,7 @@ export interface QQBotClient extends Partial<QQAccess> {
 }
 
 export interface QQGatewayHandlers {
+  onPermission?(change: QQPermissionChange): void;
   receivesGroup?(openid: string, mentioned?: boolean): boolean;
   onMessage(evt: QQInboundEvent): void | Promise<void>;
   /** The gateway completed a handshake (fires again after an automatic reconnect). */
@@ -930,6 +932,11 @@ class GatewaySession {
     }
     if (frame.t === "RESUMED") {
       this.onHandshake();
+      return;
+    }
+    const change = permissionChange(frame);
+    if (change) {
+      this.handlers.onPermission?.(change);
       return;
     }
     const evt = normalizeDispatch(frame, this.handlers.receivesGroup);
