@@ -2,6 +2,89 @@ import { afterEach, expect, it, vi } from "vitest";
 import { createQQTransport, QQ_API_BASE } from "../src/qq-api.js";
 
 it.each([
+  ["group", "image", 1],
+  ["c2c", "image", 1],
+  ["group", "voice", 3],
+  ["c2c", "voice", 3],
+  ["group", "file", 4],
+  ["c2c", "file", 4],
+] as const)("registers %s %s without posting, then sends once", async (kind, type, file_type) => {
+  const { request, client } = setup(
+    Response.json({ file_info: "bound" }),
+    Response.json({ id: "msg" }),
+  );
+  const data = Buffer.from("offline");
+  const commit = await client.prepareMedia!(
+    kind,
+    "peer",
+    { kind: type, name: "sample", data },
+    () => true,
+  );
+  const root = QQ_API_BASE + "/v2/" + (kind === "group" ? "groups" : "users") + "/peer";
+  expect(request).toHaveBeenCalledTimes(2);
+  expect(request.mock.calls[1]![0]).toBe(root + "/files");
+  expect(JSON.parse(String(request.mock.calls[1]![1].body))).toEqual({
+    file_type,
+    file_name: "sample",
+    file_data: data.toString("base64"),
+    srv_send_msg: false,
+  });
+  await commit(() => true);
+  await expect(commit(() => true)).rejects.toThrow("send_denied");
+  expect(request.mock.calls[2]![0]).toBe(root + "/messages");
+  expect(JSON.parse(String(request.mock.calls[2]![1].body))).toEqual({
+    msg_type: 7,
+    media: { file_info: "bound" },
+  });
+  expect(request).toHaveBeenCalledTimes(3);
+});
+it("does not post after revocation or a missing file handle", async () => {
+  const { request, client } = setup(Response.json({}), Response.json({ file_info: "bound" }));
+  const prepare = () =>
+    client.prepareMedia!(
+      "group",
+      "peer",
+      { kind: "file", name: "sample", data: Buffer.from("offline") },
+      () => true,
+    );
+  await expect(prepare()).rejects.toThrow("upload_failed");
+  const post = await prepare();
+  await expect(post(() => false)).rejects.toThrow("send_denied");
+  expect(request).toHaveBeenCalledTimes(3);
+});
+it("uses guarded multipart registration for larger files", async () => {
+  const { request, client } = setup(
+    Response.json({
+      upload_id: "abc",
+      block_size: 4000000,
+      parts: [{ index: 0, presigned_url: "https://storage.example/one" }],
+    }),
+    new Response(null, { status: 200 }),
+    Response.json({}),
+    Response.json({ file_info: "signed" }),
+  );
+  const commit = await client.prepareMedia!(
+    "group",
+    "peer",
+    { kind: "file", name: "sample", data: Buffer.alloc(3600000) },
+    () => true,
+  );
+  expect(typeof commit).toBe("function");
+  expect(request.mock.calls.map((c) => c[0].split("/").at(-1))).toEqual([
+    "getAppAccessToken",
+    "upload_prepare",
+    "one",
+    "upload_part_finish",
+    "files",
+  ]);
+  expect(request.mock.calls[2]![1].headers).not.toHaveProperty("authorization");
+  expect(JSON.parse(String(request.mock.calls[4]![1].body))).toMatchObject({
+    srv_send_msg: false,
+    upload_id: "abc",
+  });
+});
+
+it.each([
   ["group", 11253, "permission_api_denied"],
   ["c2c", 40184001, "relationship_missing"],
 ] as const)(

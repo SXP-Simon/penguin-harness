@@ -867,6 +867,9 @@ export function withQQReceivers(
                 observer.onAccess({
                   permissions: client.permissions.bind(client),
                   sendProactive: client.sendProactive.bind(client),
+                  ...(client.prepareMedia
+                    ? { prepareMedia: client.prepareMedia.bind(client) }
+                    : {}),
                 });
             }
           },

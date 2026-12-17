@@ -27,7 +27,7 @@
  *      WebSocket, identifies with the group-and-C2C intent, heartbeats, and resumes.
  *
  * QQSendArgs is exclusively for replies with an inbound msg_id. Proactive
- * text is a separate, permission-gated operation for the World receiver.
+ * output is a separate, permission-gated operation for the World receiver.
  */
 import { userAgent } from "@prismshadow/penguin-core";
 import { qqAccess, type QQAccess } from "./qq-proactive.js";
@@ -514,8 +514,10 @@ function createProductionClient(
     what: string,
     timeoutMs = CALL_TIMEOUT_MS,
     retry = true,
+    current?: () => boolean,
   ): Promise<unknown> => {
     const token = await tokens.get();
+    if (current && !current()) throw Error("send_denied");
     let res: Response;
     try {
       res = await fetch(`${QQ_API_BASE}${path}`, {
@@ -526,6 +528,7 @@ function createProductionClient(
           "user-agent": userAgent(),
         },
         body: JSON.stringify(payload),
+        redirect: "error",
         signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (err) {
@@ -538,7 +541,7 @@ function createProductionClient(
       // or a clock further off than the refresh margin covers. Drop it and replay ONCE, so
       // a genuinely revoked credential still surfaces as an error instead of looping.
       tokens.invalidate();
-      if (retry) return post(path, payload, what, timeoutMs, false);
+      if (retry) return post(path, payload, what, timeoutMs, false, current);
     }
     const errCode = body?.err_code ?? body?.code;
     const detail = qqSendErrorText(errCode, body?.message ?? `HTTP ${res.status}`);
@@ -561,6 +564,7 @@ function createProductionClient(
     try {
       res = await fetch(url, {
         method: "PUT",
+        redirect: "error",
         headers: { "user-agent": userAgent() },
         body: bytes,
         signal: AbortSignal.timeout(UPLOAD_PART_TIMEOUT_MS),
@@ -577,7 +581,19 @@ function createProductionClient(
 
   return {
     tokens,
-    ...qqAccess(QQ_API_BASE, tokens, userAgent),
+    ...qqAccess(QQ_API_BASE, tokens, userAgent, (args, current) =>
+      uploadQQMedia(
+        {
+          post: (path, body, timeout) => post(path, body, "Upload", timeout, true, current),
+          async put(url, bytes) {
+            if (!current() || new URL(url).protocol !== "https:") throw Error("send_denied");
+            await put(url, bytes);
+          },
+        },
+        args,
+        uploadTuning,
+      ),
+    ),
     async checkCredentials(): Promise<void> {
       await tokens.get();
     },

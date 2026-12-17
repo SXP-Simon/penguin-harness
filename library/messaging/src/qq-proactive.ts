@@ -1,9 +1,14 @@
+import type { QQUploadArgs } from "./qq-upload.js";
 type Kind = "c2c" | "group";
+type Guard = () => boolean;
+export type QQMedia = { kind: "image" | "voice" | "file"; name: string; data: Buffer };
+export type QQMediaCommit = (current: Guard) => Promise<void>;
 export type QQPermission = {
   allow: boolean;
   receive?: "all" | "only_mention" | "mention_and_context";
 };
 export interface QQAccess {
+  prepareMedia?(kind: Kind, openid: string, media: QQMedia, current: Guard): Promise<QQMediaCommit>;
   permissions(kind: Kind, openid: string): Promise<QQPermission>;
   sendProactive(kind: Kind, openid: string, text: string, current: () => boolean): Promise<void>;
 }
@@ -19,18 +24,18 @@ export function qqAccess(
   base: string,
   tokens: { get(): Promise<string>; invalidate(): void },
   agent: () => string,
+  register: (args: QQUploadArgs, current: Guard) => Promise<string>,
 ): QQAccess {
-  async function request(
-    kind: Kind,
-    openid: string,
-    send?: { text: string; current: () => boolean },
-  ) {
+  function target(kind: Kind, openid: string) {
     if (
       (kind !== "group" && kind !== "c2c") ||
       typeof openid !== "string" ||
       !/^[a-zA-Z0-9_-]{1,128}$/.test(openid)
     )
       throw Error("invalid_target");
+  }
+  async function request(kind: Kind, openid: string, send?: { body: object; current: Guard }) {
+    target(kind, openid);
     const group = kind === "group";
     const path =
       "/v2/" +
@@ -55,7 +60,7 @@ export function qqAccess(
         },
         redirect: "error",
         signal: AbortSignal.timeout(8000),
-        ...(send ? { body: JSON.stringify({ msg_type: 0, content: send.text }) } : {}),
+        ...(send ? { body: JSON.stringify(send.body) } : {}),
       });
     } catch {
       throw Error(unknown);
@@ -76,7 +81,54 @@ export function qqAccess(
       throw Error(unknown);
     return data;
   }
+  async function deliver(kind: Kind, openid: string, body: object, current: Guard) {
+    const data = await request(kind, openid, { body, current });
+    if (typeof data.id !== "string" || !data.id.trim()) throw Error("send_unconfirmed");
+  }
   return {
+    async prepareMedia(kind, openid, media, current) {
+      target(kind, openid);
+      const { kind: type, name, data } = media;
+      if (
+        !["image", "voice", "file"].includes(type) ||
+        !Buffer.isBuffer(data) ||
+        !data.length ||
+        data.length > 20_000_000 ||
+        typeof name !== "string" ||
+        !name.trim() ||
+        name === "." ||
+        name === ".." ||
+        Buffer.byteLength(name) > 180 ||
+        /[\\/:\x00-\x1f\x7f]/.test(name)
+      )
+        throw Error("invalid_media");
+      if (!current()) throw Error("send_denied");
+      let info: string;
+      try {
+        info = await register(
+          {
+            kind,
+            openid,
+            fileType: type === "image" ? 1 : type === "voice" ? 3 : 4,
+            fileName: name,
+            data,
+          },
+          current,
+        );
+      } catch {
+        throw Error(current() ? "upload_failed" : "send_denied");
+      }
+      if (!current()) throw Error("send_denied");
+      if (!info?.trim()) throw Error("upload_failed");
+      // file_info never crosses the transport boundary. Bind it to the exact
+      // conversation used at registration, with a single irreversible POST.
+      let spent = false;
+      return async (live) => {
+        if (spent) throw Error("send_denied");
+        spent = true;
+        await deliver(kind, openid, { msg_type: 7, media: { file_info: info } }, live);
+      };
+    },
     async permissions(kind, openid) {
       const data = await request(kind, openid);
       if (typeof data.allow_proactive_msg !== "boolean") throw Error("permission_unavailable");
@@ -86,8 +138,7 @@ export function qqAccess(
     async sendProactive(kind, openid, text, current) {
       if (typeof text !== "string" || !text.trim() || text.length > 1500)
         throw Error("invalid_text");
-      const data = await request(kind, openid, { text, current });
-      if (typeof data.id !== "string" || !data.id.trim()) throw Error("send_unconfirmed");
+      await deliver(kind, openid, { msg_type: 0, content: text }, current);
     },
   };
 }
