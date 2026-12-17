@@ -1,6 +1,6 @@
 import type { CliCommandContext } from "@prismshadow/penguin-core/cli";
 import { check, delivery, digest, identifier, scopeIdentity } from "./delivery.js";
-import { Hooks, pathOf, type Hook, type Mode } from "./hooks.js";
+import { Hooks, pathOf, cursor, type Cursor, type Hook, type Mode } from "./hooks.js";
 import { world, type Call } from "./dispatch.js";
 
 export type Target = { port: number; projectId: string; agentId: string; workspace: string };
@@ -27,11 +27,16 @@ type Resource = {
   dryRunOnly?: boolean;
 };
 export type Input = ReturnType<typeof delivery> & {
+  cursor: Cursor;
   replyAvailable: boolean;
   text: string;
   original: boolean;
   canRotate: boolean;
 };
+
+export function admitted(h: Hook, e: Input) {
+  return !h.after || h.after.epoch !== e.cursor.epoch || h.after.seq < e.cursor.seq;
+}
 
 export function incoming(raw: unknown, feed: Feed): Input {
   const e = delivery(raw);
@@ -43,6 +48,7 @@ export function incoming(raw: unknown, feed: Feed): Input {
   check(feed.match !== "mention" || e.mentioned, "missing_mention");
   return {
     ...e,
+    cursor: cursor((raw as { cursor: unknown }).cursor),
     replyAvailable: (raw as { replyAvailable?: boolean }).replyAvailable === true,
     text: event.text,
     original: event.original === true,
@@ -85,11 +91,12 @@ export class Manager {
   async subscribe(f: Feed) {
     const { subscription, consumer, on, match } = f;
     const result = (await this.call("subscriptions.create", {
+      checkpoint: true,
       subscription,
       consumer,
       on,
       match,
-    })) as Receipt & { key: string; match: string };
+    })) as Receipt & { key: string; match: string; cursor: unknown };
     check(
       result.key === f.key &&
         result.match === match &&
@@ -97,6 +104,7 @@ export class Manager {
         result.consumer === consumer,
       "wrong_subscription",
     );
+    return cursor(result.cursor);
   }
   async set(o: SetHook) {
     const { name, scope, session, on = "mention", back = "none", observe = false } = o;
@@ -114,9 +122,9 @@ export class Manager {
     check(sessionInfo.sessionId === session, "wrong_session");
     const row = await this.resource(scope);
     const f = this.feed(row, on, back);
-    await this.subscribe(f);
+    const after = await this.subscribe(f);
     return this.hooks.set(
-      { name, scope, session, on, back, observe, key: row.key, kind: row.channel.kind },
+      { name, scope, session, on, back, observe, key: row.key, kind: row.channel.kind, after },
       o.version,
       o.shareContext,
     );
@@ -139,7 +147,13 @@ export class Manager {
     );
     const targets = this.hooks
       .list()
-      .filter((h) => h.key === input.key && !h.observe && (h.on === "message" || input.mentioned));
+      .filter(
+        (h) =>
+          h.key === input.key &&
+          !h.observe &&
+          admitted(h, input) &&
+          (h.on === "message" || input.mentioned),
+      );
     check(targets.length === 1, "ambiguous_current");
     return targets[0]!;
   }

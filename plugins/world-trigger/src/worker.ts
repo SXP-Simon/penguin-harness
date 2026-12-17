@@ -2,7 +2,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { check } from "./delivery.js";
 import { taskInput, type Runner } from "./dispatch.js";
 import type { Hook } from "./hooks.js";
-import { Manager, incoming, type Input, type Feed } from "./manager.js";
+import { Manager, incoming, admitted, type Input, type Feed } from "./manager.js";
 
 type Audit = (status: string, hook?: string) => void;
 type Active = { input: Input; feed: Feed; hook: Hook };
@@ -65,6 +65,8 @@ export class Worker {
     return pending.find(
       (x) =>
         x.deliveryId === e.deliveryId &&
+        x.cursor.epoch === e.cursor.epoch &&
+        x.cursor.seq === e.cursor.seq &&
         x.sender === e.sender &&
         x.self === e.self &&
         JSON.stringify(x.media) === JSON.stringify(e.media) &&
@@ -179,8 +181,8 @@ export class Worker {
     const work = async () => {
       if (!e.self) {
         const tasks: Promise<void>[] = [];
-        for (const h of group) {
-          if (!this.hooks.matches(h)) continue;
+        for (const h of this.hooks.list()) {
+          if (h.key !== f.key || h.on !== f.match || !admitted(h, e)) continue;
           if (h.observe) this.remember(h, e);
           else tasks.push(this.task(h, f, e));
         }

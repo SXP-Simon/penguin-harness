@@ -34,7 +34,7 @@ test("real CLI parser + protected operator service, reverse lookup, versioned ch
             events: ["message", "mention"],
             reply: { subscription: "sub", consumer: "reader" },
           }
-        : { ...p, key };
+        : { ...p, key, cursor: { epoch: "one", seq: 0 } };
     },
   );
   const worker = new Worker(m, async () => {

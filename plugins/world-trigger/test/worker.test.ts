@@ -18,6 +18,7 @@ function fixture(run: Runner = async ({ sessionId }) => ({ sessionId: sessionId!
   const hooks = new Hooks(":memory:", "p");
   const pending = new Map<string, any[]>();
   const feeds = new Map<string, any>();
+  let seq = 0;
   const replies: string[] = [];
   const session = vi.fn(async ({ sessionId, rotate }: { sessionId: string; rotate: boolean }) => ({
     sessionId: rotate ? "s3" : sessionId,
@@ -45,7 +46,7 @@ function fixture(run: Runner = async ({ sessionId }) => ({ sessionId: sessionId!
       case "ls":
         return resource(p.on);
       case "subscriptions.create": {
-        const f = { ...p, key: resource(p.on).key };
+        const f = { ...p, key: resource(p.on).key, cursor: { epoch: "one", seq } };
         feeds.set(p.subscription, f);
         pending.set(p.subscription, q);
         return f;
@@ -68,6 +69,7 @@ function fixture(run: Runner = async ({ sessionId }) => ({ sessionId: sessionId!
     }
   });
   const push = (id: string, text: string, extra: object = {}, on = chat.scope as string) => {
+    seq++;
     for (const f of feeds.values()) {
       const { channel, key } = resource(on);
       const eventId = digest(["message.created", key, id]);
@@ -88,6 +90,7 @@ function fixture(run: Runner = async ({ sessionId }) => ({ sessionId: sessionId!
       };
       if (f.key !== key || (f.match === "mention" && !event.mentioned)) continue;
       pending.get(f.subscription)!.push({
+        cursor: { epoch: "one", seq },
         replyAvailable: true,
         subscription: f.subscription,
         consumer: f.consumer,
@@ -121,6 +124,30 @@ function fixture(run: Runner = async ({ sessionId }) => ({ sessionId: sessionId!
     },
   };
 }
+test("a later observer, a new name and a rebind do not inherit pending questions or control", async () => {
+  const { worker, m, session, push, hooks, cycle, replies } = fixture();
+  await m.set(chat);
+  push("a", "old");
+  push("b", "/new");
+  await m.set({ ...chat, name: "later", observe: true, back: "none", session: "s2" });
+  await m.set({ ...chat, version: 1, session: "s5" });
+  await cycle();
+  await cycle();
+  expect(replies).toEqual([]);
+  expect(session.mock.calls.filter(([x]) => x.rotate)).toHaveLength(0);
+  expect(worker.observations("later", "s2")).toEqual([]);
+  push("c", "before remove");
+  hooks.remove("chat", 2);
+  await m.set(chat);
+  await cycle();
+  expect(replies).toEqual([]);
+  push("d", "new");
+  await cycle();
+  expect(replies).toEqual(["ok"]);
+  expect(worker.observations("later", "s2").map((x) => x.text)).toEqual(["before remove", "new"]);
+  hooks.close();
+});
+
 test("explicit answer or missing permission suppresses a later automatic reply", async () => {
   const { m, hooks, cycle, push, pending, replies } = fixture(async ({ sessionId }) => {
     const head = pending.get("dev")![0];

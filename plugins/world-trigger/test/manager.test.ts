@@ -24,6 +24,7 @@ const row = {
 };
 const eventId = digest(["message.created", key, "m"]);
 const packet = {
+  cursor: { epoch: "one", seq: 1 },
   ...receipt,
   deliveryId: digest(["agent", "ask", eventId]),
   event: {
@@ -47,7 +48,7 @@ const fixture = () => {
     sessionId: rotate ? "s3" : sessionId,
   }));
   const manager = new Manager(hooks, target, session, async (action, params) =>
-    action === "ls" ? row : { ...params, key },
+    action === "ls" ? row : { ...params, key, cursor: { epoch: "one", seq: 0 } },
   );
   return { hooks, session, manager };
 };

@@ -3,7 +3,14 @@ import { randomUUID } from "node:crypto";
 import { check, identifier } from "./delivery.js";
 
 export type Mode = "message" | "mention";
+export type Cursor = { epoch: string; seq: number };
+export function cursor(input: unknown): Cursor {
+  const c = input as Cursor;
+  check(c && Number.isSafeInteger(c.seq) && c.seq >= 0, "invalid_checkpoint");
+  return { epoch: identifier(c.epoch), seq: c.seq };
+}
 export type HookInput = {
+  after?: Cursor;
   name: string;
   scope: string;
   key: string;
@@ -153,6 +160,7 @@ export class Hooks {
       )
       .get(name);
     const hook: Hook = {
+      ...(input.after ? { after: cursor(input.after) } : {}),
       name,
       id,
       version: Number(row?.version),
