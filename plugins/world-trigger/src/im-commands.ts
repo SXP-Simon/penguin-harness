@@ -5,6 +5,7 @@ import type { CliCommandContext } from "@prismshadow/penguin-core/cli";
 import { Hooks } from "./hooks.js";
 import { Manager } from "./manager.js";
 import { Worker } from "./worker.js";
+import { lifetime, workerLock } from "./lifetime.js";
 import { check, identifier } from "./delivery.js";
 import { controls, imPort, request, secret, type Request } from "./control.js";
 
@@ -96,22 +97,23 @@ export function registerIM(
         ctx.runTextTask,
         (status, hook) => ctx.stderr.write(JSON.stringify({ status, hook }) + "\n"),
       );
-      const controller = new AbortController();
-      const stop = () => controller.abort();
+      let life: ReturnType<typeof lifetime> | undefined;
+      let unlock: (() => void) | undefined;
       let server: ReturnType<typeof controls> | undefined;
       try {
+        unlock = workerLock(resolve(o.db));
+        life = lifetime();
         server = controls(worker, admin, grants);
         server.listen(port, "127.0.0.1");
         await once(server, "listening");
-        process.once("SIGINT", stop);
-        process.once("SIGTERM", stop);
+        life.ready(port);
         write({ listening: port, projectId: target.projectId, hooks: hooks.list().length });
-        await worker.serve(controller.signal);
+        await worker.serve(life.signal);
       } finally {
-        process.off("SIGINT", stop);
-        process.off("SIGTERM", stop);
+        life?.dispose();
         if (server?.listening) await new Promise<void>((done) => server!.close(() => done()));
         hooks.close();
+        unlock?.();
       }
     });
 }
