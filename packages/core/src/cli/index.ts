@@ -143,6 +143,17 @@ export interface CliCommandContext<M extends CliCommandMessages = CliCommandMess
   stderr: CliCommandStream;
   /** This invocation's exit code (default 0; a thrown error is 1). Does not stop the command. */
   exit(code: number): void;
+  /** Optional local host capability for a single, non-interactive text turn. */
+  runTextTask?(input: {
+    port: number;
+    projectId: string;
+    agentId: string;
+    workspace: string;
+    sessionId?: string;
+    provider?: string;
+    modelId?: string;
+    text: string;
+  }): Promise<{ sessionId: string; text: string }>;
   /** Who runs it (the server host). */
   caller?: CliCommandCaller;
   /** A file the terminal sent for a `files.read` option, by the option's value as typed; undefined when none was. */
