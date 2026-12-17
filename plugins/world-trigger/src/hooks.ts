@@ -1,0 +1,175 @@
+import type { DatabaseSync } from "node:sqlite";
+import { randomUUID } from "node:crypto";
+import { check, identifier } from "./delivery.js";
+
+export type Mode = "message" | "mention";
+export type HookInput = {
+  name: string;
+  scope: string;
+  key: string;
+  kind: "group" | "private";
+  session: string;
+  on: Mode;
+  back: "none" | "origin";
+  observe: boolean;
+};
+export type Hook = HookInput & { id: string; version: number };
+export type Filter = { scope?: string; session?: string };
+
+export function pathOf(value: unknown) {
+  check(typeof value === "string" && value.length <= 2048, "invalid_path");
+  const parts = value.split("/");
+  check(parts.length <= 64, "invalid_path");
+  parts.forEach(identifier);
+  return value;
+}
+
+function valid(spec: HookInput) {
+  identifier(spec.name);
+  identifier(spec.session);
+  pathOf(spec.scope);
+  check(/^[a-f0-9]{64}$/.test(spec.key), "invalid_scope");
+  check(spec.kind === "group" || spec.kind === "private", "invalid_kind");
+  check(spec.on === "mention" || spec.on === "message", "invalid_match");
+  check(spec.back === "origin" || spec.back === "none", "invalid_return");
+  check(
+    typeof spec.observe === "boolean" && !(spec.observe && spec.back === "origin"),
+    "invalid_observe",
+  );
+}
+
+// One project per file. Never open a legacy Trigger store as a Hook database.
+export class Hooks {
+  private readonly db: DatabaseSync;
+  constructor(file: string, project: string) {
+    identifier(project);
+    const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+    this.db = new DatabaseSync(file, { timeout: 2000 });
+    try {
+      this.change(() => {
+        const tag = this.db.prepare("PRAGMA application_id").get()?.application_id;
+        if (tag === 0) {
+          check(!this.db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get(), "not_hook_database");
+          this.db.exec(`
+          PRAGMA application_id=0x494d4831;
+          PRAGMA user_version=1;
+          CREATE TABLE project(id TEXT PRIMARY KEY);
+          CREATE TABLE hooks(
+            id TEXT PRIMARY KEY,name TEXT NOT NULL UNIQUE,scope TEXT NOT NULL,
+            source TEXT NOT NULL,session TEXT NOT NULL,back TEXT NOT NULL,spec TEXT NOT NULL);
+          CREATE INDEX by_session ON hooks(session);
+          CREATE INDEX by_source ON hooks(source);
+          CREATE UNIQUE INDEX auto_reply ON hooks(source) WHERE back='origin';
+          CREATE TABLE generations(name TEXT PRIMARY KEY,version INTEGER NOT NULL);
+          CREATE TABLE contexts(session TEXT,source TEXT,PRIMARY KEY(session,source));
+          `);
+          this.db.prepare("INSERT INTO project VALUES (?)").run(project);
+        }
+        check(
+          this.db.prepare("PRAGMA application_id").get()?.application_id === 0x494d4831 &&
+            this.db.prepare("PRAGMA user_version").get()?.user_version === 1,
+          "not_hook_database",
+        );
+        check(this.db.prepare("SELECT id FROM project").get()?.id === project, "wrong_project");
+      });
+    } catch (e) {
+      this.db.close();
+      throw e;
+    }
+  }
+  close() {
+    this.db.close();
+  }
+  private change<T>(work: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = work();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+  }
+  list({ scope, session }: Filter = {}): Hook[] {
+    const path = scope === undefined ? null : pathOf(scope);
+    const target = session === undefined ? null : identifier(session);
+    return this.db
+      .prepare(
+        "SELECT spec FROM hooks WHERE (? IS NULL OR scope=?) AND (? IS NULL OR session=?) ORDER BY name",
+      )
+      .all(path, path, target, target)
+      .map((row) => JSON.parse(String(row.spec)));
+  }
+  get(name: string): Hook | undefined {
+    const row = this.db.prepare("SELECT spec FROM hooks WHERE name=?").get(identifier(name));
+    return row && JSON.parse(String(row.spec));
+  }
+  private current(name: string, version: number): Hook {
+    const hook = this.get(name);
+    check(hook && hook.version === version, "stale_hook");
+    return hook;
+  }
+  set(input: HookInput, expected?: number, shareContext = false) {
+    valid(input);
+    return this.change(() => {
+      const before = this.get(input.name);
+      if (before) check(before.version === expected, "stale_hook");
+      else check(expected === undefined, "missing_hook");
+      return this.write(input, before, shareContext);
+    });
+  }
+  private write(input: HookInput, before: Hook | undefined, share: boolean) {
+    const { name, scope, session, key, kind, on, observe, back } = input;
+    const id = before?.id ?? randomUUID();
+    if (back === "origin")
+      check(
+        !this.db
+          .prepare("SELECT 1 FROM hooks WHERE source=? AND back='origin' AND id<>?")
+          .get(key, id),
+        "ambiguous_reply",
+      );
+    // An observation is scoped and never enters a model automatically.
+    // Remember all past Task sources: unbinding doesn't erase model history.
+    if (!observe) {
+      const prior = this.db.prepare("SELECT source FROM contexts WHERE session=?").all(session);
+      check(
+        !prior.length || prior.some((row) => row.source === key) || share === true,
+        "context_authorization_required",
+      );
+      this.db.prepare("INSERT OR IGNORE INTO contexts VALUES (?,?)").run(session, key);
+    }
+    const row = this.db
+      .prepare(
+        "INSERT INTO generations VALUES (?,1) ON CONFLICT(name) DO UPDATE SET version=version+1 RETURNING version",
+      )
+      .get(name);
+    const hook: Hook = {
+      name,
+      id,
+      version: Number(row?.version),
+      scope,
+      key,
+      kind,
+      session,
+      on,
+      observe,
+      back,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO hooks VALUES (?,?,?,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET scope=excluded.scope,source=excluded.source,
+      session=excluded.session,back=excluded.back,spec=excluded.spec`,
+      )
+      .run(id, name, scope, key, session, back, JSON.stringify(hook));
+    return hook;
+  }
+  remove(name: string, version: number) {
+    return this.change(() => {
+      const hook = this.current(name, version);
+      this.db.prepare("DELETE FROM hooks WHERE id=?").run(hook.id);
+      return { removed: name, version };
+    });
+  }
+}
