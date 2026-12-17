@@ -87,3 +87,69 @@ test("separate files and project boundaries, compare-and-swap across handles, re
     rmSync(root, { recursive: true, force: true });
   }
 });
+test("separate claims by hook, one reply and no stale completions after rotate", async () => {
+  const h = new Hooks(":memory:", "p");
+  const a = h.set(chat);
+  const b = h.set({ ...notes, observe: false });
+  expect(h.claim(a, "evt")).toBe(true);
+  expect(h.claim(b, "evt")).toBe(true);
+  expect(h.claim(a, "evt")).toBe(false);
+  expect(h.finish(b, "evt", true)).toBe(false);
+  const next = await h.rotate("chat", 1, async () => "s3", "control");
+  expect(next).toMatchObject({ version: 2, session: "s3" });
+  expect(
+    await h.rotate(
+      "chat",
+      1,
+      async () => {
+        throw Error("duplicate");
+      },
+      "control",
+    ),
+  ).toEqual(next);
+  expect(h.get("notes")).toEqual(b);
+  expect(h.finish(a, "evt", true)).toBe(false);
+  expect(h.claim(next, "evt")).toBe(false);
+  expect(h.claim(next, "fresh")).toBe(true);
+  expect(h.finish(next, "fresh", true)).toBe(true);
+  expect(h.finish(next, "fresh", true)).toBe(false);
+  h.close();
+});
+test("failed allocation and concurrent changes leave the current binding intact", async () => {
+  const h = new Hooks(":memory:", "p");
+  const a = h.set(chat);
+  await expect(
+    h.rotate(
+      "chat",
+      1,
+      async () => {
+        throw Error("offline");
+      },
+      "first",
+    ),
+  ).rejects.toThrow("offline");
+  expect(h.get("chat")).toEqual(a);
+  await expect(
+    h.rotate(
+      "chat",
+      1,
+      async () => "s3",
+      "stale",
+      () => false,
+    ),
+  ).rejects.toThrow("stale_hook");
+  expect(h.get("chat")).toEqual(a);
+  let resolve!: (value: string) => void;
+  const promise = new Promise<string>((r) => {
+    resolve = r;
+  });
+  const pending = h.rotate("chat", 1, () => promise, "other");
+  await expect(h.rotate("chat", 1, async () => "dup", "other")).rejects.toThrow(
+    "rotation_unconfirmed",
+  );
+  h.set({ ...chat, session: "s4" }, 1);
+  resolve("s3");
+  await expect(pending).rejects.toThrow("stale_hook");
+  expect(h.get("chat")?.session).toBe("s4");
+  h.close();
+});

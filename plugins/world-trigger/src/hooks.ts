@@ -71,6 +71,14 @@ export class Hooks {
           "not_hook_database",
         );
         check(this.db.prepare("SELECT id FROM project").get()?.id === project, "wrong_project");
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS runs (
+            hook TEXT,event TEXT,version INTEGER NOT NULL,state TEXT NOT NULL,
+            PRIMARY KEY(hook,event));
+          CREATE TABLE IF NOT EXISTS replies (event TEXT PRIMARY KEY,hook TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS rotations (
+            event TEXT PRIMARY KEY,hook TEXT NOT NULL,state TEXT NOT NULL,result TEXT);
+        `);
       });
     } catch (e) {
       this.db.close();
@@ -171,5 +179,78 @@ export class Hooks {
       this.db.prepare("DELETE FROM hooks WHERE id=?").run(hook.id);
       return { removed: name, version };
     });
+  }
+  matches(h: Hook) {
+    const now = this.get(h.name);
+    return now?.id === h.id && now.version === h.version;
+  }
+  claim(h: Hook, event: string) {
+    return this.change(() => {
+      if (!this.matches(h) || h.observe) return false;
+      return (
+        this.db
+          .prepare("INSERT OR IGNORE INTO runs VALUES (?,?,?,'started')")
+          .run(h.id, identifier(event), h.version).changes === 1
+      );
+    });
+  }
+  // Mark before sending. A crash or ambiguous transport result must never
+  // cause a second Task or an automatic retry of the same reply.
+  finish(h: Hook, event: string, success: boolean) {
+    return this.change(() => {
+      const changed = this.db
+        .prepare(
+          "UPDATE runs SET state=? WHERE hook=? AND event=? AND version=? AND state='started'",
+        )
+        .run(success ? "completed" : "failed", h.id, event, h.version).changes;
+      if (!changed || !success || !this.matches(h) || h.back !== "origin") return false;
+      return (
+        this.db.prepare("INSERT OR IGNORE INTO replies VALUES (?,?)").run(event, h.id).changes === 1
+      );
+    });
+  }
+  async rotate(
+    name: string,
+    version: number,
+    create: (old: string) => Promise<string>,
+    event?: string,
+    eligible: () => boolean = () => true,
+  ): Promise<Hook> {
+    const start = this.change(() => {
+      if (event !== undefined) {
+        const previous = this.db
+          .prepare("SELECT state,result FROM rotations WHERE event=?")
+          .get(identifier(event));
+        if (previous) {
+          check(previous.state === "completed", "rotation_unconfirmed");
+          const result: Hook = JSON.parse(String(previous.result));
+          check(result.name === name, "wrong_rotation");
+          return { previous: result };
+        }
+      }
+      const h = this.current(name, version);
+      if (event !== undefined)
+        this.db.prepare("INSERT INTO rotations VALUES (?,?,'started',NULL)").run(event, h.id);
+      return { h };
+    });
+    if (start.previous) return start.previous;
+    const h = start.h;
+    try {
+      const next = identifier(await create(h.session));
+      check(next !== h.session, "unchanged_session");
+      return this.change(() => {
+        check(this.matches(h) && eligible(), "stale_hook");
+        const updated = this.write({ ...h, session: next }, h, false);
+        if (event !== undefined)
+          this.db
+            .prepare("UPDATE rotations SET state='completed',result=? WHERE event=?")
+            .run(JSON.stringify(updated), event);
+        return updated;
+      });
+    } catch (e) {
+      if (event !== undefined)
+        this.db.prepare("UPDATE rotations SET state='failed' WHERE event=?").run(event);
+      throw e;
+    }
   }
 }
