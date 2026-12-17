@@ -1,4 +1,7 @@
 import { test, expect, vi } from "vitest";
+import { once } from "node:events";
+import type { AddressInfo } from "node:net";
+import { controls, request } from "../src/control.js";
 import { digest, scopeIdentity } from "../src/delivery.js";
 import { Manager } from "../src/manager.js";
 import { Hooks } from "../src/hooks.js";
@@ -124,6 +127,61 @@ function fixture(run: Runner = async ({ sessionId }) => ({ sessionId: sessionId!
     },
   };
 }
+test("a scoped caller can inspect and rotate the current Task only, and retry without a second allocation", async () => {
+  let release!: () => void;
+  const hold = new Promise<void>((r) => {
+    release = r;
+  });
+  const { m, worker, hooks, session, push, replies } = fixture(async ({ sessionId }) => {
+    await hold;
+    return { sessionId: sessionId!, text: "late" };
+  });
+  const admin = "a".repeat(48),
+    owner = "o".repeat(48),
+    other = "x".repeat(48);
+  const service = controls(worker, admin, { s1: owner, s2: other });
+  service.listen(0, "127.0.0.1");
+  await once(service, "listening");
+  const port = (service.address() as AddressInfo).port;
+  const context = (token = owner) =>
+    request({ op: "ls", current: true }, port, token) as Promise<{ eventId: string }>;
+  const rotate = (event: string, token = owner) =>
+    request({ op: "rotate", current: true, event }, port, token);
+  try {
+    const start = await m.set(chat);
+    await m.set(notes);
+    await expect(context()).rejects.toThrow("no_current_input");
+    push("eligible", "rotate on request");
+    await worker.tick();
+    await vi.waitFor(async () =>
+      expect(await context()).toMatchObject({
+        projectId: "p",
+        sessionId: "s1",
+        hookId: start.id,
+        scopeId: start.key,
+        hookVersion: 1,
+      }),
+    );
+    const { eventId } = await context();
+    await expect(rotate("wrong")).rejects.toThrow("no_current_input");
+    await expect(rotate(eventId, other)).rejects.toThrow("no_current_input");
+    await expect(context(other)).rejects.toThrow("no_current_input");
+    const result = await rotate(eventId);
+    expect(result).toMatchObject({ version: 2, session: "s3" });
+    expect(await rotate(eventId)).toEqual(result);
+    expect(session.mock.calls.filter(([x]) => x.rotate)).toHaveLength(1);
+    release();
+    await worker.drain();
+    expect(replies).toEqual([]);
+    await expect(rotate(eventId)).rejects.toThrow("no_current_input");
+  } finally {
+    release();
+    await worker.drain();
+    service.close();
+    hooks.close();
+  }
+});
+
 test("a later observer, a new name and a rebind do not inherit pending questions or control", async () => {
   const { worker, m, session, push, hooks, cycle, replies } = fixture();
   await m.set(chat);

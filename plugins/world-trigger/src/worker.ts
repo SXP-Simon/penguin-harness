@@ -5,7 +5,7 @@ import type { Hook } from "./hooks.js";
 import { Manager, incoming, admitted, type Input, type Feed } from "./manager.js";
 
 type Audit = (status: string, hook?: string) => void;
-type Active = { input: Input; feed: Feed; hook: Hook };
+type Active = { input: Input; feed: Feed; hook: Hook; result?: Hook };
 type Observation = { eventId: string; sender: string; text: string; at: number };
 const receipt = (f: Feed) => ({ consumer: f.consumer, subscription: f.subscription });
 
@@ -90,10 +90,40 @@ export class Worker {
   }
   // Only a currently running Task can delegate --current. No historical
   // event lookup and no guesses based on the most recent active Session.
+  async context(session: string) {
+    const matches = [...this.active.values()].filter((a) => a.hook.session === session);
+    const a = matches[0];
+    check(matches.length === 1 && a && (await this.live(a.feed, a.input)), "no_current_input");
+    const { hook, input } = a;
+    check(
+      this.active.get(input.eventId) === a &&
+        this.hooks.matches(hook) &&
+        this.manager.candidate(input).id === hook.id,
+      "no_current_input",
+    );
+    return {
+      projectId: this.manager.target.projectId,
+      sessionId: hook.session,
+      hookId: hook.id,
+      hookVersion: hook.version,
+      scope: hook.scope,
+      scopeId: hook.key,
+      eventId: input.eventId,
+    };
+  }
   async current(eventId: string, session?: string) {
     const a = this.active.get(eventId);
     check(a && (!session || a.hook.session === session), "no_current_input");
-    return this.rotate(a);
+    if (a.result) {
+      check(
+        (await this.live(a.feed, a.input)) && this.active.get(eventId) === a,
+        "no_current_input",
+      );
+      return a.result;
+    }
+    const result = await this.rotate(a);
+    a.result = result;
+    return result;
   }
   private async control(feed: Feed, e: Input) {
     try {
@@ -122,6 +152,10 @@ export class Worker {
         /* A normal Task needs no control grant. */
       }
       const result = await this.run({ ...this.manager.target, sessionId: h.session, ...prompt });
+      // Close the delegation window before resolving a late reply. A command
+      // already submitted by this Task must settle before the version check.
+      if (this.active.get(e.eventId)?.hook.id === h.id) this.active.delete(e.eventId);
+      await this.rotating.get(e.eventId);
       check(result.sessionId === h.session, "session_mismatch");
       const fresh = await this.refresh(f, e);
       const send = this.hooks.finish(h, e.eventId, !!fresh, fresh?.replyAvailable === true);

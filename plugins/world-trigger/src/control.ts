@@ -4,7 +4,7 @@ import { positive, type SetHook } from "./manager.js";
 import type { Worker } from "./worker.js";
 
 export type Request =
-  | { op: "ls"; scope?: string; session?: string; messages?: boolean }
+  | { op: "ls"; scope?: string; session?: string; messages?: boolean; current?: boolean }
   | ({ op: "set" } & SetHook)
   | { op: "rm"; name: string; version: number }
   | { op: "rotate"; name?: string; version?: number; current?: boolean; event?: string };
@@ -36,6 +36,10 @@ export function controls(worker: Worker, admin: string, grants: Record<string, s
     if (p.op === "ls") {
       check(!session || !p.session || session === p.session, "denied");
       const filter = { session: session ?? p.session, scope: p.scope };
+      if (p.current === true) {
+        check(filter.session && !p.messages && p.scope === undefined, "current_session_required");
+        return worker.context(identifier(filter.session));
+      }
       const rows = manager.hooks.list(filter);
       if (!p.messages) return rows;
       check(filter.session, "session_required");

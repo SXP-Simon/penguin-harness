@@ -27,7 +27,16 @@ export function registerIM(
     .option("--scope <path>")
     .option("--session <id>")
     .option("--messages", "Show recent authorized observations for this session")
-    .action((o) => invoke({ op: "ls", scope: o.scope, session: o.session, messages: o.messages }));
+    .option("--current", "Inspect this Session's unique authorized input during its Task")
+    .action((o) =>
+      invoke({
+        op: "ls",
+        scope: o.scope,
+        session: o.session,
+        messages: o.messages,
+        current: o.current,
+      }),
+    );
   hook
     .command("set <name>")
     .requiredOption("--scope <path>")
