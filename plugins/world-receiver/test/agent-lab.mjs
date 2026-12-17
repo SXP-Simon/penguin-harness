@@ -145,12 +145,11 @@ export async function agentLab(world, trigger, run) {
     });
     const info = (await api(base)).agents.find((a) => a.agentId === agentId);
     assert.ok(info?.toolCount === 1, "agent tool not enrolled");
-    const create = async () =>
+    const create = async (user = false) =>
       (
         await api(base + "/" + agentId + "/sessions", {
           workspace,
-          client: "cli",
-          source: "cli",
+          ...(user ? { client: "web" } : { client: "cli", source: "cli" }),
           approvalMode: "always-ask",
         })
       ).session.sessionId;
