@@ -82,7 +82,6 @@ export function registerIM(
     .action(async (o) => {
       check(ctx.runTextTask && ctx.imSession, "im_host_required");
       const admin = secret(process.env.PENGUIN_IM_TOKEN);
-      check(admin !== process.env.WORLD_TOKEN, "separate_service_tokens");
       const port = imPort();
       const grants = JSON.parse(process.env.PENGUIN_IM_GRANTS ?? "{}");
       const target = {
@@ -99,8 +98,9 @@ export function registerIM(
       );
       const controller = new AbortController();
       const stop = () => controller.abort();
-      const server = controls(worker, admin, grants);
+      let server: ReturnType<typeof controls> | undefined;
       try {
+        server = controls(worker, admin, grants);
         server.listen(port, "127.0.0.1");
         await once(server, "listening");
         process.once("SIGINT", stop);
@@ -110,7 +110,7 @@ export function registerIM(
       } finally {
         process.off("SIGINT", stop);
         process.off("SIGTERM", stop);
-        if (server.listening) await new Promise<void>((done) => server.close(() => done()));
+        if (server?.listening) await new Promise<void>((done) => server!.close(() => done()));
         hooks.close();
       }
     });

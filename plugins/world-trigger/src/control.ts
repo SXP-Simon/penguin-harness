@@ -23,10 +23,16 @@ export function imPort(port = process.env.PENGUIN_IM_PORT ?? "17474") {
 // reconfigure routes. They can rotate only from an authorized live input.
 export function controls(worker: Worker, admin: string, grants: Record<string, string> = {}) {
   secret(admin);
+  const serviceTokens = new Set([process.env.WORLD_TOKEN, process.env.PENGUIN_API_TOKEN]);
+  check(!serviceTokens.has(admin), "separate_service_tokens");
+  check(grants && typeof grants === "object" && !Array.isArray(grants), "invalid_grant");
   const sessions = new Map<string, string>();
   for (const [session, token] of Object.entries(grants)) {
     check(
-      typeof token === "string" && secret(token) !== admin && !sessions.has(token),
+      typeof token === "string" &&
+        secret(token) !== admin &&
+        !serviceTokens.has(token) &&
+        !sessions.has(token),
       "invalid_grant",
     );
     sessions.set(token, identifier(session));
@@ -42,6 +48,9 @@ export function controls(worker: Worker, admin: string, grants: Record<string, s
       }
       let rows = manager.hooks.list({ session: filter.session });
       if (filter.scope !== undefined) {
+        // An unassigned path must not let a Session query the World catalog
+        // or distinguish an unknown scope from somebody else's private one.
+        if (session && !rows.some((h) => h.scope === filter.scope)) return [];
         const row = await manager.resource(filter.scope);
         rows = manager.hooks
           .list({ session: filter.session })

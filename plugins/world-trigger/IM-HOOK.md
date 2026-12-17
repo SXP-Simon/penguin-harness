@@ -24,7 +24,7 @@ node packages/cli/dist/penguin.js im hook --help
 | WORLD_TOKEN、WORLD_PORT | 仅 Receiver、受信任 World 客户端和 im serve 持有。需与 Receiver 设置相同，端口显式指定 |
 | PENGUIN_IM_TOKEN | im serve 使用独立随机管理令牌，管理端用同一令牌。与 WORLD_TOKEN 不得相同。令牌为 32 到 128 个字母、数字、下划线或连字符 |
 | PENGUIN_IM_PORT | im serve 和管理端连接的回环端口，默认 17474。与 --port 指向的 Penguin Server 端口不同 |
-| PENGUIN_IM_GRANTS | 可选，仅 im serve 持有。JSON 对象的键为已授权 Session ID，值为各自独立的随机令牌。每个令牌只能查自己的挂载、查询已授权的当前输入并在任务中切换 |
+| PENGUIN_IM_GRANTS | 可选，仅 im serve 持有。JSON 对象的键为已授权 Session ID，值为各自独立的随机令牌。每个令牌只能查自己的挂载、查询已授权的当前输入并在任务中切换。管理及会话令牌均不可复用环境中显式配置的 WORLD_TOKEN 或 PENGUIN_API_TOKEN |
 
 只适用于单操作员本地开发环境。每个项目使用独立数据库、进程、端口、授权令牌。不要把管理令牌、World 令牌、全量授权表或 API 令牌交给模型、普通命令子进程或聊天对方。命令日志也不应包含令牌。
 

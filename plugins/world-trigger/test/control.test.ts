@@ -1,6 +1,6 @@
 import { Command } from "commander";
 import { once } from "node:events";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { controls, request } from "../src/control.js";
 import { registerIM } from "../src/im-commands.js";
 import { Manager } from "../src/manager.js";
@@ -8,15 +8,39 @@ import { Hooks } from "../src/hooks.js";
 import { Worker } from "../src/worker.js";
 import { scopeIdentity } from "../src/delivery.js";
 
+test("explicit World and Penguin credentials cannot double as Session grants", () => {
+  const admin = "a".repeat(48);
+  const world = "w".repeat(48);
+  const api = "p".repeat(48);
+  const worker = {} as Worker;
+  vi.stubEnv("WORLD_TOKEN", world);
+  vi.stubEnv("PENGUIN_API_TOKEN", api);
+  try {
+    for (const token of [world, api]) {
+      expect(() => controls(worker, token)).toThrow("separate_service_tokens");
+      expect(() => controls(worker, admin, { s1: token })).toThrow("invalid_grant");
+    }
+    expect(() => controls(worker, admin, { s1: admin })).toThrow("invalid_grant");
+    expect(() => controls(worker, admin, { s1: "s".repeat(48), s2: "s".repeat(48) })).toThrow(
+      "invalid_grant",
+    );
+    expect(() => controls(worker, admin, ["s".repeat(48)] as never)).toThrow("invalid_grant");
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
 test("real CLI parser + protected operator service, reverse lookup, versioned change, remove, rotate", async () => {
   const hooks = new Hooks(":memory:", "p");
   const target = { port: 7364, agentId: "a", projectId: "p", workspace: "." };
+  const lookedUp: string[] = [];
   const m = new Manager(
     hooks,
     target,
     async (p) => ({ sessionId: p.rotate ? "s3" : p.sessionId }),
     async (action, p) => {
       const on = (p as { on: string }).on;
+      if (action === "ls") lookedUp.push(on);
       const channel = {
         bot: "b",
         platform: "lark",
@@ -69,6 +93,10 @@ test("real CLI parser + protected operator service, reverse lookup, versioned ch
     expect((await cli("ls --scope " + scope)).length).toBe(2);
     expect((await cli("ls --session s2")).length).toBe(1);
     expect((await cli("ls", grant)).map((x: { name: string }) => x.name)).toEqual(["chat"]);
+    expect((await cli("ls --scope " + scope, grant)).length).toBe(1);
+    lookedUp.length = 0;
+    expect(await cli("ls --scope fs1/team/thread/43", grant)).toEqual([]);
+    expect(lookedUp).toEqual([]);
     await expect(cli("ls --session s2", grant)).rejects.toThrow("denied");
     await expect(cli("ls", "x".repeat(48))).rejects.toThrow("denied");
     await expect(cli("rotate chat --if-version 1", grant)).rejects.toThrow("denied");
