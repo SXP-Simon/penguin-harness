@@ -20,6 +20,7 @@ const channels = ["group", "private"].map((kind) => ({
   ...(kind === "group" ? { receive: "all" } : {}),
   name: kind,
   send: true,
+  sendMedia: true,
   kind,
   peer: qqPeer(appId, kind, "same"),
 }));
@@ -68,6 +69,8 @@ await host(world, { appId, channels, alias: "qq1" }, async ({ transport, call })
   const requests = [];
   const downloads = [];
   const proactive = [];
+  const mediaTrace = [];
+  let registering;
   let allow = true;
   let connection;
   let ready = 0;
@@ -89,6 +92,7 @@ await host(world, { appId, channels, alias: "qq1" }, async ({ transport, call })
       url === "https://api.bot.qq.com/v2/users/same/info"
     ) {
       assert.equal(init.method, "GET");
+      mediaTrace.push([url.split("/")[4], "check"]);
       return Response.json({
         allow_proactive_msg: allow,
         recv_msg_setting: "all",
@@ -96,11 +100,26 @@ await host(world, { appId, channels, alias: "qq1" }, async ({ transport, call })
       });
     }
     if (
+      url === "https://api.bot.qq.com/v2/groups/same/files" ||
+      url === "https://api.bot.qq.com/v2/users/same/files"
+    ) {
+      assert.equal(init.method, "POST");
+      assert.equal(init.redirect, "error");
+      const channel = url.split("/")[4];
+      const body = JSON.parse(init.body);
+      mediaTrace.push([channel, "register", body]);
+      await registering?.();
+      return Response.json({ file_info: channel + "-" + body.file_type });
+    }
+    if (
       url === "https://api.bot.qq.com/v2/groups/same/messages" ||
       url === "https://api.bot.qq.com/v2/users/same/messages"
     ) {
       assert.equal(init.method, "POST");
-      proactive.push([url.split("/")[4], JSON.parse(init.body)]);
+      const channel = url.split("/")[4];
+      const body = JSON.parse(init.body);
+      if (body.msg_type === 7) mediaTrace.push([channel, "message", body]);
+      else proactive.push([channel, body]);
       return Response.json({ id: "test-ack" });
     }
     assert.equal(url, "http://127.0.0.1:" + process.env.WORLD_PORT + "/v1");
@@ -227,10 +246,77 @@ await host(world, { appId, channels, alias: "qq1" }, async ({ transport, call })
     const send = (o, key) => call("send", { ...o, text: "test", idempotencyKey: key.repeat(64) });
     await send(target, "1");
     await assert.rejects(send(target, "1"), /duplicate_output/);
-    frame(sockets[1], "GROUP_BOT_PROACTIVE_MSG_CHANGE", 11, {
-      timestamp: 1,
-      allow_proactive_msg: false,
-    });
+    // Exercise the actual binary operator route and both QQ scenes, even
+    // when they have the same raw identifier. No file handle may escape.
+    const upload = async (scope, key, kind, name, body) => {
+      const meta = { ...scope, kind, name, idempotencyKey: key.repeat(64) };
+      const r = await original("http://127.0.0.1:" + process.env.WORLD_PORT + "/v1/media", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer " + process.env.WORLD_TOKEN,
+          "content-type": "application/octet-stream",
+          "x-world-media": Buffer.from(JSON.stringify(meta)).toString("base64url"),
+        },
+        body,
+        signal: AbortSignal.timeout(10000),
+      });
+      const packet = await r.json();
+      if (!r.ok) throw Error(packet.error);
+      assert.deepEqual(packet, {
+        simulated: false,
+        data: { scopeId: scope.scopeId, sent: meta.idempotencyKey },
+      });
+    };
+    const parts = [
+      ["image", "p.jpeg", 1, Buffer.from("ffd8ffd9", "hex")],
+      ["voice", "v.silk", 3, Buffer.from("#!SILK_V3\x01\0x")],
+      ["file", "资料.txt", 4, Buffer.from("test")],
+    ];
+    let index = 5;
+    for (const [scope, channel] of [
+      [target, "groups"],
+      [privateScope, "users"],
+    ]) {
+      for (const [kind, name, type, bytes] of parts) {
+        mediaTrace.length = 0;
+        const key = (index++).toString(16);
+        await upload(scope, key, kind, name, bytes);
+        await assert.rejects(upload(scope, key, kind, name, bytes), /duplicate_output/);
+        assert.deepEqual(mediaTrace, [
+          [channel, "check"],
+          [
+            channel,
+            "register",
+            {
+              file_type: type,
+              file_name: name,
+              file_data: bytes.toString("base64"),
+              srv_send_msg: false,
+            },
+          ],
+          [channel, "check"],
+          [channel, "message", { msg_type: 7, media: { file_info: channel + "-" + type } }],
+        ]);
+      }
+    }
+    mediaTrace.length = 0;
+    registering = async () => {
+      frame(sockets[1], "GROUP_BOT_PROACTIVE_MSG_CHANGE", 11, {
+        timestamp: 1,
+        allow_proactive_msg: false,
+      });
+      await until(async () => (await inspect()).permissions.proactive === "denied");
+    };
+    await assert.rejects(
+      upload(target, "b", "file", "late.txt", Buffer.from("late")),
+      /send_denied/,
+    );
+    registering = undefined;
+    assert.equal((await inspect()).output.scope, undefined);
+    assert.deepEqual(
+      mediaTrace.map((t) => t[1]),
+      ["check", "register"],
+    );
     frame(sockets[1], "GROUP_BOT_RECV_SCOPE_CHANGE", 12, {
       timestamp: 2,
       recv_msg_setting: "only_mention",
@@ -246,6 +332,12 @@ await host(world, { appId, channels, alias: "qq1" }, async ({ transport, call })
       allow_proactive_msg: true,
     });
     await until(async () => (await inspect()).permissions.proactive === "allowed");
+    assert.deepEqual((await inspect()).output.scope.media.kinds, ["image", "voice", "file"]);
+    assert.deepEqual(
+      mediaTrace.filter((t) => t[1] === "message"),
+      [],
+    );
+    console.log("PASS: six media routes, deduplication and in-flight revocation without replay");
     allow = false;
     await assert.rejects(send(target, "4"), /send_denied/);
     assert.deepEqual(proactive, [
