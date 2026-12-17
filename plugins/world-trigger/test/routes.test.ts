@@ -52,13 +52,29 @@ test("a media-only turn keeps voice, image and file order, refuses a foreign att
         event: { ...packet.event, text: "", media: ["voice", "image", "file", "voice"] },
       };
     if (action === "media.read")
-      return { eventId: foreign ? "wrong" : eventId, deliveryId, parts: ["转写", img, "正文", ""] };
+      return {
+        eventId: foreign ? "wrong" : eventId,
+        deliveryId,
+        parts: [" 转写 ", img, "正文", "  "],
+      };
     if (action === "reply") return { replied: eventId };
   };
   let count = 0;
   const run = async ({ text, images }: { text: string; images?: string[] }) => {
     count++;
     expect(images).toEqual([img]);
+    const { attachments } = JSON.parse(text);
+    expect(attachments[0]).toMatchObject({
+      kind: "voice",
+      transcript: "platform_asr",
+      note: expect.stringContaining("先确认"),
+    });
+    expect(attachments[2]).not.toHaveProperty("transcript");
+    expect(attachments[3]).toMatchObject({
+      kind: "voice",
+      transcript: "unavailable",
+      note: expect.stringContaining("补充文字"),
+    });
     expect(JSON.parse(text).attachments.map((x: { content: string }) => x.content)).toEqual([
       "转写",
       "附图 1",

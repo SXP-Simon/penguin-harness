@@ -101,7 +101,12 @@ export async function dispatch(
   if (e.kind === "group" && !e.mentioned) return { action: "skip", reason: "observation_only" };
   if (e.self) return { action: "skip", reason: "self" };
   const images: string[] = [];
-  const attachments: { kind: string; content: string }[] = [];
+  const attachments: {
+    kind: string;
+    content: string;
+    transcript?: "platform_asr" | "unavailable";
+    note?: string;
+  }[] = [];
   if (e.media.length) {
     check(
       row.media?.subscription === subscription && row.media.consumer === consumer,
@@ -134,7 +139,26 @@ export async function dispatch(
         check(part.length <= (kind === "file" ? 32768 : 8000), "oversized_text");
         content = part;
       }
-      attachments.push({ kind, content });
+      if (kind === "voice") {
+        const transcript = part.trim();
+        attachments.push(
+          transcript
+            ? {
+                kind,
+                content: transcript,
+                transcript: "platform_asr",
+                note: "平台参考转写，可能有误。人名、时间或数字有歧义时先确认。",
+              }
+            : {
+                kind,
+                content: "内容不可用，请勿猜测",
+                transcript: "unavailable",
+                note: "没有可读转写，请对方补充文字。",
+              },
+        );
+      } else {
+        attachments.push({ kind, content });
+      }
     }
   }
   const claim = r.claim(name, packet, scope, rule.revision);
