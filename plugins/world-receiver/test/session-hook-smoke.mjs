@@ -72,6 +72,12 @@ await agentLab(
       const owner = await make();
       assert.ok((await session("ls")).some((r) => r.sessionId === owner));
       const topic = await cli("ls", scope);
+      const adjacent = await cli("ls", "fs1/team/thread/43");
+      await assert.rejects(
+        hook("set", "chat", "--session", owner, "--scope", scope, "--scope-id", adjacent.key),
+        /scope_mismatch/,
+      );
+      assert.deepEqual(await hook("ls"), []);
       const first = await hook(
         "set",
         "chat",
@@ -79,6 +85,8 @@ await agentLab(
         owner,
         "--scope",
         scope,
+        "--scope-id",
+        topic.key,
         "--on",
         "mention",
         "--back",
@@ -99,6 +107,8 @@ await agentLab(
         reader,
         "--scope",
         scope,
+        "--scope-id",
+        topic.key,
         "--on",
         "message",
         "--observe",
@@ -110,6 +120,8 @@ await agentLab(
         reader,
         "--scope",
         destination.on,
+        "--scope-id",
+        destination.key,
         "--on",
         "none",
         "--back",
