@@ -67,6 +67,9 @@ export function qqAccess(
     }
     const data = (await response.json().catch(() => null)) as Record<string, unknown> | null;
     if (data?.code === 40034100) throw Error("send_rate_limited");
+    // A bot without the lookup entitlement cannot infer the group switch.
+    if (!send && data?.code === 11253) throw Error("permission_api_denied");
+    if (kind === "c2c" && data?.code === 40184001) throw Error("relationship_missing");
     if (send && (data?.code === 40034105 || data?.code === 40034101 || response.status === 403))
       throw Error("send_denied");
     if (response.status !== 200 || !data || (data.code !== undefined && data.code !== 0))

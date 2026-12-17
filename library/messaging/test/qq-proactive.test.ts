@@ -1,6 +1,18 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { createQQTransport, QQ_API_BASE } from "../src/qq-api.js";
 
+it.each([
+  ["group", 11253, "permission_api_denied"],
+  ["c2c", 40184001, "relationship_missing"],
+] as const)(
+  "reports %s lookup eligibility separately from a disabled switch",
+  async (kind, code, reason) => {
+    const { request, client } = setup(Response.json({ code, message: "hidden" }, { status: 403 }));
+    await expect(client.permissions!(kind, "target")).rejects.toThrow(reason);
+    expect(request).toHaveBeenCalledTimes(2);
+  },
+);
+
 afterEach(() => {
   vi.unstubAllGlobals();
 });
