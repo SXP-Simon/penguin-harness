@@ -1,0 +1,111 @@
+import { createServer } from "node:http";
+import { check, identifier } from "./delivery.js";
+import { positive, type SetHook } from "./manager.js";
+import type { Worker } from "./worker.js";
+
+export type Request =
+  | { op: "ls"; scope?: string; session?: string; messages?: boolean }
+  | ({ op: "set" } & SetHook)
+  | { op: "rm"; name: string; version: number }
+  | { op: "rotate"; name?: string; version?: number; current?: boolean; event?: string };
+
+export function secret(value: string | undefined) {
+  check(value && /^[A-Za-z0-9_-]{32,128}$/.test(value), "missing_im_token");
+  return value;
+}
+
+export function imPort(port = process.env.PENGUIN_IM_PORT ?? "17474") {
+  check(/^\d{1,5}$/.test(port) && Number(port) > 0 && Number(port) <= 65535, "invalid_im_port");
+  return Number(port);
+}
+
+// Session grants cannot name another Session, grant themselves access or
+// reconfigure routes. They can rotate only from an authorized live input.
+export function controls(worker: Worker, admin: string, grants: Record<string, string> = {}) {
+  secret(admin);
+  const sessions = new Map<string, string>();
+  for (const [session, token] of Object.entries(grants)) {
+    check(
+      typeof token === "string" && secret(token) !== admin && !sessions.has(token),
+      "invalid_grant",
+    );
+    sessions.set(token, identifier(session));
+  }
+  async function handle(p: Request, session?: string) {
+    const { manager } = worker;
+    if (p.op === "ls") {
+      check(!session || !p.session || session === p.session, "denied");
+      const filter = { session: session ?? p.session, scope: p.scope };
+      const rows = manager.hooks.list(filter);
+      if (!p.messages) return rows;
+      check(filter.session, "session_required");
+      return rows.map((h) =>
+        h.observe ? { ...h, messages: worker.observations(h.name, h.session) } : h,
+      );
+    }
+    if (p.op === "rotate" && p.current === true) {
+      check(p.name === undefined && p.version === undefined, "current_only");
+      return worker.current(identifier(p.event), session);
+    }
+    check(!session, "denied");
+    switch (p.op) {
+      case "set":
+        return manager.set(p);
+      case "rm":
+        return manager.hooks.remove(identifier(p.name), positive(p.version));
+      case "rotate":
+        check(!p.current && p.event === undefined, "named_only");
+        return manager.rotate(identifier(p.name), positive(p.version));
+      default:
+        throw Error("unknown_operation");
+    }
+  }
+  return createServer({ headersTimeout: 5000, requestTimeout: 5000 }, async (req, res) => {
+    function send(code: number, data: unknown) {
+      res.writeHead(code, { "content-type": "application/json", "cache-control": "no-store" });
+      res.end(JSON.stringify(data));
+    }
+    const key = /^Bearer ([A-Za-z0-9_-]+)$/.exec(req.headers.authorization ?? "")?.[1];
+    const session = key ? sessions.get(key) : undefined;
+    if (
+      req.method !== "POST" ||
+      req.url !== "/im/hook" ||
+      req.headers.origin ||
+      req.headers["content-type"] !== "application/json" ||
+      (key !== admin && !session)
+    )
+      return send(403, { error: "denied" });
+    try {
+      const parts: Buffer[] = [];
+      let size = 0;
+      for await (const part of req) {
+        size += part.length;
+        if (size > 16384) return send(413, { error: "too_large" });
+        parts.push(part);
+      }
+      const input = JSON.parse(Buffer.concat(parts).toString());
+      const result = await handle(input, session);
+      send(200, { result });
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : "";
+      send(400, { error: /^[a-z_]{1,48}$/.test(reason) ? reason : "hook_request_failed" });
+    }
+  });
+}
+
+export async function request(
+  input: Request,
+  port = imPort(),
+  token = secret(process.env.PENGUIN_IM_TOKEN),
+) {
+  const res = await fetch("http://127.0.0.1:" + port + "/im/hook", {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: "Bearer " + token },
+    redirect: "error",
+    body: JSON.stringify(input),
+    signal: AbortSignal.timeout(30000),
+  });
+  const packet = (await res.json()) as { error?: string; result?: unknown };
+  check(res.ok, packet.error ?? "im_unavailable");
+  return packet.result;
+}

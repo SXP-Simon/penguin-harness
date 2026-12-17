@@ -1,0 +1,108 @@
+import { once } from "node:events";
+import { resolve } from "node:path";
+import type { Command } from "commander";
+import type { CliCommandContext } from "@prismshadow/penguin-core/cli";
+import { Hooks } from "./hooks.js";
+import { Manager } from "./manager.js";
+import { Worker } from "./worker.js";
+import { check, identifier } from "./delivery.js";
+import { controls, imPort, request, secret, type Request } from "./control.js";
+
+export function registerIM(
+  command: Command,
+  ctx: CliCommandContext,
+  call: (x: Request) => Promise<unknown> = request,
+) {
+  const write = (x: unknown) => ctx.stdout.write(JSON.stringify(x) + "\n");
+  const invoke = async (p: Request) => {
+    write(await call(p));
+  };
+  const hook = command.command("hook").description("Manage persistent Scope to Session bindings");
+  const version = (x: string) => {
+    check(/^[1-9][0-9]*$/.test(x) && Number.isSafeInteger(Number(x)), "invalid_version");
+    return Number(x);
+  };
+  hook
+    .command("ls")
+    .option("--scope <path>")
+    .option("--session <id>")
+    .option("--messages", "Show recent authorized observations for this session")
+    .action((o) => invoke({ op: "ls", scope: o.scope, session: o.session, messages: o.messages }));
+  hook
+    .command("set <name>")
+    .requiredOption("--scope <path>")
+    .requiredOption("--session <id>")
+    .option("--on <event>", "mention or message", "mention")
+    .option("--back <target>", "none or origin", "none")
+    .option("--observe", "Observe without submitting Tasks")
+    .option("--share-context", "Authorize an additional Task source for this session")
+    .option("--if-version <n>", "Required to modify an existing hook", version)
+    .action((name, o) =>
+      invoke({
+        op: "set",
+        name,
+        scope: o.scope,
+        session: o.session,
+        on: o.on,
+        back: o.back,
+        observe: o.observe,
+        shareContext: o.shareContext,
+        version: o.ifVersion,
+      }),
+    );
+  hook
+    .command("rm <name>")
+    .requiredOption("--if-version <n>", "Current version", version)
+    .action((name, o) => invoke({ op: "rm", name, version: o.ifVersion }));
+  hook
+    .command("rotate [name]")
+    .option("--if-version <n>", "Current version", version)
+    .option("--current")
+    .option("--event <id>")
+    .action((name, o) =>
+      invoke({ op: "rotate", name, version: o.ifVersion, current: o.current, event: o.event }),
+    );
+  command
+    .command("serve")
+    .description("Run the project's IM Hook worker and local control service")
+    .requiredOption("--db <file>")
+    .requiredOption("--project-id <project>")
+    .requiredOption("--agent-id <agent>")
+    .requiredOption("--workspace <path>")
+    .requiredOption("--port <penguinPort>")
+    .action(async (o) => {
+      check(ctx.runTextTask && ctx.imSession, "im_host_required");
+      const admin = secret(process.env.PENGUIN_IM_TOKEN);
+      check(admin !== process.env.WORLD_TOKEN, "separate_service_tokens");
+      const port = imPort();
+      const grants = JSON.parse(process.env.PENGUIN_IM_GRANTS ?? "{}");
+      const target = {
+        projectId: identifier(o.projectId),
+        agentId: identifier(o.agentId),
+        port: imPort(o.port),
+        workspace: resolve(o.workspace),
+      };
+      const hooks = new Hooks(resolve(o.db), target.projectId);
+      const worker = new Worker(
+        new Manager(hooks, target, ctx.imSession),
+        ctx.runTextTask,
+        (status, hook) => ctx.stderr.write(JSON.stringify({ status, hook }) + "\n"),
+      );
+      const controller = new AbortController();
+      const stop = () => controller.abort();
+      const server = controls(worker, admin, grants);
+      try {
+        server.listen(port, "127.0.0.1");
+        await once(server, "listening");
+        process.once("SIGINT", stop);
+        process.once("SIGTERM", stop);
+        write({ listening: port, projectId: target.projectId, hooks: hooks.list().length });
+        await worker.serve(controller.signal);
+      } finally {
+        process.off("SIGINT", stop);
+        process.off("SIGTERM", stop);
+        if (server.listening) await new Promise<void>((done) => server.close(() => done()));
+        hooks.close();
+      }
+    });
+}
