@@ -41,6 +41,12 @@
 
 服务启动后，分别用 `world status --json`、`world ls`、`world binding ls --status` 核对平台和管理服务。安装插件、机器人在线、绑定服务就绪、原事件可以回复是四项独立检查。绑定配置无效时接收端可能仍然运行，接收端装配失败时原连接器可能继续处理消息。不要启动第二条网关来排障。
 
+## 让账号自动分配不同会话
+
+真实接收模式只在管理员批准的具体群或话题配置中增加 `"autoSession": true`。QQ 群还需 `"exclusive": true`，不要让旧桥同时作答。飞书话题要逐项明确。首次提及自动分配不包含普通群消息、附件、私聊或控制命令。账号的连接可以保持在线，是否按账号分配 Session 由管理员另外选择。
+
+使用 `world binding ls --account fs1 --json` 核对范围，提交前确认 `selection` 对应的位置和 Agent。新增位置不会自动加入。配置、暂停、手动指定和恢复见 [Trigger 账号指南](https://github.com/SXP-Simon/penguin-harness/blob/feat/world-trigger/plugins/world-trigger/IM-HOOK.md)。管理员配置不授予模型账号管理权。
+
 ## 选配受限 Agent
 
 普通无工具 Agent 使用 `deny-all`。自然语言重开对话需要独立登记一个 World stdio 服务并使用 `always-ask`。配置示例见[临时项目构造](test/agent-lab.mjs)。宿主核对完全一致的配置，只读一个真实任务的工具审批，不能靠消息文本授予管理权限。
@@ -51,6 +57,6 @@
 
 ## 停止与回退
 
-停止独立测试服务并确认两个端口关闭。若只关闭绑定执行器，移除 `PENGUIN_WORLD_HOOK` 后重启，平台收件可能继续。完全卸载时移除插件声明和本次启用的模式，恢复原设置后检查旧桥。勿删除会话和历史。切换扩展输出前先停写并备份数据库，旧版不能直接读取 v2 规则。重启不补发积压消息，不能据此推断每条消息都已收到。
+停止独立测试服务并确认两个端口关闭。若只关闭绑定执行器，移除 `PENGUIN_WORLD_HOOK` 后重启，平台收件可能继续。完全卸载时移除插件声明和本次启用的模式，恢复原设置后检查旧桥。勿删除会话和历史。启用扩展输出或账号自动分配前先停写并备份数据库和相关文件。扩展输出从 v1 升为 v2，保存账号规则进入 v3，移除规则也不会降级。恢复旧程序要配合兼容的数据库备份，不要手调版本号或重新投递。重启不补发积压消息，不能据此推断每条消息都已收到。
 
 [操作路径](https://github.com/SXP-Simon/world-im/blob/feat/cli-events/ARCHITECTURE.md) · [真实 QQ 记录](AGENT-BENCH.md) · [代码验证](VERIFICATION.md)
