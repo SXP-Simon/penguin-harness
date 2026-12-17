@@ -55,6 +55,19 @@ world call reaction.add fs1/team/thread/42 --scope-id <话题key> --live --event
 
 World 进程内最多保留 4096 个独立发送及多条回复的去重键，保留 5 分钟。绑定执行器另做持久登记。网络中断时先确认结果，不要换请求编号重发。
 
+## 单独授权读取话题历史
+
+默认关闭。若管理员有权查话题 42，可在该话题自己的配置中加入 `"history": true`，并明确选择 `"receive": "all"`。不需要开启 `recent` 或创建 Session。话题 43、父群、仅点名和只发送的位置不会自动获得查询权。实时接收与平台读取历史的实际授权还要分别核对。
+
+```sh
+world ls fs1/team/thread/42 --json
+world ls fs1/team/thread/42 --messages 8 --source platform --scope-id <返回的key>
+```
+
+[飞书历史消息接口](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/list) 使用 `container_id_type=thread` 和具体 `thread_id`，只取最近一页。SDK 发出 GET，World 再逐条核对 `chat_id`、`thread_id` 和撤回标记。任一记录的归属无法确认时整页拒绝。真实租户若省略话题字段，也会拒绝，不能扩大成群查询。完整错误语义与返回格式见 [World 查询指南](https://github.com/SXP-Simon/world-im/blob/feat/cli-events/SCOPES.md)。
+
+[查询对照](test/history-smoke.mjs) 运行了 4 次 SDK 查询，包括正常文本、混入 43 的结果、权限拒绝、空页。另有两次请求在调用 SDK 前拒绝。收件队列和发送数均为零。网络使用模拟回包。
+
 ## 证据和下一次验收
 
 | 实验 | 观测 |
