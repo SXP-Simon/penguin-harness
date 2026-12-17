@@ -857,7 +857,8 @@ export function withQQReceivers(
         dialed = true;
         let client: ReturnType<QQTransport["createClient"]> | undefined;
         return transport.openGateway(creds, {
-          receivesGroup: (openid) => observer.receivesGroup?.(openid) === true,
+          receivesGroup: (openid, mentioned) =>
+            observer.receivesGroup?.(openid, mentioned) === true,
           onReady() {
             legacy.onReady?.();
             observer.onReady?.();
@@ -881,7 +882,7 @@ export function withQQReceivers(
               senderOpenid,
               ...(event.full ? { full: true, mentioned: event.mentioned === true } : {}),
             };
-            if (event.full && !observer.receivesGroup?.(openid)) return;
+            if (event.full && !observer.receivesGroup?.(openid, event.mentioned === true)) return;
             if ((!event.full || event.mentioned === true) && observer.owns?.(inbound)) {
               // Never fall through to the old bridge after an exclusive claim.
               let spent = false;

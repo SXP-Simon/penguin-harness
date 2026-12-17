@@ -22,8 +22,9 @@ const channels = ["group", "private"].map((kind) => ({
   kind,
   peer: qqPeer(appId, kind, "same"),
 }));
+channels.push({ name: "limited", kind: "group", peer: qqPeer(appId, "group", "limited") });
 const credentials = { appId, appSecret: "offline" };
-const frame = (socket, t, s) =>
+const frame = (socket, t, s, extra = {}) =>
   socket.send(
     JSON.stringify({
       op: 0,
@@ -34,6 +35,7 @@ const frame = (socket, t, s) =>
         group_openid: "same",
         author: { member_openid: "sender", user_openid: "same" },
         content: t === "C2C_MESSAGE_CREATE" ? "dm" : "group",
+        ...extra,
         ...(t === "C2C_MESSAGE_CREATE"
           ? {
               attachments: [
@@ -156,6 +158,22 @@ await host(world, { appId, channels }, async ({ transport, call }) => {
     assert.deepEqual(await call("inbox.pull", dm), second);
     assert.equal((await call("status")).gaps, 1);
     assert.equal((await call("status")).connection, "ready");
+    const limited = { ...group, on: "qq/limited", subscription: "limited" };
+    await call("subscriptions.create", limited);
+    const input = { group_openid: "limited", content: "@bot hello" };
+    frame(sockets[1], "GROUP_MESSAGE_CREATE", 8, { ...input, id: "ordinary" });
+    frame(sockets[1], "GROUP_MESSAGE_CREATE", 9, {
+      ...input,
+      id: "actual",
+      mentions: [{ id: "bot", is_you: true }],
+    });
+    let tagged;
+    await until(async () => Boolean((tagged = await call("inbox.pull", limited))));
+    assert.equal(tagged.event.mentioned, true);
+    assert.equal(tagged.event.text, input.content);
+    await call("inbox.ack", { ...limited, deliveryId: tagged.deliveryId });
+    assert.equal(await call("inbox.pull", limited), null);
+    assert.equal(received.length, 4);
     connection.close();
     await assert.rejects(call("inbox.pull", dm), /no_access/);
     assert.equal((await call("status")).connection, "idle");

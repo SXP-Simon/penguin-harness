@@ -15,7 +15,7 @@ type Inbound = {
 };
 type Connection = { close(): void };
 type Dial = (observer: {
-  receivesGroup(openid: string): boolean;
+  receivesGroup(openid: string, mentioned?: boolean): boolean;
   owns(event: Inbound): boolean;
   onOwned(
     event: Inbound,
@@ -32,7 +32,7 @@ export type Receiver = {
   open(id: string, dial: Dial): Promise<Connection>;
 };
 export type Runtime = {
-  receivesGroup?(openid: string): boolean;
+  receivesGroup?(openid: string, mentioned?: boolean): boolean;
   server: Server;
   owns?(event: Inbound): boolean;
   accept(
@@ -78,7 +78,8 @@ export function ownGateway(appId: string, runtime: Runtime): Receiver {
       runtime.state("connecting");
       try {
         wire = await dial({
-          receivesGroup: (openid) => current === handle && runtime.receivesGroup?.(openid) === true,
+          receivesGroup: (openid, mentioned) =>
+            current === handle && runtime.receivesGroup?.(openid, mentioned) === true,
           owns(event) {
             return current !== handle || runtime.owns?.(event) === true;
           },

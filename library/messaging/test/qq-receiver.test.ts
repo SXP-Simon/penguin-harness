@@ -37,6 +37,11 @@ test("full group frames require an enabled group and structured evidence", () =>
   });
   f.d.mentions[0]!.is_you = true;
   expect(normalizeDispatch(f, () => true)).toMatchObject({ mentioned: true });
+  const onlyAt = (id: string, mentioned?: boolean) => id === "enabled" && mentioned === true;
+  expect(normalizeDispatch(f, onlyAt)).toMatchObject({ full:true, mentioned:true });
+  expect(normalizeDispatch(f)).toBeNull();
+  f.d.mentions[0]!.id = " ";
+  expect(normalizeDispatch(f, onlyAt)).toBeNull();
 });
 test("media blocks foreign hosts and oversized declarations, and rejects false image labels", async () => {
   const { base } = setup();

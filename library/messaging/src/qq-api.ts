@@ -52,8 +52,8 @@ export const QQ_API_BASE = "https://api.bot.qq.com";
 
 /**
  * The one intent this bot subscribes: `GROUP_AND_C2C_EVENT` (1 << 25). It carries the two
- * events this product reads — `C2C_MESSAGE_CREATE` (a single chat with the bot) and
- * `GROUP_AT_MESSAGE_CREATE` (a group message that @-mentions it) — along with eight
+ * traditional events — `C2C_MESSAGE_CREATE` and `GROUP_AT_MESSAGE_CREATE` — plus
+ * `GROUP_MESSAGE_CREATE` (including mentions) in enabled groups, along with
  * others (friend add/remove, the push-permission toggles, robot add/remove) that
  * normalizeDispatch drops.
  *
@@ -197,7 +197,7 @@ export interface QQBotClient {
 }
 
 export interface QQGatewayHandlers {
-  receivesGroup?(openid: string): boolean;
+  receivesGroup?(openid: string, mentioned?: boolean): boolean;
   onMessage(evt: QQInboundEvent): void | Promise<void>;
   /** The gateway completed a handshake (fires again after an automatic reconnect). */
   onReady?(): void;
@@ -1054,7 +1054,7 @@ export interface QQGatewayFrame {
  */
 export function normalizeDispatch(
   frame: QQGatewayFrame,
-  receivesGroup?: (openid: string) => boolean,
+  receivesGroup?: QQGatewayHandlers["receivesGroup"],
 ): QQInboundEvent | null {
   const d = frame.d as
     | {
@@ -1070,12 +1070,20 @@ export function normalizeDispatch(
     | undefined;
   if (!d || typeof d.id !== "string" || d.id === "") return null;
   const full = frame.t === "GROUP_MESSAGE_CREATE";
+  const mentioned =
+    full &&
+    Array.isArray(d.mentions) &&
+    d.mentions.some(
+      (m) => m?.is_you === true && typeof m.id === "string" && m.id.trim().length > 0,
+    );
   if (
     full &&
-    (!d.group_openid || typeof d.group_openid !== "string" || !receivesGroup?.(d.group_openid))
+    (!d.group_openid ||
+      typeof d.group_openid !== "string" ||
+      !receivesGroup?.(d.group_openid, mentioned))
   )
     return null;
-  // The platform strips the "@bot" prefix but not the space it sat in.
+  // Full frames can retain a prefix. Never infer the addressee from text.
   const content = typeof d.content === "string" ? d.content.trim() : "";
   const attachments = attachmentsOf(d.attachments);
   const quoted = d.message_type === 103 ? quotedTextOf(d.msg_elements) : "";
@@ -1094,16 +1102,7 @@ export function normalizeDispatch(
     const sender = d.author?.member_openid;
     return {
       kind: "group",
-      ...(full
-        ? {
-            full: true,
-            mentioned:
-              Array.isArray(d.mentions) &&
-              d.mentions.some(
-                (m) => m?.is_you === true && typeof m.id === "string" && m.id.length > 0,
-              ),
-          }
-        : {}),
+      ...(full ? { full: true, mentioned } : {}),
       openid,
       messageId: d.id,
       content,

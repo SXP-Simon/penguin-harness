@@ -38,6 +38,8 @@ await groupProbe(world, credentials, [
 
 ### 按群设置
 
+平台开全量、本地仅点名时，搭配 World W25 及之后的版本，Receiver 先验证 mentions 中的 is_you 与非空标识，再按绑定群判断。只有明确点名可以进入仅点名订阅，正文写出机器人名字不算。此模式下原桥不处理全量帧，需要启用对应的 World 回复订阅才会由 Trigger 回复。
+
 在下面的 channels 配置中，选定的群可采用下例。仅收点名时移除 receive。只观察时移除 reply。开启全量收件不表示平台已经投递全量消息，也不授予主动发言权限。
 
 ```json
