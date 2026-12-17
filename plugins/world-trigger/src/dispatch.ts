@@ -87,8 +87,7 @@ export async function dispatch(
   const e = delivery(packet);
   const text = (packet as { event: { text: string } }).event.text;
   check(text.trim() && (o.expectInput === undefined || o.expectInput === text), "unexpected_input");
-  check(r.list().find((b) => b.name === name)?.revision === rule.revision, "stale_binding");
-  const claim = r.claim(name, packet, scope);
+  const claim = r.claim(name, packet, scope, rule.revision);
   const receipt = { ...source, deliveryId: e.deliveryId };
   if (claim.action === "skip") {
     if (claim.reason === "consumed") await call("inbox.ack", receipt);

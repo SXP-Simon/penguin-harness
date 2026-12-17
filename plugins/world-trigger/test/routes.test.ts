@@ -79,19 +79,19 @@ function setup(back: "none" | "origin" = "origin") {
 test("live claims survive replay, ignore simulations and reject stale replies", () => {
   const r = setup();
   r.plan("dev", packet);
-  expect(r.claim("dev", packet, "local")).toMatchObject({ action: "run", sessionId: undefined });
-  expect(r.claim("dev", packet, "local")).toMatchObject({ reason: "pending" });
+  expect(r.claim("dev", packet, "local", 1)).toMatchObject({ action: "run", sessionId: undefined });
+  expect(r.claim("dev", packet, "local", 1)).toMatchObject({ reason: "pending" });
   const id = digest(["message.created", key, "next"]);
   const next = {
     ...packet,
     event: { ...packet.event, messageId: "next", eventId: id },
     deliveryId: digest(["agent", "ask", id]),
   };
-  expect(() => r.claim("dev", next, "local")).toThrow("session_busy");
+  expect(() => r.claim("dev", next, "local", 1)).toThrow("session_busy");
   expect(r.complete("dev", eventId, 1, "local", "real")).toBe(true);
-  expect(r.claim("dev", packet, "local")).toMatchObject({ reason: "consumed" });
-  expect(() => r.claim("dev", next, "another")).toThrow("scope_changed");
-  expect(r.claim("dev", next, "local")).toMatchObject({ sessionId: "real" });
+  expect(r.claim("dev", packet, "local", 1)).toMatchObject({ reason: "consumed" });
+  expect(() => r.claim("dev", next, "another", 1)).toThrow("scope_changed");
+  expect(r.claim("dev", next, "local", 1)).toMatchObject({ sessionId: "real" });
   expect(() => r.complete("dev", id, 1, "local", "foreign")).toThrow("mismatch");
   r.replace("dev", "s1", 1, "s2");
   expect(r.complete("dev", id, 1, "local", "real")).toBe(false);
@@ -131,5 +131,12 @@ test("mention rules ignore ordinary and self, no back still schedules internal w
     expect(r.plan("dev", { ...packet, event: { ...packet.event, ...change } }).action).toBe("skip");
   expect(r.plan("dev", packet).action).toBe("would_run");
   expect(r.preview(deliveryId).reason).toBe("no_auto_reply");
+  r.close();
+});
+test("a delivery fetched before a concurrent move cannot claim the replacement session", () => {
+  const r = setup();
+  r.replace("dev", "s1", 1, "s2");
+  expect(() => r.claim("dev", packet, "local", 1)).toThrow("stale_binding");
+  expect(r.claim("dev", packet, "local", 2)).toMatchObject({ action: "run", session: "s2" });
   r.close();
 });

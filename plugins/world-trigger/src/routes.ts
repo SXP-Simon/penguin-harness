@@ -171,8 +171,9 @@ export class Routes {
 
   // Commit the claim before any external I/O. An ambiguous Task keeps the
   // alias blocked until an operator inspects it and moves to a fresh alias.
-  claim(name: string, input: unknown, scope: string) {
+  claim(name: string, input: unknown, scope: string, expectedRevision: number) {
     return this.change(() => {
+      check(this.get(name)?.revision === expectedRevision, "stale_binding");
       const p = this.decide(name, input, false);
       if (p.action === "skip") return p;
       const old = this.db.prepare("SELECT phase FROM executions WHERE event=?").get(p.eventId);
