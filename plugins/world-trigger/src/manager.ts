@@ -2,6 +2,7 @@ import type { CliCommandContext } from "@prismshadow/penguin-core/cli";
 import { check, delivery, digest, identifier, scopeIdentity } from "./delivery.js";
 import { Hooks, pathOf, cursor, type Cursor, type Hook, type Mode } from "./hooks.js";
 import { world, type Call } from "./dispatch.js";
+import { limits, originAllowed, type OutputResource } from "./output-policy.js";
 
 export type Target = { port: number; projectId: string; agentId: string; workspace: string };
 export type ManageSession = NonNullable<CliCommandContext["imSession"]>;
@@ -17,7 +18,7 @@ export type SetHook = {
 };
 export type Receipt = { subscription: string; consumer: string };
 export type Feed = Receipt & { key: string; on: string; match: Mode; media: boolean };
-type Resource = {
+type Resource = OutputResource & {
   on: string;
   channel: { kind: "private" | "group" };
   key: string;
@@ -95,9 +96,12 @@ export class Manager {
   }
   feed(row: Resource, match: Mode, back: string): Feed {
     check(row.events.includes(match), "outside_scope");
-    const eligible = row.channel.kind === "private" || match === "mention";
+    const eligible = originAllowed(row, match);
     check(back !== "origin" || (eligible && row.reply), "reply_not_enabled");
-    const owner = eligible ? (row.reply ?? row.media) : undefined;
+    // Media-only adapters can still own the private / mention receipt.
+    const mediaOwner =
+      row.channel.kind === "private" || match === "mention" ? row.media : undefined;
+    const owner = (eligible ? row.reply : undefined) ?? mediaOwner;
     const subscription = identifier(
       owner?.subscription ?? "im_" + digest([this.target.projectId, row.key, match]),
     );
@@ -155,6 +159,7 @@ export class Manager {
     const sessionInfo = await this.session({ ...this.target, sessionId: session, rotate: false });
     check(sessionInfo.sessionId === session, "wrong_session");
     const row = await this.resource(scope);
+    limits(row, { on, back, observe });
     const f = this.feed(row, on, back);
     const after = await this.subscribe(f);
     return this.hooks.set(
