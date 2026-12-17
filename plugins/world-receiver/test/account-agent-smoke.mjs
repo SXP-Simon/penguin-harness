@@ -9,7 +9,13 @@ import { until } from "./hook-host.mjs";
 import { labCLI } from "./lab-cli.mjs";
 
 const [world, trigger] = process.argv.slice(2);
-async function exercise({ history, hook, study, create }) {
+// Only the separate Receiver checkout still has the older Server for the control run.
+const baseline = process.argv.includes("--baseline-titles");
+assert.ok(
+  !baseline || process.argv.includes("--offline"),
+  "baseline is an offline-only comparison",
+);
+async function exercise({ history, hook, study, create, api }) {
   await feishuHost(world, async ({ requests, inject }) => {
     const { binding, agentId, session } = labCLI(world, trigger);
     const active = async () => (await hook({ op: "ls", status: true })).filter((h) => !h.observe);
@@ -119,6 +125,12 @@ async function exercise({ history, hook, study, create }) {
     const all = await visible();
     assert.ok(ids.every((id) => all.has(id)));
     assert.equal(all.size, view0.size + 3);
+    if (!baseline) {
+      for (const id of [first, second.session, restored.session]) {
+        const { session: current } = await api("sessions/" + encodeURIComponent(id));
+        assert.match(current.title, /^IM · [0-9a-f]{8}$/);
+      }
+    }
     const inputs = async (id) =>
       (await history(id))
         .filter((r) => r.payload?.role === "user")
@@ -138,12 +150,16 @@ async function exercise({ history, hook, study, create }) {
   });
 }
 
-const run = (options) => agentLab(world, trigger, exercise, options);
+const run = (options) =>
+  agentLab(world, trigger, exercise, { ...options, pairedServer: !baseline });
 if (process.argv.includes("--offline")) {
   await loopbackModel(async (opts, seen) => {
     await run(opts);
     assert.deepEqual(seen.tasks, [["B43"], ["B43", "C43"], ["A42"], ["D42"]]);
-    assert.deepEqual(seen.titles.sort(), [["A42"], ["B43"], ["D42"]]);
-    console.log("PASS: isolated model inputs, 4 Task calls + 3 separate first-session titles");
+    assert.deepEqual(seen.titles.sort(), baseline ? [["A42"], ["B43"], ["D42"]] : []);
+    console.log(
+      "PASS: isolated model inputs, 4 Task requests, additional title requests =",
+      seen.titles.length,
+    );
   });
 } else await run();

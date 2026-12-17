@@ -31,7 +31,7 @@ export async function agentLab(
   world,
   trigger,
   run,
-  { conversation = false, offline = false, offlinePort = 1 } = {},
+  { conversation = false, offline = false, offlinePort = 1, pairedServer = false } = {},
 ) {
   assert.ok(Number.isSafeInteger(offlinePort) && offlinePort > 0 && offlinePort < 65536);
   const source = process.env.WORLD_TEST_PROJECT;
@@ -128,7 +128,8 @@ export async function agentLab(
       }),
       { mode: 0o600 },
     );
-    child = spawn(process.execPath, [server], {
+    const entry = pairedServer ? resolve(trigger, "packages/server/dist/index.js") : server;
+    child = spawn(process.execPath, [entry], {
       cwd: root,
       windowsHide: true,
       stdio: ["ignore", "ignore", "ignore"],
