@@ -39,6 +39,13 @@ export function delivery(raw: unknown) {
   check(key === e.key && eventId === e.eventId, "source_mismatch");
   check(typeof e.self === "boolean" && typeof e.mentioned === "boolean", "missing_evidence");
   check(typeof e.text === "string" && e.text.length <= 8000, "invalid_text");
+  const media = e.media ?? [];
+  check(
+    Array.isArray(media) &&
+      media.length <= 4 &&
+      media.every((k) => ["image", "voice", "file", "unsupported"].includes(k)),
+    "invalid_media",
+  );
   const subscription = identifier(d.subscription);
   const consumer = identifier(d.consumer);
   const deliveryId = digest([consumer, subscription, eventId]);
@@ -51,6 +58,7 @@ export function delivery(raw: unknown) {
     key,
     kind: c.kind,
     sender: identifier(e.sender),
+    media: media as string[],
     self: e.self,
     mentioned: e.mentioned,
   };

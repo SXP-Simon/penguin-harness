@@ -69,7 +69,11 @@ export async function dispatch(
     ...(o.provider && o.modelId ? { provider: o.provider, modelId: o.modelId } : {}),
   };
   const scope = digest([config]);
-  const row = (await call("ls", { on: o.on })) as { key: string; reply?: typeof source };
+  const row = (await call("ls", { on: o.on })) as {
+    key: string;
+    reply?: typeof source;
+    media?: typeof source;
+  };
   check(row.key === rule.key, "wrong_resource");
   if (rule.back === "origin")
     check(
@@ -86,7 +90,53 @@ export async function dispatch(
   if (packet === null) return { action: "empty" };
   const e = delivery(packet);
   const text = (packet as { event: { text: string } }).event.text;
-  check(text.trim() && (o.expectInput === undefined || o.expectInput === text), "unexpected_input");
+  check(
+    (text.trim() || e.media.length) && (o.expectInput === undefined || o.expectInput === text),
+    "unexpected_input",
+  );
+  check(
+    e.key === rule.key && e.consumer === consumer && e.subscription === subscription,
+    "wrong_source",
+  );
+  if (e.kind === "group" && !e.mentioned) return { action: "skip", reason: "observation_only" };
+  if (e.self) return { action: "skip", reason: "self" };
+  const images: string[] = [];
+  const attachments: { kind: string; content: string }[] = [];
+  if (e.media.length) {
+    check(
+      row.media?.subscription === subscription && row.media.consumer === consumer,
+      "media_not_enabled",
+    );
+    const data = (await call("media.read", {
+      ...source,
+      deliveryId: e.deliveryId,
+      eventId: e.eventId,
+    })) as { eventId: string; deliveryId: string; parts: unknown[] };
+    check(
+      data.eventId === e.eventId &&
+        data.deliveryId === e.deliveryId &&
+        Array.isArray(data.parts) &&
+        data.parts.length === e.media.length,
+      "media_mismatch",
+    );
+    for (const [i, kind] of e.media.entries()) {
+      const part = data.parts[i];
+      check(typeof part === "string", "invalid_part");
+      let content = "内容不可用，请勿猜测";
+      if (part && kind === "image") {
+        check(
+          part.length <= 2800000 &&
+            /^data:image\/(png|jpeg|webp|gif);base64,[a-zA-Z0-9+/]+={0,2}$/.test(part),
+          "invalid_image",
+        );
+        content = "附图 " + images.push(part);
+      } else if (part && (kind === "file" || kind === "voice")) {
+        check(part.length <= (kind === "file" ? 32768 : 8000), "oversized_text");
+        content = part;
+      }
+      attachments.push({ kind, content });
+    }
+  }
   const claim = r.claim(name, packet, scope, rule.revision);
   const receipt = { ...source, deliveryId: e.deliveryId };
   if (claim.action === "skip") {
@@ -96,7 +146,15 @@ export async function dispatch(
   const result = await run({
     ...config,
     ...(claim.sessionId ? { sessionId: claim.sessionId } : {}),
-    text: e.kind === "group" ? JSON.stringify({ sender: e.sender, text }) : text,
+    ...(images.length ? { images } : {}),
+    text:
+      e.kind === "group" || attachments.length
+        ? JSON.stringify({
+            ...(e.kind === "group" ? { sender: e.sender } : {}),
+            text,
+            ...(attachments.length ? { attachments } : {}),
+          })
+        : text,
   });
   const send = r.complete(name, e.eventId, claim.revision, scope, result.sessionId);
   if (send) {

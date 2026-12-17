@@ -32,6 +32,68 @@ const spec = {
   key,
   back: "origin",
 } as const;
+test("a media-only turn keeps voice, image and file order, refuses a foreign attachment", async () => {
+  const r = setup();
+  const options = {
+    on: "qq/dev",
+    port: "7364",
+    projectId: "demo",
+    agentId: "bot",
+    workspace: ".",
+    wait: "0",
+  };
+  let foreign = true;
+  const img = "data:image/png;base64,iVBORw0KGgo=";
+  const call = async (action: string) => {
+    if (action === "ls") return { key, reply: spec, media: spec };
+    if (action === "inbox.pull")
+      return {
+        ...packet,
+        event: { ...packet.event, text: "", media: ["voice", "image", "file", "voice"] },
+      };
+    if (action === "media.read")
+      return { eventId: foreign ? "wrong" : eventId, deliveryId, parts: ["转写", img, "正文", ""] };
+    if (action === "reply") return { replied: eventId };
+  };
+  let count = 0;
+  const run = async ({ text, images }: { text: string; images?: string[] }) => {
+    count++;
+    expect(images).toEqual([img]);
+    expect(JSON.parse(text).attachments.map((x: { content: string }) => x.content)).toEqual([
+      "转写",
+      "附图 1",
+      "正文",
+      "内容不可用，请勿猜测",
+    ]);
+    return { sessionId: "x", text: "ok" };
+  };
+  await expect(dispatch(r, "dev", options, run, call)).rejects.toThrow("media_mismatch");
+  foreign = false;
+  expect(await dispatch(r, "dev", options, run, call)).toMatchObject({ action: "replied" });
+  expect(count).toBe(1);
+  r.close();
+});
+test("plain group observation cannot run a model or download media", async () => {
+  const r = new Routes(":memory:");
+  r.set({ ...spec, match: "message", back: "none" });
+  const call = async (action: string) => {
+    if (action === "ls") return { key };
+    if (action === "inbox.pull") return { ...packet, event: { ...packet.event, mentioned: false } };
+    if (action !== "subscriptions.create") throw Error("unexpected action");
+  };
+  expect(
+    await dispatch(
+      r,
+      "dev",
+      { on: "qq/dev", port: "7364", projectId: "demo", agentId: "bot", workspace: ".", wait: "0" },
+      async () => {
+        throw Error("unexpected Task");
+      },
+      call,
+    ),
+  ).toMatchObject({ reason: "observation_only" });
+  r.close();
+});
 test("completed Task only replies to the original event, never retries after an uncertain send", async () => {
   const r = setup();
   const options = {
