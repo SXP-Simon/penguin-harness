@@ -144,6 +144,39 @@ test("separate files and project boundaries, compare-and-swap across handles, re
     rmSync(root, { recursive: true, force: true });
   }
 });
+test("output is reserved once, ordered, bounded and blocked after an ambiguous send and restart", () => {
+  const root = mkdtempSync(join(tmpdir(), "im-receipts-"));
+  try {
+    const path = join(root, "h.db");
+    const db = new Hooks(path, "p");
+    const h = db.set({ ...chat, emit: "each" });
+    expect(() => db.reserveOutput(h, "task", 1, 2)).toThrow("task_not_active");
+    db.claim(h, "task");
+    expect(db.reserveOutput(h, "task", 1, 2)).toBe(true);
+    expect(() => db.reserveOutput(h, "task", 2, 2)).toThrow("output_unconfirmed");
+    db.confirmOutput(h, "task", 1);
+    expect(db.reserveOutput(h, "task", 1, 2)).toBe(false);
+    expect(db.reserveOutput(h, "task", 2, 2)).toBe(true);
+    db.confirmOutput(h, "task", 2);
+    expect(() => db.reserveOutput(h, "task", 3, 2)).toThrow("output_limit");
+    db.finish(h, "task", true, false);
+    db.claim(h, "explicit");
+    expect(db.reserveOutput(h, "explicit", 0, 2, true)).toBe(true);
+    db.confirmOutput(h, "explicit", 0);
+    expect(db.reserveOutput(h, "explicit", 1, 2)).toBe(false);
+    const out = db.set({ ...chat, name: "daily", session: "s2", on: "none", back: "scope" });
+    expect(db.reserveOutput(out, "desktop", 1, 2)).toBe(true);
+    db.close();
+    const next = new Hooks(path, "p");
+    expect(() => next.reserveOutput(out, "desktop", 2, 2)).toThrow("output_unconfirmed");
+    expect(next.reserveOutput(out, "another", 1, 2)).toBe(true);
+    next.remove("daily", 1);
+    expect(() => next.reserveOutput(out, "later", 1, 2)).toThrow("stale_hook");
+    next.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 test("separate claims by hook, one reply and no stale completions after rotate", async () => {
   const h = new Hooks(":memory:", "p");
   const a = h.set(chat);

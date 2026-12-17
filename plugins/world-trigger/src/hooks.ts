@@ -80,6 +80,9 @@ export class Hooks {
             PRIMARY KEY(hook,event));
           CREATE TABLE IF NOT EXISTS replies (event TEXT PRIMARY KEY,hook TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS output_sessions (session TEXT PRIMARY KEY);
+          CREATE TABLE IF NOT EXISTS output_parts (
+            hook TEXT,version INTEGER,task TEXT,part INTEGER,state TEXT NOT NULL,
+            PRIMARY KEY(hook,version,task,part));
           CREATE TABLE IF NOT EXISTS rotations (
             event TEXT PRIMARY KEY,hook TEXT NOT NULL,state TEXT NOT NULL,result TEXT);
         `);
@@ -261,6 +264,62 @@ export class Hooks {
         this.db.prepare("INSERT OR IGNORE INTO replies VALUES (?,?)").run(event, h.id).changes === 1
       );
     });
+  }
+  // Commit a marker before the irreversible call. An unconfirmed send blocks
+  // the remainder of this Task, including a replay after process restart.
+  reserveOutput(h: Hook, task: string, part: number, limit: number, explicit = false) {
+    return this.change(() => {
+      identifier(task);
+      check(this.matches(h) && h.back !== "none" && !h.observe, "stale_hook");
+      check(
+        Number.isSafeInteger(part) && part >= 0 && Number.isSafeInteger(limit) && limit > 0,
+        "invalid_output",
+      );
+      const keys = [h.id, h.version, task] as const;
+      const prior = this.db
+        .prepare(
+          "SELECT part,state FROM output_parts WHERE hook=? AND version=? AND task=? ORDER BY part DESC LIMIT 33",
+        )
+        .all(...keys);
+      check(
+        prior.every((p) => p.state === "sent"),
+        "output_unconfirmed",
+      );
+      if (prior.length && (Number(prior[0]?.part) >= part || prior.some((p) => p.part === 0)))
+        return false;
+      check(prior.length < limit && prior.length < 32, "output_limit");
+      if (h.back === "origin") {
+        check(
+          this.db
+            .prepare(
+              "SELECT 1 FROM runs WHERE hook=? AND version=? AND event=? AND state='started'",
+            )
+            .get(...keys),
+          "task_not_active",
+        );
+        if (
+          !prior.length &&
+          !this.db.prepare("INSERT OR IGNORE INTO replies VALUES (?,?)").run(task, h.id).changes
+        )
+          return false;
+      }
+      check(
+        explicit ? h.back === "origin" && part === 0 : plan(h).emit !== "none" && part > 0,
+        "output_disabled",
+      );
+      this.db.prepare("INSERT INTO output_parts VALUES (?,?,?,?,'reserved')").run(...keys, part);
+      return true;
+    });
+  }
+  confirmOutput(h: Hook, task: string, part: number) {
+    check(
+      this.db
+        .prepare(
+          "UPDATE output_parts SET state='sent' WHERE hook=? AND version=? AND task=? AND part=? AND state='reserved'",
+        )
+        .run(h.id, h.version, task, part).changes === 1,
+      "unknown_output",
+    );
   }
   // An ineligible command is consumed too. Re-evaluating its event after a
   // grant change or removal of a competing hook could reset another Session.
