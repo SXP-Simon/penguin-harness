@@ -3,6 +3,7 @@ import type { CliCommandContext } from "@prismshadow/penguin-core/cli";
 import { ServerClient, resolveConnection, type Messages } from "@prismshadow/penguin-server/cli";
 import { createServerSession, getSessionInfo } from "./server-session.js";
 import { SessionStream, watchTask } from "./server-task.js";
+import { enrolledCurrentTool, rotationEvent } from "./im-agent.js";
 
 type Run = NonNullable<CliCommandContext["runTextTask"]>;
 
@@ -19,25 +20,37 @@ async function isolatedClient(t: Messages, port: number, projectId: string, agen
   const agent = agents.find((a) => a.agentId === agentId);
   if (
     !agent ||
-    ["tool", "plugin", "vaultKey", "hook", "memory", "skill", "schedule", "workbench"].some(
+    ["plugin", "vaultKey", "hook", "memory", "skill", "schedule", "workbench"].some(
       (k) => agent[k + "Count"] !== 0,
     )
   )
     throw Error("isolated_agent_required");
 
-  return client;
+  if (agent.toolCount === 0) return { client, mode: "deny-all" as const };
+  if (agent.toolCount === 1 && process.env.WORLD_AGENT_ENTRY) {
+    const data = await client.request<{ config: unknown }>(
+      "GET",
+      "/api/projects/" +
+        encodeURIComponent(projectId) +
+        "/agents/" +
+        encodeURIComponent(agentId) +
+        "/config",
+    );
+    if (enrolledCurrentTool(data.config)) return { client, mode: "always-ask" as const };
+  }
+  throw Error("isolated_agent_required");
 }
 
 // Check the source before allocation. Creating a Session never copies history
 // and never submits a prompt, even if the previous Session is still running.
 export function localIMSession(t: Messages): NonNullable<CliCommandContext["imSession"]> {
   return async ({ port, projectId, agentId, workspace, sessionId, rotate }) => {
-    const client = await isolatedClient(t, port, projectId, agentId);
+    const { client, mode } = await isolatedClient(t, port, projectId, agentId);
     const prior = await getSessionInfo(client, sessionId);
     const valid = (s: typeof prior) =>
       s.projectId === projectId &&
       s.agentId === agentId &&
-      s.approvalMode === "deny-all" &&
+      s.approvalMode === mode &&
       resolve(s.workspace) === resolve(workspace);
     if (!valid(prior) || prior.sessionId !== sessionId) throw Error("unsafe_session");
     if (!rotate) return { sessionId };
@@ -47,7 +60,7 @@ export function localIMSession(t: Messages): NonNullable<CliCommandContext["imSe
       workspace: prior.workspace,
       modelId: prior.modelId,
       provider: prior.provider,
-      approvalMode: "deny-all",
+      approvalMode: mode,
       source: "cli",
     });
     if (!valid(next) || !next.sessionId || next.sessionId === sessionId)
@@ -68,6 +81,7 @@ export function localTextTask(t: Messages): Run {
     sessionId,
     text,
     images = [],
+    approveCurrentRotation,
   }) => {
     if (
       images.length > 4 ||
@@ -78,7 +92,7 @@ export function localTextTask(t: Messages): Run {
       )
     )
       throw Error("invalid_inline_image");
-    const client = await isolatedClient(t, port, projectId, agentId);
+    const { client, mode } = await isolatedClient(t, port, projectId, agentId);
     const session = sessionId
       ? await getSessionInfo(client, sessionId)
       : await createServerSession(client, {
@@ -86,14 +100,14 @@ export function localTextTask(t: Messages): Run {
           agentId,
           workspace,
           ...(provider && modelId ? { provider, modelId } : {}),
-          approvalMode: "deny-all",
+          approvalMode: mode,
           source: "cli",
         });
     if (
       session.agentId !== agentId ||
       session.projectId !== projectId ||
       resolve(session.workspace) !== resolve(workspace) ||
-      session.approvalMode !== "deny-all" ||
+      session.approvalMode !== mode ||
       (sessionId && session.sessionId !== sessionId) ||
       (provider && (session.provider !== provider || session.modelId !== modelId))
     )
@@ -123,6 +137,15 @@ export function localTextTask(t: Messages): Run {
         sessionId: id,
         t,
         deadlineMs: Date.now() + 45000,
+        approvalPrompt:
+          mode === "always-ask"
+            ? async (tc, meta) => {
+                if (!opened || !matched || closed || !approveCurrentRotation) return "deny";
+                const event = rotationEvent(tc, meta);
+                if (!event || !(await approveCurrentRotation(event)) || closed) return "deny";
+                return "allow";
+              }
+            : undefined,
         onPrimaryRecord: (record) => {
           const p = record.payload as { type?: string; role?: string; text?: string };
           if (record.type === "event_msg") {
