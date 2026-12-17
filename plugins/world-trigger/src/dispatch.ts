@@ -30,7 +30,9 @@ export async function world(action: string, params: object) {
     redirect: "error",
     headers: { authorization: "Bearer " + token, "content-type": "application/json" },
     body: JSON.stringify({ action, params }),
-    signal: AbortSignal.timeout(10000),
+    // Proactive output may need token renewal, a permission read and the POST.
+    // Match World CLI's send deadline without extending ordinary inbox calls.
+    signal: AbortSignal.timeout(action === "send" ? 30000 : 10000),
   });
   check(res.ok, "world_request_failed");
   const packet = (await res.json()) as { simulated: boolean; data: unknown };
