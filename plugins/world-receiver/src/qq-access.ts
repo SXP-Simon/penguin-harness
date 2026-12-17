@@ -8,7 +8,15 @@ export type Change = Partial<Permission> & {
   timestamp: number;
   removed?: true;
 };
+type Guard = () => boolean;
+type Media = { kind: "image" | "voice" | "file"; name: string; data: Buffer };
 export type Access = {
+  prepareMedia?(
+    kind: Kind,
+    openid: string,
+    media: Media,
+    current: Guard,
+  ): Promise<(current: Guard) => Promise<void>>;
   permissions(kind: Kind, openid: string): Promise<Permission>;
   sendProactive(kind: Kind, openid: string, text: string, current: () => boolean): Promise<void>;
 };
@@ -17,6 +25,7 @@ export type Channel = {
   kind: "private" | "group";
   permissions?: boolean;
   send?: boolean;
+  sendMedia?: boolean;
 };
 
 // A one-use grant is local to a single handshake and a single target.
@@ -35,6 +44,7 @@ export function accessPolicy(
   );
   if (!rules.size || !runtime.access) return { reset() {} };
   const active = new Map<string, { until: number; used: boolean }>();
+  const changes = new Map<string, number>();
   let generation = 0;
   function reset() {
     generation++;
@@ -55,6 +65,7 @@ export function accessPolicy(
       const c = rule(event.kind, event.openid);
       if (!current() || !c) return;
       active.delete(c.peer);
+      changes.set(c.peer, (changes.get(c.peer) ?? 0) + 1);
       runtime.permission?.(event);
     },
     onAccess(client: Access) {
@@ -62,7 +73,41 @@ export function accessPolicy(
       reset();
       const started = generation;
       const live = () => current() && generation === started;
+      function consume(c: Channel | undefined, guard: Guard) {
+        const ticket = c && active.get(c.peer);
+        const valid = () =>
+          !!c &&
+          !!ticket &&
+          live() &&
+          active.get(c.peer) === ticket &&
+          ticket.until > Date.now() &&
+          guard();
+        if (!ticket || ticket.used || !valid()) throw Error("send_denied");
+        ticket.used = true;
+        return valid;
+      }
+      const prepareMedia: Access["prepareMedia"] = async (kind, id, media, guard) => {
+        const c = rule(kind, id);
+        if (c?.send !== true || c.sendMedia !== true || !client.prepareMedia)
+          throw Error("media_not_enabled");
+        consume(c, guard);
+        const revision = changes.get(c.peer);
+        const until = Date.now() + 120000;
+        const unchanged = () => live() && changes.get(c.peer) === revision && Date.now() < until;
+        const uploading = () => unchanged() && guard();
+        const commit = await client.prepareMedia(kind, id, media, uploading);
+        if (!uploading()) throw Error("send_denied");
+        // The upload used the first grant. An independent lookup must
+        // authorize delivery, even if registration finished immediately.
+        let used = false;
+        return async (current) => {
+          if (used || !unchanged()) throw Error("send_denied");
+          used = true;
+          await commit(consume(c, () => unchanged() && current()));
+        };
+      };
       runtime.access?.({
+        ...(client.prepareMedia ? { prepareMedia } : {}),
         async permissions(kind, id) {
           const c = rule(kind, id);
           if (!live() || !c) throw Error("permission_unavailable");
@@ -74,18 +119,7 @@ export function accessPolicy(
           return result;
         },
         async sendProactive(kind, id, text, guard) {
-          const c = rule(kind, id);
-          const ticket = c && active.get(c.peer);
-          const valid = () =>
-            !!c &&
-            !!ticket &&
-            live() &&
-            active.get(c.peer) === ticket &&
-            ticket.until > Date.now() &&
-            guard();
-          if (!ticket || ticket.used || !valid()) throw Error("send_denied");
-          ticket.used = true;
-          await client.sendProactive(kind, id, text, valid);
+          await client.sendProactive(kind, id, text, consume(rule(kind, id), guard));
         },
       });
     },
