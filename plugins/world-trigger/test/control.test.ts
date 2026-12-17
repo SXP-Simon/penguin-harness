@@ -39,7 +39,7 @@ test("real CLI parser + protected operator service, reverse lookup, versioned ch
     target,
     async (p) => ({ sessionId: p.rotate ? "s3" : p.sessionId }),
     async (action, p) => {
-      const on = (p as { on: string }).on;
+      const on = (p as { on?: string }).on ?? "fs1/team/thread/42";
       if (action === "ls") lookedUp.push(on);
       const channel = {
         bot: "b",
@@ -104,8 +104,25 @@ test("real CLI parser + protected operator service, reverse lookup, versioned ch
     await expect(cli(set)).rejects.toThrow("stale_hook");
     expect(await cli(set + " --if-version 1")).toMatchObject({ version: 2 });
     expect(await cli("rotate chat --if-version 2")).toMatchObject({ version: 3, session: "s3" });
+    const update = "set notes --session s4 --if-version 1";
+    await expect(cli(update, grant)).rejects.toThrow("denied");
+    await expect(cli("set notes --session s4")).rejects.toThrow("version_required");
+    await expect(cli(update + " --on mention")).rejects.toThrow("session_change_only");
+    await expect(
+      request({ op: "set", name: "notes", session: "s4", version: 1, back: "none" }, port, token),
+    ).rejects.toThrow("session_change_only");
+    expect(await cli(update)).toMatchObject({
+      version: 2,
+      session: "s4",
+      scope,
+      observe: true,
+      on: "message",
+      back: "none",
+    });
+    await expect(cli(update)).rejects.toThrow("stale_hook");
+    expect(await cli("ls --session s2")).toHaveLength(0);
     await expect(cli("rm chat --if-version 1")).rejects.toThrow("stale_hook");
-    expect(await cli("rm notes --if-version 1")).toEqual({ removed: "notes", version: 1 });
+    expect(await cli("rm notes --if-version 2")).toEqual({ removed: "notes", version: 2 });
     expect((await cli("ls")).length).toBe(1);
   } finally {
     server.close();

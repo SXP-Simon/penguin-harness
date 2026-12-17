@@ -76,6 +76,66 @@ test("rename follows the stable key, never a new occupant of the old path", asyn
   hooks.close();
 });
 
+test("session-only set resolves a renamed source by key, preserves format and starts at a fresh cursor", async () => {
+  const hooks = new Hooks(":memory:", "p");
+  let moved = false,
+    changed = false;
+  let seq = 1;
+  const manager = new Manager(
+    hooks,
+    target,
+    async (x) => ({ sessionId: x.sessionId }),
+    async (op, p) => {
+      if (op !== "ls") return { ...p, key, cursor: { epoch: "one", seq } };
+      if (moved) expect(p).toEqual({ scopeId: key });
+      return {
+        ...row,
+        on: moved ? "fs1/newname/thread/42" : row.on,
+        channel: changed ? { ...channel, peer: "other" } : channel,
+        output: { origin: { on: ["mention"], maxMessages: 4, maxChars: 1500, markdown: true } },
+      };
+    },
+  );
+  try {
+    const h = await manager.set({ ...spec, emit: "each", markdown: true, split: "line" });
+    moved = true;
+    seq = 8;
+    const next = await manager.rebind("chat", "s4", 1);
+    expect(next).toEqual({
+      ...h,
+      version: 2,
+      session: "s4",
+      scope: "fs1/newname/thread/42",
+      after: { epoch: "one", seq: 8 },
+    });
+    changed = true;
+    await expect(manager.rebind("chat", "s5", 2)).rejects.toThrow("changed_scope");
+    expect(hooks.get("chat")).toEqual(next);
+  } finally {
+    hooks.close();
+  }
+});
+
+test("two session-only saves cannot both win or assign a new conversation implicitly", async () => {
+  const { hooks, manager: m, session } = fixture();
+  try {
+    await m.set(spec);
+    await expect(m.rebind("chat", "s1", 1)).rejects.toThrow("unchanged_session");
+    await expect(m.rebind("notfound", "s1", 1)).rejects.toThrow("stale_hook");
+    const writes = await Promise.allSettled([m.rebind("chat", "s4", 1), m.rebind("chat", "s5", 1)]);
+    expect(writes.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    expect(writes.find((r) => r.status === "rejected")?.reason.message).toBe("stale_hook");
+    expect(hooks.get("chat")).toMatchObject({
+      ...spec,
+      version: 2,
+      session: expect.stringMatching(/^s[45]$/),
+    });
+    expect(session.mock.calls.every(([x]) => !x.rotate)).toBe(true);
+  } finally {
+    hooks.close();
+  }
+});
+
 test("resolves the unique Task route, never an observer; a replay reuses the stored rotation", async () => {
   const { hooks, session, manager: m } = fixture();
   const chat = await m.set(spec);

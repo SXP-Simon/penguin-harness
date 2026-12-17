@@ -145,6 +145,19 @@ export class Manager {
     }
   }
   async set(o: SetHook) {
+    return this.apply(o, await this.resource(o.scope));
+  }
+  // Changing only the session must preserve the stored source and policy.
+  // The alias could already belong to a different conversation. Resolve by
+  // key, refresh the input checkpoint, then compare the version at commit.
+  async rebind(name: string, session: string, version: number) {
+    const before = this.hooks.get(identifier(name));
+    check(before && before.version === positive(version), "stale_hook");
+    check(before.session !== identifier(session), "unchanged_session");
+    const row = await this.binding(before);
+    return this.apply({ ...before, scope: row.on, session }, row);
+  }
+  private async apply(o: SetHook, row: Resource) {
     const { name, scope, session, on = "mention", back = "none", observe = false } = o;
     identifier(name);
     identifier(session);
@@ -156,7 +169,6 @@ export class Manager {
         !(observe && back === "origin"),
       "invalid_mode",
     );
-    const row = await this.resource(scope);
     const style = { emit: o.emit, split: o.split, markdown: o.markdown };
     limits(row, { on, back, observe, ...style });
     const sessionInfo = await this.session({

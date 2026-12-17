@@ -12,7 +12,7 @@ export type Request =
       current?: boolean;
       status?: boolean;
     }
-  | ({ op: "set" } & SetHook)
+  | ({ op: "set" } & Omit<SetHook, "scope"> & { scope?: string })
   | { op: "rm"; name: string; version: number }
   | { op: "rotate"; name?: string; version?: number; current?: boolean; event?: string };
 
@@ -94,8 +94,18 @@ export function controls(
     check(!session, "denied");
     switch (p.op) {
       case "set": {
+        if (p.scope === undefined) {
+          check(
+            Object.keys(p).every((k) => ["op", "name", "session", "version"].includes(k)),
+            "session_change_only",
+          );
+          if (manager.hooks.get(p.name)?.on === "none")
+            check(worker.watches, "output_host_required");
+          const next = await manager.rebind(p.name, p.session, positive(p.version));
+          return worker.watches?.refresh(next) ?? next;
+        }
         if (p.on === "none") check(worker.watches, "output_host_required");
-        const h = await manager.set(p);
+        const h = await manager.set({ ...p, scope: p.scope });
         return worker.watches?.refresh(h) ?? h;
       }
       case "rm": {
@@ -179,7 +189,8 @@ export async function request(
   const v2 =
     (input.op === "ls" && input.status === true) ||
     (input.op === "set" &&
-      (input.on === "none" ||
+      (input.scope === undefined ||
+        input.on === "none" ||
         input.back === "scope" ||
         input.emit !== undefined ||
         input.markdown !== undefined ||

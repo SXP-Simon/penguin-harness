@@ -43,32 +43,41 @@ export function registerIM(
     );
   hook
     .command("set <name>")
-    .requiredOption("--scope <path>")
+    .description("Configure a binding, or change only its session with --session and --if-version")
+    .option("--scope <path>")
     .requiredOption("--session <id>")
-    .option("--on <event>", "mention, message or none", "mention")
-    .option("--back <target>", "none, origin or scope", "none")
+    .option("--on <event>", "mention (default), message or none")
+    .option("--back <target>", "none (default), origin or scope")
     .option("--emit <selection>", "final, each or none")
     .option("--split <mode>", "message or line")
     .option("--markdown", "Require a Markdown-capable destination")
     .option("--observe", "Observe without submitting Tasks")
     .option("--share-context", "Authorize an additional Task source for this session")
     .option("--if-version <n>", "Required to modify an existing hook", version)
-    .action((name, o) =>
-      invoke({
+    .action((name, o) => {
+      if (o.scope === undefined) {
+        check(o.ifVersion !== undefined, "version_required");
+        check(
+          Object.keys(o).every((k) => k === "session" || k === "ifVersion"),
+          "session_change_only",
+        );
+        return invoke({ op: "set", name, session: o.session, version: o.ifVersion });
+      }
+      return invoke({
         op: "set",
         name,
         scope: o.scope,
         session: o.session,
-        on: o.on,
-        back: o.back,
+        on: o.on ?? "mention",
+        back: o.back ?? "none",
         emit: o.emit,
         split: o.split,
         markdown: o.markdown,
         observe: o.observe,
         shareContext: o.shareContext,
         version: o.ifVersion,
-      }),
-    );
+      });
+    });
   hook
     .command("rm <name>")
     .requiredOption("--if-version <n>", "Current version", version)
