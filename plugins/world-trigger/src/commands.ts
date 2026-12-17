@@ -1,5 +1,6 @@
 import type { Command } from "commander";
 import { Routes } from "./routes.js";
+import { dispatch, type Runner } from "./dispatch.js";
 
 export async function readPacket(input: AsyncIterable<Uint8Array>) {
   const parts: Uint8Array[] = [];
@@ -25,6 +26,7 @@ export function registerTrigger(
   root: Command,
   write: (out: string) => void,
   read = () => readPacket(process.stdin),
+  runner?: Runner,
 ) {
   const run = (file: string, action: (routes: Routes) => unknown) => {
     const r = new Routes(file);
@@ -38,7 +40,27 @@ export function registerTrigger(
     root
       .command(key)
       .description(description)
-      .requiredOption("--db <path>", "Local simulation database for one project");
+      .requiredOption("--db <path>", "Local routing database for one project");
+  sub("once <name>", "Run one real text Task from a trusted local World subscription")
+    .requiredOption("--on <resource>", "World resource name")
+    .requiredOption("--port <number>", "Penguin server port on localhost")
+    .requiredOption("--project-id <id>", "Project")
+    .requiredOption("--agent-id <id>", "Isolated text-only agent")
+    .requiredOption("--workspace <path>", "Dedicated workspace")
+    .option("--provider <id>")
+    .option("--model-id <id>")
+    .option("--wait <seconds>", "Maximum wait for an event", "0")
+    .option("--expect-input <text>", "Bench guard before Task")
+    .option("--expect-reply <text>", "Bench guard before reply")
+    .action(async (name, o) => {
+      if (!runner) throw Error("task_host_required");
+      const r = new Routes(o.db);
+      try {
+        write(JSON.stringify(await dispatch(r, name, o, runner)) + "\n");
+      } finally {
+        r.close();
+      }
+    });
   sub("list", "List simulated bindings").action((opts) => run(opts.db, (r) => r.list()));
   sub("set <name>", "Bind a channel key to a session alias")
     .requiredOption("--on <key>", "Stable World channel key")

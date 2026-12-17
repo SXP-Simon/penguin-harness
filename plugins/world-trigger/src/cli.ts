@@ -11,8 +11,8 @@ import { registerTrigger } from "./commands.js";
         id: "world-trigger.cli",
         key: "trigger",
         summary: {
-          en: "Simulate World IM subscription routing and check original reply targets",
-          zh: "预演 World IM 订阅路由和原处回复，不运行真实任务或发送消息",
+          en: "Plan World IM routes or execute a single local text Task",
+          zh: "预演 World 订阅路由，或执行一次真实文本任务并按配置回复",
         },
       },
     ],
@@ -23,7 +23,12 @@ export class WorldTriggerCommand {
   setup() {
     this.command = {
       register: (command, ctx) => {
-        registerTrigger(command as Command, (text) => ctx.stdout.write(text));
+        registerTrigger(
+          command as Command,
+          (text) => ctx.stdout.write(text),
+          undefined,
+          ctx.runTextTask,
+        );
       },
     };
   }

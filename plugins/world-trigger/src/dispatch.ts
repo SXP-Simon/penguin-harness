@@ -1,0 +1,121 @@
+import type { CliCommandContext } from "@prismshadow/penguin-core/cli";
+import { resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { check, delivery, digest, identifier } from "./delivery.js";
+import type { Routes } from "./routes.js";
+
+export type Runner = NonNullable<CliCommandContext["runTextTask"]>;
+type Options = {
+  on: string;
+  port: string;
+  workspace: string;
+  projectId: string;
+  agentId: string;
+  modelId?: string;
+  provider?: string;
+  wait: string;
+  expectInput?: string;
+  expectReply?: string;
+};
+type Call = (action: string, params: object) => Promise<unknown>;
+
+async function world(action: string, params: object) {
+  const { WORLD_TOKEN: token, WORLD_PORT: port } = process.env;
+  check(
+    token && /^[a-zA-Z0-9_-]{32,128}$/.test(token) && port && /^\d{1,5}$/.test(port),
+    "missing_world_endpoint",
+  );
+  const res = await fetch("http://127.0.0.1:" + port + "/v1", {
+    method: "POST",
+    redirect: "error",
+    headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+    body: JSON.stringify({ action, params }),
+    signal: AbortSignal.timeout(10000),
+  });
+  check(res.ok, "world_request_failed");
+  const packet = (await res.json()) as { simulated: boolean; data: unknown };
+  check(packet.simulated === false, "simulation_refused");
+  return packet.data;
+}
+
+export async function dispatch(
+  r: Routes,
+  name: string,
+  o: Options,
+  run: Runner,
+  call: Call = world,
+) {
+  const rule = r.list().find((b) => b.name === name);
+  check(rule, "unbound");
+  const { subscription, consumer, match } = rule;
+  const source = { subscription, consumer };
+  const port = Number(o.port),
+    wait = Number(o.wait);
+  check(
+    Number.isInteger(port) &&
+      port > 0 &&
+      port <= 65535 &&
+      Number.isInteger(wait) &&
+      wait >= 0 &&
+      wait <= 3600,
+    "invalid_options",
+  );
+  check(Boolean(o.provider) === Boolean(o.modelId), "model_pair_required");
+  const config = {
+    port,
+    projectId: identifier(o.projectId),
+    agentId: identifier(o.agentId),
+    workspace: resolve(o.workspace),
+    ...(o.provider && o.modelId ? { provider: o.provider, modelId: o.modelId } : {}),
+  };
+  const scope = digest([config]);
+  const row = (await call("ls", { on: o.on })) as { key: string; reply?: typeof source };
+  check(row.key === rule.key, "wrong_resource");
+  if (rule.back === "origin")
+    check(
+      row.reply?.subscription === subscription && row.reply.consumer === consumer,
+      "reply_not_enabled",
+    );
+  await call("subscriptions.create", { ...source, on: o.on, match });
+  const end = Date.now() + wait * 1000;
+  let packet = await call("inbox.pull", source);
+  while (packet === null && Date.now() < end) {
+    await delay(500);
+    packet = await call("inbox.pull", source);
+  }
+  if (packet === null) return { action: "empty" };
+  const e = delivery(packet);
+  const text = (packet as { event: { text: string } }).event.text;
+  check(text.trim() && (o.expectInput === undefined || o.expectInput === text), "unexpected_input");
+  check(r.list().find((b) => b.name === name)?.revision === rule.revision, "stale_binding");
+  const claim = r.claim(name, packet, scope);
+  const receipt = { ...source, deliveryId: e.deliveryId };
+  if (claim.action === "skip") {
+    if (claim.reason === "consumed") await call("inbox.ack", receipt);
+    return claim;
+  }
+  const result = await run({
+    ...config,
+    ...(claim.sessionId ? { sessionId: claim.sessionId } : {}),
+    text: e.kind === "group" ? JSON.stringify({ sender: e.sender, text }) : text,
+  });
+  const send = r.complete(name, e.eventId, claim.revision, scope, result.sessionId);
+  if (send) {
+    check(
+      result.text.trim() && (o.expectReply === undefined || o.expectReply === result.text),
+      "unexpected_reply",
+    );
+    const response = (await call("reply", {
+      ...receipt,
+      eventId: e.eventId,
+      text: result.text,
+    })) as { replied: string };
+    check(response.replied === e.eventId, "wrong_receipt");
+  }
+  await call("inbox.ack", receipt);
+  return {
+    action: send ? "replied" : "completed_without_reply",
+    sessionId: result.sessionId,
+    eventId: e.eventId,
+  };
+}

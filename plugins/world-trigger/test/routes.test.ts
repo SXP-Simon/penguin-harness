@@ -1,6 +1,7 @@
 import { expect, test } from "vitest";
 import { digest } from "../src/delivery.js";
 import { Routes } from "../src/routes.js";
+import { dispatch } from "../src/dispatch.js";
 
 const key = digest(["qq", "q", "group", "same", null]);
 const eventId = digest(["message.created", key, "m"]);
@@ -31,6 +32,45 @@ const spec = {
   key,
   back: "origin",
 } as const;
+test("completed Task only replies to the original event, never retries after an uncertain send", async () => {
+  const r = setup();
+  const options = {
+    on: "qq/dev",
+    port: "7364",
+    projectId: "demo",
+    agentId: "bot",
+    workspace: ".",
+    wait: "0",
+  };
+  const calls: string[] = [];
+  const call = async (action: string, p: object) => {
+    calls.push(action);
+    if (action === "ls") return { key, reply: spec };
+    if (action === "inbox.pull") return packet;
+    if (action === "reply") {
+      expect(p).toEqual({
+        subscription: "ask",
+        consumer: "agent",
+        eventId,
+        deliveryId,
+        text: "done",
+      });
+      throw Error("timeout");
+    }
+  };
+  let runs = 0;
+  const run = async ({ text }: { text: string }) => {
+    expect(JSON.parse(text)).toEqual({ sender: "a", text: "/new" });
+    runs++;
+    return { sessionId: "real", text: "done" };
+  };
+  await expect(dispatch(r, "dev", options, run, call)).rejects.toThrow("timeout");
+  expect(calls.at(-1)).toBe("reply");
+  expect(await dispatch(r, "dev", options, run, call)).toMatchObject({ reason: "consumed" });
+  expect(runs).toBe(1);
+  expect(calls.at(-1)).toBe("inbox.ack");
+  r.close();
+});
 function setup(back: "none" | "origin" = "origin") {
   const r = new Routes(":memory:");
   r.set({ ...spec, back });
