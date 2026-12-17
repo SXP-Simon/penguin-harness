@@ -1,5 +1,6 @@
 // Opt in with WORLD_TEST_PROJECT. Real model and local Penguin, fake Feishu I/O.
-// A normal user session produces a report without any IM input.
+// A user session may observe two topics but must never implicitly forward
+// those notes or inject them into the report task.
 import assert from "node:assert/strict";
 import { agentLab } from "./agent-lab.mjs";
 import { feishuHost } from "./feishu-wire.mjs";
@@ -44,6 +45,16 @@ await agentLab(world, trigger, async ({ chat, study, api, hook, history, create 
       on: "message",
       observe: true,
     });
+    for (const n of [42, 43]) {
+      await hook({
+        op: "set",
+        name: "watch" + n,
+        session: user,
+        scope: "fs1/team/thread/" + n,
+        on: "message",
+        observe: true,
+      });
+    }
     await hook(send);
     await until(async () => (await list("report"))?.listener === "watching", 9000);
     console.log("ready: chat, observe, independent report");
@@ -58,6 +69,17 @@ await agentLab(world, trigger, async ({ chat, study, api, hook, history, create 
     await until(async () => (await status("chat")).replied === 1);
     await until(async () => (await status("chat")).task_completed === 1);
     await until(async () => (await status("notes")).observed === 1);
+    await until(
+      async () =>
+        (await status("watch42")).observed === 1 && (await status("watch43")).observed === 1,
+    );
+    const messages = await hook({ op: "ls", session: user, messages: true });
+    const view = (n) => JSON.stringify(messages.find((h) => h.name === "watch" + n).messages);
+    assert.match(view(42), /A42/);
+    assert.doesNotMatch(view(42), /旁听/);
+    assert.match(view(43), /旁听/);
+    assert.doesNotMatch(view(43), /A42/);
+    assert.equal(await completed(user), 0);
     const counts = await status("chat");
     assert.equal(counts.task_attempted, 1);
     assert.equal(counts.task_completed, 1);
@@ -86,6 +108,7 @@ await agentLab(world, trigger, async ({ chat, study, api, hook, history, create 
     assert.equal(report.data.msg_type, "text");
     assert.match(report.data.content, /B72/);
     assert.doesNotMatch(report.data.content, /A42|旁听/);
+    assert.doesNotMatch(JSON.stringify(await history(user)), /话题回执 A42|仅旁听/);
     await until(async () => (await status("report")).sent === 1);
     assert.equal((await status("report")).task_attempted, undefined);
     const summary = JSON.stringify(await hook({ op: "ls", status: true }));
@@ -96,6 +119,10 @@ await agentLab(world, trigger, async ({ chat, study, api, hook, history, create 
     await hook({ op: "rm", name: "report", version: 1 });
     assert.equal(await list("report"), undefined);
     assert.equal(await status("report"), undefined);
+    assert.deepEqual(
+      (await hook({ op: "ls", session: user })).map((h) => h.name),
+      ["watch42", "watch43"],
+    );
     await task(user, "请只回复：撤销后 C73");
     await until(async () => (await completed(user)) === 2);
     assert.equal(requests.length, 2);
