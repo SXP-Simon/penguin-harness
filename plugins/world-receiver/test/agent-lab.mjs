@@ -27,13 +27,31 @@ async function port() {
 const secret = () => randomBytes(32).toString("hex");
 const server = fileURLToPath(new URL("../../../packages/server/dist/index.js", import.meta.url));
 
-export async function agentLab(world, trigger, run, { conversation = false } = {}) {
+export async function agentLab(
+  world,
+  trigger,
+  run,
+  { conversation = false, offline = false } = {},
+) {
   const source = process.env.WORLD_TEST_PROJECT;
   assert.ok(
-    world && trigger && source,
+    world && trigger && (offline || source),
     "Provide trusted World and Trigger paths and opt in with WORLD_TEST_PROJECT (project TOML path)",
   );
-  const cfg = parse(await readFile(source, "utf8"));
+  // Binding-only tests never read user settings or need model credentials.
+  const cfg = offline
+    ? {
+        default_model: { provider: "world_test", model_id: "offline" },
+        providers: {
+          world_test: {
+            base_url: "http://127.0.0.1:1/v1",
+            client_type: "openai-chat",
+            api_key: "offline-only",
+          },
+        },
+        models: [{ provider: "world_test", model_id: "offline", context_window: 8192 }],
+      }
+    : parse(await readFile(source, "utf8"));
   const selected = cfg.default_model;
   const model = cfg.models.find(
     (m) => m.provider === selected.provider && m.model_id === selected.model_id,
