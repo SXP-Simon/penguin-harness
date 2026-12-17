@@ -159,6 +159,10 @@ await agentLab(
       assert.equal((await find("study")).session, reader);
       assert.equal((await find("daily")).session, reader);
       assert.equal((await find("chat")).version, 4);
+      const visible = new Set((await session("ls")).map((r) => r.sessionId));
+      assert.ok(visible.has(fresh), "old user session must remain visible");
+      assert.ok(visible.has(next), "the new target must be in the same session picker");
+      assert.ok(!visible.has(chat), "an archived CLI run must stay out of the picker");
       await hook("rm", "chat", "--if-version", "4");
       assert.deepEqual(
         (await hook("ls")).map((h) => h.name),
