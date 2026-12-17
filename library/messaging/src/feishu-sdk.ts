@@ -42,6 +42,12 @@ export interface FeishuMention {
 
 /** One inbound `im.message.receive_v1` event, reduced to what the connector consumes. */
 export interface FeishuInboundEvent {
+  appId?: string;
+  tenantKey?: string;
+  senderType?: string;
+  threadId?: string;
+  rootId?: string;
+  parentId?: string;
   chatId: string;
   /** `p2p` for a direct chat with the bot, `group` for a group chat. */
   chatType: string;
@@ -87,21 +93,21 @@ export interface FeishuApiClient {
    */
   checkCredentials(): Promise<null>;
   /** Sends a text message into a chat by chat_id. */
-  sendText(chatId: string, text: string): Promise<void>;
+  sendText(chatId: string, text: string, uuid?: string): Promise<void>;
   /** Replies a text message to a specific inbound message (threads correctly in group chats). */
-  replyText(messageId: string, text: string): Promise<void>;
+  replyText(messageId: string, text: string, options?: ThreadReply): Promise<void>;
   /**
    * Sends an interactive card into a chat by chat_id — how a reply's Markdown renders (see
    * feishu-card.ts). `msg_type: "interactive"` with the card JSON serialized into `content`;
    * a refusal throws FeishuApiError, so the caller can send the plain text instead.
    */
-  sendCard(chatId: string, card: FeishuCard): Promise<void>;
+  sendCard(chatId: string, card: FeishuCard, uuid?: string): Promise<void>;
   /**
    * Replies an interactive card to a specific inbound message. The reply endpoint takes the
    * same `msg_type` set as the send one, so a card threads in a group exactly as text does —
    * which is what keeps the group's one reply-to relation working with formatting on.
    */
-  replyCard(messageId: string, card: FeishuCard): Promise<void>;
+  replyCard(messageId: string, card: FeishuCard, options?: ThreadReply): Promise<void>;
   /**
    * This app's own bot open id, so a group message's mention of THIS bot can be told apart
    * from a mention of anyone else (the ids are the only thing that distinguishes them —
@@ -147,6 +153,7 @@ export interface FeishuApiClient {
   sendFile(chatId: string, file: FeishuOutboundFile): Promise<void>;
 }
 
+type ThreadReply = { reply_in_thread?: boolean; uuid?: string };
 export interface FeishuEventHandlers {
   onMessage(evt: FeishuInboundEvent): void | Promise<void>;
   /** The long connection completed a handshake (fires again after an automatic reconnect). */
@@ -267,11 +274,11 @@ interface LarkClient {
       message: {
         create(payload: {
           params: { receive_id_type: "chat_id" };
-          data: { receive_id: string; content: string; msg_type: FeishuMessageType };
+          data: { receive_id: string; content: string; msg_type: FeishuMessageType; uuid?: string };
         }): Promise<LarkResponse>;
         reply(payload: {
           path: { message_id: string };
-          data: { content: string; msg_type: FeishuMessageType };
+          data: { content: string; msg_type: FeishuMessageType } & ThreadReply;
         }): Promise<LarkResponse>;
       };
       messageResource: {
@@ -302,9 +309,14 @@ interface LarkWsClient {
 interface LarkEventDispatcher {
   register(handlers: {
     "im.message.receive_v1": (data: {
-      sender?: { sender_id?: { open_id?: string } };
+      app_id?: string;
+      tenant_key?: string;
+      sender?: { sender_id?: { open_id?: string }; sender_type?: string; tenant_key?: string };
       message: {
         message_id: string;
+        thread_id?: string;
+        parent_id?: string;
+        root_id?: string;
         chat_id: string;
         chat_type: string;
         message_type: string;
@@ -591,13 +603,19 @@ export function createLarkSdk(opts: LarkSdkOpts = {}): FeishuSdk {
         chatId: string,
         msgType: FeishuMessageType,
         content: unknown,
+        uuid?: string,
       ): Promise<void> => {
         let res: LarkResponse;
         try {
           res = await deadline(
             client.im.v1.message.create({
               params: { receive_id_type: "chat_id" },
-              data: { receive_id: chatId, content: JSON.stringify(content), msg_type: msgType },
+              data: {
+                receive_id: chatId,
+                content: JSON.stringify(content),
+                msg_type: msgType,
+                ...(uuid ? { uuid } : {}),
+              },
             }),
             "Message send",
           );
@@ -611,13 +629,19 @@ export function createLarkSdk(opts: LarkSdkOpts = {}): FeishuSdk {
         messageId: string,
         msgType: FeishuMessageType,
         content: unknown,
+        options?: ThreadReply,
       ): Promise<void> => {
         let res: LarkResponse;
         try {
           res = await deadline(
             client.im.v1.message.reply({
               path: { message_id: messageId },
-              data: { content: JSON.stringify(content), msg_type: msgType },
+              data: {
+                content: JSON.stringify(content),
+                msg_type: msgType,
+                ...(options?.uuid ? { uuid: options.uuid } : {}),
+                ...(options?.reply_in_thread === true ? { reply_in_thread: true } : {}),
+              },
             }),
             "Message reply",
           );
@@ -643,17 +667,17 @@ export function createLarkSdk(opts: LarkSdkOpts = {}): FeishuSdk {
           ensureOk(res, "Credential check");
           return null;
         },
-        sendText(chatId: string, text: string): Promise<void> {
-          return sendContent(chatId, "text", { text });
+        sendText(chatId: string, text: string, uuid?: string): Promise<void> {
+          return sendContent(chatId, "text", { text }, uuid);
         },
-        sendCard(chatId: string, card: FeishuCard): Promise<void> {
-          return sendContent(chatId, "interactive", card);
+        sendCard(chatId: string, card: FeishuCard, uuid?: string): Promise<void> {
+          return sendContent(chatId, "interactive", card, uuid);
         },
-        replyText(messageId: string, text: string): Promise<void> {
-          return replyContent(messageId, "text", { text });
+        replyText(messageId: string, text: string, options?: ThreadReply): Promise<void> {
+          return replyContent(messageId, "text", { text }, options);
         },
-        replyCard(messageId: string, card: FeishuCard): Promise<void> {
-          return replyContent(messageId, "interactive", card);
+        replyCard(messageId: string, card: FeishuCard, options?: ThreadReply): Promise<void> {
+          return replyContent(messageId, "interactive", card, options);
         },
         async botOpenId(): Promise<string | null> {
           // Best effort by contract (see FeishuApiClient.botOpenId): every failure shape —
@@ -756,6 +780,12 @@ export function createLarkSdk(opts: LarkSdkOpts = {}): FeishuSdk {
           }));
           const senderId = data.sender?.sender_id?.open_id;
           await handlers.onMessage({
+            ...(data.app_id ? { appId: data.app_id } : {}),
+            ...(data.tenant_key ? { tenantKey: data.tenant_key } : {}),
+            ...(data.sender?.sender_type ? { senderType: data.sender.sender_type } : {}),
+            ...(data.message.thread_id !== undefined ? { threadId: data.message.thread_id } : {}),
+            ...(data.message.root_id !== undefined ? { rootId: data.message.root_id } : {}),
+            ...(data.message.parent_id !== undefined ? { parentId: data.message.parent_id } : {}),
             chatId: data.message.chat_id,
             chatType: data.message.chat_type,
             messageId: data.message.message_id,
