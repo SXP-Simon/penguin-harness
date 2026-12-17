@@ -57,7 +57,7 @@ export async function enablePlatforms(ctx: ClassCtx, env: NodeJS.ProcessEnv) {
         const server: Server = q && f ? hub(token, [q, f]) : (q ?? f)!.server;
         return Object.assign(server, {
           worldQQ: q ? ownGateway(qq.appId, q) : disabled,
-          worldFeishu: f ? ownFeishu(fs.appId, f) : disabled,
+          worldFeishu: f ? ownFeishu(fs.appId, f, fs.channels) : disabled,
         });
       };
     },

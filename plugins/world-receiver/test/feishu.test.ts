@@ -2,6 +2,36 @@ import { createServer } from "node:http";
 import { test, expect, vi } from "vitest";
 import { ownFeishu, type FeishuReceiver } from "../src/feishu.js";
 
+test("allows one configured thread, never grants history by receive or history alone", async () => {
+  const runtime = {
+    server: createServer(),
+    owns: vi.fn(() => true),
+    accept: vi.fn(),
+    state: vi.fn(),
+  };
+  const receiver = ownFeishu("app", runtime, [
+    { threadId: "omt_42", receive: "all", history: true },
+    { threadId: "omt_43", receive: "mention", history: true },
+    { threadId: "omt_44", receive: "all" },
+  ]);
+  const history = vi.fn(async () => ({ items: [] }));
+  const conn = await receiver.open("app", async (observer) => {
+    observer.onReady({ selfOpenId: "bot", send: vi.fn(), history });
+    return { close: vi.fn() };
+  });
+  const read = runtime.state.mock.lastCall![1].history;
+  for (const id of ["omt_43", "omt_44", "omt_other"])
+    await expect(read(id, 20)).rejects.toThrow("history_denied");
+  await expect(read("omt_42", 51)).rejects.toThrow("history_denied");
+  await expect(read("omt_42", 20)).resolves.toEqual({ items: [] });
+  const pending = read("omt_42", 20);
+  conn.close();
+  await expect(pending).rejects.toThrow("receiver_stopped");
+  await expect(read("omt_42", 20)).rejects.toThrow("receiver_stopped");
+  expect(history).toHaveBeenCalledTimes(2);
+  runtime.server.emit("world-stop");
+});
+
 test("a late frame or old Feishu sender cannot reach the next connection", async () => {
   const runtime = {
     server: createServer(),

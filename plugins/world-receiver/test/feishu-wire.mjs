@@ -16,14 +16,20 @@ const appId = "cli_world_offline",
 let dispatcher,
   closed = false;
 const requests = [];
+const history = { queries: [], response: undefined };
 const httpInstance = {
   async post(url) {
     assert.match(url, /tenant_access_token/);
     return { code: 0, msg: "ok", tenant_access_token: "test-only", expire: 7200 };
   },
-  async request({ url, data, params }) {
+  async request({ url, data, params, method }) {
     if (url.includes("/bot/v3/info")) return { code: 0, bot: { open_id: "ou_self" } };
     assert.match(url, /\/im\/v1\/messages/);
+    if (method?.toLowerCase() === "get") {
+      history.queries.push({ path: new URL(url).pathname, params });
+      assert.ok(history.response, "unexpected history read");
+      return history.response;
+    }
     requests.push({ path: new URL(url).pathname, data, params });
     if (new URL(url).pathname.endsWith("/reactions"))
       return { code: 0, msg: "ok", data: { reaction_id: "reaction_one" } };
@@ -67,7 +73,10 @@ function topic(n) {
     controllers: [digest([key, "ou_user"])],
     reply: { subscription: "fs" + n, consumer: "penguin" },
     ...(n === 42
-      ? { reactions: { subscription: "fs42", consumer: "penguin", choices: ["THUMBSUP"] } }
+      ? {
+          history: true,
+          reactions: { subscription: "fs42", consumer: "penguin", choices: ["THUMBSUP"] },
+        }
       : {}),
   };
 }
@@ -135,7 +144,7 @@ export async function feishuHost(world, run, qq) {
             );
           }, 8000);
           assert.ok(dispatcher);
-          await run({ call, legacy, inject, requests, receiver });
+          await run({ call, legacy, inject, requests, receiver, history });
         } finally {
           connection.close();
         }
