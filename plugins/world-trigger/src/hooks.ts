@@ -116,6 +116,20 @@ export class Hooks {
       .all(path, path, target, target)
       .map((row) => JSON.parse(String(row.spec)));
   }
+  // A display rename is not a change to input authority or the target Session.
+  rename(key: string, scope: string) {
+    pathOf(scope);
+    this.change(() => {
+      for (const row of this.db
+        .prepare("SELECT spec FROM hooks WHERE source=? AND scope<>?")
+        .all(key, scope)) {
+        const hook: Hook = JSON.parse(String(row.spec));
+        this.db
+          .prepare("UPDATE hooks SET scope=?,spec=? WHERE id=?")
+          .run(scope, JSON.stringify({ ...hook, scope }), hook.id);
+      }
+    });
+  }
   get(name: string): Hook | undefined {
     const row = this.db.prepare("SELECT spec FROM hooks WHERE name=?").get(identifier(name));
     return row && JSON.parse(String(row.spec));

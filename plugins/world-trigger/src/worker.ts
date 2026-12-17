@@ -189,8 +189,7 @@ export class Worker {
   }
   private async poll(group: Hook[]) {
     const first = group[0]!;
-    const row = await this.manager.resource(first.scope);
-    check(row.key === first.key, "changed_scope");
+    const row = await this.manager.binding(first);
     const f = this.manager.feed(
       row,
       first.on,

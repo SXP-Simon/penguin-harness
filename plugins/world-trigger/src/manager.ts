@@ -76,6 +76,18 @@ export class Manager {
     check(scopeIdentity(row.channel).key === row.key, "invalid_scope");
     return row;
   }
+  async binding(h: Hook) {
+    const row = (await this.call("ls", { scopeId: h.key })) as Resource;
+    check(
+      row?.key === h.key &&
+        scopeIdentity(row.channel).key === h.key &&
+        Array.isArray(row.events) &&
+        !row.dryRunOnly,
+      "changed_scope",
+    );
+    if (pathOf(row.on) !== h.scope) this.hooks.rename(h.key, row.on);
+    return row;
+  }
   feed(row: Resource, match: Mode, back: string): Feed {
     check(row.events.includes(match), "outside_scope");
     const eligible = row.channel.kind === "private" || match === "mention";

@@ -26,6 +26,7 @@ function fixture(run: Runner = async ({ sessionId }) => ({ sessionId: sessionId!
   const session = vi.fn(async ({ sessionId, rotate }: { sessionId: string; rotate: boolean }) => ({
     sessionId: rotate ? "s3" : sessionId,
   }));
+  const catalog = new Map<string, string>();
   const resource = (on: string) => {
     const channel = {
       platform: "qq",
@@ -34,6 +35,7 @@ function fixture(run: Runner = async ({ sessionId }) => ({ sessionId: sessionId!
       peer: on.split("/")[1],
       topic: null,
     };
+    catalog.set(scopeIdentity(channel).key, on);
     return {
       key: scopeIdentity(channel).key,
       on,
@@ -47,7 +49,7 @@ function fixture(run: Runner = async ({ sessionId }) => ({ sessionId: sessionId!
     const q = pending.get(p.subscription) ?? [];
     switch (action) {
       case "ls":
-        return resource(p.on);
+        return resource(p.on ?? catalog.get(p.scopeId));
       case "subscriptions.create": {
         const f = { ...p, key: resource(p.on).key, cursor: { epoch: "one", seq } };
         feeds.set(p.subscription, f);

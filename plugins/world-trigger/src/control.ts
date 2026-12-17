@@ -40,7 +40,14 @@ export function controls(worker: Worker, admin: string, grants: Record<string, s
         check(filter.session && !p.messages && p.scope === undefined, "current_session_required");
         return worker.context(identifier(filter.session));
       }
-      const rows = manager.hooks.list(filter);
+      let rows = manager.hooks.list({ session: filter.session });
+      if (filter.scope !== undefined) {
+        const row = await manager.resource(filter.scope);
+        rows = manager.hooks
+          .list({ session: filter.session })
+          .filter((h) => h.key === row.key)
+          .map((h) => ({ ...h, scope: row.on }));
+      }
       if (!p.messages) return rows;
       check(filter.session, "session_required");
       return rows.map((h) =>

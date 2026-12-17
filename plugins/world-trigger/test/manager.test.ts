@@ -52,6 +52,30 @@ const fixture = () => {
   );
   return { hooks, session, manager };
 };
+test("rename follows the stable key, never a new occupant of the old path", async () => {
+  const hooks = new Hooks(":memory:", "p");
+  let current = { ...row, on: String(row.on) };
+  const manager = new Manager(
+    hooks,
+    target,
+    async (x) => ({ sessionId: x.sessionId }),
+    async (op, p) => {
+      if (op !== "ls") return { ...p, key, cursor: { epoch: "one", seq: 0 } };
+      if ("scopeId" in p) expect(p.scopeId).toBe(key);
+      return current;
+    },
+  );
+  const before = await manager.set(spec);
+  current = { ...row, on: "fs1/renamed/thread/42" };
+  expect((await manager.binding(before)).key).toBe(before.key);
+  expect(hooks.get(before.name)).toEqual({ ...before, scope: current.on });
+  expect(hooks.list({ scope: spec.scope })).toHaveLength(0);
+  current = { ...row, channel: { ...channel, peer: "other" } };
+  await expect(manager.binding(before)).rejects.toThrow("changed_scope");
+  expect(hooks.get(before.name)?.scope).toBe("fs1/renamed/thread/42");
+  hooks.close();
+});
+
 test("resolves the unique Task route, never an observer; a replay reuses the stored rotation", async () => {
   const { hooks, session, manager: m } = fixture();
   const chat = await m.set(spec);
