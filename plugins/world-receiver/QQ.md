@@ -1,5 +1,42 @@
 # QQ 收件、原消息回复与验证
 
+## 全群观察和媒体
+
+12 月 17 日在独立测试宿主和真实 QQ 网关上追加了以下对照。均未启用自动回复。
+
+| 测试 | 结果 |
+| --- | --- |
+| 两个群分别点名 G41、G52 | 两路都收到，用来确定范围 |
+| 重连后订阅两个群的 message，再各发一句不点名消息 | 两路都没有观察到全量事件。期间私聊两次投递成功，断线和拒收均为 0。未更改平台授权，无法据此区分平台配置和事件是否下发 |
+| 私聊发 16 字节 UTF-8 文本文件 | 文件正文逐字匹配，确认后移出队列 |
+| 私聊项目公开图标 | 初次只有类型，下载被拦截。补上 QQ NT 域名后，将新收到的网关事件在本机交给修复版 Receiver，media.read 取回的 PNG 与原件逐字节一致 |
+| 语音 | 仅回环事件和合成转写。没有真实录音、离线语音识别或语音发送验收 |
+
+### 按群设置
+
+在下面的 channels 配置中，选定的群可采用下例。仅收点名时移除 receive。只观察时移除 reply。开启全量收件不表示平台已经投递全量消息，也不授予主动发言权限。
+
+```json
+{
+  "name":"dev", "kind":"group",
+  "peer":"0000000000000000000000000000000000000000000000000000000000000000",
+  "receive":"all",
+  "reply":{"subscription":"ask","consumer":"agent"},
+  "media":{"subscription":"ask","consumer":"agent"}
+}
+```
+
+本实现使用 WebSocket，仍沿用原群与单聊意图。参考 [AstrBot 官方 QQ 接入说明](https://docs.astrbot.app/platform/qqofficial/webhook.html) 核对手机 QQ 群内机器人的消息获取范围。Webhook 还需单独配置回调事件。不要把频道、普通群或主动发言权限混用。用 `world ls qq/dev --json` 看 fullEventObserved。只有当前接收端实例在所选群实际收到过 GROUP_MESSAGE_CREATE 才会变为 true，解绑清空。
+
+普通群消息仅供观察，不交给原桥回复。通过 `world watch qq/dev --event message` 临时观察，或另建观察订阅。回复和媒体消费者只能使用 mention。全量帧按 [AstrBot 的结构化点名判定](https://github.com/AstrBotDevs/AstrBot/blob/a3f2be5fc81fd75d316166a5110af7ee8ba8f800/astrbot/core/platform/sources/qqofficial/qqofficial_platform_adapter.py#L1065-L1099) 参考实现，正文写账号名不算点名。
+
+### 接收范围与模型验证
+
+- 附件最多取前四项。图片按文件头识别 PNG、JPEG、GIF、WebP，每张最多 2 MiB。文本文件只读 UTF-8，最大 32 KiB，支持 text/*、txt、md、csv、json。下载只允许指定 HTTPS 域名，不跟随重定向。
+- 语音使用 QQ 的 asr_refer_text，存在误识别风险，参考[腾讯 QQBot 转写策略](https://github.com/tencent-connect/openclaw-qqbot/blob/main/CHANGELOG.md)。无转写、无法下载、超限或不支持的类型以缺失项表示。未实现音视频解码、二进制文档解析、媒体外发。默认不会把签名 URL、文件路径或原名交给消费者。
+- 仅启用 media 不会关闭原桥。若原桥原本已启用，仍按旧逻辑收发。经过授权的附件会进入 Penguin 会话和所选模型，勿将不相关私聊或群接入。
+- 下方 task-smoke 脚本额外设置 `$env:WORLD_MEDIA_SMOKE='1'` 可运行混合输入版。实际两次运行使用仓库公开图标、合成语音转写和文件文本，模型正确回答鸟嘴方向和两组数字，复用同一会话。依赖支持图片输入的模型。
+
 ## 独占回复与真机验收
 
 保持默认只读配置可继续使用下方原桥流程。希望交给 [Trigger #2](https://github.com/SXP-Simon/penguin-harness/pull/2) 的单个会话，在 channels 对应项内增加 `"reply":{"subscription":"ask","consumer":"agent"}`，配合支持原消息回复的 World W18 或后续版本，重启专用服务后检查 status 的 mode 为 qq-origin-reply，以及 ls 对应资源的 reply。按下面的示例准备指纹。
