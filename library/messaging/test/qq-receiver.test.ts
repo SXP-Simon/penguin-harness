@@ -3,6 +3,19 @@ import type { QQGatewayHandlers, QQTransport } from "../src/qq-api.js";
 import { withQQReceivers, type QQGatewayReceiver } from "../src/qq-connector.js";
 import { receiverMedia } from "../src/qq-receiver-media.js";
 import { normalizeDispatch } from "../src/qq-api.js";
+test("NT image CDN is supported, not lookalikes or plain HTTP", async () => {
+  const { base } = setup();
+  vi.mocked(base.fetchAttachment).mockResolvedValue(Buffer.from("89504e470d0a1a0a", "hex"));
+  const url = "https://multimedia.nt.qq.com.cn/download";
+  const x = { contentType: "image/png", url };
+  const reader = receiverMedia(base, [
+    x,
+    { ...x, url: "https://nt.qq.com.cn.bad.invalid/a" },
+    { ...x, url: "http://nt.qq.com.cn/file" },
+  ]);
+  expect(await reader.read()).toEqual(["data:image/png;base64,iVBORw0KGgo=", "", ""]);
+  expect(base.fetchAttachment).toHaveBeenCalledExactlyOnceWith(url, 2097152, "QQ media", true);
+});
 
 test("full group frames require an enabled group and structured evidence", () => {
   const f = {

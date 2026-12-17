@@ -31,7 +31,7 @@ export function receiverMedia(transport: QQTransport, input: QQAttachment[]) {
           url.username ||
           url.password ||
           url.port ||
-          !/(^|\.)(qq\.com|qpic\.cn|gtimg\.cn|qlogo\.cn)$/.test(url.hostname)
+          !/(^|\.)(qq\.com|nt\.qq\.com\.cn|qpic\.cn|gtimg\.cn|qlogo\.cn)$/.test(url.hostname)
         )
           throw Error("untrusted_host");
         const limit = kind === "image" ? 2 * 1024 * 1024 : 32768;
