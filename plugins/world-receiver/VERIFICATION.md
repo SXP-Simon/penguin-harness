@@ -1,6 +1,6 @@
 # World 与 Penguin 的联合验证
 
-最新 QQ 验收见[双群主动消息实测](QQ.md#双群主动消息实测)与[按会话配置权限](QQ.md#主动文本与权限)。下文保留前一轮固定版本的联合构建结果。
+最新 QQ 验收见[主动媒体与动态权限实测](QQ.md#主动媒体与动态权限实测)、[双群主动消息实测](QQ.md#双群主动消息实测)与[按会话配置权限](QQ.md#主动文本与权限)。下文保留前一轮固定版本的联合构建结果。
 
 [架构图](https://github.com/SXP-Simon/world-im/blob/feat/cli-events/ARCHITECTURE.md) · [账号与具体绑定](https://github.com/SXP-Simon/penguin-harness/blob/feat/world-trigger/plugins/world-trigger/IM-HOOK.md) · [安装和回退](HOST.md) · [QQ 真机记录](AGENT-BENCH.md)
 
@@ -14,6 +14,8 @@
 | 真机证据 | [直接命令](HOOK-BENCH.md)、[自然语言切换](AGENT-BENCH.md)、[QQ 配置与媒体](QQ.md) | 各次记录以文中提交为准。后加的账号自动分配没有在真实群里重测。语音转写使用模拟事件 |
 
 ## 同时检查两个 Penguin 分支
+
+**QQ 主动媒体专项**　在 Receiver 根目录构建 messaging 和插件后运行 `node plugins/world-receiver/test/qq-smoke.mjs ../world-im`，使用 World W75 或更新版本。无需 QQ 凭据或 Trigger。预期最后三行均以 PASS 开头，分别核对媒体与撤权、主动文字与权限、重连与解绑。语音入站转写另用 `node --import tsx plugins/world-receiver/test/qq-voice-smoke.mjs ../world-im ../penguin-world-trigger`，不会录音。
 
 **QQ 独立输出专项**　从 Receiver 分支根目录构建 messaging 和插件后，运行 `node --import tsx plugins/world-receiver/test/qq-output-smoke.mjs ../world-im ../penguin-world-trigger`。此项可直接联用三个检出目录。真实绑定存储使用内存 SQLite，Session 校验和 QQ 网络使用测试替身。覆盖只读目标、撤权通知、开关变化和发前复查冲突、恢复授权后重放同一任务、删除绑定。只有首条和恢复后的新任务可以写入模拟出口。
 

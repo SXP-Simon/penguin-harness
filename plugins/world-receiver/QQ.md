@@ -1,4 +1,6 @@
-# QQ 收件、原消息回复、主动文本与验证
+# QQ 收件、原消息回复、主动发送与验证
+
+[媒体发送配置](#主动媒体配置) · [手机开关和客户端记录](#主动媒体与动态权限实测) · [文字与查询](#主动文本与权限)
 
 ## 在 Penguin 配置三条消息绑定
 
@@ -36,6 +38,7 @@
 | exclusive | 开启后占用指定会话的点名与私聊输入。未配 reply 时不回复该事件，旧 QQ 处理器不会再答。无 Hook 时该范围也可能保持静默 |
 | permissions | 布尔值。单独设为 true 只查询和感知，不能主动发言 |
 | send | 布尔值。默认关闭。true 同时开启权限查询，不能和 permissions 为 false 同用 |
+| sendMedia | 布尔值。默认关闭，仅与 send 为 true 搭配。允许本机操作员主动发图片、语音和文件，与收件配置 media 分开 |
 | targetOpenid | 可选，仅本机配置。用于重启后尚无入站事件时解析目标，必须能复算出同一个 peer |
 | reply | 自动开启独占。只把有效原事件的一次回复许可交给指定订阅。取消 Hook 时不会自动归还给旧处理器 |
 | controllers | 默认空。仅原始私聊或直接点名的发言者有机会执行控制命令。引用、附件、回放和正文自报身份都不能授权 |
@@ -54,13 +57,48 @@
 1. 用 `world ls qq1/group5 --json` 核对目标和 key。只配置指纹时，接收端要先见到一次对应的可信入站或权限事件。原始目标仅驻留内存。需要冷启动就发送时，可单独配置本地目标，勿把该值提交到仓库。
 2. 用 `world ls qq1/group5 --permissions --scope-id <key> --json` 主动刷新。`localSend` 表示本地许可，`proactive` 表示平台允许、拒绝或未知。`receive` 是平台群收件范围，不能扩大本地设置。群和私聊的详情分别见腾讯[群内状态](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_bot_state.get.html)和[用户信息](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_info.get.html)。这里不返回用户资料或群管理权。
 3. 一次性正文走 [World CLI 标准输入](https://github.com/SXP-Simon/world-im/blob/feat/cli-events/SCOPES.md#qq-主动发送)。持续推送仅在确有需要时按 [Trigger 独立输出](https://github.com/SXP-Simon/penguin-harness/blob/feat/world-trigger/plugins/world-trigger/IM-HOOK.md#qq-独立输出) 绑定专用 Session。两种方式都不能绕过逐次平台复查。原事件回复继续走单独的 reply 许可。
-4. 关闭时先移除独立输出挂载，再删除该目标的 `send`，保留 `permissions: true` 可继续只读观察。移除两个开关时一并移除 `targetOpenid`。重新加载后再核对 `actions`。
+4. 关闭时先移除独立输出挂载，再删除该目标的 `sendMedia` 和 `send`，保留 `permissions: true` 可继续只读观察。移除两个开关时一并移除 `targetOpenid`。重新加载后再核对 `actions`。
 
 **动态变化**　网关[主动开关](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_bot_proactive_msg_change.html)与[接收范围](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_bot_recv_scope_change.html)分别更新。兼容群和私聊的 RECEIVE、REJECT 与移除通知。连接失效、解绑或权限变更会使未使用的发送资格失效。撤回通知无法取消已交给平台的请求。断线可能漏事件，普通 ls 是快照，发送时另查。已知拒绝后如错过恢复通知，先显式刷新。
 
-**发送边界**　仅提交一条纯文本，不携带 msg_id、event_id 或回复序号。取得成功状态和非空消息标识才确认。拒绝、限流、审核中、失联都不自动重试。查询本地上限为每实例群每分钟 30 次、私聊每秒 10 次。主动外发每类每分钟 30 条，私聊另限每秒 5 条，每目标每分钟 20 条、滚动 24 小时 1000 条。这些内存保护不会跨实例或重启合并，平台可能更早拒绝。
+**发送边界**　每次提交一条文字或一份媒体，不携带 msg_id、event_id 或回复序号。取得成功状态和非空消息标识才确认。对最终消息的拒绝、限流、审核中、失联都不自动重试。查询本地上限为每实例群每分钟 30 次、私聊每秒 10 次。主动外发按群聊和私聊分别计数，每类每分钟 30 条，私聊另限每秒 5 条，每目标每分钟 20 条、滚动 24 小时 1000 条。媒体每次需要两次查询。内存计数不跨实例或重启合并，平台可能更早拒绝。
 
 **离线复核**　在仓库根目录编译 messaging 和插件后，运行 `node plugins/world-receiver/test/qq-smoke.mjs ../world-im`。回环使用真实插件、内核和 WebSocket 协议，QQ HTTPS 为模拟响应。覆盖同标识群私聊、重连、撤权、接收范围和查询拒绝后的零额外发送。
+
+### 主动媒体配置
+
+需要 [World W75](https://github.com/SXP-Simon/world-im/commit/b60a071f61b7ca0284b5850c2b872b8eb0972c9e)、[Receiver R74](https://github.com/SXP-Simon/penguin-harness/commit/b40f17e74c3d7297ea6998f01e605e96dddabe3a) 或更新版本。以下示例仅展示目标配置，替换 `channels` 内获准的条目，保留原来需要的收件和回复设置。不要为同一目标加第二条。
+
+```json
+{
+  "name": "group5",
+  "kind": "group",
+  "peer": "<已核对的本群指纹>",
+  "send": true,
+  "sendMedia": true
+}
+```
+
+私聊改用 `kind: "private"` 并换成独立名称和私聊指纹。重载后在 `world ls <scope> --json` 中核对 `key` 和 `output.scope.media`，再按 [World 媒体命令](https://github.com/SXP-Simon/world-im/blob/feat/cli-events/SCOPES.md#qq-主动发送媒体) 选择一种格式。只移除 `sendMedia` 并重载即可恢复文字出口。此处没有给 Agent 增加文件读取权限，Trigger 的独立输出仍只传文字。
+
+1. 按会话查询 QQ 主动发言许可。CLI 读取本地文件，WAV 在 CLI 端转换。每次上限 20,000,000 字节。传输层依文件大小选择直传或分片，超过 3,500,000 字节走分片。
+2. 在[群聊](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_files.post.html)或[私聊](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_files.post.html)对应的目标登记，固定 `srv_send_msg=false`。文件内容此时已交给 QQ。`file_info` 仅保留在该目标的一次性提交函数内。
+3. 再查同一目标，检查连接、权限变化、调用方和时限，最后提交 `msg_type=7`。新的允许通知不能复活旧请求。已交给 QQ 的字节和已提交的消息无法由这道复查撤回。
+
+### 主动媒体与动态权限实测
+
+2026 年 12 月 17 日，使用上面的运行时代码。独立临时进程接真实 QQ 网关，将三个获准的定位事件和权限通知交给 Penguin 插件。实际运行 World CLI、本机服务、Receiver 和 QQ Transport。未调用模型、未启用自动回复，未修改日用安装。群主通过手机只切换实验群主动发言。
+
+| 测试阶段 | 五人实验群 | 四人对照群 | 已建立关系的私聊 |
+| --- | --- | --- | --- |
+| 初始查询 | 允许，收件 all | 禁止，收件 only_mention | 允许 |
+| 关闭主动发言 | 查询前已见 `denied`，`proactiveSource=gateway`，文字和媒体入口消失。两次查询均为禁止，仍是 all | 仍禁止，仅点名 | 仍允许 |
+| 重新开启 | 查询前已见 `allowed`，来源 gateway，两种入口恢复。两次查询均为允许，仍是 all | 仍禁止，仅点名 | 仍允许 |
+| 主动媒体 | 恢复后登记 3 次，消息提交 3 次 | 未登记，未提交 | 登记 3 次，消息提交 3 次 |
+
+两处的三类样本均返回登记 HTTP 200 和媒体句柄，最终消息 HTTP 200 和非空消息标识。桌面 QQ 在两个目标各看到项目图标、标为 3 秒的原生语音气泡（约 3.5 秒合成 WAV 转 SILK）、`F10.txt` 文件卡片（16 字节）。没有播放验听、下载复核、验证大文件真机分片或切换私聊开关。未主动向对照群或被撤权的目标尝试发消息。测试连接已关闭。
+
+**可重复的反例**　[回环脚本](test/qq-smoke.mjs) 使用同标识的群和私聊，分别核对六次媒体发送的两个查权点、目标、类型、请求体和去重。另将登记请求挂起并注入撤权事件，确认不提交消息，恢复后也不补发。这个精确时序采用模拟网络，手机实测在发送前完成开关切换。
 
 ### 双群主动消息实测
 
@@ -83,7 +121,7 @@
 | 已有私聊的群主测试号 | 真实网关收到 Q63，World 查询用户信息 HTTP 200、允许，发送前再次确认。一次主动消息 POST 返回 HTTP 200 和非空消息标识。私聊中确认阿卡林酱发出的 S63 | 这个账号可以接收主动纯文本。消息只发到这条私聊 |
 | 同一个 5 人群的第二个客户端 | 群主账号也能看到先前的 S52，没有为复核再次发送 | 两账号均能看到同一次群消息 |
 
-两次主动消息的目标都从已核对的入站事件解析。没有使用被动消息编号，没有调用模型。验证在近期互动后进行，不涵盖长期无互动、连续多日或互动召回。没有修改 QQ 设置，真实开关切换通知仍待单独验证。撤权与恢复来自[本地回环和跨仓复测](VERIFICATION.md)。两轮临时网关均已关闭，未在桌面安装或持久开启主动发送。
+两次主动消息的目标都从已核对的入站事件解析。没有使用被动消息编号，没有调用模型。验证在近期互动后进行，不涵盖长期无互动、连续多日或互动召回。这两轮文字测试没有修改 QQ 设置。后续[主动媒体与动态权限实测](#主动媒体与动态权限实测)单独切换了群开关。临时网关均已关闭，未在桌面安装或持久开启主动发送。
 
 ## 兼容的路径设置
 
@@ -160,7 +198,7 @@ QQ 语音附件的 asr_refer_text 可通过 media.read 读取。模拟测试覆�
 ### 接收范围与模型验证
 
 - 附件最多取前四项。图片按文件头识别 PNG、JPEG、GIF、WebP，每张最多 2 MiB。文本文件只读 UTF-8，最大 32 KiB，支持 text/*、txt、md、csv、json。下载只允许指定 HTTPS 域名，不跟随重定向。
-- 语音使用 QQ 的 asr_refer_text，存在误识别风险，参考[腾讯 QQBot 转写策略](https://github.com/tencent-connect/openclaw-qqbot/blob/main/CHANGELOG.md)。无转写、无法下载、超限或不支持的类型以缺失项表示。未实现音视频解码、二进制文档解析、媒体外发。默认不会把签名 URL、文件路径或原名交给消费者。
+- 语音使用 QQ 的 asr_refer_text，存在误识别风险，参考[腾讯 QQBot 转写策略](https://github.com/tencent-connect/openclaw-qqbot/blob/main/CHANGELOG.md)。无转写、无法下载、超限或不支持的类型以缺失项表示。收件端未实现音视频解码和二进制文档解析。默认不会把签名 URL、文件路径或原名交给消费者。主动外发使用[独立的媒体配置](#主动媒体配置)。
 - 仅启用 media 不会关闭原桥。若原桥原本已启用，仍按旧逻辑收发。经过授权的附件会进入 Penguin 会话和所选模型，勿将不相关私聊或群接入。
 - 下方 task-smoke 脚本额外设置 `$env:WORLD_MEDIA_SMOKE='1'` 可运行混合输入版。实际两次运行使用仓库公开图标、合成语音转写和文件文本，模型正确回答鸟嘴方向和两组数字，复用同一会话。依赖支持图片输入的模型。
 
