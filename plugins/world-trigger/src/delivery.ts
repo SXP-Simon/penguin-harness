@@ -25,7 +25,10 @@ export function delivery(raw: unknown) {
   const e = record(d.event);
   check(e.version === 1 && e.type === "message.created", "unsupported_event");
   const c = record(e.channel);
-  check(c.platform === "qq" || c.platform === "telegram", "invalid_platform");
+  check(
+    typeof c.platform === "string" && ["qq", "telegram", "lark", "discord"].includes(c.platform),
+    "invalid_platform",
+  );
   check(c.kind === "private" || c.kind === "group", "invalid_kind");
   if (c.topic !== null) {
     check(c.platform === "telegram" && c.kind === "group", "invalid_topic");

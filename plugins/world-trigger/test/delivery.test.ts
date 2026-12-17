@@ -32,6 +32,26 @@ test("a group cannot inherit the private key", () => {
     delivery({ ...packet, event: { ...event, channel: { ...channel, kind: "group" } } }),
   ).toThrow("source_mismatch");
 });
+test.each(["lark", "discord"])(
+  "validates %s origin, rejects relabelled events and unmodelled topics",
+  (platform) => {
+    const c = { ...channel, platform, kind: "group" };
+    const k = digest([platform, c.bot, c.kind, c.peer, null]);
+    const eid = digest([event.type, k, event.messageId]);
+    const d = {
+      ...packet,
+      event: { ...event, channel: c, key: k, eventId: eid },
+      deliveryId: digest(["reader", "s1", eid]),
+    };
+    expect(delivery(d).key).toEqual(k);
+    expect(() =>
+      delivery({ ...d, event: { ...d.event, channel: { ...c, platform: "qq" } } }),
+    ).toThrow("source_mismatch");
+    expect(() => delivery({ ...d, event: { ...d.event, channel: { ...c, topic: "42" } } })).toThrow(
+      "invalid_topic",
+    );
+  },
+);
 test("reject a replacement subscription, missing evidence or version drift", () => {
   expect(() => delivery({ ...packet, subscription: "s2" })).toThrow("delivery_mismatch");
   for (const change of [{ mentioned: null }, { version: 2 }, { sender: "" }]) {
