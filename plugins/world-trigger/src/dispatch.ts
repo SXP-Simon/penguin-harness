@@ -91,15 +91,15 @@ export async function dispatch(
   const e = delivery(packet);
   const text = (packet as { event: { text: string } }).event.text;
   check(
-    (text.trim() || e.media.length) && (o.expectInput === undefined || o.expectInput === text),
-    "unexpected_input",
-  );
-  check(
     e.key === rule.key && e.consumer === consumer && e.subscription === subscription,
     "wrong_source",
   );
   if (e.kind === "group" && !e.mentioned) return { action: "skip", reason: "observation_only" };
   if (e.self) return { action: "skip", reason: "self" };
+  check(
+    (text.trim() || e.media.length) && (o.expectInput === undefined || o.expectInput === text),
+    "unexpected_input",
+  );
   const images: string[] = [];
   const attachments: {
     kind: string;

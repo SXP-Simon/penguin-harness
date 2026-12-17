@@ -89,27 +89,38 @@ test("a media-only turn keeps voice, image and file order, refuses a foreign att
   expect(count).toBe(1);
   r.close();
 });
-test("plain group observation cannot run a model or download media", async () => {
-  const r = new Routes(":memory:");
-  r.set({ ...spec, match: "message", back: "none" });
-  const call = async (action: string) => {
-    if (action === "ls") return { key };
-    if (action === "inbox.pull") return { ...packet, event: { ...packet.event, mentioned: false } };
-    if (action !== "subscriptions.create") throw Error("unexpected action");
-  };
-  expect(
-    await dispatch(
-      r,
-      "dev",
-      { on: "qq/dev", port: "7364", projectId: "demo", agentId: "bot", workspace: ".", wait: "0" },
-      async () => {
-        throw Error("unexpected Task");
-      },
-      call,
-    ),
-  ).toMatchObject({ reason: "observation_only" });
-  r.close();
-});
+test.each(["hello", ""])(
+  "group observation with text %j never starts a Task or reads media",
+  async (text) => {
+    const r = new Routes(":memory:");
+    r.set({ ...spec, match: "message", back: "none" });
+    const call = async (action: string) => {
+      if (action === "ls") return { key };
+      if (action === "inbox.pull")
+        return { ...packet, event: { ...packet.event, text, mentioned: false } };
+      if (action !== "subscriptions.create") throw Error("unexpected action");
+    };
+    expect(
+      await dispatch(
+        r,
+        "dev",
+        {
+          on: "qq/dev",
+          port: "7364",
+          projectId: "demo",
+          agentId: "bot",
+          workspace: ".",
+          wait: "0",
+        },
+        async () => {
+          throw Error("unexpected Task");
+        },
+        call,
+      ),
+    ).toMatchObject({ reason: "observation_only" });
+    r.close();
+  },
+);
 test("completed Task only replies to the original event, never retries after an uncertain send", async () => {
   const r = setup();
   const options = {
