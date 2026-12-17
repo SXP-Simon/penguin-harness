@@ -42,6 +42,33 @@ async function isolatedClient(t: Messages, port: number, projectId: string, agen
   throw Error("isolated_agent_required");
 }
 
+// The first message in an approved conversation has no prior Session.
+// Do not inherit the invoking shell's Agent, history, tools or model.
+export function createIMSession(t: Messages): NonNullable<CliCommandContext["createIMSession"]> {
+  return async ({ port, projectId, agentId, workspace }) => {
+    const { client, mode } = await isolatedClient(t, port, projectId, agentId);
+    const s = await createServerSession(client, {
+      projectId,
+      agentId,
+      workspace,
+      approvalMode: mode,
+    });
+    if (
+      !s.sessionId ||
+      s.agentId !== agentId ||
+      s.projectId !== projectId ||
+      s.approvalMode !== mode ||
+      resolve(s.workspace) !== resolve(workspace) ||
+      s.archived ||
+      s.source === "cli" ||
+      s.messagingChannel ||
+      s.orgId
+    )
+      throw Error("unsafe_session");
+    return { sessionId: s.sessionId };
+  };
+}
+
 // Check the source before allocation. Creating a Session never copies history
 // and never submits a prompt, even if the previous Session is still running.
 export function localIMSession(t: Messages): NonNullable<CliCommandContext["imSession"]> {

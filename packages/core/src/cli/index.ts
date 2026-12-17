@@ -143,6 +143,13 @@ export interface CliCommandContext<M extends CliCommandMessages = CliCommandMess
   stderr: CliCommandStream;
   /** This invocation's exit code (default 0; a thrown error is 1). Does not stop the command. */
   exit(code: number): void;
+  /** Allocate an empty conversation for the host's isolated IM agent. No input or Task. */
+  createIMSession?(input: {
+    port: number;
+    projectId: string;
+    agentId: string;
+    workspace: string;
+  }): Promise<{ sessionId: string }>;
   /** Verify an existing IM Session, or allocate a fresh one without submitting a Task. */
   imSession?(input: {
     port: number;

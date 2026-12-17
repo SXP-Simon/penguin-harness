@@ -1,7 +1,45 @@
 import { expect, test } from "vitest";
 import { getMessages } from "@prismshadow/penguin-server/cli";
-import { localIMSession, localTextTask } from "../src/text-task.js";
+import { createIMSession, localIMSession, localTextTask } from "../src/text-task.js";
 import { FakeServer } from "./fake-server.js";
+
+test("account input allocates a visible, isolated conversation without a seed session or task", async () => {
+  const server = new FakeServer();
+  const uninstall = server.install();
+  try {
+    const { projectId, agentId, workspace, sessionId } = server.addSession();
+    const opts = { projectId, agentId, workspace, port: 7364 };
+    const create = createIMSession(getMessages("en"));
+    for (const key of [
+      "tool",
+      "plugin",
+      "vaultKey",
+      "hook",
+      "memory",
+      "skill",
+      "schedule",
+      "workbench",
+    ])
+      Object.assign(server.agents[0]!, { [key + "Count"]: 0 });
+    Object.assign(server.agents[0]!, { memoryCount: 1 });
+    await expect(create(opts)).rejects.toThrow("isolated_agent_required");
+    Object.assign(server.agents[0]!, { memoryCount: 0 });
+    await expect(create({ ...opts, agentId: "unknown" })).rejects.toThrow(
+      "isolated_agent_required",
+    );
+    const created = await create(opts);
+    expect(created.sessionId).not.toBe(sessionId);
+    expect(server.requests.filter((r) => r.method === "POST")).toMatchObject([
+      {
+        path: "/api/projects/" + projectId + "/agents/" + agentId + "/sessions",
+        body: { approvalMode: "deny-all", workspace },
+      },
+    ]);
+    expect(server.requests.find((r) => r.method === "POST")?.body).not.toHaveProperty("source");
+  } finally {
+    uninstall();
+  }
+});
 
 test("IM only returns the final root answer for its own completed input", async () => {
   const server = new FakeServer();
