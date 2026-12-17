@@ -92,6 +92,7 @@ export function localTextTask(t: Messages): Run {
     if (
       session.agentId !== agentId ||
       session.projectId !== projectId ||
+      resolve(session.workspace) !== resolve(workspace) ||
       session.approvalMode !== "deny-all" ||
       (sessionId && session.sessionId !== sessionId) ||
       (provider && (session.provider !== provider || session.modelId !== modelId))
@@ -113,16 +114,48 @@ export function localTextTask(t: Messages): Run {
         },
       );
       if (task.sessionId !== id || task.queued) throw Error("unexpected_task");
-      const parts: string[] = [];
+      let opened = false,
+        closed = false,
+        matched = false,
+        answer = "";
       const result = await watchTask(stream, {
         client,
         sessionId: id,
         t,
         deadlineMs: Date.now() + 45000,
-        onAssistantText: (part) => parts.push(part),
+        onPrimaryRecord: (record) => {
+          const p = record.payload as { type?: string; role?: string; text?: string };
+          if (record.type === "event_msg") {
+            if (p.type === "task_begin") {
+              if (opened) throw Error("ambiguous_task");
+              opened = true;
+            }
+            if (p.type === "task_end") {
+              if (!opened || closed) throw Error("unexpected_task");
+              closed = true;
+            }
+            if (p.type === "request_begin") answer = "";
+          }
+          if (record.type !== "model_msg" || p.type !== "text") return;
+          if (p.role === "user") {
+            if (!opened || closed || matched || p.text !== text) throw Error("unexpected_input");
+            matched = true;
+          }
+          if (p.role === "assistant") {
+            if (!matched || closed) throw Error("unexpected_answer");
+            answer = p.text ?? "";
+          }
+        },
       });
-      if (result.timedOut || result.end.status !== "completed") throw Error("incomplete_task");
-      return { sessionId: id, text: parts.join("\n") };
+      if (
+        result.timedOut ||
+        result.end.status !== "completed" ||
+        !closed ||
+        !matched ||
+        !answer.trim()
+      )
+        throw Error("incomplete_task");
+      return { sessionId: id, text: answer };
     } finally {
       stream.close();
     }

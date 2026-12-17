@@ -1,7 +1,65 @@
 import { expect, test } from "vitest";
 import { getMessages } from "@prismshadow/penguin-server/cli";
-import { localIMSession } from "../src/text-task.js";
+import { localIMSession, localTextTask } from "../src/text-task.js";
 import { FakeServer } from "./fake-server.js";
+
+test("IM only returns the final root answer for its own completed input", async () => {
+  const server = new FakeServer();
+  const uninstall = server.install();
+  try {
+    for (const key of [
+      "tool",
+      "plugin",
+      "vaultKey",
+      "hook",
+      "memory",
+      "skill",
+      "schedule",
+      "workbench",
+    ])
+      Object.assign(server.agents[0]!, { [key + "Count"]: 0 });
+    const { projectId, agentId, workspace, sessionId } = server.addSession({
+      approvalMode: "deny-all",
+    });
+    const args = { port: 7364, projectId, agentId, workspace, sessionId, text: "question" };
+    const run = localTextTask(getMessages("en"));
+    const event = (type: string) => ({ type: "event_msg", payload: { type } });
+    const line = (role: string, text: string) => ({
+      type: "model_msg",
+      payload: { type: "text", role, text },
+    });
+    const ask = line("user", args.text);
+    const answer = line("assistant", "final");
+    const begin = event("task_begin"),
+      end = event("task_end");
+    await expect(run({ ...args, workspace: "wrong" })).rejects.toThrow("unsafe_session");
+    server.onTask = () => [
+      begin,
+      ask,
+      line("assistant", "intermediate"),
+      line("tool", "internal"),
+      answer,
+      { ...line("assistant", "child"), origin: ["sub"] },
+      event("compaction_begin"),
+      line("assistant", "summary"),
+      { type: "event_msg", payload: { type: "compaction_end", status: "completed" } },
+      end,
+    ];
+    expect(await run(args)).toEqual({ sessionId, text: "final" });
+    for (const records of [
+      [begin, line("user", "manual"), answer, end],
+      [begin, ask, answer, line("user", "other"), end],
+      [begin, ask, answer, event("request_begin"), end],
+      [begin, ask, answer],
+      [begin, ask, answer, end, begin, ask, answer, end],
+    ]) {
+      server.onTask = () => records;
+      await expect(run(args)).rejects.toThrow();
+    }
+  } finally {
+    uninstall();
+  }
+});
 
 test("IM verifies the original session before creating a fresh one for the same agent without a Task", async () => {
   const server = new FakeServer();

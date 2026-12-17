@@ -183,6 +183,8 @@ export interface WatchTaskOptions {
   goal?: { out: { write(text: string): unknown } };
   /** Collects main-session assistant text (complete messages) for `--json` output. */
   onAssistantText?: (text: string) => void;
+  /** Complete root records for callers that must correlate input and final output. */
+  onPrimaryRecord?: (record: AmspRecord) => void;
   /**
    * `--timeout` soft-yield deadline (epoch ms): once it passes, the watch detaches
    * cleanly and reports `timedOut` — the exec_command yield-window semantics, applied to
@@ -355,6 +357,7 @@ export async function watchTask(
     if (waiting) continue;
     const msg = JSON.parse(frame.data) as AmspRecord;
     tally.add(msg);
+    if (!tally.compacting && (msg.origin?.length ?? 0) === 0) opts.onPrimaryRecord?.(msg);
     if (opts.goal) {
       // A hook's input is a round boundary: round 1's protocol message (sent right behind
       // the objective), then every stop-hook continue, each announced by the hook's
