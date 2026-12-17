@@ -94,6 +94,9 @@ await host(world, { appId, alias: "qq1", channels }, async ({ receiver }) => {
       if (event) await wire.onMessage(event);
       return event;
     };
+    // The gateway can see a message before the operator creates any hooks.
+    // Replaying that exact frame later must not reset a newly bound Session.
+    await deliver("five", "pre-hook", "/new");
     await hookHost({ ...config, trigger }, async ({ log, current, observations, restart }) => {
       const count = (status) => log.filter((x) => x.status === status).length;
       const wait = async (status, n) =>
@@ -107,6 +110,12 @@ await host(world, { appId, alias: "qq1", channels }, async ({ receiver }) => {
           return count(status) >= n;
         }, 55000);
       console.log("3 hooks ready, reverse lookups and observer grant checked");
+      await deliver("five", "pre-hook", "/new");
+      await wait("control_refused", 2);
+      assert.equal((await current()).version, 1);
+      assert.equal(count("rotated"), 0);
+      assert.equal(replies.length, 0);
+      console.log("pre-hook control replay refused on both feeds");
       assert.equal(await deliver("four", "silent", "outside", false), null);
       await deliver("four", "at4", "four");
       await deliver("five", "plain", "five", false);
@@ -119,7 +128,7 @@ await host(world, { appId, alias: "qq1", channels }, async ({ receiver }) => {
       await deliver("five", "quote", "/new", true, "member", {
         message_reference: { message_id: "before" },
       });
-      await wait("control_refused", 4);
+      await wait("control_refused", 6);
       assert.equal((await current()).version, 1);
       for (let i = 0; i < 2; i++) await deliver("five", "control", "/new");
       await wait("rotated", 1);

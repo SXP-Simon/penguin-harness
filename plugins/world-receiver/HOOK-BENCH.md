@@ -51,6 +51,12 @@ node plugins/world-receiver/test/im-hooks-smoke.mjs ../world-im ../penguin-world
 
 [回归入口](test/im-hooks-smoke.mjs) 模拟 QQ 入站帧和出站回执，用真实插件、控制端、命令行、Session 和模型。额外验证未授权、引用和重复 /new。该脚本不读取 QQ 密钥，也不访问真实群。
 
+### 挂载前的旧指令重投
+
+用 [World W39](https://github.com/SXP-Simon/world-im/commit/50b1ec6603a813d4ca5b82c245fe621a4e589179) 和 [Penguin T39](https://github.com/SXP-Simon/penguin-harness/commit/a35eaf016578c57217dcce515f8e2ce58eed0407) 重跑。在创建挂载前让模拟网关投递一条已授权的点名 /new，创建完成后用同一消息标识再次投递。两路订阅均未接受这次切换，chat 仍是 v1，回执为零。随后发送新的合法指令，整个流程只切换一次。两个真实模型任务分别在旧、新 Session 完成，观察记录为四条，重启 Hook 后三条挂载一致。不会向 QQ 发送消息。
+
+这项检查依赖同一接收进程的去重窗口。曾被 Hook 拒绝的命令另由 SQLite 持久化拒绝结果。清除歧义或补授权后，必须发送新指令才会生效。
+
 ## 重启两种进程
 
 本地 Penguin 每次重新启动都会更新数据目录中的 api-token。im serve 使用相同的独立 PENGUIN_HOME，交给 ServerClient 读取文件。避免在常驻进程中固定旧的 PENGUIN_API_TOKEN。重启后的客户端需要重新加载新的文件，不能因一次鉴权失败改用其他项目或其他账号。
