@@ -1,6 +1,8 @@
 # Penguin Trigger · World IM 投递与任务
 
-**多对多挂载请从 [IM Hook 指南](IM-HOOK.md) 开始。** 使用 `penguin im serve` 加 `penguin im hook`，可验证双群旁听、按事件回发和 `/new`。下文保留旧版 `trigger` 一次性执行器的用法与历史记录，两者使用不同数据库。
+**先看 [Penguin 消息绑定](IM-HOOK.md)。** 会话用 `penguin session create / ls`，绑定用 `world binding ls / set / rm`。可以先选会话，也可以先选消息位置。由 [Receiver 插件](https://github.com/SXP-Simon/penguin-harness/blob/feat/world-receiver/plugins/world-receiver/HOST.md) 启停服务。切换会话、双群观察、独立输出和受限 Agent 操作共用同一组连接。
+
+下文保留旧版 `trigger` 一次性执行器的用法与历史记录。它和常驻 Hook 使用不同数据库，不应同时消费同一队列。
 
 ## 群消息和媒体的使用范围
 
