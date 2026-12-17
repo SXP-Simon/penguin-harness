@@ -10,8 +10,8 @@ export type SetHook = Presentation & {
   name: string;
   scope: string;
   session: string;
-  on?: Mode;
-  back?: "none" | "origin";
+  on?: Mode | "none";
+  back?: "none" | "origin" | "scope";
   observe?: boolean;
   version?: number;
   shareContext?: boolean;
@@ -149,20 +149,24 @@ export class Manager {
     identifier(name);
     identifier(session);
     if (o.version !== undefined) positive(o.version);
-    check(on === "mention" || on === "message", "invalid_match");
+    check(on === "mention" || on === "message" || on === "none", "invalid_match");
     check(
-      (back === "none" || back === "origin") &&
+      (back === "none" || back === "origin" || back === "scope") &&
         typeof observe === "boolean" &&
         !(observe && back === "origin"),
       "invalid_mode",
     );
-    const sessionInfo = await this.session({ ...this.target, sessionId: session, rotate: false });
-    check(sessionInfo.sessionId === session, "wrong_session");
     const row = await this.resource(scope);
     const style = { emit: o.emit, split: o.split, markdown: o.markdown };
     limits(row, { on, back, observe, ...style });
-    const f = this.feed(row, on, back);
-    const after = await this.subscribe(f);
+    const sessionInfo = await this.session({
+      ...this.target,
+      sessionId: session,
+      rotate: false,
+      ...(on === "none" ? { outputOnly: true } : {}),
+    });
+    check(sessionInfo.sessionId === session, "wrong_session");
+    const after = on === "none" ? undefined : await this.subscribe(this.feed(row, on, back));
     return this.hooks.set(
       {
         name,
@@ -181,7 +185,16 @@ export class Manager {
     );
   }
   async rotate(name: string, version: number) {
-    return this.hooks.rotate(identifier(name), positive(version), this.allocate);
+    const output = this.hooks.get(identifier(name))?.on === "none";
+    return this.hooks.rotate(
+      name,
+      positive(version),
+      output
+        ? async (sessionId) =>
+            (await this.session({ ...this.target, sessionId, rotate: true, outputOnly: true }))
+              .sessionId
+        : this.allocate,
+    );
   }
   private allocate = async (sessionId: string) =>
     (await this.session({ ...this.target, sessionId, rotate: true })).sessionId;

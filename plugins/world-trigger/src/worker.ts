@@ -1,7 +1,8 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { check } from "./delivery.js";
 import { commands } from "./command-map.js";
-import { Output } from "./output.js";
+import { Output, type Watch } from "./output.js";
+import { OutputWatches } from "./output-watches.js";
 import { plan } from "./output-policy.js";
 import { taskInput, type Runner } from "./dispatch.js";
 import type { Hook } from "./hooks.js";
@@ -21,14 +22,17 @@ export class Worker {
   private readonly feeds = new Map<string, { feed: Feed; origin: boolean; until: number }>();
   private stopped = false;
   private readonly output: Output;
+  readonly watches?: OutputWatches;
   constructor(
     readonly manager: Manager,
     private readonly run: Runner,
     private readonly audit: Audit = () => {},
     private readonly now: () => number = Date.now,
     private readonly resolveCommand = commands(),
+    watch?: Watch,
   ) {
     this.output = new Output(manager, audit);
+    if (watch) this.watches = new OutputWatches(manager, watch, this.output, audit);
   }
   private get hooks() {
     return this.manager.hooks;
@@ -334,6 +338,7 @@ export class Worker {
   }
   async tick() {
     this.sweep();
+    this.watches?.sync();
     const groups = new Map<string, Hook[]>();
     for (const h of this.hooks.list()) {
       if (h.on === "none") continue;
@@ -369,6 +374,7 @@ export class Worker {
     } finally {
       stop();
       signal.removeEventListener("abort", stop);
+      await this.watches?.close();
       await this.drain();
       this.observed.clear();
     }

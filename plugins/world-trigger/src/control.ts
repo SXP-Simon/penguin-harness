@@ -66,7 +66,7 @@ export function controls(
           .filter((h) => h.key === row.key)
           .map((h) => ({ ...h, scope: row.on }));
       }
-      if (!p.messages) return rows;
+      if (!p.messages) return rows.map((h) => worker.watches?.describe(h) ?? h);
       check(filter.session, "session_required");
       return rows.map((h) =>
         h.observe ? { ...h, messages: worker.observations(h.name, h.session) } : h,
@@ -79,13 +79,21 @@ export function controls(
     }
     check(!session, "denied");
     switch (p.op) {
-      case "set":
-        return manager.set(p);
-      case "rm":
-        return manager.hooks.remove(identifier(p.name), positive(p.version));
-      case "rotate":
+      case "set": {
+        if (p.on === "none") check(worker.watches, "output_host_required");
+        const h = await manager.set(p);
+        return worker.watches?.refresh(h) ?? h;
+      }
+      case "rm": {
+        const removed = manager.hooks.remove(identifier(p.name), positive(p.version));
+        worker.watches?.sync();
+        return removed;
+      }
+      case "rotate": {
         check(!p.current && p.event === undefined, "named_only");
-        return manager.rotate(identifier(p.name), positive(p.version));
+        const h = await manager.rotate(identifier(p.name), positive(p.version));
+        return worker.watches?.refresh(h) ?? h;
+      }
       default:
         throw Error("unknown_operation");
     }
@@ -143,7 +151,11 @@ export async function request(
 ) {
   const v2 =
     input.op === "set" &&
-    (input.emit !== undefined || input.markdown !== undefined || input.split !== undefined);
+    (input.on === "none" ||
+      input.back === "scope" ||
+      input.emit !== undefined ||
+      input.markdown !== undefined ||
+      input.split !== undefined);
   const res = await fetch("http://127.0.0.1:" + port + (v2 ? "/v2/hook" : "/im/hook"), {
     method: "POST",
     headers: { "content-type": "application/json", authorization: "Bearer " + token },

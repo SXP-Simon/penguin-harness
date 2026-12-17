@@ -43,8 +43,8 @@ export function registerIM(
     .command("set <name>")
     .requiredOption("--scope <path>")
     .requiredOption("--session <id>")
-    .option("--on <event>", "mention or message", "mention")
-    .option("--back <target>", "none or origin", "none")
+    .option("--on <event>", "mention, message or none", "mention")
+    .option("--back <target>", "none, origin or scope", "none")
     .option("--emit <selection>", "final, each or none")
     .option("--split <mode>", "message or line")
     .option("--markdown", "Require a Markdown-capable destination")
@@ -106,6 +106,7 @@ export function registerIM(
         (status, hook) => ctx.stderr.write(JSON.stringify({ status, hook }) + "\n"),
         Date.now,
         resolveCommand,
+        ctx.watchIMOutput,
       );
       let life: ReturnType<typeof lifetime> | undefined;
       let unlock: (() => void) | undefined;
