@@ -143,7 +143,7 @@ export interface CliCommandContext<M extends CliCommandMessages = CliCommandMess
   stderr: CliCommandStream;
   /** This invocation's exit code (default 0; a thrown error is 1). Does not stop the command. */
   exit(code: number): void;
-  /** Optional local host capability for a single, non-interactive text turn. */
+  /** A non-interactive turn with optional verified inline image inputs. */
   runTextTask?(input: {
     port: number;
     projectId: string;
@@ -153,6 +153,7 @@ export interface CliCommandContext<M extends CliCommandMessages = CliCommandMess
     provider?: string;
     modelId?: string;
     text: string;
+    images?: string[];
   }): Promise<{ sessionId: string; text: string }>;
   /** Who runs it (the server host). */
   caller?: CliCommandCaller;

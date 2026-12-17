@@ -8,7 +8,26 @@ type Run = NonNullable<CliCommandContext["runTextTask"]>;
 // Keep credentials, approval policy and SSE handling in the host. No shell,
 // command-line text, caller inheritance, queued follow-ups or partial answers.
 export function localTextTask(t: Messages): Run {
-  return async ({ port, projectId, agentId, workspace, provider, modelId, sessionId, text }) => {
+  return async ({
+    port,
+    projectId,
+    agentId,
+    workspace,
+    provider,
+    modelId,
+    sessionId,
+    text,
+    images = [],
+  }) => {
+    if (
+      images.length > 4 ||
+      images.some(
+        (s) =>
+          s.length > 2800000 ||
+          !/^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/.test(s),
+      )
+    )
+      throw Error("invalid_inline_image");
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error("invalid_port");
     const client = new ServerClient(
       await resolveConnection({ server: "http://localhost:" + port, autoStart: false }, t),
@@ -52,7 +71,12 @@ export function localTextTask(t: Messages): Run {
       const task = await client.request<{ sessionId: string; queued?: boolean }>(
         "POST",
         "/api/sessions/" + encodeURIComponent(id) + "/tasks",
-        { input: [{ type: "text", text }] },
+        {
+          input: [
+            { type: "text", text },
+            ...images.map((imageUrl) => ({ type: "image_url", imageUrl })),
+          ],
+        },
       );
       if (task.sessionId !== id || task.queued) throw Error("unexpected_task");
       const parts: string[] = [];
