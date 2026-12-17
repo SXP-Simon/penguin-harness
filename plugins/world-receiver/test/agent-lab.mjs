@@ -31,8 +31,9 @@ export async function agentLab(
   world,
   trigger,
   run,
-  { conversation = false, offline = false } = {},
+  { conversation = false, offline = false, offlinePort = 1 } = {},
 ) {
+  assert.ok(Number.isSafeInteger(offlinePort) && offlinePort > 0 && offlinePort < 65536);
   const source = process.env.WORLD_TEST_PROJECT;
   assert.ok(
     world && trigger && (offline || source),
@@ -44,7 +45,7 @@ export async function agentLab(
         default_model: { provider: "world_test", model_id: "offline" },
         providers: {
           world_test: {
-            base_url: "http://127.0.0.1:1/v1",
+            base_url: "http://127.0.0.1:" + offlinePort + "/v1",
             client_type: "openai-chat",
             api_key: "offline-only",
           },

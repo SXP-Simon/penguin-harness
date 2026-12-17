@@ -1,13 +1,15 @@
-// Real Penguin, real model and both CLIs. Feishu transport is local only.
+// Real Penguin and both CLIs. Pass --offline for a loopback model.
+// Feishu SDK transport always stays local.
 // 42 starts pinned. 43 is automatic. Removing the pin must not re-enrol 42.
 import assert from "node:assert/strict";
+import { loopbackModel } from "./loopback-model.mjs";
 import { agentLab } from "./agent-lab.mjs";
 import { feishuHost } from "./feishu-wire.mjs";
 import { until } from "./hook-host.mjs";
 import { labCLI } from "./lab-cli.mjs";
 
 const [world, trigger] = process.argv.slice(2);
-await agentLab(world, trigger, async ({ history, hook, study, create }) => {
+async function exercise({ history, hook, study, create }) {
   await feishuHost(world, async ({ requests, inject }) => {
     const { binding, agentId, session } = labCLI(world, trigger);
     const active = async () => (await hook({ op: "ls", status: true })).filter((h) => !h.observe);
@@ -134,4 +136,14 @@ await agentLab(world, trigger, async ({ history, hook, study, create }) => {
       "PASS: 4 conversations, Task counts [1,2,0,1], 4 thread replies, 0 observer tasks, history retained after rm",
     );
   });
-});
+}
+
+const run = (options) => agentLab(world, trigger, exercise, options);
+if (process.argv.includes("--offline")) {
+  await loopbackModel(async (opts, seen) => {
+    await run(opts);
+    assert.deepEqual(seen.tasks, [["B43"], ["B43", "C43"], ["A42"], ["D42"]]);
+    assert.deepEqual(seen.titles.sort(), [["A42"], ["B43"], ["D42"]]);
+    console.log("PASS: isolated model inputs, 4 Task calls + 3 separate first-session titles");
+  });
+} else await run();
