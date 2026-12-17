@@ -60,6 +60,9 @@ export async function hookHost({ trigger, port, projectId, agentId, workspace, c
     PENGUIN_IM_GRANTS: JSON.stringify({ [study]: observer }),
   };
   delete env.PENGUIN_WORLD_QQ;
+  // Local Penguin rotates its api-token on restart. A long-lived service
+  // must let ServerClient read the file from this isolated data root.
+  if (env.PENGUIN_HOME) delete env.PENGUIN_API_TOKEN;
   const args = [
     cli,
     "im",

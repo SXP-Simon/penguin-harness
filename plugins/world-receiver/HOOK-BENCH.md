@@ -50,3 +50,19 @@ node plugins/world-receiver/test/im-hooks-smoke.mjs ../world-im ../penguin-world
 ```
 
 [回归入口](test/im-hooks-smoke.mjs) 模拟 QQ 入站帧和出站回执，用真实插件、控制端、命令行、Session 和模型。额外验证未授权、引用和重复 /new。该脚本不读取 QQ 密钥，也不访问真实群。
+
+## 重启两种进程
+
+本地 Penguin 每次重新启动都会更新数据目录中的 api-token。im serve 使用相同的独立 PENGUIN_HOME，交给 ServerClient 读取文件。避免在常驻进程中固定旧的 PENGUIN_API_TOKEN。重启后的客户端需要重新加载新的文件，不能因一次鉴权失败改用其他项目或其他账号。
+
+复用以上 IM_SMOKE 的两个测试 Session，可以已有测试历史。单独启动下面的[重启验证](test/im-restart-smoke.mjs)。它创建三个新 Session，既不调用模型也不发 QQ 消息。出现重启提示后，在五分钟内按原方式重启专用 Penguin Server，端口和数据目录不变。脚本不会代为停止任何用户服务。
+
+```powershell
+node plugins/world-receiver/test/im-restart-smoke.mjs ../world-im ../penguin-world-trigger
+```
+
+重启 Penguin 前先切到 v2。令牌轮换后，原来的 im serve 进程仍要能切到 v3。接着重启 im serve，确认三条挂载完全恢复并切到 v4，所有旧历史保持一致，最后再通过一次旁听。模拟 Receiver 在整个检查中保持运行，因此没有检验网关离线补投。
+
+## 延迟与失败
+
+另一次模型回归的第二条请求花了 66.6 秒，超过 CLI 等待的 45 秒，以及本实现为 QQ 回调保留的 60 秒。服务端任务后来正常完成。Worker 现在区分 task_timeout、session_busy、reply_unconfirmed 等状态，不会在原回调失效后转主动发送。用新版重跑的同组请求耗时分别约 5.3 秒与 5.2 秒。这些数字只是单次样本。
