@@ -61,24 +61,26 @@ await agentLab(
         exec(
           resolve(world, "src/cli.mjs"),
           args,
-          args[0] === "hook" ? { WORLD_HOOK_PORT, WORLD_HOOK_TOKEN } : { WORLD_PORT, WORLD_TOKEN },
+          ["binding", "hook"].includes(args[0])
+            ? { WORLD_HOOK_PORT, WORLD_HOOK_TOKEN }
+            : { WORLD_PORT, WORLD_TOKEN },
         );
-      const hook = (...args) => cli("hook", ...args);
+      const binding = (...args) => cli("binding", ...args);
       const make = async () =>
         (await session("create", "--approve", "always-ask", "--workspace", workspace)).sessionId;
       const scope = "fs1/team/thread/42";
-      const find = async (name) => (await hook("ls")).find((h) => h.name === name);
+      const find = async (name) => (await binding("ls")).find((h) => h.name === name);
       // Start with a session, then find the topic. One input, one observer.
       const owner = await make();
       assert.ok((await session("ls")).some((r) => r.sessionId === owner));
       const topic = await cli("ls", scope);
       const adjacent = await cli("ls", "fs1/team/thread/43");
       await assert.rejects(
-        hook("set", "chat", "--session", owner, "--scope", scope, "--scope-id", adjacent.key),
+        binding("set", "chat", "--session", owner, "--scope", scope, "--scope-id", adjacent.key),
         /scope_mismatch/,
       );
-      assert.deepEqual(await hook("ls"), []);
-      const first = await hook(
+      assert.deepEqual(await binding("ls"), []);
+      const first = await binding(
         "set",
         "chat",
         "--session",
@@ -96,11 +98,15 @@ await agentLab(
         "--markdown",
       );
       assert.equal(first.key, topic.key);
+      assert.deepEqual(
+        await cli("hook", "ls", "--session", owner),
+        await binding("ls", "--session", owner),
+      );
       // Start with a scope, then choose a second, user-initiated session.
       const destination = await cli("ls", "fs1/report");
       assert.ok(destination.actions.includes("send"));
       const reader = await make();
-      await hook(
+      await binding(
         "set",
         "study",
         "--session",
@@ -113,7 +119,7 @@ await agentLab(
         "message",
         "--observe",
       );
-      await hook(
+      await binding(
         "set",
         "daily",
         "--session",
@@ -128,15 +134,15 @@ await agentLab(
         "scope",
       );
       assert.deepEqual(
-        (await hook("ls", "--session", reader)).map((h) => h.name),
+        (await binding("ls", "--session", reader)).map((h) => h.name),
         ["daily", "study"],
       );
       assert.deepEqual(
-        (await hook("ls", "--scope", scope)).map((h) => h.name),
+        (await binding("ls", "--scope", scope)).map((h) => h.name),
         ["chat", "study"],
       );
       // A target used for independent output cannot be given IM Task history.
-      const move = (id, v) => hook("set", "chat", "--session", id, "--if-version", String(v));
+      const move = (id, v) => binding("set", "chat", "--session", id, "--if-version", String(v));
       await assert.rejects(move(reader, 1), /separate_output_session/);
       assert.equal((await find("chat")).session, owner);
       // Select an existing Session, then change to a new one. Reject stale UI state.
@@ -175,9 +181,9 @@ await agentLab(
       assert.ok(visible.has(fresh), "old user session must remain visible");
       assert.ok(visible.has(next), "the new target must be in the same session picker");
       assert.ok(!visible.has(chat), "an archived CLI run must stay out of the picker");
-      await hook("rm", "chat", "--if-version", "4");
+      await binding("rm", "chat", "--if-version", "4");
       assert.deepEqual(
-        (await hook("ls")).map((h) => h.name),
+        (await binding("ls")).map((h) => h.name),
         ["daily", "study"],
       );
       for (const id of [owner, reader, chat, fresh, next]) {
