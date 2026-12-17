@@ -27,6 +27,26 @@ test("validate the source without copying text into routing state", () => {
   expect(delivery(packet).key).toBe(key);
   expect(JSON.stringify(delivery(packet))).not.toContain("synthetic");
 });
+test("versioned descendant identity cannot be downgraded or retargeted", () => {
+  const c = { ...channel, kind: "group", platform: "lark", segments: ["thread", "42"] };
+  const key = digest(["lark", "q1", "group", "same", null, "thread", "42"]);
+  const eventId = digest([event.type, key, "m1"]);
+  const input = {
+    ...packet,
+    event: { ...event, version: 2, channel: c, key, eventId },
+    deliveryId: digest(["reader", "s1", eventId]),
+  };
+  expect(delivery(input).key).toBe(key);
+  for (const segments of [["thread", "43"], [".."], [], null, undefined]) {
+    expect(() =>
+      delivery({ ...input, event: { ...input.event, channel: { ...c, segments } } }),
+    ).toThrow();
+  }
+  expect(() => delivery({ ...input, event: { ...input.event, version: 1 } })).toThrow(
+    "unsupported_event",
+  );
+});
+
 test("a group cannot inherit the private key", () => {
   expect(() =>
     delivery({ ...packet, event: { ...event, channel: { ...channel, kind: "group" } } }),

@@ -18,23 +18,36 @@ function record(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-// Treat the World transport as the trusted publisher. Hashes disambiguate addresses;
-// they do not authenticate a caller. Never retain message text in routing state.
+export function scopeIdentity(channel: unknown) {
+  const c = record(channel);
+  const platform = identifier(c.platform);
+  check(c.kind === "private" || c.kind === "group", "invalid_kind");
+  check(!("thread" in c || "thread_id" in c), "invalid_segments");
+  if (c.topic !== null) {
+    check(
+      platform === "telegram" && c.kind === "group" && c.segments === undefined,
+      "invalid_topic",
+    );
+    identifier(c.topic);
+  }
+  const segments = c.segments ?? [];
+  check(
+    c.segments === undefined ||
+      (Array.isArray(c.segments) && c.segments.length > 0 && c.segments.length <= 32),
+    "invalid_segments",
+  );
+  const ids = Array.from(segments as unknown[], identifier);
+  const key = digest([platform, identifier(c.bot), c.kind, identifier(c.peer), c.topic, ...ids]);
+  return { key, kind: c.kind, version: ids.length ? 2 : 1 };
+}
+
+// Trust only the authenticated local publisher. Validate identifiers again at
+// receipt so neither a renamed alias nor an adjacent topic can redirect a turn.
 export function delivery(raw: unknown) {
   const d = record(raw);
   const e = record(d.event);
-  check(e.version === 1 && e.type === "message.created", "unsupported_event");
-  const c = record(e.channel);
-  check(
-    typeof c.platform === "string" && ["qq", "telegram", "lark", "discord"].includes(c.platform),
-    "invalid_platform",
-  );
-  check(c.kind === "private" || c.kind === "group", "invalid_kind");
-  if (c.topic !== null) {
-    check(c.platform === "telegram" && c.kind === "group", "invalid_topic");
-    identifier(c.topic);
-  }
-  const key = digest([c.platform, identifier(c.bot), c.kind, identifier(c.peer), c.topic]);
+  const { key, kind, version } = scopeIdentity(e.channel);
+  check(e.version === version && e.type === "message.created", "unsupported_event");
   const eventId = digest([e.type, key, identifier(e.messageId)]);
   check(key === e.key && eventId === e.eventId, "source_mismatch");
   check(typeof e.self === "boolean" && typeof e.mentioned === "boolean", "missing_evidence");
@@ -56,7 +69,7 @@ export function delivery(raw: unknown) {
     deliveryId,
     eventId,
     key,
-    kind: c.kind,
+    kind,
     sender: identifier(e.sender),
     media: media as string[],
     self: e.self,
