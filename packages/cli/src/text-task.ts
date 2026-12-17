@@ -4,6 +4,7 @@ import { ServerClient, resolveConnection, type Messages } from "@prismshadow/pen
 import { createServerSession, getSessionInfo } from "./server-session.js";
 import { SessionStream, watchTask } from "./server-task.js";
 import { enrolledCurrentTool, rotationEvent } from "./im-agent.js";
+import { PublicTaskStream, visibleText } from "./im-output.js";
 
 type Run = NonNullable<CliCommandContext["runTextTask"]>;
 
@@ -44,13 +45,14 @@ async function isolatedClient(t: Messages, port: number, projectId: string, agen
 // Check the source before allocation. Creating a Session never copies history
 // and never submits a prompt, even if the previous Session is still running.
 export function localIMSession(t: Messages): NonNullable<CliCommandContext["imSession"]> {
-  return async ({ port, projectId, agentId, workspace, sessionId, rotate }) => {
+  return async ({ port, projectId, agentId, workspace, sessionId, rotate, outputOnly }) => {
     const { client, mode } = await isolatedClient(t, port, projectId, agentId);
     const prior = await getSessionInfo(client, sessionId);
     const valid = (s: typeof prior) =>
       s.projectId === projectId &&
       s.agentId === agentId &&
       s.approvalMode === mode &&
+      (!outputOnly || canObserve(s)) &&
       resolve(s.workspace) === resolve(workspace);
     if (!valid(prior) || prior.sessionId !== sessionId) throw Error("unsafe_session");
     if (!rotate) return { sessionId };
@@ -61,7 +63,7 @@ export function localIMSession(t: Messages): NonNullable<CliCommandContext["imSe
       modelId: prior.modelId,
       provider: prior.provider,
       approvalMode: mode,
-      source: "cli",
+      ...(outputOnly ? {} : { source: "cli" as const }),
     });
     if (!valid(next) || !next.sessionId || next.sessionId === sessionId)
       throw Error("unsafe_session");
@@ -82,6 +84,7 @@ export function localTextTask(t: Messages): Run {
     text,
     images = [],
     approveCurrentRotation,
+    onPublicText,
   }) => {
     if (
       images.length > 4 ||
@@ -166,7 +169,8 @@ export function localTextTask(t: Messages): Run {
           }
           if (p.role === "assistant") {
             if (!matched || closed) throw Error("unexpected_answer");
-            answer = p.text ?? "";
+            answer = visibleText(p.text ?? "");
+            if (answer) onPublicText?.(answer);
           }
         },
       });
@@ -176,6 +180,44 @@ export function localTextTask(t: Messages): Run {
       return { sessionId: id, text: answer };
     } finally {
       stream.close();
+    }
+  };
+}
+
+function canObserve(s: Awaited<ReturnType<typeof getSessionInfo>>) {
+  return (
+    !s.messagingChannel &&
+    !s.orgId &&
+    !s.archived &&
+    (s.source === "user" || (s.source === undefined && s.client === "web")) &&
+    (s.client === undefined || s.client === "web" || s.client === "cli")
+  );
+}
+
+export function localOutput(t: Messages): NonNullable<CliCommandContext["watchIMOutput"]> {
+  return async (o) => {
+    const { client } = await isolatedClient(t, o.port, o.projectId, o.agentId);
+    const valid = () => localIMSession(t)({ ...o, rotate: false, outputOnly: true });
+    await valid();
+    if (o.signal.aborted) return;
+    const stream = new SessionStream(client, o.sessionId, t);
+    const close = () => stream.close();
+    o.signal.addEventListener("abort", close, { once: true });
+    try {
+      const idle = (await stream.waitReady()) === "idle" && stream.queuedAtReady.size === 0;
+      const view = new PublicTaskStream(idle);
+      o.ready();
+      while (!o.signal.aborted) {
+        const frame = await stream.next();
+        if (!frame) return;
+        const part = view.accept(frame);
+        if (!part) continue;
+        await valid();
+        if (!o.signal.aborted) await o.onText(part);
+      }
+    } finally {
+      o.signal.removeEventListener("abort", close);
+      close();
     }
   };
 }

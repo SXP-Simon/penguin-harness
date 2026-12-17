@@ -151,7 +151,19 @@ export interface CliCommandContext<M extends CliCommandMessages = CliCommandMess
     workspace: string;
     sessionId: string;
     rotate: boolean;
+    outputOnly?: boolean;
   }): Promise<{ sessionId: string }>;
+  /** Observe complete public text from new, independently started user Tasks. No history replay. */
+  watchIMOutput?(input: {
+    port: number;
+    projectId: string;
+    agentId: string;
+    workspace: string;
+    sessionId: string;
+    signal: AbortSignal;
+    ready(): void;
+    onText(value: { taskId: string; index: number; text: string; final: boolean }): Promise<void>;
+  }): Promise<void>;
   /** A non-interactive turn with optional verified inline image inputs. */
   runTextTask?(input: {
     port: number;
@@ -165,6 +177,8 @@ export interface CliCommandContext<M extends CliCommandMessages = CliCommandMess
     images?: string[];
     /** Native tool approval only. Opens a one-use grant for this Task, never on text output. */
     approveCurrentRotation?(eventId: string): Promise<boolean>;
+    /** One callback for each completed public assistant text, in order. */
+    onPublicText?(text: string): void;
   }): Promise<{ sessionId: string; text: string }>;
   /** Who runs it (the server host). */
   caller?: CliCommandCaller;
