@@ -15,6 +15,8 @@
 
 ## 同时检查两个 Penguin 分支
 
+**QQ 独立输出专项**　从 Receiver 分支根目录构建 messaging 和插件后，运行 `node --import tsx plugins/world-receiver/test/qq-output-smoke.mjs ../world-im ../penguin-world-trigger`。此项可直接联用三个检出目录。真实绑定存储使用内存 SQLite，Session 校验和 QQ 网络使用测试替身。覆盖只读目标、撤权通知、开关变化和发前复查冲突、恢复授权后重放同一任务、删除绑定。只有首条和恢复后的新任务可以写入模拟出口。
+
 本轮 Windows 开发环境为 Node 26.7.0、pnpm 11.18.0。输入为共同的 [main 389b188d](https://github.com/SXP-Simon/penguin-harness/commit/389b188dbae24c360f2988cf5664f714a38b1594)、Trigger [f0049c14](https://github.com/SXP-Simon/penguin-harness/commit/f0049c14ce1b1877cab2af5d8fb5be21deaeea90)、Receiver [44fa787d](https://github.com/SXP-Simon/penguin-harness/commit/44fa787de4641e44cc9ce2f8212e3cf02878a663) 和 World [743792df](https://github.com/SXP-Simon/world-im/commit/743792dff3500d9271be0b37d86db9ee8f76bdbd) 的运行时代码。文档更新不影响这组结果。两个 Penguin 分支都以 main 为目标，彼此没有合并。
 
 在独立检出的 Receiver 仓库根目录运行下列 PowerShell。假设相邻目录名为 `penguin-world-trigger` 和 `world-im`，两个 Penguin 仓库的 `fork` 均指项目所有者的同一个 fork。输入必须来自受信任的本地代码。脚本会执行这些代码。运行前确认指定父目录有足够空间。
