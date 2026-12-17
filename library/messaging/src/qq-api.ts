@@ -33,6 +33,7 @@
  */
 import { userAgent } from "@prismshadow/penguin-core";
 import { WebSocket } from "undici";
+import { readQQQuote } from "./qq-quote.js";
 import {
   MessagingChannelError,
   MessagingConnectionClosedError,
@@ -97,6 +98,12 @@ export type QQChatKind = "c2c" | "group";
  * also the send endpoint's path segment, so it doubles as the chat id.
  */
 export interface QQInboundEvent {
+  /** The current user's message index. Never a passive reply id or auth token. */
+  messageIndex?: string;
+  quotedIndex?: string;
+  mentionOnly?: boolean;
+  /** QQ's RFC3339 message timestamp, in milliseconds. A resumed dispatch can be old. */
+  sentAtMs?: number;
   kind: QQChatKind;
   /** `author.user_openid` for a single chat, `group_openid` for a group. */
   openid: string;
@@ -112,11 +119,17 @@ export interface QQInboundEvent {
   senderOpenid?: string;
   /** What the message carries besides text (images, files, video, voice); absent when nothing. */
   attachments?: QQAttachment[];
+  /** A nonempty attachment payload survived only as text, with no usable attachment handle. */
+  attachmentsUnavailable?: boolean;
   /**
    * The text of the message this one quotes (`message_type` 103), when the platform sent it.
    * The quoted message's own attachments are not carried: they are not this message's.
    */
   quoted?: string;
+  /** Forwarded chat records contain display labels, not verified identities. */
+  forwarded?: boolean;
+  /** QQ marked this as a quotation but supplied no readable original text. */
+  quoteMissing?: boolean;
 }
 
 /**
@@ -126,7 +139,7 @@ export interface QQInboundEvent {
  * fetches are what the Agent actually gets.
  */
 export interface QQAttachment {
-  /** Download URL, already carrying a scheme (the platform sometimes omits it). */
+  /** Absolute download URL, or "" for transcript-only voice, which is never downloaded. */
   url: string;
   filename?: string;
   contentType?: string;
@@ -141,6 +154,7 @@ export interface QQAttachment {
  * see the module doc.
  */
 export interface QQSendArgs {
+  referenceIndex?: string;
   kind: QQChatKind;
   openid: string;
   /**
@@ -182,13 +196,13 @@ export interface QQBotClient {
    */
   checkCredentials(): Promise<void>;
   /** Sends one passive reply — text, markdown or (with `fileInfo`) rich media — into a single chat or a group. */
-  sendMessage(args: QQSendArgs): Promise<void>;
+  sendMessage(args: QQSendArgs, assertActive?: () => void): Promise<void>;
   /**
    * Registers a file with the platform and returns its `file_info`. Costs no reply slot: it
    * is an upload, not a message. A refusal is a {@link QQApiError} carrying the platform's
    * code (850019 unsupported format, 850031 over the size limit, 40093002 daily volume…).
    */
-  uploadFile(args: QQUploadFileArgs): Promise<string>;
+  uploadFile(args: QQUploadFileArgs, assertActive?: () => void): Promise<string>;
 }
 
 export interface QQGatewayHandlers {
@@ -370,12 +384,12 @@ interface QQErrorBody {
  * markdown-to-text fallback stops at these rather than spending one to learn nothing.
  */
 export const QQ_BODY_INDEPENDENT_SEND_CODES: ReadonlySet<number> = new Set([
-  40034128, 40034005, 304103, 40034024, 40034105, 40054013,
+  40034128, 40034005, 304103, 40034024, 40034105, 40054013, 40054005,
 ]);
 
 export function qqSendErrorText(errCode: number | undefined, message: string): string {
   if (errCode === 40034128) {
-    return `${message} — QQ allows only a few replies to one message, within minutes of it`;
+    return `${message} — QQ allows only a few replies to one message, within 60 minutes of it`;
   }
   if (errCode === 40034005 || errCode === 304103 || errCode === 40034024) {
     return `${message} — the QQ message being replied to has expired`;
@@ -404,6 +418,7 @@ export class QQApiError extends MessagingChannelError {
     message: string,
     readonly code: number | undefined,
     recovers = false,
+    readonly httpStatus?: number,
   ) {
     super(message, recovers);
     this.name = "QQApiError";
@@ -499,9 +514,14 @@ function createProductionClient(
     payload: Record<string, unknown>,
     what: string,
     timeoutMs = CALL_TIMEOUT_MS,
+    assertActive?: () => void,
     retry = true,
   ): Promise<unknown> => {
+    assertActive?.();
     const token = await tokens.get();
+    // The account can be disabled, the run cancelled, or the anchor expire during
+    // either token exchange. Recheck before every authenticated request, including 401s.
+    assertActive?.();
     let res: Response;
     try {
       res = await fetch(`${QQ_API_BASE}${path}`, {
@@ -524,7 +544,7 @@ function createProductionClient(
       // or a clock further off than the refresh margin covers. Drop it and replay ONCE, so
       // a genuinely revoked credential still surfaces as an error instead of looping.
       tokens.invalidate();
-      if (retry) return post(path, payload, what, timeoutMs, false);
+      if (retry) return post(path, payload, what, timeoutMs, assertActive, false);
     }
     const errCode = body?.err_code ?? body?.code;
     const detail = qqSendErrorText(errCode, body?.message ?? `HTTP ${res.status}`);
@@ -534,6 +554,7 @@ function createProductionClient(
       `${what} failed: ${detail}${errCode !== undefined ? ` (code ${errCode})` : ""}`,
       errCode,
       httpStatusRecovers(res.status),
+      res.status,
     );
   };
 
@@ -566,7 +587,10 @@ function createProductionClient(
     async checkCredentials(): Promise<void> {
       await tokens.get();
     },
-    async sendMessage(args: QQSendArgs): Promise<void> {
+    async sendMessage(args: QQSendArgs, assertActive?: () => void): Promise<void> {
+      if (!args.msgId?.trim() || !Number.isSafeInteger(args.msgSeq) || args.msgSeq < 1) {
+        throw new Error("A QQ passive reply requires a message id and sequence");
+      }
       const path =
         args.kind === "group"
           ? `/v2/groups/${encodeURIComponent(args.openid)}/messages`
@@ -578,6 +602,8 @@ function createProductionClient(
           path,
           { msg_type: 7, media: { file_info: args.fileInfo }, ...ids },
           "Message send",
+          CALL_TIMEOUT_MS,
+          assertActive,
         );
         return;
       }
@@ -590,16 +616,25 @@ function createProductionClient(
           // 0 = plain text, 2 = markdown.
           msg_type: markdown === undefined ? 0 : 2,
           ...(markdown !== undefined ? { markdown: { content: markdown } } : {}),
+          ...(args.kind === "group" && args.referenceIndex
+            ? { message_reference: { message_id: args.referenceIndex } }
+            : {}),
           ...ids,
         },
         "Message send",
+        CALL_TIMEOUT_MS,
+        assertActive,
       );
     },
-    uploadFile: (args: QQUploadFileArgs): Promise<string> =>
+    uploadFile: (args: QQUploadFileArgs, assertActive?: () => void): Promise<string> =>
       uploadQQMedia(
         {
-          post: (path, payload, timeoutMs) => post(path, payload, "Upload", timeoutMs),
-          put,
+          post: (path, payload, timeoutMs) =>
+            post(path, payload, "Upload", timeoutMs, assertActive),
+          put: (url, bytes) => {
+            assertActive?.();
+            return put(url, bytes);
+          },
         },
         args,
         uploadTuning,
@@ -845,7 +880,10 @@ class GatewaySession {
     } catch {
       return;
     }
-    if (typeof frame.s === "number") this.seq = frame.s;
+    if (frame == null) return;
+    if (frame.op === OP.DISPATCH && typeof frame.s === "number") {
+      this.seq = Math.max(this.seq ?? frame.s, frame.s);
+    }
     switch (frame.op) {
       case OP.HELLO: {
         const interval = (frame.d as { heartbeat_interval?: number } | undefined)
@@ -1041,37 +1079,59 @@ export function normalizeDispatch(frame: QQGatewayFrame): QQInboundEvent | null 
     | {
         id?: string;
         content?: string;
+        timestamp?: string;
         group_openid?: string;
         author?: { user_openid?: string; member_openid?: string };
         message_type?: number;
+        ark_data?: unknown;
         attachments?: unknown;
         msg_elements?: unknown;
+        message_scene?: { ext?: unknown };
       }
     | undefined;
-  if (d === undefined || typeof d.id !== "string" || d.id === "") return null;
+  if (d == null || typeof d.id !== "string" || d.id.trim() === "") return null;
+  const sentAtMs = typeof d.timestamp === "string" ? Date.parse(d.timestamp) : undefined;
+  if (d.timestamp !== undefined && !Number.isFinite(sentAtMs)) return null;
   // The platform strips the "@bot" prefix but not the space it sat in.
-  const content = typeof d.content === "string" ? d.content.trim() : "";
+  const body = typeof d.content === "string" ? d.content.trim() : "";
+  const content = d.message_type === 102 ? "" : body;
   const attachments = attachmentsOf(d.attachments);
-  const quoted = d.message_type === 103 ? quotedTextOf(d.msg_elements) : "";
+  const quote = readQQQuote(d.message_type, d.msg_elements, body);
   const extras = {
+    ...(sentAtMs !== undefined ? { sentAtMs } : {}),
     ...(attachments.length > 0 ? { attachments } : {}),
-    ...(quoted !== "" ? { quoted } : {}),
+    ...(Array.isArray(d.attachments) && d.attachments.length && !attachments.length
+      ? { attachmentsUnavailable: true }
+      : {}),
+    ...(quote?.text ? { quoted: quote.text } : quote ? { quoteMissing: true } : {}),
+    ...(quote?.forwarded ? { forwarded: true } : {}),
   };
   if (frame.t === "C2C_MESSAGE_CREATE") {
     const openid = d.author?.user_openid;
-    if (typeof openid !== "string" || openid === "") return null;
+    if (typeof openid !== "string" || openid.trim() === "") return null;
     return { kind: "c2c", openid, messageId: d.id, content, senderOpenid: openid, ...extras };
   }
   if (frame.t === "GROUP_AT_MESSAGE_CREATE") {
     const openid = d.group_openid;
-    if (typeof openid !== "string" || openid === "") return null;
+    if (typeof openid !== "string" || openid.trim() === "") return null;
     const sender = d.author?.member_openid;
+    const messageIndex = sceneIndex(d.message_scene?.ext, "msg_idx=");
+    const quotedIndex = quote?.single ? sceneIndex(d.message_scene?.ext, "ref_msg_idx=") : null;
     return {
+      ...(messageIndex ? { messageIndex } : {}),
+      ...(quotedIndex ? { quotedIndex } : {}),
       kind: "group",
       openid,
       messageId: d.id,
       content,
-      ...(typeof sender === "string" && sender !== "" ? { senderOpenid: sender } : {}),
+      ...(content === "" &&
+      d.ark_data == null &&
+      (d.message_type == null || d.message_type === 0) &&
+      (d.attachments == null || (Array.isArray(d.attachments) && d.attachments.length === 0)) &&
+      (d.msg_elements == null || (Array.isArray(d.msg_elements) && d.msg_elements.length === 0))
+        ? { mentionOnly: true }
+        : {}),
+      ...(typeof sender === "string" && sender.trim() !== "" ? { senderOpenid: sender } : {}),
       ...extras,
     };
   }
@@ -1079,25 +1139,26 @@ export function normalizeDispatch(frame: QQGatewayFrame): QQInboundEvent | null 
 }
 
 /**
- * The platform's `attachments` array, reduced. An entry with no URL is unusable and dropped;
- * a URL without a scheme (`//host/path`, which older payloads carry) gets `https:`, and a
+ * The platform's `attachments` array, reduced. A transcript needs no download URL.
+ * A URL without a scheme (`//host/path`, which older payloads carry) gets `https:`, and a
  * scheme other than http(s) is dropped rather than handed to fetch.
  */
 function attachmentsOf(raw: unknown): QQAttachment[] {
   if (!Array.isArray(raw)) return [];
   const out: QQAttachment[] = [];
   for (const item of raw as Array<Record<string, unknown>>) {
+    if (item == null || typeof item !== "object") continue;
     const rawUrl = typeof item?.url === "string" ? item.url.trim() : "";
-    if (rawUrl === "") continue;
     const url = rawUrl.startsWith("//") ? `https:${rawUrl}` : rawUrl;
-    if (!/^https?:\/\//i.test(url)) continue;
     const str = (v: unknown): string | undefined =>
       typeof v === "string" && v !== "" ? v : undefined;
     const filename = str(item.filename);
     const contentType = str(item.content_type);
     const asrText = str(item.asr_refer_text)?.trim();
+    const downloadable = /^https?:\/\//i.test(url);
+    if (!downloadable && !(contentType === "voice" && asrText)) continue;
     out.push({
-      url,
+      url: downloadable ? url : "",
       ...(filename !== undefined ? { filename } : {}),
       ...(contentType !== undefined ? { contentType } : {}),
       ...(typeof item.size === "number" ? { size: item.size } : {}),
@@ -1107,12 +1168,12 @@ function attachmentsOf(raw: unknown): QQAttachment[] {
   return out;
 }
 
-/** The quoted message's text out of `msg_elements`; "" when there is none. */
-function quotedTextOf(raw: unknown): string {
-  if (!Array.isArray(raw)) return "";
-  return (raw as Array<{ content?: unknown }>)
-    .flatMap((el) =>
-      typeof el?.content === "string" && el.content.trim() !== "" ? [el.content.trim()] : [],
-    )
-    .join("\n");
+// Match the full key, preserve trailing '=' padding, and ignore every other
+// extension (in particular auth_token). Ambiguity disables visible quoting.
+function sceneIndex(ext: unknown, key: string): string | null {
+  if (!Array.isArray(ext)) return null;
+  const matches = ext.filter((s): s is string => typeof s === "string" && s.startsWith(key));
+  if (matches.length !== 1) return null;
+  const idx = matches[0]!.slice(key.length);
+  return /^REFIDX_[A-Za-z0-9_+/-]{1,504}={0,2}$/.test(idx) ? idx : null;
 }

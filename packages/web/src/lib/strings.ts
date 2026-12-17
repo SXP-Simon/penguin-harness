@@ -5877,7 +5877,7 @@ export const zh = {
   qq: {
     /** The what-binding-does FAQ fold's body (this channel's flavor). */
     intro:
-      "绑定后，在 QQ 中发给机器人的消息会进入本对话，AI 的回复会发回 QQ。需要在 QQ 开放平台创建一个机器人，事件订阅方式选择 WebSocket，无需公网地址。",
+      "在 QQ 开放平台把机器人的事件订阅方式设为 WebSocket，无需公网地址。连接后可以私聊机器人或在群里 @ 它。默认情况下，所有聊天共用本对话的历史记录。",
     appId: "App ID",
     appSecret: "App Secret",
     /** Shown while a saved secret exists: submitting an empty field keeps it. */
@@ -5885,16 +5885,16 @@ export const zh = {
     /** The stored-secret row's clear checkbox (the models-page clear idiom). */
     clearSecret: "清除已存 App Secret",
     /** Why "send test message" is disabled before the bot has ever been messaged. */
-    testMessageNoChat: "先在 QQ 中给机器人发一条消息，机器人才知道要发到哪个会话",
+    testMessageNoChat: "先在 QQ 里给机器人发消息。测试消息会发往最近联系机器人的聊天。",
     /**
      * The rule that shapes this whole channel, stated where it is first needed rather than
      * left for the user to infer from a reply that never arrives.
      */
     repliesOnly:
-      "QQ 只允许机器人在你上一条 QQ 消息后的几分钟内回复，所以在这里发起的对话不会同步到 QQ。想继续，在 QQ 里再发一条消息。",
+      "本连接只在触发任务的 QQ 消息发出后 60 分钟内回复到原聊天。在网页端发起的任务不会同步到 QQ。",
     /** The passive-reply budget, in the terms a user experiences it. */
     replyBudget:
-      "同一条 QQ 消息最多能收到 4 条回复（群聊 5 条）。一次运行产生的消息更多时，最后一条会把余下内容合并发出——内容不会丢失，只是合并成一条。",
+      "本连接对每条私聊消息最多回复 4 条，对每条群消息最多回复 5 条，文件也占次数。最后一条可能合并或截短剩余文字。",
     /** Scan-to-connect: the button, and the states it moves through. */
     scanStart: "扫码连接",
     scanStarting: "生成二维码…",
@@ -5920,8 +5920,8 @@ export const zh = {
       "在 QQ 开放平台注册开发者，创建一个机器人",
       "在「开发设置」页取得 App ID 与 App Secret，填入上方表单",
       "在「开发配置」中把事件订阅方式设为 WebSocket，无需填写回调地址",
-      "在沙箱配置中把自己的 QQ 号或测试群加入白名单",
-      "在 QQ 中找到这个机器人，给它发一条消息",
+      "使用沙箱测试时，把自己的 QQ 号或测试群加入白名单",
+      "私聊机器人或在 QQ 群里 @ 它",
     ],
   },
 
@@ -6063,7 +6063,7 @@ export const zh = {
     renderMarkdownHelpTelegram:
       "开启后，回复中的 Markdown 以排版形式到达，而不是显示为 `**字符**`。Telegram 支持粗体、斜体、删除线、链接、行内代码与代码块；它没有标题、列表和表格，因此标题渲染为一行粗体，列表符号作为文本的一部分保留，表格改以代码块发送。若 Telegram 拒绝该排版，回复会改以纯文本发出，不会丢失。",
     renderMarkdownHelpQQ:
-      "开启后，回复中的 Markdown 以排版形式到达，而不是显示为 `**字符**`。QQ 支持标题、粗体、斜体、删除线、列表、引用、分割线和链接；它没有代码格式，也没有表格，因此代码块按普通文本行到达，表格按其行到达。若 QQ 拒绝该排版，回复会改以纯文本发出——这会多占用 QQ 对每条消息只允许的少数几条回复中的一条。",
+      "QQ 支持标题、粗体、斜体、删除线、列表、引用、分割线和链接。代码块显示为普通文本，表格逐行显示。若 QQ 拒绝该排版且还有回复额度，PenguinHarness 可能改用纯文本重试，这会多占一次回复额度。原消息过期后无法重试。",
     renderMarkdownHelpWeChat:
       "开启后，回复中的 Markdown 以排版形式到达，而不是显示为 `**字符**`。微信自己就读 Markdown，四个渠道里它支持得最全：标题、粗体、删除线、列表、引用、分割线、链接、行内代码、代码块和表格都能渲染。它不支持的部分会被去掉标记只留文字——五级以下的标题、中文两侧的斜体星号，以及行内图片（改为链接）。",
     /** The saved delivery option: one message per non-blank line of a reply. */
@@ -6082,7 +6082,7 @@ export const zh = {
      * channel-neutral sentence above would leave the user to discover from an empty chat.
      */
     finalReplyOnlyQQWarning:
-      "QQ 只能回复入站消息，锚点约五分钟失效：开启后，运行超过五分钟就一条也发不出。",
+      "运行结束时，如果触发任务的 QQ 消息已发出 60 分钟，最终回复就无法发送。排队时间也算在内。",
     /** Enabled-row indicator's tooltip / sr text (the small per-channel glyph on the session row). */
     enabledIndicator: {
       feishu: "飞书连接已启用",
@@ -6133,7 +6133,7 @@ export const zh = {
       "微信里的回复被合并，或迟迟不到？你每给机器人发一条消息，微信只允许它回复约 10 条，而且只在你发消息后的一段时间内有效。一次运行产生的消息更多时，会合并成更少的几条发出；微信暂时不接受的回复会先存下，在你下次给机器人发消息时补发。",
     /** The QQ-only failure a user will otherwise read as "the bot is broken". */
     troubleQQPassive:
-      "QQ 里收不到回复？QQ 只允许机器人回复你刚发出的消息：在网页端发起的对话不会同步过去，距离你上一条 QQ 消息过去几分钟后也发不出。在 QQ 里再发一条消息即可继续。",
+      "QQ 里收不到回复？先私聊机器人或在群里 @ 它，再检查连接状态、群聊时段和每日轮次上限。每条新消息都有自己的 60 分钟回复窗口。",
     troubleNoGroupInbound:
       "在群里发消息，面板却一直显示「本次连接建立以来还没有收到过消息」？这一行只能作为你读到它之后再发的那条消息的证据：它只覆盖当前这条连接，停用再启用连接、或者再保存一次凭证，都会开启一条新连接并把它清零。所以先重新发一条。如果这一行仍然显示没有收到过，那就是 Telegram 没有把它投递过来，本机再怎么查也无济于事：确认机器人确实还在这个群里；如果刚在 @BotFather 关掉 Group Privacy，必须把机器人移出该群再重新拉入，已有的群不会自动生效；并确认没有别的程序（包括你自己手动跑的 getUpdates，见上一条）在用同一个 Token 轮询。另外，Telegram 频道（channel）的贴文不受支持——本连接只处理群聊与私聊。",
     /**

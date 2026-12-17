@@ -43,6 +43,7 @@ import type {
   SessionOrigins,
   PendingSteeringEntry,
   QueuedFollowUp,
+  MessagingReplyRoute,
   RecallStore,
   RecallableFile,
   RunOpts,
@@ -132,6 +133,7 @@ import type {
 } from "@prismshadow/penguin-library-session/runtime/approvals";
 import type { ChannelHub } from "@prismshadow/penguin-library-session/runtime/channel";
 import type { ErrorSink } from "@prismshadow/penguin-library-http/observability-ports";
+import { messagingReplyGuard } from "@prismshadow/penguin-library-session";
 import { AgentStateStore } from "@prismshadow/penguin-library-session/runtime/agent-state";
 import type { LiveRun, LiveTail } from "@prismshadow/penguin-library-session/runtime/live-tail";
 import { unrunSource } from "@prismshadow/penguin-library-session/runtime/session-sources";
@@ -833,6 +835,33 @@ export class SessionManager {
     const direct = this.entryStatusOf(sessionId);
     if (direct !== "idle") return direct;
     return this.isHostedChildRunning(sessionId) ? "running" : "idle";
+  }
+
+  messagingReplyOf(sessionId: string): MessagingReplyRoute | null {
+    return this.entries.get(sessionId)?.messagingReply ?? null;
+  }
+
+  /**
+   * Withdraw an undelivered bridge input. Core resends an aborted run's uncommitted
+   * input on the next task, which could belong to another person. Leave a running
+   * task alone and let the bridge suppress delivery on its original route.
+   */
+  cancelMessagingReply(sessionId: string, connectionId: string, inboundMessageId: string): void {
+    const entry = this.entries.get(sessionId);
+    if (!entry || !connectionId || !inboundMessageId) return;
+    const remaining = entry.followUps.filter(({ messagingReply }) => {
+      if (
+        messagingReply?.connectionId !== connectionId ||
+        messagingReply.inboundMessageId !== inboundMessageId
+      )
+        return true;
+      messagingReplyGuard(messagingReply)?.onDiscard?.();
+      return false;
+    });
+    if (remaining.length === entry.followUps.length) return;
+    entry.followUps = remaining;
+    entry.lastActivityMs = Date.now();
+    this.publishState(entry, this.statusOf(sessionId));
   }
 
   pendingApprovalCount(sessionId: string): number {
@@ -1610,6 +1639,7 @@ export class SessionManager {
     sessionId: string,
     input: AmspRecord[],
     opts?: {
+      messagingReply?: MessagingReplyRoute;
       queueIfBusy?: boolean;
       interrupt?: boolean;
       steerIfBusy?: boolean;
@@ -1651,6 +1681,11 @@ export class SessionManager {
         }
       }
       const entry = await this.ensureEntry(sessionId);
+      // A QQ cancellation can arrive while waiting for this lock or loading a Session.
+      if (messagingReplyGuard(opts?.messagingReply)?.canStart() === false) {
+        messagingReplyGuard(opts?.messagingReply)?.onDiscard?.();
+        return { sessionId: entry.sessionId, queued: false };
+      }
       // Neither started nor queued on a runtime stranded on a model it cannot reach.
       assertNotStranded(entry);
       if (
@@ -1674,10 +1709,12 @@ export class SessionManager {
         this.assertQueueRoom(entry);
         this.enqueueInterrupt(entry, {
           id: randomUUID(),
+          ...(opts.messagingReply && { messagingReply: opts.messagingReply }),
           input: hooks.length > 0 ? await withPromptHooks(entry.session, input, hooks) : input,
           recall: opts.recall ?? recallStoreOf(input),
           ...(opts.driver !== undefined ? { driver: opts.driver } : {}),
         });
+        messagingReplyGuard(opts.messagingReply)?.onQueued?.();
         return { sessionId: entry.sessionId, queued: true };
       }
       if (
@@ -1687,6 +1724,7 @@ export class SessionManager {
         this.assertQueueRoom(entry);
         entry.followUps.push({
           id: randomUUID(),
+          ...(opts.messagingReply && { messagingReply: opts.messagingReply }),
           input: hooks.length > 0 ? await withPromptHooks(entry.session, input, hooks) : input,
           // The original content rides the queue so a recall can hand it back, and so the
           // queued line shows what is waiting (see recallFollowUp). Callers that know more
@@ -1696,17 +1734,23 @@ export class SessionManager {
           ...(opts.driver !== undefined ? { driver: opts.driver } : {}),
         });
         entry.lastActivityMs = Date.now();
+        messagingReplyGuard(opts.messagingReply)?.onQueued?.();
         // Re-publish the current state so subscribers pick up the new queued count (the
         // input itself is published when the follow-up actually starts).
         this.publishState(entry, this.statusOf(entry.sessionId));
         return { sessionId: entry.sessionId, queued: true };
       }
       this.assertIdle(entry);
-      this.launchTask(
-        entry,
-        hooks.length > 0 ? await withPromptHooks(entry.session, input, hooks) : input,
-        opts?.driver ?? null,
-      );
+      const ready = hooks.length > 0 ? await withPromptHooks(entry.session, input, hooks) : input;
+      const guard = messagingReplyGuard(opts?.messagingReply);
+      if (
+        (guard?.checkStart && !(await this.checkReplyPolicy(guard))) ||
+        guard?.canStart() === false
+      ) {
+        guard.onDiscard?.();
+        return { sessionId: entry.sessionId, queued: false };
+      }
+      this.launchTask(entry, ready, opts?.driver ?? null, opts?.messagingReply);
       return { sessionId: entry.sessionId, queued: false };
     });
   }
@@ -1927,6 +1971,18 @@ export class SessionManager {
     });
   }
 
+  /** A failed policy read must not run this task or strand the next one. */
+  private async checkReplyPolicy(
+    guard: NonNullable<ReturnType<typeof messagingReplyGuard>>,
+  ): Promise<boolean> {
+    try {
+      return (await guard.checkStart?.()) === true;
+    } catch {
+      this.log("[messaging] reply rejected because its policy check failed");
+      return false;
+    }
+  }
+
   /**
    * Shared task launch (fresh tasks, auto-started follow-ups and retries): flips to running
    * and drives the run, which echoes the input. Caller holds the session lock and has verified
@@ -1936,11 +1992,21 @@ export class SessionManager {
    * `driver` is the signed-in person who started this run, null for a run nobody started; it
    * holds until the run ends (drive's finally) or someone else steers it (steerRunning).
    */
-  private launchTask(entry: RuntimeEntry, input: AmspRecord[], driver: string | null = null): void {
+  private launchTask(
+    entry: RuntimeEntry,
+    input: AmspRecord[],
+    driver: string | null = null,
+    messagingReply?: MessagingReplyRoute,
+  ): boolean {
     // Every Task starts here — a retry, a queued follow-up, a background notice's delivery.
     assertNotStranded(entry);
+    const refreshed = messagingReplyGuard(messagingReply)?.refreshInput?.(input);
+    if (refreshed === null) return false;
+    input = refreshed ?? input;
     const ac = new AbortController();
     entry.runDriver = driver;
+    if (messagingReply) entry.messagingReply = messagingReply;
+    else delete entry.messagingReply;
     entry.status = "running";
     entry.abort = ac;
     entry.lastActivityMs = Date.now();
@@ -1971,6 +2037,7 @@ export class SessionManager {
       .map((m) => m.payload.text)
       .join("\n");
     entry.running = this.drive(entry, gen, { userExcerpt, echo: input });
+    return true;
   }
 
   /**
@@ -1989,6 +2056,14 @@ export class SessionManager {
         if (row && this.deletingAgents.has(agentKey(row.projectId, row.agentId))) return;
         const entry = this.entries.get(sessionId);
         if (!entry || entry.status !== "idle") return;
+        // An expired or disconnected chat cannot use a later queue drain as
+        // a way into the model. Retain the original order of other inputs.
+        let discarded = false;
+        while (messagingReplyGuard(entry.followUps[0]?.messagingReply)?.canStart() === false) {
+          messagingReplyGuard(entry.followUps.shift()!.messagingReply)?.onDiscard?.();
+          discarded = true;
+        }
+        if (discarded) this.publishState(entry, "idle");
         const waiting = entry.queuedModel;
         const first = entry.followUps[0];
         if (waiting && !first?.interrupt && (!first || !waiting.after.has(first.id))) {
@@ -2015,8 +2090,29 @@ export class SessionManager {
           this.publishState(entry, "idle");
         }
         const next = entry.followUps.shift();
-        if (next) this.launchTask(entry, next.input, next.driver ?? null);
-        else void this.state.current?.startBackgroundNoticeTask(sessionId);
+        // Both a deferred switch and the policy read may yield to a disconnect.
+        const guard = messagingReplyGuard(next?.messagingReply);
+        if (
+          (guard?.checkStart && !(await this.checkReplyPolicy(guard))) ||
+          guard?.canStart() === false
+        ) {
+          guard.onDiscard?.();
+          this.publishState(entry, "idle");
+          void this.startQueuedFollowUp(sessionId);
+        } else if (next) {
+          const running = this.launchTask(
+            entry,
+            next.input,
+            next.driver ?? null,
+            next.messagingReply,
+          );
+          guard?.onQueuedStart?.();
+          // A local reply has no drive().finally to drain the next turn.
+          if (!running) {
+            this.publishState(entry, "idle");
+            void this.startQueuedFollowUp(sessionId);
+          }
+        } else void this.state.current?.startBackgroundNoticeTask(sessionId);
       });
     } catch (err) {
       this.log(`[followup] auto-start failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -2422,6 +2518,7 @@ export class SessionManager {
       );
     }
     entry.followUps.splice(i, 1);
+    messagingReplyGuard(queued.messagingReply)?.onRecalled?.();
     entry.lastActivityMs = Date.now();
     this.publishState(entry, entry.status);
     return { recall: queued.recall };
@@ -3450,6 +3547,7 @@ export class SessionManager {
       entry.abort = null;
       entry.running = null;
       entry.runDriver = null;
+      delete entry.messagingReply;
       delete entry.switchingModel;
       // The run is over, so core has discarded any undelivered steering (see ContextEngine's
       // steeringQueue). What is still in the mirror was therefore never delivered — entries
@@ -3893,6 +3991,13 @@ export class SessionManager {
 export abstract class Sessions {
   // —— Query surface (used by Session listing / Agent active-count / SSE subscription replay) ——
   abstract statusOf(sessionId: string): SessionStatus;
+  abstract messagingReplyOf(sessionId: string): MessagingReplyRoute | null;
+  /** Withdraw queued bridge input for this exact connection and inbound message. */
+  abstract cancelMessagingReply(
+    sessionId: string,
+    connectionId: string,
+    inboundMessageId: string,
+  ): void;
   abstract pendingApprovalCount(sessionId: string): number;
   abstract pendingApprovals(sessionId: string): PendingApproval[];
   /** Number of queued follow-up tasks (`queueIfBusy`) awaiting auto-start. */
@@ -4019,6 +4124,7 @@ export abstract class Sessions {
     sessionId: string,
     input: AmspRecord[],
     opts?: {
+      messagingReply?: MessagingReplyRoute;
       queueIfBusy?: boolean;
       interrupt?: boolean;
       steerIfBusy?: boolean;

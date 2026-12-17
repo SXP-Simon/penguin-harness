@@ -216,6 +216,13 @@ export class MessagingBindingsRepo implements MessagingBindings {
         );
     } else {
       const keepChat = existing.accountId === args.accountId;
+      // QQ scopes isolated routes to the lifetime of this binding. Even if
+      // another saved binding keeps the old bot's rows alive, A -> B -> A
+      // must not reopen A's prior private trace. Handle same-ms saves too.
+      const createdAt =
+        !keepChat && args.channel === "qq"
+          ? new Date(Math.max(Date.parse(now), Date.parse(existing.createdAt) + 1)).toISOString()
+          : existing.createdAt;
       this.db
         .prepare(
           `UPDATE messaging_bindings
@@ -226,7 +233,7 @@ export class MessagingBindingsRepo implements MessagingBindings {
                  last_chat_id = CASE WHEN ? THEN last_chat_id ELSE NULL END,
                  last_chat_is_direct = CASE WHEN ? THEN last_chat_is_direct ELSE 1 END,
                  last_inbound_message_id = CASE WHEN ? THEN last_inbound_message_id ELSE NULL END,
-                 updated_at = ?
+                 created_at = ?, updated_at = ?
            WHERE session_id = ? AND channel = ?`,
         )
         .run(
@@ -239,7 +246,8 @@ export class MessagingBindingsRepo implements MessagingBindings {
           keepChat ? 1 : 0,
           keepChat ? 1 : 0,
           keepChat ? 1 : 0,
-          now,
+          createdAt,
+          createdAt > now && !keepChat && args.channel === "qq" ? createdAt : now,
           args.sessionId,
           args.channel,
         );

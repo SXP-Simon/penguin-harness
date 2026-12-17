@@ -284,8 +284,57 @@ export interface RecallStore {
   files: RecallableFile[];
 }
 
+/** In-process routing metadata. Never included in the prompt, trace or public task state. */
+export interface MessagingReplyRoute {
+  connectionId: string;
+  chatId: string;
+  isDirect: boolean;
+  inboundMessageId: string;
+}
+
+/** Local lifecycle controls never enter the kernel's data-only runner contract. */
+interface ReplyGuard {
+  canStart(): boolean;
+  /** Read mutable policy only at launch, not just at admission. */
+  checkStart?(): Promise<boolean>;
+  /**
+   * Refresh source metadata under the Session lock after the last policy check.
+   * Return null only when the bridge handled the turn locally. A queued turn
+   * still commits its replay marker but must not publish input or run the model.
+   */
+  refreshInput?(input: AmspRecord[]): AmspRecord[] | null;
+  /** These notifications apply only to in-memory follow-ups. */
+  onQueued?(): void;
+  onQueuedStart?(): void;
+  /** The composer now owns the recalled files. Do not run discard cleanup. */
+  onRecalled?(): void;
+  onDiscard?(): void;
+}
+// The bridge and runner may resolve distinct session module instances. Share
+// only by object identity within the same JS realm. A cloned or JSON-decoded
+// route never acquires a guard, and no callback travels through the kernel.
+const REPLY_GUARDS = Symbol.for("penguin.session.messaging-reply-guards.v1");
+type ReplyGuards = WeakMap<MessagingReplyRoute, ReplyGuard>;
+const replyGuards = ((globalThis as { [REPLY_GUARDS]?: ReplyGuards })[REPLY_GUARDS] ??= new WeakMap<
+  MessagingReplyRoute,
+  ReplyGuard
+>());
+
+export function guardMessagingReply(
+  route: MessagingReplyRoute,
+  guard: ReplyGuard,
+): MessagingReplyRoute {
+  replyGuards.set(route, guard);
+  return route;
+}
+
+export function messagingReplyGuard(route?: MessagingReplyRoute): ReplyGuard | undefined {
+  return route && replyGuards.get(route);
+}
+
 /** One queued follow-up task (`queueIfBusy`): the task input, held until the session is idle. */
 export interface QueuedFollowUp {
+  messagingReply?: MessagingReplyRoute;
   /** Recall handle (PendingFollowUpInfo.id), assigned at queue time. */
   id: string;
   input: AmspRecord[];
@@ -707,6 +756,7 @@ export interface RuntimeEntry {
    * and once someone else steers the run. Read by SessionDrivers.runDriverOf.
    */
   runDriver?: string | null;
+  messagingReply?: MessagingReplyRoute;
   /**
    * The running Task's input messages, held from launch until the run ends. The engine
    * writes these exact envelopes to the Trace only after the session bootstrap (MCP

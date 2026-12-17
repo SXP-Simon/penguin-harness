@@ -32,7 +32,13 @@ import {
   messagingAccountsRoutes,
   messagingAccountHoldersRoutes,
 } from "@prismshadow/penguin-library-messaging/account-routes";
-import type { MessagingBindings } from "@prismshadow/penguin-library-messaging";
+import type {
+  MessagingBindings,
+  MessagingConversations,
+} from "@prismshadow/penguin-library-messaging";
+import type { SessionServiceIface } from "@prismshadow/penguin-library-platform/session-manager";
+import type { AgentConfig } from "@prismshadow/penguin-library-agent/contract";
+import { createQQPolicy } from "./qq-policy.js";
 import type { SessionIndex } from "@prismshadow/penguin-library-session";
 import type { WorkspaceFiles } from "@prismshadow/penguin-library-workspace";
 import type { Settings } from "@prismshadow/penguin-library-setting";
@@ -73,6 +79,9 @@ export class MessagingModule {
   @Use() private readonly workspaceFiles!: WorkspaceFiles;
   @Use() private readonly settings!: Settings;
   @Use() private readonly runner!: MessagingTaskRunner;
+  @Use() private readonly conversations!: MessagingConversations;
+  @Use() private readonly sessionService!: SessionServiceIface;
+  @Use() private readonly agentConfig!: AgentConfig;
   @Use() private readonly errors!: Errors;
   @Use() private readonly access!: Access;
   @Provide() messaging!: Messaging;
@@ -82,7 +91,18 @@ export class MessagingModule {
     const now = () => this.clock.now().getTime();
     const messagingRepo = this.messagingRepo;
     const sessionsRepo = this.sessionsRepo;
+    const agentConfig = this.agentConfig;
     const messaging = new MessagingBridge({
+      qqPolicy: createQQPolicy({
+        root: this.paths.root,
+        sessions: sessionsRepo,
+        service: this.sessionService,
+        memoryDisabled: async (project, agent) =>
+          (await agentConfig.getConfig(project, agent)).config.memory.enabled === false,
+        conversations: this.conversations,
+        bindings: messagingRepo,
+        now,
+      }),
       repo: messagingRepo,
       sessions: sessionsRepo,
       files: this.workspaceFiles,

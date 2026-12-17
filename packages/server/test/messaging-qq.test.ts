@@ -49,7 +49,10 @@ import {
   MESSAGING_TEST_MESSAGE,
   MESSAGING_UNSUPPORTED_NOTICE,
 } from "@prismshadow/penguin-library-messaging/bridge";
-import type { MessagingClient } from "@prismshadow/penguin-library-messaging/connector";
+import type {
+  MessagingClient,
+  MessagingInboundMessage,
+} from "@prismshadow/penguin-library-messaging/connector";
 import {
   MessagingMediaTooLargeError,
   MessagingUnsupportedError,
@@ -73,6 +76,7 @@ import type { QQConnectorOpts } from "@prismshadow/penguin-library-messaging/qq-
 import {
   QQ_PASSIVE_WINDOW_MS,
   QQ_REPLY_BUDGET,
+  QQ_TAIL_MAX_CHARS,
   QQConnector,
   parseQQChatId,
   qqChatIdOf,
@@ -327,8 +331,7 @@ describe("normalizeDispatch", () => {
     // against and makes no claim about its shape, so whatever the platform put there
     // reaches the model exactly as it arrived — the trim is the only edit.
     expect(mentioning?.content).toBe("summarize what <@!member_2> said");
-    // ...and a group message left with nothing but the stripped mention reads as no text,
-    // which the bridge answers with the text-only notice instead of starting a run on it.
+    // A bare mention has its own response. A non-text attachment, quote or card does not.
     expect(
       normalizeDispatch({
         op: 0,
@@ -339,8 +342,32 @@ describe("normalizeDispatch", () => {
           group_openid: GROUP_OPENID,
           author: { member_openid: "member_1" },
         },
-      })?.content,
-    ).toBe("");
+      }),
+    ).toMatchObject({ content: "", mentionOnly: true });
+    for (const extra of [
+      { message_type: 103 },
+      { message_type: 3 },
+      { attachments: [{ content_type: "voice" }] },
+      { msg_elements: [{ content: "context" }] },
+    ]) {
+      const evt = normalizeDispatch({
+        op: 0,
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: { id: "other", content: " ", group_openid: GROUP_OPENID, ...extra },
+      });
+      expect(evt?.mentionOnly).toBeUndefined();
+    }
+  });
+
+  it("preserves the RFC3339 origin and rejects malformed timestamps or absent payloads", () => {
+    const t = "C2C_MESSAGE_CREATE";
+    const d = { id: "timed", author: { user_openid: USER_OPENID } };
+    expect(
+      normalizeDispatch({ op: 0, t, d: { ...d, timestamp: "2026-12-01T10:00:00+08:00" } })
+        ?.sentAtMs,
+    ).toBe(Date.parse("2026-12-01T02:00:00Z"));
+    expect(normalizeDispatch({ op: 0, t, d: { ...d, timestamp: "invalid" } })).toBeNull();
+    expect(normalizeDispatch({ op: 0, t, d: null })).toBeNull();
   });
 
   it("reads attachments, giving a scheme-less URL https and dropping one it cannot fetch", () => {
@@ -453,6 +480,20 @@ describe("qq binding routes and the passive reply budget", () => {
   });
 
   // —— Routes ——————————————————————————————————————————————————————————————
+
+  it("gives a different QQ account a fresh binding lifetime, including A to B to A", () => {
+    const repo = t.deps.messagingRepo;
+    const save = (accountId: string) =>
+      repo.upsert({ sessionId: SID, channel: "qq", accountId, config: { appId: accountId } });
+    const before = save(APP_ID);
+    repo.upsert({ sessionId: SID2, channel: "qq", accountId: APP_ID, config: { appId: APP_ID } });
+    expect(save(APP_ID).createdAt).toBe(before.createdAt);
+    const second = save("other-qq-app");
+    const again = save(APP_ID);
+    expect(Date.parse(second.createdAt)).toBeGreaterThan(Date.parse(before.createdAt));
+    expect(Date.parse(again.createdAt)).toBeGreaterThan(Date.parse(second.createdAt));
+    expect(save(APP_ID).createdAt).toBe(again.createdAt);
+  });
 
   it("PUT saves the pair only (secret masked, App ID as the account, disabled, no gateway)", async () => {
     const res = await api.put(BASE(SID), { appId: APP_ID, appSecret: APP_SECRET });
@@ -625,6 +666,34 @@ describe("qq binding routes and the passive reply budget", () => {
       msgId: "msg_img",
       msgSeq: 1,
     });
+    expect(runs).toHaveLength(0);
+  });
+
+  it("answers a bare group mention once without starting a task or confusing it with a voiceless attachment", async () => {
+    await bindEnabled(SID);
+    const gateway = fake.lastGateway();
+    const d = {
+      id: "bare",
+      group_openid: GROUP_OPENID,
+      content: " ",
+      author: { member_openid: "member" },
+    };
+    const bare = normalizeDispatch({ op: 0, t: "GROUP_AT_MESSAGE_CREATE", d })!;
+    await gateway.fire(bare);
+    await gateway.fire(bare);
+    await waitFor(() => fake.allSends().length === 1);
+    await gateway.fire(
+      normalizeDispatch({
+        op: 0,
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: { ...d, id: "silent", attachments: [{ content_type: "voice", url: "//cdn.example/v" }] },
+      })!,
+    );
+    await waitFor(() => fake.allSends().length === 2);
+    expect(fake.allSends()).toMatchObject([
+      { msgId: "bare", msgSeq: 1, content: "怎么啦？" },
+      { msgId: "silent", msgSeq: 1, content: MESSAGING_UNSUPPORTED_NOTICE },
+    ]);
     expect(runs).toHaveLength(0);
   });
 
@@ -1086,14 +1155,166 @@ describe("the passive-reply ledger's lifetime", () => {
     const fake = new FakeQQTransport();
     const connector = new QQConnector(fake, { tailFlushMs: TAIL_MS, ...opts });
     const client = await connector.createClient(CONFIG);
-    const connection = await connector.connect(CONFIG, { onMessage: () => {} });
-    return { fake, connector, client, connection, gateway: fake.lastGateway() };
+    const inbound: MessagingInboundMessage[] = [];
+    const failures: unknown[] = [];
+    const connection = await connector.connect(CONFIG, {
+      onMessage(msg) {
+        inbound.push(msg);
+      },
+      onSendFailed(err) {
+        failures.push(err);
+      },
+    });
+    return { fake, connector, client, connection, gateway: fake.lastGateway(), inbound, failures };
   }
 
   /** Spends every immediate slot of a single chat's budget, leaving only the reserved one. */
   async function spendImmediate(client: Pick<MessagingClient, "sendText">) {
     for (const text of ["a", "b", "c"]) await client.sendText(CHAT, text);
   }
+
+  it("preserves quote-only context and missing quotes without assigning an author, and uses ASR without a download", async () => {
+    const { fake, inbound, gateway } = await connected();
+    const event = (id: string, d: object) =>
+      normalizeDispatch({
+        op: 0,
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: { id, group_openid: GROUP_OPENID, author: { member_openid: "sender" }, ...d },
+      })!;
+    await gateway.fire(
+      event("quote", {
+        message_type: 103,
+        content: " ",
+        msg_elements: [{ content: "quoted\nwords" }],
+      }),
+    );
+    await gateway.fire(
+      event("missing", { message_type: 103, content: "什么意思？", msg_elements: [null, {}] }),
+    );
+    await gateway.fire(
+      event("voice", {
+        attachments: [null, { content_type: "voice", asr_refer_text: "  听得到吗？  " }],
+      }),
+    );
+    expect(inbound[0]?.text).toBe("> quoted\n> words\n\n[发送者未附加文字]");
+    expect(inbound[1]?.text).toContain("引用缺失");
+    expect(inbound[1]?.text).toMatch(/\n\n什么意思？$/);
+    await gateway.fire(
+      event("unreadable", { content: "别回了", attachments: [{ content_type: "voice" }] }),
+    );
+    expect(inbound[3]?.qqHasAttachments).toBe(true);
+    expect(inbound[2]).toMatchObject({
+      text: "听得到吗？",
+      qqHasAttachments: true,
+      files: [],
+      images: [],
+    });
+    expect(fake.downloads).toEqual([]);
+  });
+
+  it("uses gateway time for both the window and the latest probe, independent of delivery order", async () => {
+    let clock = Date.now();
+    const { fake, client, gateway, inbound } = await connected({ now: () => clock });
+    expect(QQ_PASSIVE_WINDOW_MS).toBe(3_600_000);
+    const old = { ...c2cText("old", "m_old"), sentAtMs: clock - 59 * 60_000 };
+    const current = { ...c2cText("new", "m_new"), sentAtMs: clock };
+    await gateway.fire(current);
+    await gateway.fire(old);
+    await gateway.fire({ ...old, messageId: "expired", sentAtMs: clock - QQ_PASSIVE_WINDOW_MS });
+    await client.replyText(`${CHAT}:m_old`, "still authorized");
+    await gateway.fire(old);
+    await client.sendText(CHAT, "test", { probe: true });
+    clock += 60_000;
+    await gateway.fire({ ...old, sentAtMs: clock });
+    await gateway.fire(c2cText("replay without timestamp", "expired"));
+    await expect(client.replyText(`${CHAT}:m_old`, "expired")).rejects.toThrow(
+      /only accepts replies/,
+    );
+    await expect(client.replyText(`${CHAT}:expired`, "late")).rejects.toThrow(
+      /only accepts replies/,
+    );
+    expect(inbound.map((msg) => msg.text)).toEqual(["new", "old"]);
+    expect(fake.allSends().map((s) => s.msgId)).toEqual(["m_old", "m_new"]);
+  });
+
+  it("never borrows a newer group member's quota for text, media, approval or a failed tail", async () => {
+    const { fake, client, gateway, inbound, failures } = await connected();
+    const group = qqChatIdOf("group", GROUP_OPENID);
+    const first = {
+      kind: "group" as const,
+      openid: GROUP_OPENID,
+      content: "go",
+      messageId: "a",
+      senderOpenid: "one",
+    };
+    await gateway.fire(first);
+    await gateway.fire({ ...first, messageId: "b", senderOpenid: "two" });
+    await gateway.fire(first);
+    expect(inbound.map((msg) => msg.senderId)).toEqual(["one", "two"]);
+    const ref = inbound[0]!.messageId;
+    const file = { fileName: "a.txt", data: Buffer.from("a"), replyRef: ref };
+    await expect(client.sendFile(CHAT, file)).rejects.toThrow(/only accepts replies/);
+    await expect(
+      client.sendFile(group, { ...file, replyRef: group + ":missing" }),
+    ).rejects.toThrow();
+    await client.sendFile(group, file);
+    await Promise.all(
+      ["a1", "a2", MESSAGING_APPROVAL_NOTICE, "end"].map((text) => client.replyText(ref, text)),
+    );
+    fake.failSend = "failed final slot";
+    await pastTheTail();
+    fake.failSend = null;
+    expect(failures).toHaveLength(1);
+    await gateway.fire({ ...first, messageId: "c", senderOpenid: "three" });
+    await expect(client.replyText(ref, "too many")).rejects.toThrow(/only accepts replies/);
+    await expect(client.sendFile(group, file)).rejects.toBeInstanceOf(MessagingUnsupportedError);
+    await client.replyText(inbound[1]!.messageId, "b");
+    await pastTheTail();
+    expect(fake.clients[0]!.uploads).toHaveLength(1);
+    expect(fake.allSends().map(({ msgId, msgSeq }) => [msgId, msgSeq])).toEqual([
+      ["a", 1],
+      ["a", 2],
+      ["a", 3],
+      ["a", 4],
+      ["b", 1],
+    ]);
+    expect(fake.allSends()[3]!.content).toBe(MESSAGING_APPROVAL_NOTICE);
+  });
+
+  it("serializes concurrent text, bounds the tail, and refuses probes once the final slot is reserved", async () => {
+    const { fake, client, gateway } = await connected();
+    await gateway.fire(c2cText("go", "burst"));
+    const ref = CHAT + ":burst";
+    await Promise.all(
+      ["a", "b", "c", "x".repeat(QQ_TAIL_MAX_CHARS), MESSAGING_APPROVAL_NOTICE].map((body) =>
+        client.replyText(ref, body),
+      ),
+    );
+    await expect(client.sendText(CHAT, "probe", { probe: true })).rejects.toThrow();
+    await pastTheTail();
+    await expect(client.replyText(ref, "over budget")).rejects.toThrow();
+    expect(fake.allSends().map((s) => s.msgSeq)).toEqual([1, 2, 3, 4]);
+    const tail = fake.allSends()[3]!.content;
+    expect(tail.length).toBeLessThanOrEqual(QQ_TAIL_MAX_CHARS);
+    expect(tail).toContain("前略");
+    expect(tail.endsWith(MESSAGING_APPROVAL_NOTICE)).toBe(true);
+  });
+
+  it("cancels only the selected tail, even when the gateway replays that message", async () => {
+    const { fake, client, gateway } = await connected();
+    for (const id of ["a", "b"]) {
+      await gateway.fire(c2cText("go", id));
+      for (const text of ["first", "second", "third", id + " tail"])
+        await client.replyText(CHAT + ":" + id, text);
+    }
+    client.cancelReply!(CHAT + ":a");
+    await gateway.fire(c2cText("go", "a"));
+    await pastTheTail();
+    await expect(client.replyText(CHAT + ":a", "cancelled")).rejects.toThrow();
+    expect(fake.allSends().filter((s) => s.msgSeq === 4)).toMatchObject([
+      { msgId: "b", content: "b tail" },
+    ]);
+  });
 
   it("a redelivered msg_id is not fresh budget", async () => {
     const { fake, client, gateway } = await connected();
@@ -1131,6 +1352,111 @@ describe("the passive-reply ledger's lifetime", () => {
     expect(fake.allSends().map((s) => s.content)).toEqual(["a", "b", "c", "fresh"]);
     expect(fake.allSends().at(-1)).toMatchObject({ msgId: "msg_reenabled", msgSeq: 1 });
     again.close();
+  });
+
+  it("stops an upload and the text queued behind it on close, and ignores late gateway events", async () => {
+    const { fake, client, connection, connector, gateway } = await connected();
+    let start!: () => void;
+    let finish!: (fileInfo: string) => void;
+    const started = new Promise<void>((resolve) => {
+      start = resolve;
+    });
+    const uploaded = new Promise<string>((resolve) => {
+      finish = resolve;
+    });
+    const bot = fake.clients[0]!;
+    bot.uploadFile = () => {
+      start();
+      return uploaded;
+    };
+    await gateway.fire(c2cText("go", "pending"));
+    const replyRef = CHAT + ":pending";
+    const pending = client.sendFile(CHAT, { replyRef, fileName: "x", data: Buffer.from("x") });
+    const text = client.replyText(replyRef, "queued");
+    await started;
+    connection.close();
+    const next = await connector.connect(CONFIG, { onMessage: () => {} });
+    await gateway.fire(c2cText("stale", "stale"));
+    await fake.lastGateway().fire(c2cText("replayed", "pending"));
+    await fake.lastGateway().fire(c2cText("fresh", "fresh"));
+    finish("file_info");
+    await expect(pending).rejects.toThrow(/only accepts replies/);
+    await expect(text).rejects.toThrow(/only accepts replies/);
+    await expect(client.replyText(replyRef, "replayed")).rejects.toThrow();
+    await expect(client.replyText(CHAT + ":stale", "stale")).rejects.toThrow();
+    await client.replyText(CHAT + ":fresh", "ok");
+    await pastTheTail();
+    expect(fake.allSends()).toMatchObject([{ msgId: "fresh", msgSeq: 1 }]);
+    next.close();
+  });
+
+  it("does not fall back to another upload or a plain send after expiry", async () => {
+    let clock = Date.now();
+    const { fake, client, gateway } = await connected({ now: () => clock });
+    await gateway.fire(c2cText("picture", "picture"));
+    let uploads = 0;
+    fake.refuseUpload = () => {
+      uploads++;
+      clock += QQ_PASSIVE_WINDOW_MS;
+      return new QQApiError("unsupported format", 850019);
+    };
+    await expect(
+      client.sendImage(CHAT, { fileName: "image.webp", data: Buffer.from("x") }),
+    ).rejects.toThrow(/only accepts replies/);
+    expect(uploads).toBe(1);
+    await gateway.fire(c2cText("markdown", "md"));
+    let sends = 0;
+    fake.clients[0]!.sendMessage = async () => {
+      sends++;
+      clock += QQ_PASSIVE_WINDOW_MS;
+      throw new QQApiError("bad markdown", 40054001);
+    };
+    await expect(client.replyText(CHAT + ":md", "markdown", { markdown: true })).rejects.toThrow(
+      /only accepts replies/,
+    );
+    await pastTheTail();
+    expect(sends).toBe(1);
+  });
+
+  it("does not retry a credential refusal as plain text", async () => {
+    const { fake, client, gateway } = await connected();
+    await gateway.fire(c2cText("markdown", "markdown"));
+    fake.failMarkdownSend = new QQApiError("bad credentials", 11244, false, 401);
+    await expect(client.replyText(CHAT + ":markdown", "test", { markdown: true })).rejects.toThrow(
+      "bad credentials",
+    );
+    expect(fake.allSends()).toHaveLength(0);
+  });
+
+  it("honors an early platform refusal of an anchor without disabling a different one", async () => {
+    const { fake, client, gateway } = await connected();
+    await gateway.fire(c2cText("first", "first"));
+    await gateway.fire(c2cText("second", "second"));
+    fake.failMarkdownSend = new QQApiError("limit", 40034128);
+    await expect(client.replyText(CHAT + ":first", "refused", { markdown: true })).rejects.toThrow(
+      "limit",
+    );
+    await expect(client.replyText(CHAT + ":first", "again")).rejects.toThrow(
+      /only accepts replies/,
+    );
+    await client.replyText(CHAT + ":second", "fresh");
+    expect(fake.allSends()).toMatchObject([{ msgId: "second", msgSeq: 1, content: "fresh" }]);
+  });
+
+  it("does not retry a routed C2C tail on the next message from the same user", async () => {
+    const { fake, client, gateway, failures } = await connected();
+    await gateway.fire(c2cText("go", "first"));
+    await spendImmediate(client);
+    await client.replyText(CHAT + ":first", "private tail");
+    fake.failSend = "refused";
+    await pastTheTail();
+    fake.failSend = null;
+    await gateway.fire(c2cText("new request", "second"));
+    await client.replyText(CHAT + ":second", "fresh");
+    await pastTheTail();
+    expect(failures).toHaveLength(1);
+    expect(fake.allSends().map((s) => s.content)).toEqual(["a", "b", "c", "fresh"]);
+    expect(fake.allSends().at(-1)).toMatchObject({ msgId: "second", msgSeq: 1 });
   });
 
   it("a flush that fails keeps its text for the next inbound message's budget", async () => {

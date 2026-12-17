@@ -79,6 +79,19 @@ export interface MessagingInboundFile {
 
 /** One inbound chat message, normalized across channels. */
 export interface MessagingInboundMessage {
+  /** QQ gateway time, capped at receipt. Absent on older transports. */
+  qqSentAtMs?: number;
+  /** Also true for QQ voice converted to a text-only transcript. */
+  qqHasAttachments?: boolean;
+  qqGroupMention?: boolean;
+  qqHasQuote?: boolean;
+  /** A forwarded chat can have several speakers even inside a single quote. */
+  qqForwarded?: boolean;
+  qqMessageIndex?: string;
+  qqQuotedIndex?: string;
+  qqQuotedSenderId?: string;
+  /** A bare call to the bot. Unsupported attachments must not set this flag. */
+  mentionOnly?: boolean;
   /**
    * Channel-scoped chat id, and the reply target for direct chats. Opaque to the bridge, for
    * the same reason `messageId` is: the connector both mints it here and consumes it in
@@ -160,6 +173,8 @@ export interface MessagingInboundMessage {
 export type MessagingOmittedPart = "video" | "audio" | "voice" | "folder";
 
 export interface MessagingConnectorHandlers {
+  /** Opt-in QQ group intake, before reply anchors, deduplication or chat records. */
+  acceptQQGroup?(chatId: string, sentAtMs?: number, plainText?: string): boolean;
   onMessage(msg: MessagingInboundMessage): void | Promise<void>;
   /** The connection completed a handshake (may fire again after an automatic reconnect). */
   onReady?(): void;
@@ -186,6 +201,8 @@ export interface MessagingConnectorHandlers {
 
 /** A live inbound event stream; `close` ends it (idempotent). */
 export interface MessagingConnection {
+  /** Before close, allow redelivery of explicitly withdrawn, unstarted work only. */
+  releaseUnstarted?(refs: readonly string[]): void;
   close(): void;
 }
 
@@ -322,6 +339,8 @@ export type MessagingSendNote = string;
 
 /** One file on its way out to a chat: the bytes, plus the name the chat should show. */
 export interface MessagingOutboundFile {
+  /** Original passive-reply anchor, for channels where files spend a reply slot. */
+  replyRef?: string;
   /** Display name — the base name of the Workspace-relative path the reply mentioned. */
   fileName: string;
   data: Buffer;
@@ -329,6 +348,8 @@ export interface MessagingOutboundFile {
 
 /** How one outbound text should be rendered. Absent throughout means plain text. */
 export interface MessagingSendOptions {
+  /** With a known group message index, show the passive reply as a quote. */
+  qqQuote?: boolean;
   /**
    * Read the text as Markdown and render it in whatever this channel's markup is.
    *
@@ -354,6 +375,8 @@ export interface MessagingSendOptions {
 
 /** Outbound half of one bound account. Every method throws on failure with a readable reason. */
 export interface MessagingClient {
+  /** Drop any buffered segments for this one passive-reply anchor. */
+  cancelReply?(replyRef: string): void;
   /** Credential check (used by the test endpoint); resolving means the config signs in. */
   checkCredentials(): Promise<MessagingAccountInfo | null>;
   /** Sends a text message into a chat by chat id; resolves a MessagingSendNote when it degraded. */

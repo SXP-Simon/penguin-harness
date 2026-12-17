@@ -5562,7 +5562,7 @@ Example: Optimize the current app's interface so complete beginners with no tech
   qq: {
     /** The what-binding-does FAQ fold's body (this channel's flavor). */
     intro:
-      "Once bound, messages sent to the bot in QQ flow into this conversation, and the AI's replies are sent back to QQ. Create a bot on the QQ open platform and set its event subscription to WebSocket — no public URL is needed.",
+      "Set the bot's event subscription to WebSocket on the QQ open platform. No public URL is needed. Send a direct message or @mention the bot in a group. By default, all chats share this conversation's history.",
     appId: "App ID",
     appSecret: "App Secret",
     /** Shown while a saved secret exists: submitting an empty field keeps it. */
@@ -5570,16 +5570,16 @@ Example: Optimize the current app's interface so complete beginners with no tech
     /** The stored-secret row's clear checkbox (the models-page clear idiom). */
     clearSecret: "Clear stored App Secret",
     /** Why "send test message" is disabled before the bot has ever been messaged. */
-    testMessageNoChat: "Message the bot once in QQ first, so it knows which chat to send to",
+    testMessageNoChat: "Message the bot in QQ first. The test goes to the most recent chat.",
     /**
      * The rule that shapes this whole channel, stated where it is first needed rather than
      * left for the user to infer from a reply that never arrives.
      */
     repliesOnly:
-      "QQ lets a bot reply only within a few minutes of your last QQ message, so a turn started here is not mirrored to QQ. Send the bot another message in QQ to continue.",
+      "This connection replies in the original QQ chat within 60 minutes of the message that started the task. Turns started here stay in the web app.",
     /** The passive-reply budget, in the terms a user experiences it. */
     replyBudget:
-      "One QQ message can receive at most 4 replies (5 in a group). When a run produces more than that, the last one carries the rest combined — nothing is lost, it just arrives as a single message.",
+      "This connection allows up to 4 replies per direct message or 5 per group message. Files count too. The last reply may combine or shorten the remaining text.",
     /** Scan-to-connect: the button, and the states it moves through. */
     scanStart: "Connect by QR",
     scanStarting: "Generating code…",
@@ -5610,8 +5610,8 @@ Example: Optimize the current app's interface so complete beginners with no tech
       "Register as a developer on the QQ open platform and create a bot",
       "Copy the App ID and App Secret from the development settings page into the form above",
       "Set the event subscription mode to WebSocket — leave the callback URL empty",
-      "Add your own QQ account or a test group to the sandbox allowlist",
-      "Find the bot in QQ and send it one message",
+      "For sandbox testing, add your QQ account or test group to the allowlist",
+      "Send a direct message or @mention the bot in a QQ group",
     ],
   },
 
@@ -5761,7 +5761,7 @@ Example: Optimize the current app's interface so complete beginners with no tech
     renderMarkdownHelpTelegram:
       "A reply's Markdown arrives as formatting instead of as `**characters**`. Telegram shows bold, italic, strikethrough, links, inline code and code blocks; it has no headings, lists or tables, so a heading becomes a bold line, list markers become part of the text, and a table arrives as a code block. If Telegram refuses the formatting, the reply is sent as plain text rather than lost.",
     renderMarkdownHelpQQ:
-      "A reply's Markdown arrives as formatting instead of as `**characters**`. QQ shows headings, bold, italic, strikethrough, lists, quotes, rules and links; it has no code formatting and no tables, so a code block arrives as plain lines and a table as its rows. If QQ refuses the formatting, the reply is sent as plain text — which costs one more of the few replies QQ allows per message.",
+      "QQ displays headings, bold, italic, strikethrough, lists, quotes, rules and links. Code blocks appear as plain lines and tables as rows of text. If QQ rejects the formatting and a reply is still available, PenguinHarness may retry in plain text. That attempt uses another reply. An expired message cannot be retried.",
     renderMarkdownHelpWeChat:
       "A reply's Markdown arrives as formatting instead of as `**characters**`. WeChat reads Markdown itself and shows the most of the four channels: headings, bold, strikethrough, lists, quotes, rules, links, inline code, code blocks and tables all render. What it cannot show keeps its words and loses its markers — headings past the fourth level, italics around Chinese text, and inline images, which become links.",
     /** The saved delivery option: one message per non-blank line of a reply. */
@@ -5780,7 +5780,7 @@ Example: Optimize the current app's interface so complete beginners with no tech
      * channel-neutral sentence above would leave the user to discover from an empty chat.
      */
     finalReplyOnlyQQWarning:
-      "QQ can only answer an inbound message, and that anchor expires after about five minutes: with this on, a run taking longer delivers nothing at all.",
+      "If the original QQ message is already 60 minutes old when the run ends, the final reply cannot be sent. Time in the queue counts too.",
     /** Enabled-row indicator's tooltip / sr text (the small per-channel glyph on the session row). */
     enabledIndicator: {
       feishu: "Feishu connection enabled",
@@ -5834,7 +5834,7 @@ Example: Optimize the current app's interface so complete beginners with no tech
       "Replies in WeChat arrive combined, or late? WeChat lets the bot send about 10 messages for each message you send it, and only for a while after your last one. A run that produces more is combined into fewer messages, and anything WeChat will not take yet is held and sent as soon as you next message the bot.",
     /** The QQ-only failure a user will otherwise read as "the bot is broken". */
     troubleQQPassive:
-      "No replies arriving in QQ? QQ only lets a bot answer a message you just sent: a turn started in the web app is not mirrored there, and replies stop being deliverable a few minutes after your last QQ message. Send another message in QQ to continue.",
+      "No reply in QQ? Send a direct message or @mention the bot in a group. Check the connection, any group hours and the daily turn limit. A new message starts its own 60-minute reply window.",
     troubleNoGroupInbound:
       "Sending in a group but the panel still says no message has arrived? Read that line as evidence only about a message sent after it: it covers the current connection alone, and disabling and re-enabling the connection — or saving the credential again — opens a new one and starts it over. So send a fresh one now. If the line still reports nothing, Telegram is not delivering it and nothing on this machine can change that: confirm the bot is still in that group; if you have just turned Group Privacy off in @BotFather, remove the bot from the group and add it back, because an existing group does not pick up the change; and confirm nothing else is polling the same token — including a getUpdates you ran yourself (see above). Telegram channel posts are not supported either — this connection handles groups and direct chats only.",
     /**
