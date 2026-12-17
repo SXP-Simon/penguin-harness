@@ -3,7 +3,7 @@ import type { CliCommandContext } from "@prismshadow/penguin-core/cli";
 import { ServerClient, resolveConnection, type Messages } from "@prismshadow/penguin-server/cli";
 import { createServerSession, getSessionInfo } from "./server-session.js";
 import { SessionStream, watchTask } from "./server-task.js";
-import { enrolledCurrentTool, rotationEvent } from "./im-agent.js";
+import { enrolledCurrentTool, currentAction } from "./im-agent.js";
 import { PublicTaskStream, visibleText } from "./im-output.js";
 
 type Run = NonNullable<CliCommandContext["runTextTask"]>;
@@ -84,6 +84,7 @@ export function localTextTask(t: Messages): Run {
     text,
     images = [],
     approveCurrentRotation,
+    approveCurrentAction,
     onPublicText,
   }) => {
     if (
@@ -143,10 +144,15 @@ export function localTextTask(t: Messages): Run {
         approvalPrompt:
           mode === "always-ask"
             ? async (tc, meta) => {
-                if (!opened || !matched || closed || !approveCurrentRotation) return "deny";
-                const event = rotationEvent(tc, meta);
-                if (!event || !(await approveCurrentRotation(event)) || closed) return "deny";
-                return "allow";
+                if (!opened || !matched || closed) return "deny";
+                const action = currentAction(tc, meta);
+                if (!action) return "deny";
+                const allowed =
+                  action.op === "rotate"
+                    ? await approveCurrentRotation?.(action.event)
+                    : process.env.WORLD_AGENT_PROFILE === "conversation" &&
+                      (await approveCurrentAction?.(action));
+                return allowed && !closed ? "allow" : "deny";
               }
             : undefined,
         onPrimaryRecord: (record) => {

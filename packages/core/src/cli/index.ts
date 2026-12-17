@@ -177,6 +177,10 @@ export interface CliCommandContext<M extends CliCommandMessages = CliCommandMess
     images?: string[];
     /** Native tool approval only. Opens a one-use grant for this Task, never on text output. */
     approveCurrentRotation?(eventId: string): Promise<boolean>;
+    /** Optional single-event actions. No caller-selected destination or platform token. */
+    approveCurrentAction?(
+      action: { op: "inspect"; event: string } | { op: "reply"; event: string; text: string },
+    ): Promise<boolean>;
     /** One callback for each completed public assistant text, in order. */
     onPublicText?(text: string): void;
   }): Promise<{ sessionId: string; text: string }>;
