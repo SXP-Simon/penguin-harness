@@ -1,5 +1,7 @@
 # World Receiver · Penguin Server 开发插件
 
+先看[双群挂载实测与复现](HOOK-BENCH.md)。同一群可以分别挂到对话与旁听 Session，跨群观察时分开查询。
+
 当接收端需要比命令进程活得久时，由 Penguin Server 加载此组件。客户端可以是脚本、其他 Agent 或 Penguin。插件默认关闭、未预装、未发布。支持本机演练和 [QQ 限定范围收件](QQ.md) 两种互斥模式。
 
 ```text
