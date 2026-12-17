@@ -58,19 +58,24 @@ export class Worker {
     check(Array.isArray(data) && data.length <= 16, "invalid_pending");
     return data.map((item) => incoming(item, f));
   }
-  private async live(f: Feed, e: Input) {
-    return (
-      !this.stopped &&
-      (await this.pending(f)).some(
-        (x) =>
-          x.deliveryId === e.deliveryId &&
-          x.sender === e.sender &&
-          x.original === e.original &&
-          x.canRotate === e.canRotate &&
-          x.mentioned === e.mentioned &&
-          x.text === e.text,
-      )
+  private async refresh(f: Feed, e: Input) {
+    if (this.stopped) return;
+    const pending = await this.pending(f);
+    if (this.stopped) return;
+    return pending.find(
+      (x) =>
+        x.deliveryId === e.deliveryId &&
+        x.sender === e.sender &&
+        x.self === e.self &&
+        JSON.stringify(x.media) === JSON.stringify(e.media) &&
+        x.original === e.original &&
+        x.canRotate === e.canRotate &&
+        x.mentioned === e.mentioned &&
+        x.text === e.text,
     );
+  }
+  private async live(f: Feed, e: Input) {
+    return !!(await this.refresh(f, e));
   }
   private rotate({ input, feed, hook }: Active) {
     const prior = this.rotating.get(input.eventId);
@@ -116,8 +121,8 @@ export class Worker {
       }
       const result = await this.run({ ...this.manager.target, sessionId: h.session, ...prompt });
       check(result.sessionId === h.session, "session_mismatch");
-      const fresh = await this.live(f, e);
-      const send = this.hooks.finish(h, e.eventId, fresh);
+      const fresh = await this.refresh(f, e);
+      const send = this.hooks.finish(h, e.eventId, !!fresh, fresh?.replyAvailable === true);
       if (send) {
         check(result.text.trim(), "empty_reply");
         const answer = (await this.manager.call("reply", {

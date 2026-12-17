@@ -27,6 +27,7 @@ type Resource = {
   dryRunOnly?: boolean;
 };
 export type Input = ReturnType<typeof delivery> & {
+  replyAvailable: boolean;
   text: string;
   original: boolean;
   canRotate: boolean;
@@ -42,6 +43,7 @@ export function incoming(raw: unknown, feed: Feed): Input {
   check(feed.match !== "mention" || e.mentioned, "missing_mention");
   return {
     ...e,
+    replyAvailable: (raw as { replyAvailable?: boolean }).replyAvailable === true,
     text: event.text,
     original: event.original === true,
     canRotate: event.canRotate === true,

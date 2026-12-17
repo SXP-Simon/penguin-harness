@@ -88,6 +88,7 @@ function fixture(run: Runner = async ({ sessionId }) => ({ sessionId: sessionId!
       };
       if (f.key !== key || (f.match === "mention" && !event.mentioned)) continue;
       pending.get(f.subscription)!.push({
+        replyAvailable: true,
         subscription: f.subscription,
         consumer: f.consumer,
         event,
@@ -109,6 +110,7 @@ function fixture(run: Runner = async ({ sessionId }) => ({ sessionId: sessionId!
   return {
     worker,
     m,
+    pending,
     session,
     replies,
     push,
@@ -119,6 +121,21 @@ function fixture(run: Runner = async ({ sessionId }) => ({ sessionId: sessionId!
     },
   };
 }
+test("explicit answer or missing permission suppresses a later automatic reply", async () => {
+  const { m, hooks, cycle, push, pending, replies } = fixture(async ({ sessionId }) => {
+    const head = pending.get("dev")![0];
+    if (head.event.messageId === "spent") head.replyAvailable = false;
+    if (head.event.messageId === "unknown") delete head.replyAvailable;
+    return { sessionId: sessionId!, text: head.event.messageId };
+  });
+  await m.set(chat);
+  for (const id of ["spent", "unknown", "live"]) {
+    push(id, "question");
+    await cycle();
+  }
+  expect(replies).toEqual(["live"]);
+  hooks.close();
+});
 test("fan-out to Tasks and isolated observers, no model for observers, repeat events run once", async () => {
   const calls: string[] = [];
   const { worker, m, hooks, cycle, push, expire, replies } = fixture(async ({ sessionId }) => {

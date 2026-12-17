@@ -196,14 +196,14 @@ export class Hooks {
   }
   // Mark before sending. A crash or ambiguous transport result must never
   // cause a second Task or an automatic retry of the same reply.
-  finish(h: Hook, event: string, success: boolean) {
+  finish(h: Hook, event: string, success: boolean, permit = success) {
     return this.change(() => {
       const changed = this.db
         .prepare(
           "UPDATE runs SET state=? WHERE hook=? AND event=? AND version=? AND state='started'",
         )
         .run(success ? "completed" : "failed", h.id, event, h.version).changes;
-      if (!changed || !success || !this.matches(h) || h.back !== "origin") return false;
+      if (!changed || !success || !permit || !this.matches(h) || h.back !== "origin") return false;
       return (
         this.db.prepare("INSERT OR IGNORE INTO replies VALUES (?,?)").run(event, h.id).changes === 1
       );
