@@ -19,6 +19,7 @@ const channels = ["group", "private"].map((kind) => ({
   ...(kind === "private" ? { media: { subscription: "dm", consumer: "agent" } } : {}),
   ...(kind === "group" ? { receive: "all" } : {}),
   name: kind,
+  send: true,
   kind,
   peer: qqPeer(appId, kind, "same"),
 }));
@@ -66,6 +67,8 @@ await host(world, { appId, channels, alias: "qq1" }, async ({ transport, call })
   const received = [];
   const requests = [];
   const downloads = [];
+  const proactive = [];
+  let allow = true;
   let connection;
   let ready = 0;
   globalThis.fetch = async (url, init) => {
@@ -81,6 +84,25 @@ await host(world, { appId, channels, alias: "qq1" }, async ({ transport, call })
       return Response.json({ access_token: "local", expires_in: 7200 });
     if (url === "https://api.bot.qq.com/gateway")
       return Response.json({ url: "ws://127.0.0.1:" + gateway.address().port });
+    if (
+      url === "https://api.bot.qq.com/v2/groups/same/bot_state" ||
+      url === "https://api.bot.qq.com/v2/users/same/info"
+    ) {
+      assert.equal(init.method, "GET");
+      return Response.json({
+        allow_proactive_msg: allow,
+        recv_msg_setting: "all",
+        username: "hidden-profile",
+      });
+    }
+    if (
+      url === "https://api.bot.qq.com/v2/groups/same/messages" ||
+      url === "https://api.bot.qq.com/v2/users/same/messages"
+    ) {
+      assert.equal(init.method, "POST");
+      proactive.push([url.split("/")[4], JSON.parse(init.body)]);
+      return Response.json({ id: "test-ack" });
+    }
     assert.equal(url, "http://127.0.0.1:" + process.env.WORLD_PORT + "/v1");
     return original(url, init);
   };
@@ -196,6 +218,44 @@ await host(world, { appId, channels, alias: "qq1" }, async ({ transport, call })
     assert.equal(only.event.text, input.content);
     assert.equal((await call("ls", { on: limited.on })).exclusive, true);
     assert.equal(received.length, 4);
+    const inspect = () => call("ls", { on: group.on });
+    const target = { on: group.on, scopeId: (await inspect()).key };
+    const privateScope = { on: dm.on, scopeId: (await call("ls", { on: dm.on })).key };
+    const read = await call("permissions", target);
+    assert.equal(read.permissions.proactive, "allowed");
+    assert.doesNotMatch(JSON.stringify(read), /hidden-profile|same/);
+    const send = (o, key) => call("send", { ...o, text: "test", idempotencyKey: key.repeat(64) });
+    await send(target, "1");
+    await assert.rejects(send(target, "1"), /duplicate_output/);
+    frame(sockets[1], "GROUP_BOT_PROACTIVE_MSG_CHANGE", 11, {
+      timestamp: 1,
+      allow_proactive_msg: false,
+    });
+    frame(sockets[1], "GROUP_BOT_RECV_SCOPE_CHANGE", 12, {
+      timestamp: 2,
+      recv_msg_setting: "only_mention",
+    });
+    await until(async () => (await inspect()).permissions.receive === "only_mention");
+    assert.equal((await inspect()).permissions.proactive, "denied");
+    await assert.rejects(send(target, "2"), /send_not_enabled/);
+    await send(privateScope, "3");
+    frame(sockets[1], "C2C_MSG_REJECT", 13, { openid: "same", timestamp: 3 });
+    await until(async () => (await call("ls", { on: dm.on })).permissions.proactive === "denied");
+    frame(sockets[1], "GROUP_BOT_PROACTIVE_MSG_CHANGE", 14, {
+      timestamp: 4,
+      allow_proactive_msg: true,
+    });
+    await until(async () => (await inspect()).permissions.proactive === "allowed");
+    allow = false;
+    await assert.rejects(send(target, "4"), /send_denied/);
+    assert.deepEqual(proactive, [
+      ["groups", { msg_type: 0, content: "test" }],
+      ["users", { msg_type: 0, content: "test" }],
+    ]);
+    assert.equal(received.length, 4);
+    console.log(
+      "PASS: QQ permission updates, fresh checks, independent active group and private output",
+    );
     connection.close();
     await assert.rejects(call("inbox.pull", dm), /no_access/);
     assert.equal((await call("status")).connection, "idle");
