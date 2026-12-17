@@ -44,7 +44,25 @@ try {
   const { default: plugin } = await import(pathToFileURL(join(root, "dist/index.js")).href);
   assert.deepEqual(table.plugin.modules, ["WorldReceiver"]);
   const def = moduleDefOf(plugin.modules[0], { manifests: table.manifests });
-  const boot = () => bootModules(def, { resources, ifaces: table.ifaces });
+  // This small test host publishes only the catalog slot used by the module.
+  // Enforce opt-in on both new and existing projects in the generated table.
+  const cards = {
+    data: {
+      title: "string",
+      titleZh: "string",
+      descriptionZh: "string",
+      shortDescription: "string",
+      shortDescriptionZh: "string",
+      category: "string",
+      preinstall: "false",
+      preinstallExistingProjects: "false",
+    },
+  };
+  const published = {
+    ifaces: { PluginLibraryModule: { library: { methods: {}, slots: { cards } } } },
+    values: {},
+  };
+  const boot = () => bootModules(def, { resources, ifaces: table.ifaces, published });
   const first = await boot();
   const url = "http://127.0.0.1:" + port + "/v1";
   const get = () =>
