@@ -4,6 +4,7 @@ import type { ClassCtx } from "@prismshadow/penguin-core/plugin";
 import { acquire } from "./receiver.js";
 
 type Inbound = {
+  original?: true;
   media?: string[];
   full?: boolean;
   mentioned?: boolean;

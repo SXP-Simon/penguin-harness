@@ -97,6 +97,8 @@ export type QQChatKind = "c2c" | "group";
  * also the send endpoint's path segment, so it doubles as the chat id.
  */
 export interface QQInboundEvent {
+  /** Plain user input with no quote, forward or attachment. Never inferred from a transcript. */
+  original?: true;
   /** Receiver projection only. No platform URLs or credentials. */
   media?: string[];
   /** Only set on an explicitly selected GROUP_MESSAGE_CREATE frame. */
@@ -1063,6 +1065,7 @@ export function normalizeDispatch(
         group_openid?: string;
         author?: { user_openid?: string; member_openid?: string };
         message_type?: number;
+        message_reference?: unknown;
         attachments?: unknown;
         mentions?: unknown;
         msg_elements?: unknown;
@@ -1083,11 +1086,36 @@ export function normalizeDispatch(
       !receivesGroup?.(d.group_openid, mentioned))
   )
     return null;
-  // Full frames can retain a prefix. Never infer the addressee from text.
-  const content = typeof d.content === "string" ? d.content.trim() : "";
+  // A full frame may retain the platform tag for THIS bot. Never strip an
+  // arbitrary @name or a mention of somebody else to make a command match.
+  let content = typeof d.content === "string" ? d.content.trim() : "";
+  const mentions = d.mentions ?? [];
+  const single =
+    Array.isArray(mentions) &&
+    mentions.length === 1 &&
+    mentions[0]?.is_you === true &&
+    typeof mentions[0].id === "string" &&
+    /^[A-Za-z0-9_-]{1,128}$/.test(mentions[0].id);
+  if (frame.t !== "C2C_MESSAGE_CREATE" && single) {
+    for (const tag of ["<@" + mentions[0].id + ">", "<@!" + mentions[0].id + ">"]) {
+      if (content.startsWith(tag)) {
+        content = content.slice(tag.length).trimStart();
+        break;
+      }
+    }
+  }
+  const original =
+    content !== "" &&
+    (d.message_type === undefined || d.message_type === 0) &&
+    d.message_reference == null &&
+    (d.attachments == null || (Array.isArray(d.attachments) && !d.attachments.length)) &&
+    (d.msg_elements == null || (Array.isArray(d.msg_elements) && !d.msg_elements.length)) &&
+    (single || (Array.isArray(mentions) && !mentions.length)) &&
+    (!full || mentioned);
   const attachments = attachmentsOf(d.attachments);
   const quoted = d.message_type === 103 ? quotedTextOf(d.msg_elements) : "";
   const extras = {
+    ...(original ? { original: true as const } : {}),
     ...(attachments.length > 0 ? { attachments } : {}),
     ...(quoted !== "" ? { quoted } : {}),
   };

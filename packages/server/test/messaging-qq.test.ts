@@ -284,6 +284,7 @@ describe("normalizeDispatch", () => {
       openid: USER_OPENID,
       messageId: "m1",
       content: "hello",
+      original: true,
       senderOpenid: USER_OPENID,
     });
     expect(
@@ -303,6 +304,7 @@ describe("normalizeDispatch", () => {
       openid: GROUP_OPENID,
       messageId: "m2",
       content: "status?",
+      original: true,
       senderOpenid: "member_1",
     });
   });

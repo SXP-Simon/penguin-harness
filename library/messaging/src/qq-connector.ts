@@ -874,6 +874,7 @@ export function withQQReceivers(
                 ? receiverMedia(transport, event.attachments)
                 : undefined;
             const inbound = {
+              ...(event.original === true ? { original: true as const } : {}),
               ...(media ? { media: media.kinds } : {}),
               kind,
               openid,

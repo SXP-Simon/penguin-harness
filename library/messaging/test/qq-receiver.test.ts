@@ -41,6 +41,34 @@ test("voice references survive absent audio URLs without fetching or treating fi
   expect(base.fetchAttachment).not.toHaveBeenCalled();
 });
 
+test("only the matching structured self tag is stripped; quotes, attachments and mixed mentions aren't control input", () => {
+  const frame = {
+    op: 0,
+    t: "GROUP_MESSAGE_CREATE",
+    d: {
+      id: "m",
+      group_openid: "room",
+      author: { member_openid: "sender" },
+      content: "<@ABC123> /new",
+      mentions: [{ is_you: true, id: "ABC123" }],
+    },
+  };
+  const read = (extra: object) =>
+    normalizeDispatch({ ...frame, d: { ...frame.d, ...extra } }, () => true);
+  expect(read({})).toMatchObject({ content: "/new", original: true, mentioned: true });
+  expect(read({ content: "<@other> /new" })?.content).toBe("<@other> /new");
+  for (const extra of [
+    { message_type: 103 },
+    { message_reference: { id: "other" } },
+    { attachments: [{}] },
+    { msg_elements: [{ content: "/new" }] },
+    { mentions: [...frame.d.mentions, { id: "other" }] },
+    { mentions: [] },
+  ]) {
+    expect(read(extra)?.original).toBeUndefined();
+  }
+});
+
 test("full group frames require an enabled group and structured evidence", () => {
   const f = {
     op: 0,
