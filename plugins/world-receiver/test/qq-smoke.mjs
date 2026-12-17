@@ -16,6 +16,7 @@ const world = resolve(process.argv[2]);
 const { qqPeer } = await import(pathToFileURL(resolve(world, "src/qq-receiver.mjs")).href);
 const appId = "1001";
 const channels = ["group", "private"].map((kind) => ({
+  ...(kind === "private" ? { media: { subscription: "dm", consumer: "agent" } } : {}),
   ...(kind === "group" ? { receive: "all" } : {}),
   name: kind,
   kind,
@@ -33,6 +34,20 @@ const frame = (socket, t, s) =>
         group_openid: "same",
         author: { member_openid: "sender", user_openid: "same" },
         content: t === "C2C_MESSAGE_CREATE" ? "dm" : "group",
+        ...(t === "C2C_MESSAGE_CREATE"
+          ? {
+              attachments: [
+                { content_type: "image/jpeg", url: "https://test.qpic.cn/x?secret" },
+                {
+                  content_type: "voice",
+                  url: "https://test.qq.com/audio",
+                  asr_refer_text: "语音文本",
+                },
+                { content_type: "file", url: "https://test.qq.com/text", filename: "private.txt" },
+                { content_type: "voice", url: "https://test.qq.com/no-transcript" },
+              ],
+            }
+          : {}),
       },
     }),
   );
@@ -44,9 +59,18 @@ await host(world, { appId, channels }, async ({ transport, call }) => {
   const sockets = [];
   const received = [];
   const requests = [];
+  const downloads = [];
   let connection;
   let ready = 0;
   globalThis.fetch = async (url, init) => {
+    if (url === "https://test.qpic.cn/x?secret" || url === "https://test.qq.com/text") {
+      assert.equal(init.redirect, "error");
+      assert.ok(!init.headers.authorization);
+      downloads.push(url);
+      return new Response(
+        url.endsWith("text") ? "文件正文" : Buffer.from("89504e470d0a1a0a", "hex"),
+      );
+    }
     if (url === "https://api.bot.qq.com/app/getAppAccessToken")
       return Response.json({ access_token: "local", expires_in: 7200 });
     if (url === "https://api.bot.qq.com/gateway")
@@ -103,6 +127,22 @@ await host(world, { appId, channels }, async ({ transport, call }) => {
     await call("inbox.ack", { ...passive, deliveryId: plain.deliveryId });
     assert.equal(await call("inbox.pull", passive), null);
     const second = await call("inbox.pull", dm);
+    assert.deepEqual(downloads, []);
+    assert.deepEqual(second.event.media, ["image", "voice", "file", "voice"]);
+    assert.doesNotMatch(JSON.stringify(second), /secret|private.txt|语音文本/);
+    const media = await call("media.read", {
+      subscription: "dm",
+      consumer: "agent",
+      eventId: second.event.eventId,
+      deliveryId: second.deliveryId,
+    });
+    assert.deepEqual(media.parts, [
+      "data:image/png;base64,iVBORw0KGgo=",
+      "语音文本",
+      "文件正文",
+      "",
+    ]);
+    assert.equal(downloads.length, 2);
     assert.equal(first.event.text, "group");
     assert.equal(second.event.text, "dm");
     assert.notEqual(first.event.key, second.event.key);

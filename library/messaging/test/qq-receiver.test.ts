@@ -1,6 +1,43 @@
 import { expect, test, vi } from "vitest";
 import type { QQGatewayHandlers, QQTransport } from "../src/qq-api.js";
 import { withQQReceivers, type QQGatewayReceiver } from "../src/qq-connector.js";
+import { receiverMedia } from "../src/qq-receiver-media.js";
+import { normalizeDispatch } from "../src/qq-api.js";
+
+test("full group frames require an enabled group and structured evidence", () => {
+  const f = {
+    op: 0,
+    t: "GROUP_MESSAGE_CREATE",
+    d: {
+      id: "one",
+      group_openid: "enabled",
+      author: { member_openid: "a" },
+      content: "@bot",
+      mentions: [{ id: "abc", is_you: false }],
+    },
+  };
+  expect(normalizeDispatch(f)).toBeNull();
+  expect(normalizeDispatch(f, () => false)).toBeNull();
+  expect(normalizeDispatch(f, (g) => g === "enabled")).toMatchObject({
+    full: true,
+    mentioned: false,
+  });
+  f.d.mentions[0]!.is_you = true;
+  expect(normalizeDispatch(f, () => true)).toMatchObject({ mentioned: true });
+});
+test("media blocks foreign hosts and oversized declarations, and rejects false image labels", async () => {
+  const { base } = setup();
+  vi.mocked(base.fetchAttachment).mockResolvedValue(Buffer.from("not an image"));
+  const x = { contentType: "image/jpeg", url: "https://test.qq.com/file" };
+  const reader = receiverMedia(base, [
+    { ...x, url: "https://test.qq.com.bad.invalid/private" },
+    { ...x, size: 3000000 },
+    x,
+    { ...x, contentType: "voice" },
+  ]);
+  expect(await reader.read()).toEqual(["", "", "", ""]);
+  expect(base.fetchAttachment).toHaveBeenCalledOnce();
+});
 
 const config = { appId: "test", appSecret: "fake-secret" };
 test("only a claimed chat suppresses legacy and can spend one original message", async () => {

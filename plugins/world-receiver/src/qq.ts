@@ -4,6 +4,7 @@ import type { ClassCtx } from "@prismshadow/penguin-core/plugin";
 import { acquire } from "./receiver.js";
 
 type Inbound = {
+  media?: string[];
   full?: boolean;
   mentioned?: boolean;
   kind: "group" | "c2c";
@@ -16,7 +17,12 @@ type Connection = { close(): void };
 type Dial = (observer: {
   receivesGroup(openid: string): boolean;
   owns(event: Inbound): boolean;
-  onOwned(event: Inbound, reply: (text: string) => Promise<void>): void;
+  onOwned(
+    event: Inbound,
+    reply: (text: string) => Promise<void>,
+    read?: () => Promise<string[]>,
+  ): void;
+  onMedia(event: Inbound, read: () => Promise<string[]>): void;
   onMessage(event: Inbound): void;
   onReady(): void;
   onError(): void;
@@ -29,7 +35,11 @@ export type Runtime = {
   receivesGroup?(openid: string): boolean;
   server: Server;
   owns?(event: Inbound): boolean;
-  accept(event: Inbound, reply?: (text: string) => Promise<void>): void;
+  accept(
+    event: Inbound,
+    reply?: (text: string) => Promise<void>,
+    read?: () => Promise<string[]>,
+  ): void;
   state(value: "idle" | "ready" | "connecting" | "interrupted"): void;
 };
 
@@ -72,12 +82,19 @@ export function ownGateway(appId: string, runtime: Runtime): Receiver {
           owns(event) {
             return current !== handle || runtime.owns?.(event) === true;
           },
-          onOwned(event, reply) {
+          onMedia(event, read) {
+            if (current === handle) runtime.accept(event, undefined, read);
+          },
+          onOwned(event, reply, read) {
             if (current === handle)
-              runtime.accept(event, async (text) => {
-                if (current !== handle) throw Error("receiver_stopped");
-                await reply(text);
-              });
+              runtime.accept(
+                event,
+                async (text) => {
+                  if (current !== handle) throw Error("receiver_stopped");
+                  await reply(text);
+                },
+                read,
+              );
           },
           onReady() {
             if (current === handle) runtime.state("ready");

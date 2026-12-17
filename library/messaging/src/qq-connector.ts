@@ -89,6 +89,7 @@
 import { MESSAGING_TEXT_CHUNK_CHARS, chunkMessagingText } from "./bridge.js";
 import type { MessagingTuning } from "./bridge.js";
 import { MessagingMediaTooLargeError, MessagingUnsupportedError, sniffImageMime } from "./media.js";
+import { receiverMedia } from "./qq-receiver-media.js";
 import type {
   MessagingChannelConnector,
   MessagingClient,
@@ -818,10 +819,12 @@ export abstract class QQTransportHandle {
 /** A receiver may run one connection. Credentials, arbitrary sends, error
  * payloads, attachment URLs and quoted material stay in the messaging layer. */
 export interface QQReceiverObserver extends QQGatewayHandlers {
+  onMedia?(event: QQInboundEvent, read: () => Promise<string[]>): void;
   owns?(event: Parameters<QQGatewayHandlers["onMessage"]>[0]): boolean;
   onOwned?(
     event: Parameters<QQGatewayHandlers["onMessage"]>[0],
     reply: (text: string) => Promise<void>,
+    read?: () => Promise<string[]>,
   ): void;
 }
 export interface QQGatewayReceiver {
@@ -865,7 +868,12 @@ export function withQQReceivers(
           },
           onMessage(event) {
             const { kind, openid, messageId, content, senderOpenid } = event;
+            const media =
+              observer.onMedia && event.attachments?.length && (!event.full || event.mentioned)
+                ? receiverMedia(transport, event.attachments)
+                : undefined;
             const inbound = {
+              ...(media ? { media: media.kinds } : {}),
               kind,
               openid,
               messageId,
@@ -878,22 +886,30 @@ export function withQQReceivers(
               // Never fall through to the old bridge after an exclusive claim.
               let spent = false;
               const until = Date.now() + 60000;
-              observer.onOwned?.(inbound, async (text) => {
-                if (spent || Date.now() >= until) throw Error("qq_reply_expired");
-                spent = true;
-                client ??= transport.createClient(creds);
-                await client.sendMessage({
-                  kind,
-                  openid,
-                  msgId: messageId,
-                  msgSeq: 1,
-                  content: text,
-                });
-              });
+              observer.onOwned?.(
+                inbound,
+                async (text) => {
+                  if (spent || Date.now() >= until) throw Error("qq_reply_expired");
+                  spent = true;
+                  client ??= transport.createClient(creds);
+                  await client.sendMessage({
+                    kind,
+                    openid,
+                    msgId: messageId,
+                    msgSeq: 1,
+                    content: text,
+                  });
+                },
+                media?.read,
+              );
               return;
             }
             void Promise.resolve()
-              .then(() => observer.onMessage(inbound))
+              .then(() =>
+                media && observer.onMedia
+                  ? observer.onMedia(inbound, media.read)
+                  : observer.onMessage(inbound),
+              )
               .catch(() => {});
             if (!event.full) return legacy.onMessage(event);
           },

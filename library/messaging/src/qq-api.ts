@@ -97,6 +97,8 @@ export type QQChatKind = "c2c" | "group";
  * also the send endpoint's path segment, so it doubles as the chat id.
  */
 export interface QQInboundEvent {
+  /** Receiver projection only. No platform URLs or credentials. */
+  media?: string[];
   /** Only set on an explicitly selected GROUP_MESSAGE_CREATE frame. */
   full?: boolean;
   mentioned?: boolean;
@@ -218,7 +220,12 @@ export interface QQTransport {
    * proxy-aware fetch as every other call. `what` names the transfer in an error — never the
    * URL, which is a signed link.
    */
-  fetchAttachment(url: string, maxBytes: number, what: string): Promise<Buffer>;
+  fetchAttachment(
+    url: string,
+    maxBytes: number,
+    what: string,
+    denyRedirects?: boolean,
+  ): Promise<Buffer>;
   /**
    * Opens the gateway for one bot. Resolves as soon as the session is constructed and
    * connecting — lifecycle arrives via the handlers (`onReady` / `onError`), because the
@@ -619,13 +626,19 @@ const DOWNLOAD_TIMEOUT_MS = 60_000;
 /** One chunked-upload part's deadline: a part is megabytes, not a JSON body. */
 const UPLOAD_PART_TIMEOUT_MS = 60_000;
 
-async function fetchAttachmentBytes(url: string, maxBytes: number, what: string): Promise<Buffer> {
+async function fetchAttachmentBytes(
+  url: string,
+  maxBytes: number,
+  what: string,
+  denyRedirects = false,
+): Promise<Buffer> {
   let res: Response;
   try {
     // Attachment URLs are public signed links: no Authorization header, and none must be
     // added — the QQBot token is for api.bot.qq.com only.
     res = await fetch(url, {
       headers: { "user-agent": userAgent() },
+      ...(denyRedirects ? { redirect: "error" as const } : {}),
       signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
     });
   } catch (err) {
