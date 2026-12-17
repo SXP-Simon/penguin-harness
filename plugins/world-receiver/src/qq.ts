@@ -1,8 +1,5 @@
 import { gateway } from "./gateway.js";
-import { createHash } from "node:crypto";
 import type { Server } from "node:http";
-import type { ClassCtx } from "@prismshadow/penguin-core/plugin";
-import { acquire } from "./receiver.js";
 
 type Inbound = {
   original?: true;
@@ -45,13 +42,6 @@ export type Runtime = {
   state(value: "idle" | "ready" | "connecting" | "interrupted"): void;
 };
 
-export const disabled: Receiver = {
-  accepts: () => false,
-  async open() {
-    throw Error("receiver_disabled");
-  },
-};
-
 export function ownGateway(appId: string, runtime: Runtime): Receiver {
   return gateway<Parameters<Dial>[0]>(appId, runtime, (current) => ({
     receivesGroup: (openid, mentioned) =>
@@ -83,29 +73,4 @@ export function ownGateway(appId: string, runtime: Runtime): Receiver {
       if (current()) runtime.accept(event);
     },
   }));
-}
-
-type ReceiverServer = Server & { worldQQ: Receiver };
-
-export async function enableQQ(ctx: ClassCtx, env: NodeJS.ProcessEnv, config: string) {
-  if (env.PENGUIN_WORLD_DEMO === "1") throw Error("mode_conflict");
-  const { appId, channels, alias } = JSON.parse(config);
-  if (typeof appId !== "string" || !/^\d{1,32}$/.test(appId) || !Array.isArray(channels))
-    throw Error("invalid_config");
-  const profile = createHash("sha256").update(config).digest("hex");
-  const release = await acquire(
-    ctx.resources,
-    env,
-    async () => {
-      const entry = new URL("../local-world/qq-receiver.mjs", import.meta.url);
-      const { qqReceiver } = await import(entry.href);
-      return (token: string) => {
-        const runtime: Runtime = qqReceiver(token, { appId, channels, alias });
-        return Object.assign(runtime.server, { worldQQ: ownGateway(appId, runtime) });
-      };
-    },
-    profile,
-  );
-  ctx.effect(release);
-  return (release.server as ReceiverServer).worldQQ;
 }

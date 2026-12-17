@@ -1,0 +1,68 @@
+import { createHash } from "node:crypto";
+import type { Server } from "node:http";
+import type { ClassCtx } from "@prismshadow/penguin-core/plugin";
+import { ownGateway, type Receiver, type Runtime } from "./qq.js";
+import { ownFeishu, type FeishuReceiver, type FeishuRuntime } from "./feishu.js";
+import { acquire } from "./receiver.js";
+
+export const disabled = {
+  accepts: () => false,
+  async open(): Promise<never> {
+    throw Error("receiver_disabled");
+  },
+};
+type Bindings = { worldQQ: Receiver; worldFeishu: FeishuReceiver };
+
+function config(raw: string | undefined, app: RegExp) {
+  if (raw === undefined) return;
+  const c = JSON.parse(raw);
+  if (
+    typeof c.appId !== "string" ||
+    !app.test(c.appId) ||
+    !Array.isArray(c.channels) ||
+    Object.hasOwn(c, "appSecret")
+  )
+    throw Error("invalid_config");
+  return c;
+}
+
+// Only known modules from the local installation. Neither an Agent nor an
+// incoming event supplies a filename or the platform binding credentials.
+async function load(file: "qq-receiver" | "feishu-receiver" | "hub") {
+  const url = new URL("../local-world/" + file + ".mjs", import.meta.url);
+  return import(url.href);
+}
+
+export async function enablePlatforms(ctx: ClassCtx, env: NodeJS.ProcessEnv) {
+  const qq = config(env.PENGUIN_WORLD_QQ, /^\d{1,32}$/);
+  const fs = config(env.PENGUIN_WORLD_FEISHU, /^[a-zA-Z0-9_-]{1,128}$/);
+  if (!qq && !fs) {
+    if (env.PENGUIN_WORLD_DEMO === "1") ctx.effect(await acquire(ctx.resources, env));
+    return;
+  }
+  if (env.PENGUIN_WORLD_DEMO === "1") throw Error("mode_conflict");
+  const profile = createHash("sha256")
+    .update(JSON.stringify([qq, fs]))
+    .digest("hex");
+  const release = await acquire(
+    ctx.resources,
+    env,
+    async () => {
+      const qqFactory = qq && (await load("qq-receiver")).qqReceiver;
+      const fsFactory = fs && (await load("feishu-receiver")).feishuReceiver;
+      const hub = qq && fs && (await load("hub")).hub;
+      return (token: string) => {
+        const q: Runtime | undefined = qq ? qqFactory(token, qq) : undefined;
+        const f: FeishuRuntime | undefined = fs ? fsFactory(token, fs) : undefined;
+        const server: Server = q && f ? hub(token, [q, f]) : (q ?? f)!.server;
+        return Object.assign(server, {
+          worldQQ: q ? ownGateway(qq.appId, q) : disabled,
+          worldFeishu: f ? ownFeishu(fs.appId, f) : disabled,
+        });
+      };
+    },
+    profile,
+  );
+  ctx.effect(release);
+  return release.server as Server & Bindings;
+}

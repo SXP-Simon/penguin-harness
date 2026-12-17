@@ -1,6 +1,7 @@
 import { Bind, Component, type ClassCtx, type Plugin } from "@prismshadow/penguin-core/plugin";
-import { disabled, enableQQ, type Receiver } from "./qq.js";
-import { acquire } from "./receiver.js";
+import type { Receiver } from "./qq.js";
+import type { FeishuReceiver } from "./feishu.js";
+import { disabled, enablePlatforms } from "./platforms.js";
 import { acquireHooks } from "./hook-host.js";
 
 // A server component only. A Project installing the module cannot select arbitrary
@@ -8,15 +9,16 @@ import { acquireHooks } from "./hook-host.js";
 @Component({
   contributes: {
     "QQTransportProvider.receivers": [{ id: "world-receiver.qq", version: 1 }],
+    "FeishuSdkProvider.receivers": [{ id: "world-receiver.feishu", version: 1 }],
     "PluginLibraryModule.cards": [
       {
         id: "world-receiver.card",
         title: "World Receiver",
         titleZh: "World 接收端",
         descriptionZh:
-          "由 Penguin Server 托管 World。QQ 订阅默认只读。管理员可逐个会话交给指定消费者回复，接管后该会话原桥停止应答。",
-        shortDescription: "Host World locally with opt-in replies to original QQ messages.",
-        shortDescriptionZh: "托管模拟接收端或 QQ 订阅，可逐会话开启原消息回复。",
+          "由 Penguin Server 托管 World 和挂载服务。管理员按会话配置 QQ、飞书话题和发送权限。接管的入站消息只交给一个处理器。",
+        shortDescription: "Host local World receivers for QQ and Feishu with scoped delivery.",
+        shortDescriptionZh: "按范围接收 QQ、飞书消息并管理会话挂载。",
         category: "office-productivity",
         preinstall: false,
         preinstallExistingProjects: false,
@@ -26,13 +28,16 @@ import { acquireHooks } from "./hook-host.js";
 })
 export class WorldReceiver {
   @Bind("world-receiver.qq") receiver!: Receiver;
+  @Bind("world-receiver.feishu") feishu!: FeishuReceiver;
   async setup(ctx: ClassCtx) {
     this.receiver = disabled;
+    this.feishu = disabled;
     try {
-      const config = process.env.PENGUIN_WORLD_QQ;
-      if (config !== undefined) this.receiver = await enableQQ(ctx, process.env, config);
-      else if (process.env.PENGUIN_WORLD_DEMO === "1")
-        ctx.effect(await acquire(ctx.resources, process.env));
+      const active = await enablePlatforms(ctx, process.env);
+      if (active) {
+        this.receiver = active.worldQQ;
+        this.feishu = active.worldFeishu;
+      }
     } catch {
       // The rest of the platform must boot even when this optional receiver cannot.
       console.warn(

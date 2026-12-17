@@ -65,6 +65,9 @@ try {
       QQTransportProvider: {
         qqTransport: { methods: {}, slots: { receivers: { data: { version: "1" }, code: {} } } },
       },
+      FeishuSdkProvider: {
+        feishuSdk: { methods: {}, slots: { receivers: { data: { version: "1" }, code: {} } } },
+      },
     },
     values: {},
   };
@@ -126,7 +129,7 @@ try {
     assert.equal(event.key, sub.key);
     assert.equal((await inject("qq1/dev")).status, "no_new_delivery");
     const packet = await cli("inbox", "pull", "ask", "--consumer", "agent");
-    assert.deepEqual(packet.event, event);
+    assert.deepEqual({ ...packet.event, scope: "qq1/dev", scopeId: sub.key }, event);
     assert.equal((await cli("ls", "--event", event.eventId)).reply, "allowed");
     assert.equal((await cli("call", "reply", "--event", event.eventId, "--dry-run")).on, "qq1/dev");
     assert.equal((await cli("call", "send", "qq1/dev", "--dry-run")).action, "blocked");

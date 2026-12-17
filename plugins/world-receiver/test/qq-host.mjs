@@ -3,6 +3,7 @@
 import { bootModules, moduleDefOf } from "@prismshadow/penguin-core/kernel";
 import { readPluginTable } from "@prismshadow/penguin-core";
 import { HotResources } from "../../../packages/hmr/src/resources.ts";
+import { FeishuSdkProvider } from "../../../library/messaging/dist/feishu-connector.js";
 import { QQTransportProvider } from "../../../library/messaging/dist/qq-connector.js";
 import { randomBytes } from "node:crypto";
 import { cp, mkdtemp, readFile, rm } from "node:fs/promises";
@@ -13,7 +14,7 @@ import { once } from "node:events";
 import { createServer } from "node:net";
 import assert from "node:assert/strict";
 
-export async function host(world, config, run) {
+export async function host(world, config, run, feishuConfig) {
   const source = resolve(world, "src");
   const root = await mkdtemp(join(tmpdir(), "receiver-qq-"));
   const resources = new HotResources();
@@ -31,7 +32,13 @@ export async function host(world, config, run) {
     delete process.env.PENGUIN_WORLD_DEMO;
     process.env.WORLD_PORT = String(port);
     process.env.WORLD_TOKEN = randomBytes(32).toString("hex");
-    process.env.PENGUIN_WORLD_QQ = JSON.stringify(config);
+    for (const [k, v] of [
+      ["PENGUIN_WORLD_QQ", config],
+      ["PENGUIN_WORLD_FEISHU", feishuConfig],
+    ]) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = JSON.stringify(v);
+    }
     const table = readPluginTable(root);
     const platform = JSON.parse(
       await readFile(new URL("../../../packages/server/src/ifaces.json", import.meta.url), "utf8"),
@@ -57,17 +64,19 @@ export async function host(world, config, run) {
           requires: {},
           provides: {},
           contributes: {},
-          children: ["QQTransportProvider", "WorldReceiver"],
+          children: ["QQTransportProvider", "FeishuSdkProvider", "WorldReceiver"],
         },
         create: () => ({ api: {} }),
-        children: [QQTransportProvider, plugin.modules[0]].map((c) =>
+        children: [QQTransportProvider, FeishuSdkProvider, plugin.modules[0]].map((c) =>
           moduleDefOf(c, { manifests }),
         ),
       },
       { resources, ifaces, published },
     );
     const receiver = tree.api("WorldReceiver", "WorldReceiver").receiver;
-    assert.ok(receiver.accepts(config.appId), "receiver disabled");
+    const feishu = tree.api("WorldReceiver", "WorldReceiver").feishu;
+    if (config) assert.ok(receiver.accepts(config.appId), "receiver disabled");
+    if (feishuConfig) assert.ok(feishu.accepts(feishuConfig.appId), "feishu disabled");
     const { transport } = tree.api("QQTransportProvider", "qqTransport");
     const call = async (action, params = {}) => {
       const r = await fetch("http://127.0.0.1:" + port + "/v1", {
@@ -84,11 +93,17 @@ export async function host(world, config, run) {
       assert.equal(packet.simulated, false);
       return packet.data;
     };
-    await run({ receiver, transport, call });
+    await run({ receiver, transport, call, feishu });
   } finally {
     tree?.dispose();
     resources.disposeAll();
-    for (const key of ["PENGUIN_WORLD_DEMO", "PENGUIN_WORLD_QQ", "WORLD_PORT", "WORLD_TOKEN"]) {
+    for (const key of [
+      "PENGUIN_WORLD_DEMO",
+      "PENGUIN_WORLD_QQ",
+      "PENGUIN_WORLD_FEISHU",
+      "WORLD_PORT",
+      "WORLD_TOKEN",
+    ]) {
       if (saved[key] === undefined) delete process.env[key];
       else process.env[key] = saved[key];
     }
