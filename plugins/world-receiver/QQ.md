@@ -62,6 +62,17 @@
 
 **离线复核**　在仓库根目录编译 messaging 和插件后，运行 `node plugins/world-receiver/test/qq-smoke.mjs ../world-im`。回环使用真实插件、内核和 WebSocket 协议，QQ HTTPS 为模拟响应。覆盖同标识群私聊、重连、撤权、接收范围和查询拒绝后的零额外发送。
 
+### 双群主动消息实测
+
+2026 年 12 月 17 日晚。使用 [World W69](https://github.com/SXP-Simon/world-im/commit/9bb78718db961d81731c43d62e286eba6c2249a9) 的发送实现和 [Receiver R66](https://github.com/SXP-Simon/penguin-harness/commit/099f51fee8ccc1f70db39f4579c7b8e8ef025f53) 的插件实现。两个群各由同一个测试号点名一次。用同一条真实网关识别两条约定的测试事件，向临时宿主转交匹配的归一化事件。宿主采用原有连接的就绪状态，没有打开第二条 QQ 连接。World CLI 通过本地操作员端口执行显式权限查询和独立发送。QQ 查询和发包走真实 HTTPS，未启用自动回复或模型。
+
+| 位置 | 腾讯群状态 HTTP | 群接收范围 | QQ 允许主动 | 本地允许发 | 实际结果 |
+| --- | --- | --- | --- | --- | --- |
+| 4 人对照群 | 200 | only_mention | 否 | 否 | 仅查，0 次消息 POST |
+| 5 人实验群 | 200 | all | 是 | 是 | 发送前再次确认，1 次 POST，HTTP 200，有消息标识，客户端在对应群看到机器人发出的 S52 |
+
+两次点名仅用于定位，并未给主动发送接口传入入站消息编号或事件编号。此轮不修改群设置。对照群没有发起消息请求，不能据此声称压测过平台拒绝。没有测试高频配额、长时间无互动、其他应用或定时任务。
+
 ## 兼容的路径设置
 
 使用 World W27 或更高版本时，可以在 PENGUIN_WORLD_QQ 的 appId 同级设置 `"alias":"qq1"`，用 `world ls qq1` 查子级。未配置时沿用 qq。改名只改变可读路径，账号和会话标识保持稳定。插件仍按单个 appId 绑定网关。

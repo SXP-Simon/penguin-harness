@@ -1,5 +1,7 @@
 # World 与 Penguin 的联合验证
 
+最新 QQ 验收见[双群主动消息实测](QQ.md#双群主动消息实测)与[按会话配置权限](QQ.md#主动文本与权限)。下文保留前一轮固定版本的联合构建结果。
+
 [架构图](https://github.com/SXP-Simon/world-im/blob/feat/cli-events/ARCHITECTURE.md) · [账号与具体绑定](https://github.com/SXP-Simon/penguin-harness/blob/feat/world-trigger/plugins/world-trigger/IM-HOOK.md) · [安装和回退](HOST.md) · [QQ 真机记录](AGENT-BENCH.md)
 
 **先选希望验证的边界。** 下列复跑脚本只会使用虚构消息和模拟平台。普通检查使用本地模型替身或完全不调用模型。最后一组需要主动指定模型配置，会产生模型调用。它们不会登录 QQ 或飞书，也不会替换日用桌面安装。
