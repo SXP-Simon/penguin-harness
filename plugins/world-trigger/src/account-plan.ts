@@ -1,6 +1,6 @@
 import type { Call } from "./dispatch.js";
 import { check, digest, identifier, scopeIdentity } from "./delivery.js";
-import { pathOf, type Hook } from "./hooks.js";
+import { pathOf, type Hook, type Cursor } from "./hooks.js";
 import { originAllowed, type OutputResource } from "./output-policy.js";
 
 type Root = { on: string; bot: string; platform: string };
@@ -65,6 +65,7 @@ export type AccountRule = {
   back: "none" | "origin";
 };
 export type Entry = {
+  after?: Cursor;
   key: string;
   scope: string;
   state: "pending" | "allocating" | "managed" | "paused";

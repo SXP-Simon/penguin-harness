@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { Accounts } from "./accounts.js";
 import { randomUUID } from "node:crypto";
 import { check, identifier } from "./delivery.js";
 import { plan, type Destination, type Presentation } from "./output-policy.js";
@@ -43,6 +44,7 @@ function valid(spec: HookInput) {
 
 // One project per file. Never open a legacy Trigger store as a Hook database.
 export class Hooks {
+  readonly accounts: Accounts;
   private readonly db: DatabaseSync;
   constructor(file: string, project: string) {
     identifier(project);
@@ -70,7 +72,7 @@ export class Hooks {
         }
         check(
           this.db.prepare("PRAGMA application_id").get()?.application_id === 0x494d4831 &&
-            [1, 2].includes(Number(this.db.prepare("PRAGMA user_version").get()?.user_version)),
+            [1, 2, 3].includes(Number(this.db.prepare("PRAGMA user_version").get()?.user_version)),
           "not_hook_database",
         );
         check(this.db.prepare("SELECT id FROM project").get()?.id === project, "wrong_project");
@@ -86,6 +88,12 @@ export class Hooks {
           CREATE TABLE IF NOT EXISTS rotations (
             event TEXT PRIMARY KEY,hook TEXT NOT NULL,state TEXT NOT NULL,result TEXT);
         `);
+      });
+      this.accounts = new Accounts(this.db, {
+        transaction: (fn) => this.change(fn),
+        list: () => this.list(),
+        next: (name) => this.next(name),
+        install: (input, before, owner) => this.write(input, before, false, owner),
       });
     } catch (e) {
       this.db.close();
@@ -145,10 +153,29 @@ export class Hooks {
       const before = this.get(input.name);
       if (before) check(before.version === expected, "stale_hook");
       else check(expected === undefined, "missing_hook");
+      check(!this.accounts.find(input.name), "name_in_use");
+      if (before?.managedBy) this.accounts.pause(before.key);
+      if (!input.observe && input.on !== "none") {
+        check(
+          !this.list().some((h) => h.key === input.key && h.managedBy && h.id !== before?.id),
+          "pin_existing_binding",
+        );
+        this.accounts.pause(input.key);
+      }
       return this.write(input, before, shareContext);
     });
   }
-  private write(input: HookInput, before: Hook | undefined, share: boolean) {
+  private next(name: string) {
+    return Number(
+      this.db
+        .prepare(
+          "INSERT INTO generations VALUES (?,1) ON CONFLICT(name) DO UPDATE SET version=version+1 RETURNING version",
+        )
+        .get(name)?.version,
+    );
+  }
+  private write(input: HookInput, before: Hook | undefined, share: boolean, managedBy?: string) {
+    valid(input);
     const { name, scope, session, key, kind, on, observe, back } = input;
     const id = before?.id ?? randomUUID();
     const format = plan(input);
@@ -159,7 +186,8 @@ export class Hooks {
       format.markdown ||
       format.split === "line"
     )
-      this.db.exec("PRAGMA user_version=2");
+      if (this.db.prepare("PRAGMA user_version").get()?.user_version === 1)
+        this.db.exec("PRAGMA user_version=2");
     if (back === "origin")
       check(
         !this.db
@@ -193,16 +221,12 @@ export class Hooks {
       );
       this.db.prepare("INSERT OR IGNORE INTO contexts VALUES (?,?)").run(session, key);
     }
-    const row = this.db
-      .prepare(
-        "INSERT INTO generations VALUES (?,1) ON CONFLICT(name) DO UPDATE SET version=version+1 RETURNING version",
-      )
-      .get(name);
     const hook: Hook = {
+      ...(managedBy ? { managedBy } : {}),
       ...(input.after ? { after: cursor(input.after) } : {}),
       name,
       id,
-      version: Number(row?.version),
+      version: this.next(name),
       scope,
       key,
       kind,
@@ -223,7 +247,13 @@ export class Hooks {
   }
   remove(name: string, version: number) {
     return this.change(() => {
+      const rule = this.accounts.find(name);
+      if (rule) {
+        this.accounts.remove(rule, version);
+        return { removed: name, version };
+      }
       const hook = this.current(name, version);
+      if (hook.managedBy) this.accounts.pause(hook.key);
       this.db.prepare("DELETE FROM hooks WHERE id=?").run(hook.id);
       return { removed: name, version };
     });
@@ -366,7 +396,7 @@ export class Hooks {
       check(next !== h.session, "unchanged_session");
       return this.change(() => {
         check(this.matches(h) && eligible(), "stale_hook");
-        const updated = this.write({ ...h, session: next }, h, false);
+        const updated = this.write({ ...h, session: next }, h, false, h.managedBy);
         if (event !== undefined)
           this.db
             .prepare("UPDATE rotations SET state='completed',result=? WHERE event=?")
