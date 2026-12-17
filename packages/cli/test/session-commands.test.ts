@@ -58,6 +58,63 @@ const out = () => stdout.join("");
 const err = () => stderr.join("");
 const patches = () => server.requests.filter((r) => r.method === "PATCH");
 
+describe("penguin session create", () => {
+  it("returns only a full id and never starts a Task or reuses the latest session", async () => {
+    const old = server.addSession({});
+    expect(await cli(["session", "create"])).toBe(0);
+    const id = out().trim();
+    expect(server.sessions.size).toBe(2);
+    expect(id).not.toBe(old.sessionId);
+    expect(server.sessions.has(id)).toBe(true);
+    const writes = server.requests.filter((r) => r.method !== "GET");
+    expect(writes).toHaveLength(1);
+    expect(writes[0]?.path).toMatch(/\/agents\/default_agent\/sessions$/);
+    expect(writes[0]?.body).toEqual({
+      client: "cli",
+      workspace: process.cwd(),
+      approvalMode: "deny-all",
+    });
+  });
+
+  it("supports explicit project, agent, approval mode and model and prints machine-readable output", async () => {
+    expect(
+      await cli([
+        "session",
+        "create",
+        "--project-id",
+        "test",
+        "--agent-id",
+        "ema",
+        "--approve",
+        "always-ask",
+        "--provider",
+        "sample",
+        "--model-id",
+        "example",
+        "--json",
+      ]),
+    ).toBe(0);
+    const result = JSON.parse(out());
+    expect(result).toEqual({ sessionId: [...server.sessions.keys()][0] });
+    expect(
+      server.requests.find((r) => r.path === "/api/projects/test/agents/ema/sessions")?.body,
+    ).toMatchObject({ approvalMode: "always-ask", modelId: "example", provider: "sample" });
+  });
+
+  it("refuses half a model reference before creation", async () => {
+    expect(await cli(["session", "create", "--model-id", "missing-provider"])).toBe(1);
+    expect(server.sessions.size).toBe(0);
+    expect(out()).toBe("");
+  });
+
+  it("does not invent a session id if the project has no usable default", async () => {
+    server.defaultModel = null;
+    expect(await cli(["session", "create", "--json"])).toBe(1);
+    expect(server.sessions.size).toBe(0);
+    expect(out()).toBe("");
+  });
+});
+
 describe("penguin session rename", () => {
   it("renames the Session an explicit id names, with a PATCH that carries only the title", async () => {
     const s = server.addSession({ sessionId: "session-2026-08-25-11-00-00-feed0001" });
