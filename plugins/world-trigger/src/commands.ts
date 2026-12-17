@@ -21,7 +21,7 @@ export async function readPacket(input: AsyncIterable<Uint8Array>) {
   }
 }
 
-// The operator selects a project-local simulation file. No chat command can mutate it.
+// The operator selects a project-local routing file. No chat command can mutate it.
 export function registerTrigger(
   root: Command,
   write: (out: string) => void,
@@ -61,7 +61,7 @@ export function registerTrigger(
         r.close();
       }
     });
-  sub("list", "List simulated bindings").action((opts) => run(opts.db, (r) => r.list()));
+  sub("list", "List routing bindings").action((opts) => run(opts.db, (r) => r.list()));
   sub("set <name>", "Bind a channel key to a session alias")
     .requiredOption("--on <key>", "Stable World channel key")
     .requiredOption("--event <match>", "mention or message")
