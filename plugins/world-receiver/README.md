@@ -1,12 +1,12 @@
 # World Receiver · Penguin Server 开发插件
 
-当接收端需要比命令进程活得久时，由 Penguin Server 加载此组件。客户端可以是脚本、其他 Agent 或 Penguin。插件默认关闭、未预装、未发布。首版只承载本机模拟运行时。
+当接收端需要比命令进程活得久时，由 Penguin Server 加载此组件。客户端可以是脚本、其他 Agent 或 Penguin。插件默认关闭、未预装、未发布。支持本机演练和 [QQ 限定范围收件](QQ.md) 两种互斥模式。
 
 ```text
 短命令 World CLI  ── ls / watch / call ──┐
                                         │  127.0.0.1
 Penguin Server                          │
-  WorldReceiver ── 启停与端口 ── World 模拟接收端 ── 合成 QQ / Telegram
+  WorldReceiver ── 启停与端口 ── World 运行时 ── QQ 网关或模拟输入
                                         │
                             独立订阅 → 投递 → Trigger
                                              会话选择与回传预演
@@ -45,4 +45,4 @@ node plugins/world-receiver/test/host-smoke.mjs ../world-im ../penguin-world-tri
 3. 启动开发服务器前仅为该进程设置 `PENGUIN_WORLD_DEMO=1`、随机 `WORLD_TOKEN` 和 `WORLD_PORT`。令牌为 32–128 个字母、数字、下划线或连字符。端口默认 17473。客户端只需同一令牌和端口。不要在命令参数、配置文件或聊天中传递令牌。此时无需另起 `world serve`。
 4. 从 World 目录执行 `node src/cli.mjs ls --json`。如果模块缺失、令牌无效或端口冲突，服务端会输出不含敏感参数的警告。修正后重新加载。禁用时移除启用变量并重启专用服务器。
 
-**边界**　测试令牌只能区分持有者，无法区分不同项目或不同 Agent。联测脚本只把投递传给 Trigger，刻意不传令牌。当前没有真实平台连接、持久游标或跨进程账号锁。完整卸载或重启会清空内存，热更新中先卸载再启动也可能丢失事件。进入真实账号测试前需要实现按项目和账号授权、断线恢复和接收端独占。
+**边界**　测试令牌只能区分持有者，无法区分不同项目或不同 Agent。联测脚本只把投递传给 Trigger，刻意不传令牌。QQ 连接沿用原驱动的重连逻辑，没有持久游标或跨进程账号锁。完整卸载或重启会清空内存，热更新中先卸载再启动也可能丢失事件。仅在隔离环境测试，避免其他进程同时使用同一账号。
