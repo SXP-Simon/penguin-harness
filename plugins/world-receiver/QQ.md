@@ -58,6 +58,14 @@ await groupProbe(world, credentials, [
 
 ### 语音转写验证
 
+从本仓库根目录执行，需先构建 messaging 和 Receiver，并提供配套 World、Trigger 的可信检出目录。
+
+```powershell
+node --import tsx plugins/world-receiver/test/qq-voice-smoke.mjs ../world-im ../penguin-world-trigger
+```
+
+这个测试串起真实归一化、Receiver 插件、World 本地 API 和 Trigger 路由。网关、模型和回信出口用替身。私聊和群聊故意复用相同标识与消息号，检查两轮合成语音不串会话，重复投递只处理一次，非点名被挡在仅点名群之外。没有向 QQ 发送消息或请求模型。
+
 QQ 语音附件的 asr_refer_text 可通过 media.read 读取。模拟测试覆盖 voice 与 audio/silk、没有录音链接、纯空白、无关文件伪装成转写、多段顺序和每段最多 8000 个 UTF-16 码元。空白或缺失保留空位，供 Trigger 提示用户补文字。回环用例同时验证其他消费者和确认后的原消费者都不能读取。未进行真机录音，不能据此判断账号的转写可用率或准确率。
 
 ### 接收范围与模型验证
