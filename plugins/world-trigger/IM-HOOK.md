@@ -4,6 +4,49 @@
 
 一条消息绑定（Binding）保存一个位置和一个会话的收发规则。消息位置由 World 提供，Session 及历史由 Penguin 保存。两个方向都可以列出绑定。关闭命令行不会解除关系。`world hook` 是兼容入口，Hook 也保留在执行器和配置字段名中。正式桌面安装不随开发分支更新。
 
+## 先给 Agent 接一个账号
+
+账号规则决定哪些**已经批准的位置**可以在首次提及时分配会话。具体绑定决定某一个位置由哪个 Session 接收，以及能否回发。管理员可以从账号开始，也可以跳过这一步，直接建立具体绑定。两种方式复用同一个平台连接。
+
+### 确认范围并启用
+
+1. 使用可信项目的 Penguin Server、CLI 和 Worker。一个 Worker 固定项目、Agent 和工作区。首次保存账号规则前，停写并备份绑定数据库。保存后数据库为 v3，删除规则也不降级。
+2. 在 Receiver 配置的**具体群或话题**显式设置 `"autoSession": true`。QQ 群必须由新接收端独占。私聊、只发位置和未点名的普通消息不参与当前的自动分配。私聊可手动绑定并选择 `--on message`。
+3. 管理员预览账号，核对 `agent`、每行 `scope` 和 `key`、原处回复资格 `reply`，以及将移除的 `removed`。管理员令牌与 Agent 的当前任务令牌分离。预览不创建会话。
+
+```sh
+world binding ls --accounts --json
+world binding ls --account fs1 --json
+world binding set team --scope fs1 --agent ema --selection <本次预览的selection> --on mention --back origin
+world binding ls --scope fs1/team/thread/42 --status
+```
+
+- `--selection` 确认**整批预览**。不能用它选择预览中的任意子集。想先试一个话题，可以只让该话题声明 `autoSession`，或直接手动绑定。新增位置不会自行加入既有规则。
+- 新规则只能指向当前宿主配置的 Agent。自动分配固定接收提及。默认 `--back none`，回原处需明确选择 `origin`，且每个将接管的位置都允许原处回复。已有具体手动绑定优先，独立旁听不参与抢答。
+- 已有规则重新保存时重新预览，附上 `--if-version <rule.version>` 和完整设置。出现 `selection_changed` 或 `stale_hook` 时重新展示差异，不能静默替用户接受。删除整条规则只移除其仍管理的具体绑定，保留手动绑定、会话与历史。
+
+### 一个话题的状态
+
+| 预览的 state | 当前含义 | 下一步 |
+| --- | --- | --- |
+| `new` | 位置符合适配器声明，尚未纳入 | 预览确认后保存 |
+| `pending` | 等候首个合格事件 | 收到新的、直接点名的原始非空文本后才分配。附件、引用、重放和首条 `/new` 不用于首次分配 |
+| `allocating` | 已预留，创建尚未确认 | 暂不重试。若重启后仍滞留，先查空会话和请求结果。可手动关联确认过的会话 |
+| `managed` | 已有 `managedBy` 指向该规则的具体绑定 | 后续沿用原会话。`/new` 更换会话后仍由原规则管理 |
+| `fixed` | 用户已经指定具体会话 | 管理员按具体绑定的名称、版本更换，账号规则不覆盖 |
+| `paused` | 该位置停止自动分配 | 明确恢复后从新的收件位置等待下一次提及 |
+
+```sh
+world binding set team --pause <话题key> --if-version <账号规则版本>
+world binding set team --resume <话题key> --if-version <最新规则版本>
+world binding set <具体绑定名> --session <用户指定的Session> --if-version <具体绑定版本>
+world binding rm team --if-version <最新规则版本>
+```
+
+以上是独立的操作示例。暂停只移除当前自动关系，不删除旧会话，也不会中断相邻话题正在创建的会话。指定已有会话会把该位置变成手动管理。若要恢复账号默认，先移除手动绑定，再在账号预览中确认该位置已暂停并执行 `--resume`。未纳入的地点需要重新预览保存。自动绑定移除后也保持暂停，避免下一条提及立刻重建。
+
+**模型调用边界。** 配套 CLI 给 IM 发起的直接任务附加本地初始标题 `IM · <会话散列前八位>`。配套 Server 仅在标题为空时采用它，以免再把首条正文交给标题模型。现有人工标题保留。旧 Server 可能忽略此字段。对照使用 4 个任务，标题请求从 3 降至 0，见[离线复现](https://github.com/SXP-Simon/penguin-harness/blob/feat/world-receiver/plugins/world-receiver/VERIFICATION.md)。普通问答仍需模型，工具也可能发起额外轮次。
+
 ## 先选会话，也可以先选位置
 
 在可信的本机环境使用已构建的 `node packages/cli/dist/penguin.js` 和 [World CLI](https://github.com/SXP-Simon/world-im/blob/feat/cli-events/README.md) 的 `node src/cli.mjs`。下文分别简写为 `penguin` 和 `world`。先按 [Receiver 配置](https://github.com/SXP-Simon/penguin-harness/blob/feat/world-receiver/plugins/world-receiver/HOST.md) 启用同一项目的本地服务。不要用线上项目练习。以下名字、路径及会话都是占位示例。
@@ -129,7 +172,7 @@ penguin im serve --db ./project-im.db --project-id <project> --agent-id <agent> 
 | stale_hook、reply_not_available、input_expired | 检查绑定版本、是否已显式答复及当前回调有效期 |
 | reply_unconfirmed | 发送结果不明，先核对原群，不自动重试或转用其他会话 |
 
-**回退前先处理数据库。** 首次启用扩展输出策略前停掉 Worker，备份数据库和相关文件。扩展策略会将 `PRAGMA user_version` 升到 2，旧版拒绝打开。退回旧版本时恢复相应备份，不要手改版本号。备份之后的去重记录不会自动恢复，不要重放旧投递。
+**回退前先处理数据库。** 首次启用扩展输出或账号规则前停掉 Worker，备份数据库和相关文件。扩展策略从 v1 升到 v2，保存账号规则会将 `PRAGMA user_version` 升到 3，旧版拒绝打开。退回旧版本时恢复相应备份，不要手改版本号。备份之后的去重记录不会自动恢复，不要重放旧投递。
 
 先停止 im serve，再按 Receiver 指南恢复原接收方式。保留数据库和会话。早期 trigger 数据库与此处的 Hook 数据库相互独立，不自动转换，不能共用文件或同时消费同一队列。进程退出不会保留观察正文或网关积压消息。任务提交、切换和发送采用持久去重，无法确认的操作不会自动重试，这可能留下未回复的请求。
 
