@@ -1,10 +1,27 @@
-# QQ 收件迁移与验证
+# QQ 收件、原消息回复与验证
+
+## 独占回复与真机验收
+
+保持默认只读配置可继续使用下方原桥流程。希望交给 [Trigger #2](https://github.com/SXP-Simon/penguin-harness/pull/2) 的单个会话，在 channels 对应项内增加 `"reply":{"subscription":"ask","consumer":"agent"}`，配合支持原消息回复的 World W18 或后续版本，重启专用服务后检查 status 的 mode 为 qq-origin-reply，以及 ls 对应资源的 reply。按下面的示例准备指纹。
+
+独占会话即使无人拉取也不回退到旧桥。先启动消费者，只有收到的群点名和私聊文本进入此路径。每个消息回调仅在原连接内有效，绑定原始消息与目标，最多一次，60 秒后过期。移除 reply 并重启恢复原桥。若插件初始化失败或根本没启用，原桥仍可能工作。
+
+12 月 17 日第二阶段使用一个测试号。一个已登录测试号，私聊 D41、两个群点名 E52 和 F63。QQ 客户端逐项看到对应回执。三条真实 Task 使用三个不同的 Session，三次确认后收件箱为空，接收端中断与拒收计数均为 0，最后回到 idle。 首次漏建 Trigger 绑定，第一条五人群请求未执行，增加绑定检查后复测成功。使用独立内核宿主和本机 Penguin 服务，没有替换已安装客户端。此轮用户侧共发十条，包括两次范围识别各三条和四次测试问题，机器人共回三条。未验证多账号并发。
+
+### 合成网关接真实模型
+
+按下方步骤构建，另准备构建好的 Trigger CLI、可访问的本地 Penguin 端口和专用无工具 Agent。下面脚本会调用两次模型，创建一个 Session，保留本地路由库和服务记录。它不会登录 QQ 或发到真实聊天。最后可按需追加 provider 和 model 两个参数。
+
+```powershell
+$env:WORLD_MODEL_SMOKE = '1'
+node plugins/world-receiver/test/task-smoke.mjs ../world-im ../penguin-world-trigger/packages/cli/dist/penguin.js 7364 default_project text_only
+```
 
 ## 连接由谁管理
 
 已有 QQ 绑定按原来的启用、停用流程工作。管理员为本机配置一个 App ID 及允许的会话。对这个账号，`QQTransportProvider.receivers` 把一次性开连接的函数交给 WorldReceiver。插件管理连接的占用与释放，原 Transport 仍负责凭据、令牌刷新、心跳与恢复。未选择的账号走原路径。**不要再启动另一份登录同一机器人的服务器。**
 
-一条网关连接上有两个去向。
+在默认只读模式下，一条网关连接上有两个去向。
 
 - 原 QQConnector 收到原始的标准化消息，保持原有回复、附件和额度处理。正常服务器里原机器人可能继续回复。
 - World 只订阅管理员指定的私聊和群点名。它只收到精简字段，输出按频道处理的标识和文字。没有 AppSecret、签名下载地址、引用、附件或者发信接口。未授权会话不进入收件箱。媒体专用消息可能只有空文字。
@@ -42,7 +59,7 @@ node plugins/world-receiver/test/qq-smoke.mjs ../world-im
 {"appId":"12345","channels":[{"name":"dev","kind":"group","peer":"0000000000000000000000000000000000000000000000000000000000000000"}]}
 ```
 
-## 2026-12-17 真机结果
+## 2026-12-17 第一阶段只读结果
 
 在独立测试进程中装配实际内核、QQTransportProvider 与插件。使用已授权绑定，未运行桌面、模型和回复逻辑。没有修改绑定或持久化测试范围。测试结束均主动关连接。
 
