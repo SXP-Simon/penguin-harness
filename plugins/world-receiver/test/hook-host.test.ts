@@ -51,6 +51,26 @@ afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
+test("optional Agent tool enrollment requires both a trusted path and a separate credential", () => {
+  const { env } = setup();
+  expect(hookPlan(env).env.WORLD_AGENT_TOKEN).toBeUndefined();
+  const token = "t".repeat(48),
+    entry = resolve("agent.mjs");
+  const options = { ...env, WORLD_AGENT_TOKEN: token, WORLD_AGENT_ENTRY: entry };
+  const plan = hookPlan(options);
+  expect(plan.env.WORLD_AGENT_ENTRY).toBe(entry);
+  expect(plan.env.WORLD_AGENT_TOKEN).toBe(token);
+  expect(plan.args).not.toContain(token);
+  for (const override of [
+    { WORLD_AGENT_TOKEN: undefined },
+    { WORLD_AGENT_ENTRY: undefined },
+    { WORLD_AGENT_ENTRY: "relative" },
+    { WORLD_AGENT_TOKEN: env.WORLD_TOKEN },
+    { WORLD_AGENT_TOKEN: env.WORLD_HOOK_TOKEN },
+    { PENGUIN_API_TOKEN: token },
+  ])
+    expect(() => hookPlan({ ...options, ...override })).toThrow();
+});
 test("the worker only receives local connection data, not platform or API secrets", () => {
   const { env } = setup();
   const plan = hookPlan(env);

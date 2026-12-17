@@ -30,6 +30,12 @@ export function hookPlan(env: NodeJS.ProcessEnv) {
   const control = port(env.WORLD_HOOK_PORT ?? "17474");
   const token = required(env.WORLD_HOOK_TOKEN, secret);
   const world = required(env.WORLD_TOKEN, secret);
+  let agentEnv: NodeJS.ProcessEnv = {};
+  if (env.WORLD_AGENT_ENTRY !== undefined || env.WORLD_AGENT_TOKEN !== undefined) {
+    const tool = required(env.WORLD_AGENT_TOKEN, secret);
+    if ([token, world, env.PENGUIN_API_TOKEN].includes(tool)) throw Error("agent_token_conflict");
+    agentEnv = { WORLD_AGENT_ENTRY: path(env.WORLD_AGENT_ENTRY), WORLD_AGENT_TOKEN: tool };
+  }
   if (
     new Set([host, runtime, control]).size !== 3 ||
     token === world ||
@@ -66,6 +72,7 @@ export function hookPlan(env: NodeJS.ProcessEnv) {
     WORLD_TOKEN: world,
     PENGUIN_IM_PORT: control,
     PENGUIN_IM_TOKEN: token,
+    ...agentEnv,
     ...(env.PENGUIN_IM_GRANTS ? { PENGUIN_IM_GRANTS: env.PENGUIN_IM_GRANTS } : {}),
   };
   return { args, env: childEnv, port: Number(control) };
