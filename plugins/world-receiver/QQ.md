@@ -1,8 +1,8 @@
 # QQ 收件、原消息回复与验证
 
-## 挂到 Penguin 的三条 Hook
+## 在 Penguin 配置三条消息绑定
 
-从 [双群实测](HOOK-BENCH.md) 看实际结果。从 [IM Hook 指南](https://github.com/SXP-Simon/penguin-harness/blob/feat/world-trigger/plugins/world-trigger/IM-HOOK.md) 看服务启动、命令、版本检查及回滚。这里使用 World W37 以后的接口。两个分支的角色不同，#3 提供服务端和原有 QQ Transport，#2 提供 CLI 和 Hook 进程，使用同一个本机 World 端口。不能同时为同一个机器人启动两条网关连接。
+从[自然语言切换](AGENT-BENCH.md)和[双群直接命令](HOOK-BENCH.md)看实际结果。按[宿主管理](HOST.md)启停执行器，使用 `world binding` 管理绑定。从 [IM Hook 指南](https://github.com/SXP-Simon/penguin-harness/blob/feat/world-trigger/plugins/world-trigger/IM-HOOK.md) 看服务启动、命令、版本检查及回滚。这里使用 World W37 以后的接口。两个分支的角色不同，#3 提供服务端和原有 QQ Transport，#2 提供 CLI 和 Hook 进程，使用同一个本机 World 端口。不能同时为同一个机器人启动两条网关连接。
 
 按下文“开发服启用与回退”准备现有 QQ 绑定、插件和 World 运行时。下面的 PENGUIN_WORLD_QQ 为示例，替换 appId、群指纹和获准控制人的指纹。配置里不含 QQ 密钥。
 
@@ -42,7 +42,7 @@
 
 **上线前核对**　用 `world status --json` 确认 ready。上述组合应为 qq-origin-reply。逐群检查 `world ls <scope> --json` 的 exclusive、events、actions 和可用的 reply 描述。先检查 4 人群没有 reply，再用专用测试会话建立挂载。共享只读模式下旧连接器仍可能回复，单独设置 --observe 不能关闭旧连接器。
 
-**回退**　先停止 im serve，再调整或移除本机专用范围配置并重启 Receiver。恢复旧路径前先核对其是否会处理真实消息。不要删除旧 Session 和历史。下文保留了按开发阶段记录的实测结果。
+**回退**　先停止托管的 Worker 或手动 im serve，再调整或移除本机专用范围配置并重启 Receiver。恢复旧路径前先核对其是否会处理真实消息。不要删除旧 Session 和历史。下文保留了按开发阶段记录的实测结果。
 
 ## 兼容的路径设置
 
