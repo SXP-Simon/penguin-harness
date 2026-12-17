@@ -1,5 +1,21 @@
 # Penguin Trigger · World IM 投递与任务
 
+## 群消息和媒体的使用范围
+
+配合 [Receiver 的 QQ 配置](https://github.com/SXP-Simon/penguin-harness/blob/feat/world-receiver/plugins/world-receiver/QQ.md)，保留群规则的 `--event mention`。若需要观察普通群消息，在 Receiver 逐群开启 receive=all，用另外的 World 订阅或 watch 查看。一次性执行器遇到未点名的群消息返回 observation_only，不下载、不启动模型、不确认。请勿让这个执行器充当普通消息订阅的消费者。
+
+按下例使用 ask 和 agent 时，在对应频道加 `"media":{"subscription":"ask","consumer":"agent"}`。若还需要原处回复，则 reply 与 media 两项使用相同的订阅和消费者。媒体仅在原投递有效时按需读取，CLI 不接受用户自填媒体 URL。
+
+- 图片以原生 image_url 内联输入进入 Task。需要模型有视觉能力。群里的发言人和正文仍分别保留。
+- 语音只能使用平台提供的转写。时间和人名需留意转写误差。文件支持有限大小的 UTF-8 文本。不支持或不可读的附件有明确占位，不能用占位推断内容。
+- 路由库不保存附件正文。Penguin 自身会记录会话，模型也会收到已授权的内容。缺少配置或读取过期时不应自动改用其他会话。当前仍只支持文本回执。
+
+### 12 月 17 日补充验证
+
+一个测试号，两个群的 @ 对照均收到，普通消息均未观察到。私聊文本文件逐字匹配。初次图片下载被本地域名规则拦截，补齐 QQ NT 域名后，用新私聊图片的真实事件在本机交给 Receiver 和 World，下载 PNG 与原图逐字节一致。未开群权限，未录音或自动回复。
+
+合成入站接真实模型。隔离 Penguin 连续两次识别图标方向、转写数字和文件数字，返回「右-37-62」「右-48-73」，沿用同一 Session。未验证真实音频转写质量。 复跑入口为 Receiver 分支的 `plugins/world-receiver/test/task-smoke.mjs`，设置 WORLD_MODEL_SMOKE=1 和 WORLD_MEDIA_SMOKE=1。
+
 ## 真实收件与原处回复
 
 一个操作员、一个可信的本地 World 实例、每个项目一份本地路由库。构建步骤见下方。使用 [Receiver #3](https://github.com/SXP-Simon/penguin-harness/pull/3) 配合 World 的原消息回程。在独立服务中准备无工具、插件、记忆、密钥、技能、钩子、工作台或日程的文本 Agent，指定可用默认模型。执行真实 Task 会调用模型并在 Penguin 产生会话记录。只接入已获处理授权的聊天。
