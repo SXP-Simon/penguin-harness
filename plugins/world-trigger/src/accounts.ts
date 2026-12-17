@@ -142,6 +142,34 @@ export class Accounts {
       return rule;
     });
   }
+  // Change one reviewed position. This must not re-enrol other positions
+  // added to the adapter, or repoint a manually chosen conversation.
+  toggle(name: string, version: number, key: string, after?: Cursor) {
+    return this.access.transaction(() => {
+      const rule = this.find(name);
+      check(rule && rule.version === version, "stale_hook");
+      const e = rule.entries.find((r) => r.key === key);
+      check(e, "outside_account");
+      const at = this.access.list().filter((h) => h.key === key && !h.observe && h.on !== "none");
+      check(
+        at.every((h) => h.managedBy === name),
+        "fixed_binding",
+      );
+      if (after) {
+        check(e.state === "paused" && !at.length, "not_paused");
+        e.state = "pending";
+        e.after = after;
+      } else {
+        check(e.state !== "paused", "already_paused");
+        for (const h of at) this.db.prepare("DELETE FROM hooks WHERE id=?").run(h.id);
+        e.state = "paused";
+        delete e.after;
+      }
+      rule.version = this.access.next(name);
+      this.save(rule);
+      return rule;
+    });
+  }
   pending(): Pending[] {
     return this.list().flatMap(({ name, version, back, entries }) =>
       entries.flatMap((e) =>

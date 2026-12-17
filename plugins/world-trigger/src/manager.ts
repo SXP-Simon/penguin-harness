@@ -2,6 +2,8 @@ import type { CliCommandContext } from "@prismshadow/penguin-core/cli";
 import { check, delivery, digest, identifier, scopeIdentity } from "./delivery.js";
 import { Hooks, pathOf, cursor, type Cursor, type Hook, type Mode } from "./hooks.js";
 import { world, type Call } from "./dispatch.js";
+import { accountCatalog } from "./account-plan.js";
+import type { AccountEdit, Pending } from "./accounts.js";
 import { limits, originAllowed, type OutputResource, type Presentation } from "./output-policy.js";
 
 export type Target = { port: number; projectId: string; agentId: string; workspace: string };
@@ -19,6 +21,7 @@ export type SetHook = Presentation & {
 export type Receipt = { subscription: string; consumer: string };
 export type Feed = Receipt & { key: string; on: string; match: Mode; media: boolean };
 type Resource = OutputResource & {
+  autoSession?: boolean;
   on: string;
   channel: { kind: "private" | "group" };
   key: string;
@@ -35,7 +38,7 @@ export type Input = ReturnType<typeof delivery> & {
   canRotate: boolean;
 };
 
-export function admitted(h: Hook, e: Input) {
+export function admitted(h: Pick<Hook, "after">, e: Input) {
   return !h.after || h.after.epoch !== e.cursor.epoch || h.after.seq < e.cursor.seq;
 }
 
@@ -75,14 +78,75 @@ export class Manager {
     readonly target: Target,
     readonly session: ManageSession,
     readonly call: Call = world,
-  ) {}
+    private readonly create?: CliCommandContext["createIMSession"],
+  ) {
+    this.hooks.accounts.checkOwner(this.lease);
+  }
+  async preview(account: string) {
+    return this.hooks.accounts.preview(
+      await accountCatalog(this.call, account),
+      this.target.agentId,
+    );
+  }
+  private async approved(input: { key: string; scope: string }, back: string) {
+    const row = await this.binding(input);
+    check(row.autoSession === true && row.channel.kind === "group", "account_scope_disabled");
+    limits(row, { on: "mention", observe: false, back: back === "origin" ? "origin" : "none" });
+    return this.feed(row, "mention", back);
+  }
+  async enroll(o: AccountEdit) {
+    check(this.create, "allocation_host_required");
+    check(identifier(o.agent) === this.target.agentId, "wrong_account_host");
+    if (o.version !== undefined) positive(o.version);
+    const catalog = await accountCatalog(this.call, o.account);
+    const plan = this.hooks.accounts.preview(catalog, o.agent);
+    check(plan.selection === o.selection, "selection_changed");
+    check(!plan.rule || plan.rule.name === o.name, "account_in_use");
+    check(plan.rule?.version === o.version, "stale_hook");
+    const cursors = new Map<string, Cursor>();
+    for (const row of plan.scopes) {
+      if (row.state === "fixed" || row.state === "paused") continue;
+      const feed = await this.approved(row, o.back ?? "none");
+      check(feed.on === row.scope, "selection_changed");
+      cursors.set(row.key, await this.subscribe(feed));
+    }
+    // Catch concurrent platform configuration changes as well as DB edits.
+    return this.hooks.accounts.set(
+      o,
+      await accountCatalog(this.call, o.account),
+      this.lease,
+      cursors,
+    );
+  }
+  async toggle(name: string, version: number, key: string, enabled: boolean) {
+    const rule = this.hooks.accounts.find(name);
+    check(rule && rule.version === positive(version), "stale_hook");
+    const entry = rule.entries.find((e) => e.key === key);
+    check(entry, "outside_account");
+    if (!enabled) return this.hooks.accounts.toggle(name, version, key);
+    check(this.create, "allocation_host_required");
+    const after = await this.subscribe(await this.approved(entry, rule.back));
+    return this.hooks.accounts.toggle(name, version, key, after);
+  }
+  async provision(p: Pending, live: () => Promise<boolean>) {
+    const create = this.create;
+    check(create, "allocation_host_required");
+    await this.approved(p, p.back);
+    check(await live(), "expired_event");
+    return this.hooks.accounts.allocate(p, async () => {
+      const next = await create(this.target);
+      await this.approved(p, p.back);
+      check(await live(), "expired_event");
+      return next.sessionId;
+    });
+  }
   async resource(scope: string) {
     const row = (await this.call("ls", { on: pathOf(scope) })) as Resource;
     check(row?.on === scope && Array.isArray(row.events) && !row.dryRunOnly, "unavailable_scope");
     check(scopeIdentity(row.channel).key === row.key, "invalid_scope");
     return row;
   }
-  async binding(h: Hook) {
+  async binding(h: Pick<Hook, "scope" | "key" | "managedBy">) {
     const row = (await this.call("ls", { scopeId: h.key })) as Resource;
     check(
       row?.key === h.key &&
@@ -91,6 +155,7 @@ export class Manager {
         !row.dryRunOnly,
       "changed_scope",
     );
+    if (h.managedBy) check(row.autoSession === true, "account_scope_disabled");
     if (pathOf(row.on) !== h.scope) this.hooks.rename(h.key, row.on);
     return row;
   }
@@ -130,9 +195,10 @@ export class Manager {
     this.leases.set(subscription, f);
     return cursor(result.cursor);
   }
-  async releaseUnused() {
-    const active = this.hooks.list();
+  async releaseUnused(busy: ReadonlySet<string> = new Set()) {
+    const active = [...this.hooks.list(), ...this.hooks.accounts.pending()];
     for (const [subscription, f] of this.leases) {
+      if (busy.has(subscription)) continue;
       if (active.some((h) => h.key === f.key && h.on === f.match)) continue;
       this.leases.delete(subscription);
       // Even on disconnect, a non-renewed lease expires at the Receiver.
