@@ -64,7 +64,7 @@ test("sharing Task context requires consent even after rm; scoped observations d
   expect(h.set(chat).session).toBe("s1");
   h.close();
 });
-test("separate files and project boundaries, compare-and-swap across handles, restart", () => {
+test("separate files and project boundaries, compare-and-swap across handles, restart", async () => {
   const root = mkdtempSync(join(tmpdir(), "im-hooks-"));
   try {
     const file = join(root, "hooks.db");
@@ -73,12 +73,20 @@ test("separate files and project boundaries, compare-and-swap across handles, re
     a.set(chat);
     b.set({ ...chat, session: "s3" }, 1);
     expect(() => a.remove("chat", 1)).toThrow("stale_hook");
+    a.refuseRotation("denied");
     a.close();
     b.close();
     expect(() => new Hooks(file, "elsewhere")).toThrow("wrong_project");
     const c = new Hooks(file, "p");
-    expect(c.get("chat")?.session).toBe("s3");
-    c.close();
+    try {
+      expect(c.get("chat")?.session).toBe("s3");
+      await expect(c.rotate("chat", 2, async () => "s4", "denied")).rejects.toThrow(
+        "control_refused",
+      );
+      expect(c.get("chat")?.version).toBe(2);
+    } finally {
+      c.close();
+    }
     const old = join(root, "legacy.db");
     new Routes(old).close();
     expect(() => new Hooks(old, "p")).toThrow("not_hook_database");
@@ -97,6 +105,7 @@ test("separate claims by hook, one reply and no stale completions after rotate",
   expect(h.finish(b, "evt", true)).toBe(false);
   const next = await h.rotate("chat", 1, async () => "s3", "control");
   expect(next).toMatchObject({ version: 2, session: "s3" });
+  h.refuseRotation("control");
   expect(
     await h.rotate(
       "chat",

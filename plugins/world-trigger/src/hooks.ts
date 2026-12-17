@@ -231,6 +231,13 @@ export class Hooks {
       );
     });
   }
+  // An ineligible command is consumed too. Re-evaluating its event after a
+  // grant change or removal of a competing hook could reset another Session.
+  refuseRotation(event: string) {
+    this.db
+      .prepare("INSERT INTO rotations VALUES (?,'','refused',NULL) ON CONFLICT(event) DO NOTHING")
+      .run(identifier(event));
+  }
   async rotate(
     name: string,
     version: number,
@@ -244,6 +251,7 @@ export class Hooks {
           .prepare("SELECT state,result FROM rotations WHERE event=?")
           .get(identifier(event));
         if (previous) {
+          check(previous.state !== "refused", "control_refused");
           check(previous.state === "completed", "rotation_unconfirmed");
           const result: Hook = JSON.parse(String(previous.result));
           // A name may have been rebound to a different scope or recreated.

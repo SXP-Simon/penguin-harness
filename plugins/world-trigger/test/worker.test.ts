@@ -383,6 +383,31 @@ test("control skips old Task even during a slow turn; replays reuse rotation, ne
   expect(hooks.get("notes")?.session).toBe("s2");
   hooks.close();
 });
+test("a rejected /new cannot become eligible when grants or competing task hooks change", async () => {
+  const { m, hooks, push, cycle, session, replies } = fixture();
+  try {
+    await m.set(chat);
+    push("no-grant", "/new", { canRotate: false });
+    await cycle();
+    await m.set({ ...chat, name: "other", session: "s2", back: "none" });
+    push("ambiguous", "/new");
+    await cycle();
+    hooks.remove("other", 1);
+    for (const id of ["ambiguous", "no-grant"]) {
+      push(id, "/new");
+      await cycle();
+      expect(hooks.get("chat")).toMatchObject({ version: 1, session: "s1" });
+    }
+    push("new-request", "/new");
+    await cycle();
+    expect(hooks.get("chat")).toMatchObject({ version: 2, session: "s3" });
+    expect(session.mock.calls.filter(([x]) => x.rotate)).toHaveLength(1);
+    expect(replies).toEqual([]);
+  } finally {
+    hooks.close();
+  }
+});
+
 test("replayed quotes, model output, self events, unauthorized users and ambiguous bindings never rotate", async () => {
   const { m, hooks, push, cycle, session, replies } = fixture(async () => ({
     sessionId: "s1",

@@ -133,6 +133,7 @@ export class Worker {
       await this.rotate({ input: e, feed, hook: h });
       this.audit("rotated", h.name);
     } catch {
+      this.hooks.refuseRotation(e.eventId);
       this.audit("control_refused");
     }
   }
