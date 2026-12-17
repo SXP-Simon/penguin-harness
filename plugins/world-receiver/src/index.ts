@@ -1,6 +1,7 @@
 import { Bind, Component, type ClassCtx, type Plugin } from "@prismshadow/penguin-core/plugin";
 import { disabled, enableQQ, type Receiver } from "./qq.js";
 import { acquire } from "./receiver.js";
+import { acquireHooks } from "./hook-host.js";
 
 // A server component only. A Project installing the module cannot select arbitrary
 // code, open a port or turn on collection through chat or Project configuration.
@@ -37,6 +38,14 @@ export class WorldReceiver {
       console.warn(
         "[world-receiver] unavailable; check mode, local module, account scope, token and port",
       );
+      return;
+    }
+    if (process.env.PENGUIN_WORLD_HOOK !== undefined) {
+      try {
+        ctx.effect(await acquireHooks(ctx.resources, process.env));
+      } catch {
+        console.warn("[world-receiver] hook host unavailable; check local cli, project and ports");
+      }
     }
   }
 }
