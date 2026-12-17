@@ -15,7 +15,11 @@ type Part =
 export type FeishuObserver = {
   owns(event: FeishuInboundEvent): boolean;
   onMessage(event: FeishuInboundEvent): void;
-  onReady(client: { selfOpenId: string; send(part: Part): Promise<void> }): void;
+  onReady(client: {
+    selfOpenId: string;
+    send(part: Part): Promise<void>;
+    history?(threadId: string, limit: number): Promise<unknown>;
+  }): void;
   onError(): void;
 };
 export interface FeishuGatewayReceiver {
@@ -54,7 +58,7 @@ async function publish(api: FeishuApiClient, part: Part) {
 }
 
 // One existing SDK stream per binding. The selected receiver gets normalized
-// events and a revocable send function, never credentials or the SDK client.
+// events and revocable operations, never credentials or the SDK client.
 export function withFeishuReceivers(sdk: FeishuSdk, receivers: FeishuGatewayReceiver[]): FeishuSdk {
   if (!receivers.length) return sdk;
   return {
@@ -78,6 +82,16 @@ export function withFeishuReceivers(sdk: FeishuSdk, receivers: FeishuGatewayRece
             if (stopped || current !== generation) return;
             observer.onReady({
               selfOpenId,
+              ...(client.threadHistory
+                ? {
+                    async history(threadId: string, limit: number) {
+                      if (stopped || current !== generation) throw Error("feishu_disconnected");
+                      const data = await client.threadHistory!(threadId, limit);
+                      if (stopped || current !== generation) throw Error("feishu_disconnected");
+                      return data;
+                    },
+                  }
+                : {}),
               async send(part) {
                 if (stopped || current !== generation) throw Error("feishu_disconnected");
                 await publish(client, part);

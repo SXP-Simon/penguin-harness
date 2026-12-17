@@ -92,6 +92,28 @@ describe("Feishu receiver contribution", () => {
     expect(observer.onMessage).toHaveBeenCalledOnce();
     expect(close).toHaveBeenCalledOnce();
   });
+  it("discards in-flight thread results on disconnect and revokes the old reader", async () => {
+    const { sdk, observer, legacy, owner, api, events } = fixture();
+    let done!: (value: unknown) => void;
+    const threadHistory = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          done = resolve;
+        }),
+    );
+    Object.assign(api, { threadHistory });
+    const conn = await withFeishuReceivers(sdk, [owner]).connect(creds, legacy);
+    events().onReady!();
+    await vi.waitFor(() => expect(observer.onReady).toHaveBeenCalledOnce());
+    const read = vi.mocked(observer.onReady).mock.calls[0]![0].history!;
+    const page = read("omt_42", 10);
+    events().onError!(Error("lost"));
+    done({ items: [] });
+    await expect(page).rejects.toThrow("disconnected");
+    await expect(read("omt_42", 10)).rejects.toThrow("disconnected");
+    expect(threadHistory).toHaveBeenCalledTimes(1);
+    conn.close();
+  });
   it("rejects missing identities and late resolution after close", async () => {
     const { sdk, observer, legacy, owner, api, events } = fixture();
     api.botOpenId.mockResolvedValueOnce("");

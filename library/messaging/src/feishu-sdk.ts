@@ -88,6 +88,8 @@ export interface FeishuOutboundFile {
 export interface FeishuApiClient {
   /** Optional original-event action, independent of sending text. */
   addReaction?(messageId: string, emojiType: string): Promise<void>;
+  /** One descending thread page. Only the receiver adapter interprets the response. */
+  threadHistory?(threadId: string, limit: number): Promise<unknown>;
   /**
    * Credential check: obtains a tenant access token (no scopes needed); throws with a
    * readable reason. Resolves null — the token exchange yields no account label to
@@ -274,6 +276,14 @@ interface LarkClient {
   im: {
     v1: {
       message: {
+        list(payload: {
+          params: {
+            container_id_type: "thread";
+            container_id: string;
+            sort_type: "ByCreateTimeDesc";
+            page_size: number;
+          };
+        }): Promise<LarkResponse & { data?: unknown }>;
         create(payload: {
           params: { receive_id_type: "chat_id" };
           data: { receive_id: string; content: string; msg_type: FeishuMessageType; uuid?: string };
@@ -686,6 +696,41 @@ export function createLarkSdk(opts: LarkSdkOpts = {}): FeishuSdk {
         },
         replyCard(messageId: string, card: FeishuCard, options?: ThreadReply): Promise<void> {
           return replyContent(messageId, "interactive", card, options);
+        },
+        async threadHistory(threadId, limit) {
+          if (
+            typeof threadId !== "string" ||
+            !/^[a-zA-Z0-9_-]{1,128}$/.test(threadId) ||
+            !Number.isSafeInteger(limit) ||
+            limit < 1 ||
+            limit > 50
+          )
+            throw Error("invalid_history");
+          const refused = (code?: number) =>
+            Error(
+              code === FEISHU_SCOPE_DENIED_CODE || code === 230073
+                ? "history_denied"
+                : "history_unavailable",
+            );
+          let res;
+          try {
+            res = await withDeadline(
+              client.im.v1.message.list({
+                params: {
+                  container_id_type: "thread",
+                  container_id: threadId,
+                  sort_type: "ByCreateTimeDesc",
+                  page_size: limit,
+                },
+              }),
+              Math.min(timeoutMs, 15000),
+              "Thread history",
+            );
+          } catch (err) {
+            throw refused(larkErrorEnvelope(err)?.code);
+          }
+          if (res?.code !== 0 || !res.data) throw refused(res?.code);
+          return res.data;
         },
         async addReaction(messageId, emojiType) {
           let res;

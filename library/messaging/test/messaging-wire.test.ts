@@ -122,6 +122,34 @@ const TOKEN_ANSWER: Answer = {
 };
 
 describe("feishu adapter against the SDK's HTTP boundary", () => {
+  it("reads a single thread page and sanitizes both refusal paths", async () => {
+    const data = { has_more: false, items: [] };
+    let answer: Answer = { body: { code: 0, data } };
+    const { http, calls } = larkHttp((url) =>
+      url.includes("tenant_access_token") ? TOKEN_ANSWER : answer,
+    );
+    const api = await createLarkSdk({ httpInstance: http, timeoutMs: 100 }).createClient(CREDS);
+    await expect(api.threadHistory!("omt_target", 51)).rejects.toThrow("invalid_history");
+    expect(calls).toHaveLength(0);
+    await expect(api.threadHistory!("omt_target", 8)).resolves.toEqual(data);
+    const query = calls.at(-1)!;
+    expect(query.method?.toLowerCase()).toBe("get");
+    expect(query.url).toContain("/im/v1/messages");
+    expect(query.params).toEqual({
+      container_id_type: "thread",
+      container_id: "omt_target",
+      sort_type: "ByCreateTimeDesc",
+      page_size: 8,
+    });
+    answer = { body: { code: 99991672, msg: "private details" } };
+    await expect(api.threadHistory!("omt_target", 8)).rejects.toThrow(/^history_denied$/);
+    answer = { status: 400, streamError: { code: 230073, msg: "private details" } };
+    await expect(api.threadHistory!("omt_target", 8)).rejects.toThrow(/^history_denied$/);
+    answer = { body: { data } };
+    await expect(api.threadHistory!("omt_target", 8)).rejects.toThrow(/^history_unavailable$/);
+    answer = { stall: true };
+    await expect(api.threadHistory!("omt_target", 8)).rejects.toThrow(/^history_unavailable$/);
+  });
   it("binds an emoji reaction to the message path and requires an actual reaction id", async () => {
     let confirmed = true;
     const { http, calls } = larkHttp((url) =>
