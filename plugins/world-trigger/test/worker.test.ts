@@ -218,6 +218,39 @@ function fixture(run: Runner = async ({ sessionId }) => ({ sessionId: sessionId!
     },
   };
 }
+test("one Task, three messages: each = three, final = last, none = no output", async () => {
+  for (const emit of ["each", "final", "none"] as const) {
+    const { hooks, m, cycle, replies, push } = fixture(async ({ sessionId, onPublicText }) => {
+      for (const s of ["first", "second", "third"]) onPublicText?.(s);
+      return { sessionId: sessionId!, text: "third" };
+    });
+    if (emit === "each")
+      await expect(m.set({ ...chat, emit })).rejects.toThrow("single_reply_only");
+    const base = m.call;
+    let sending = false;
+    vi.spyOn(m, "call").mockImplementation(async (op, p) => {
+      if (op === "ls")
+        return {
+          ...((await base(op, p)) as object),
+          output: { origin: { on: ["mention"], maxMessages: 3, maxChars: 500, markdown: false } },
+        };
+      if (op === "reply") {
+        expect(sending).toBe(false);
+        sending = true;
+        await new Promise((r) => setTimeout(r, 4));
+        sending = false;
+      }
+      return base(op, p);
+    });
+    await m.set({ ...chat, emit });
+    push("event", "ask");
+    await cycle();
+    expect(replies).toEqual(
+      emit === "each" ? ["first", "second", "third"] : emit === "final" ? ["third"] : [],
+    );
+    hooks.close();
+  }
+});
 test("opted-in fan-in sends the verified scope with each Task, never the user's proposed routing fields", async () => {
   const prompts: any[] = [];
   let concurrent = 0,

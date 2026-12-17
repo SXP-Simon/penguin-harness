@@ -2,11 +2,11 @@ import type { CliCommandContext } from "@prismshadow/penguin-core/cli";
 import { check, delivery, digest, identifier, scopeIdentity } from "./delivery.js";
 import { Hooks, pathOf, cursor, type Cursor, type Hook, type Mode } from "./hooks.js";
 import { world, type Call } from "./dispatch.js";
-import { limits, originAllowed, type OutputResource } from "./output-policy.js";
+import { limits, originAllowed, type OutputResource, type Presentation } from "./output-policy.js";
 
 export type Target = { port: number; projectId: string; agentId: string; workspace: string };
 export type ManageSession = NonNullable<CliCommandContext["imSession"]>;
-export type SetHook = {
+export type SetHook = Presentation & {
   name: string;
   scope: string;
   session: string;
@@ -159,11 +159,23 @@ export class Manager {
     const sessionInfo = await this.session({ ...this.target, sessionId: session, rotate: false });
     check(sessionInfo.sessionId === session, "wrong_session");
     const row = await this.resource(scope);
-    limits(row, { on, back, observe });
+    const style = { emit: o.emit, split: o.split, markdown: o.markdown };
+    limits(row, { on, back, observe, ...style });
     const f = this.feed(row, on, back);
     const after = await this.subscribe(f);
     return this.hooks.set(
-      { name, scope, session, on, back, observe, key: row.key, kind: row.channel.kind, after },
+      {
+        name,
+        scope,
+        session,
+        on,
+        back,
+        observe,
+        ...style,
+        key: row.key,
+        kind: row.channel.kind,
+        after,
+      },
       o.version,
       o.shareContext,
     );

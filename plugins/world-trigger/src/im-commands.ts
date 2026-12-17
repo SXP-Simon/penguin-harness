@@ -45,6 +45,9 @@ export function registerIM(
     .requiredOption("--session <id>")
     .option("--on <event>", "mention or message", "mention")
     .option("--back <target>", "none or origin", "none")
+    .option("--emit <selection>", "final, each or none")
+    .option("--split <mode>", "message or line")
+    .option("--markdown", "Require a Markdown-capable destination")
     .option("--observe", "Observe without submitting Tasks")
     .option("--share-context", "Authorize an additional Task source for this session")
     .option("--if-version <n>", "Required to modify an existing hook", version)
@@ -56,6 +59,9 @@ export function registerIM(
         session: o.session,
         on: o.on,
         back: o.back,
+        emit: o.emit,
+        split: o.split,
+        markdown: o.markdown,
         observe: o.observe,
         shareContext: o.shareContext,
         version: o.ifVersion,

@@ -1,6 +1,8 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { check } from "./delivery.js";
 import { commands } from "./command-map.js";
+import { Output } from "./output.js";
+import { plan } from "./output-policy.js";
 import { taskInput, type Runner } from "./dispatch.js";
 import type { Hook } from "./hooks.js";
 import { Manager, incoming, admitted, type Input, type Feed } from "./manager.js";
@@ -18,13 +20,16 @@ export class Worker {
   private readonly rotating = new Map<string, Promise<Hook>>();
   private readonly feeds = new Map<string, { feed: Feed; origin: boolean; until: number }>();
   private stopped = false;
+  private readonly output: Output;
   constructor(
     readonly manager: Manager,
     private readonly run: Runner,
     private readonly audit: Audit = () => {},
     private readonly now: () => number = Date.now,
     private readonly resolveCommand = commands(),
-  ) {}
+  ) {
+    this.output = new Output(manager, audit);
+  }
   private get hooks() {
     return this.manager.hooks;
   }
@@ -186,6 +191,29 @@ export class Worker {
       return;
     }
     let failure = "input_failed";
+    let tail = Promise.resolve();
+    let accepting = true,
+      failed = false,
+      sent = 0,
+      idx = 0;
+    const policy = plan(h);
+    const publish = async (text: string, final: boolean) => {
+      if (failed || this.stopped || !this.hooks.matches(h)) return;
+      const message = { text, final, taskId: e.eventId, index: ++idx };
+      sent += await this.output.route(h, message, () => !this.stopped, {
+        event: e,
+        feed: f,
+        check: async () => (await this.refresh(f, e))?.replyAvailable === true,
+      });
+    };
+    const each = (text: string) => {
+      if (!accepting || policy.emit !== "each") return;
+      tail = tail
+        .then(() => publish(text, false))
+        .catch(() => {
+          failed = true;
+        });
+    };
     try {
       check(e.text.trim() || e.media.length, "empty_input");
       const prompt = await taskInput(e, e.text, this.manager.call, f.media, h.scope);
@@ -202,35 +230,37 @@ export class Worker {
         ...this.manager.target,
         sessionId: h.session,
         ...prompt,
+        ...(policy.emit === "each" ? { onPublicText: each } : {}),
         ...(a?.hook.id === h.id
           ? { approveCurrentRotation: (id: string) => this.approve(a, id) }
           : {}),
       });
       // Close the delegation window before resolving a late reply. A command
       // already submitted by this Task must settle before the version check.
+      accepting = false;
       if (this.active.get(e.eventId)?.hook.id === h.id) this.active.delete(e.eventId);
       await this.rotating.get(e.eventId);
+      await tail;
       check(result.sessionId === h.session, "session_mismatch");
+      failure = "reply_unconfirmed";
+      check(!failed, "unconfirmed");
       failure = "reply_check_failed";
       const fresh = await this.refresh(f, e);
-      const send = this.hooks.finish(h, e.eventId, !!fresh, fresh?.replyAvailable === true);
-      if (send) {
-        check(result.text.trim(), "empty_reply");
+      if (policy.emit === "final" && fresh?.replyAvailable && this.hooks.matches(h)) {
         failure = "reply_unconfirmed";
-        const answer = (await this.manager.call("reply", {
-          ...receipt(f),
-          deliveryId: e.deliveryId,
-          eventId: e.eventId,
-          text: result.text,
-        })) as { replied: string };
-        check(answer.replied === e.eventId, "wrong_receipt");
-        this.audit("replied", h.name);
-      } else if (!fresh) this.audit("input_expired", h.name);
+        await publish(result.text, true);
+      }
+      this.hooks.finish(h, e.eventId, !!fresh, false);
+      if (sent) return;
+      if (!fresh) this.audit("input_expired", h.name);
       else if (!this.hooks.matches(h)) this.audit("stale_hook", h.name);
       else if (h.back === "origin" && !fresh.replyAvailable)
         this.audit("reply_not_available", h.name);
       else this.audit("completed_without_reply", h.name);
     } catch (err) {
+      accepting = false;
+      failed = true;
+      await tail;
       this.hooks.finish(h, e.eventId, false);
       if (
         failure === "task_failed" &&

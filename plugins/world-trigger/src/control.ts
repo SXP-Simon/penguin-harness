@@ -100,7 +100,7 @@ export function controls(
     const tool = agent !== undefined && key === agent && req.url === "/v1/hook";
     if (
       req.method !== "POST" ||
-      (req.url !== "/v1/hook" && req.url !== "/im/hook") ||
+      (req.url !== "/v1/hook" && req.url !== "/im/hook" && req.url !== "/v2/hook") ||
       req.headers.origin ||
       req.headers["content-type"] !== "application/json" ||
       (key !== admin && !session && !tool)
@@ -115,6 +115,7 @@ export function controls(
         parts.push(part);
       }
       const input = JSON.parse(Buffer.concat(parts).toString());
+      if (req.url === "/v2/hook") check(input?.op === "set", "unknown_operation");
       if (tool) {
         check(
           input?.op === "rotate" &&
@@ -140,7 +141,10 @@ export async function request(
   port = imPort(),
   token = secret(process.env.PENGUIN_IM_TOKEN),
 ) {
-  const res = await fetch("http://127.0.0.1:" + port + "/im/hook", {
+  const v2 =
+    input.op === "set" &&
+    (input.emit !== undefined || input.markdown !== undefined || input.split !== undefined);
+  const res = await fetch("http://127.0.0.1:" + port + (v2 ? "/v2/hook" : "/im/hook"), {
     method: "POST",
     headers: { "content-type": "application/json", authorization: "Bearer " + token },
     redirect: "error",
