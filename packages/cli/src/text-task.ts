@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import { createHash } from "node:crypto";
 import type { CliCommandContext } from "@prismshadow/penguin-core/cli";
 import { ServerClient, resolveConnection, type Messages } from "@prismshadow/penguin-server/cli";
 import { createServerSession, getSessionInfo } from "./server-session.js";
@@ -154,6 +155,9 @@ export function localTextTask(t: Messages): Run {
         "POST",
         "/api/sessions/" + encodeURIComponent(id) + "/tasks",
         {
+          // Use an opaque local label. Do not offer message text, sender
+          // identity, a private alias or a group name to the title generator.
+          initialTitle: "IM · " + createHash("sha256").update(id).digest("hex").slice(0, 8),
           input: [
             { type: "text", text },
             ...images.map((imageUrl) => ({ type: "image_url", imageUrl })),

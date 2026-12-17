@@ -84,6 +84,9 @@ test("IM only returns the final root answer for its own completed input", async 
       end,
     ];
     expect(await run(args)).toEqual({ sessionId, text: "final" });
+    const task = server.requests.find((r) => r.path.endsWith("/tasks") && r.method === "POST")!;
+    expect(task.body?.initialTitle).toMatch(/^IM · [0-9a-f]{8}$/);
+    expect(task.body?.input).toEqual([{ type: "text", text: "question" }]);
     for (const records of [
       [begin, line("user", "manual"), answer, end],
       [begin, ask, answer, line("user", "other"), end],
