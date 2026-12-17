@@ -86,6 +86,8 @@ export interface FeishuOutboundFile {
 
 /** OpenAPI half of the seam: credential probe, text sends, media in both directions. Every method throws on failure. */
 export interface FeishuApiClient {
+  /** Optional original-event action, independent of sending text. */
+  addReaction?(messageId: string, emojiType: string): Promise<void>;
   /**
    * Credential check: obtains a tenant access token (no scopes needed); throws with a
    * readable reason. Resolves null — the token exchange yields no account label to
@@ -280,6 +282,12 @@ interface LarkClient {
           path: { message_id: string };
           data: { content: string; msg_type: FeishuMessageType } & ThreadReply;
         }): Promise<LarkResponse>;
+      };
+      messageReaction: {
+        create(payload: {
+          path: { message_id: string };
+          data: { reaction_type: { emoji_type: string } };
+        }): Promise<LarkResponse & { data?: { reaction_id?: string } }>;
       };
       messageResource: {
         get(payload: {
@@ -678,6 +686,22 @@ export function createLarkSdk(opts: LarkSdkOpts = {}): FeishuSdk {
         },
         replyCard(messageId: string, card: FeishuCard, options?: ThreadReply): Promise<void> {
           return replyContent(messageId, "interactive", card, options);
+        },
+        async addReaction(messageId, emojiType) {
+          let res;
+          try {
+            res = await deadline(
+              client.im.v1.messageReaction.create({
+                path: { message_id: messageId },
+                data: { reaction_type: { emoji_type: emojiType } },
+              }),
+              "Message reaction",
+            );
+          } catch (err) {
+            throw larkFailure(larkErrorEnvelope(err), err);
+          }
+          ensureOk(res, "Message reaction");
+          if (!res.data?.reaction_id) throw Error("unconfirmed_reaction");
         },
         async botOpenId(): Promise<string | null> {
           // Best effort by contract (see FeishuApiClient.botOpenId): every failure shape —

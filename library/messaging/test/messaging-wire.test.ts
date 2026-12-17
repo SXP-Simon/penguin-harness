@@ -122,6 +122,21 @@ const TOKEN_ANSWER: Answer = {
 };
 
 describe("feishu adapter against the SDK's HTTP boundary", () => {
+  it("binds an emoji reaction to the message path and requires an actual reaction id", async () => {
+    let confirmed = true;
+    const { http, calls } = larkHttp((url) =>
+      url.includes("tenant_access_token")
+        ? TOKEN_ANSWER
+        : { body: { code: 0, data: confirmed ? { reaction_id: "one" } : {} } },
+    );
+    const api = await createLarkSdk({ httpInstance: http }).createClient(CREDS);
+    await api.addReaction!("om_42", "THUMBSUP");
+    expect(calls.at(-1)?.url).toContain("/im/v1/messages/om_42/reactions");
+    expect(calls.at(-1)?.data).toEqual({ reaction_type: { emoji_type: "THUMBSUP" } });
+    confirmed = false;
+    await expect(api.addReaction!("om_43", "OK")).rejects.toThrow("unconfirmed_reaction");
+  });
+
   it("keeps threaded replies on the original message and standalone sends on their own chat", async () => {
     const { http, calls } = larkHttp((url) =>
       url.includes("tenant_access_token")

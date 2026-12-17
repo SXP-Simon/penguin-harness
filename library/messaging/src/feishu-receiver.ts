@@ -6,10 +6,12 @@ import type {
   FeishuSdk,
 } from "./feishu-sdk.js";
 
-type Part = { text: string; markdown: boolean; idempotencyKey: string } & (
-  | { chatId: string; messageId?: never; thread?: never }
-  | { messageId: string; thread: boolean; chatId?: never }
-);
+type Part =
+  | { messageId: string; reaction: string }
+  | ({ text: string; markdown: boolean; idempotencyKey: string } & (
+      | { chatId: string; messageId?: never; thread?: never }
+      | { messageId: string; thread: boolean; chatId?: never }
+    ));
 export type FeishuObserver = {
   owns(event: FeishuInboundEvent): boolean;
   onMessage(event: FeishuInboundEvent): void;
@@ -25,6 +27,16 @@ export interface FeishuGatewayReceiver {
 }
 
 async function publish(api: FeishuApiClient, part: Part) {
+  if ("reaction" in part) {
+    if (
+      !api.addReaction ||
+      Object.keys(part).length !== 2 ||
+      !/^[a-zA-Z0-9_-]{1,128}$/.test(part.messageId) ||
+      !/^[A-Z][A-Z0-9_]{0,31}$/.test(part.reaction)
+    )
+      throw Error("invalid_reaction");
+    return api.addReaction(part.messageId, part.reaction);
+  }
   if (!/^[a-f0-9]{64}$/.test(part.idempotencyKey) || !part.text.trim() || part.text.length > 1500)
     throw Error("invalid_feishu_part");
   const uuid = part.idempotencyKey.slice(0, 32);
