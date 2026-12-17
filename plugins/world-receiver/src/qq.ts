@@ -1,3 +1,4 @@
+import { gateway } from "./gateway.js";
 import { createHash } from "node:crypto";
 import type { Server } from "node:http";
 import type { ClassCtx } from "@prismshadow/penguin-core/plugin";
@@ -51,74 +52,37 @@ export const disabled: Receiver = {
   },
 };
 
-// The transport performs identify, heartbeat and resume. A binding may be
-// replaced while its previous dial is pending. Ignore old callbacks even
-// after a new binding starts using the same account.
 export function ownGateway(appId: string, runtime: Runtime): Receiver {
-  let current: Connection | undefined;
-  let stopped = false;
-  runtime.server.once("world-stop", () => {
-    stopped = true;
-    current?.close();
-  });
-  return {
-    accepts: (id) => !stopped && id === appId,
-    async open(id, dial) {
-      if (stopped || id !== appId) throw Error("receiver_disabled");
-      if (current) throw Error("receiver_busy");
-      let wire: Connection | undefined;
-      const handle = {
-        close() {
-          if (current !== handle) return;
-          current = undefined;
-          runtime.state("idle");
-          wire?.close();
-        },
-      };
-      current = handle;
-      runtime.state("connecting");
-      try {
-        wire = await dial({
-          receivesGroup: (openid, mentioned) =>
-            current === handle && runtime.receivesGroup?.(openid, mentioned) === true,
-          owns(event) {
-            return current !== handle || runtime.owns?.(event) === true;
-          },
-          onMedia(event, read) {
-            if (current === handle) runtime.accept(event, undefined, read);
-          },
-          onOwned(event, reply, read) {
-            if (current === handle)
-              runtime.accept(
-                event,
-                async (text) => {
-                  if (current !== handle) throw Error("receiver_stopped");
-                  await reply(text);
-                },
-                read,
-              );
-          },
-          onReady() {
-            if (current === handle) runtime.state("ready");
-          },
-          onError() {
-            if (current === handle) runtime.state("interrupted");
-          },
-          onMessage(event) {
-            if (current === handle) runtime.accept(event);
-          },
-        });
-        if (current !== handle) {
-          wire.close();
-          throw Error("receiver_stopped");
-        }
-        return handle;
-      } catch (error) {
-        handle.close();
-        throw error;
-      }
+  return gateway<Parameters<Dial>[0]>(appId, runtime, (current) => ({
+    receivesGroup: (openid, mentioned) =>
+      current() && runtime.receivesGroup?.(openid, mentioned) === true,
+    owns(event) {
+      return !current() || runtime.owns?.(event) === true;
     },
-  };
+    onMedia(event, read) {
+      if (current()) runtime.accept(event, undefined, read);
+    },
+    onOwned(event, reply, read) {
+      if (current())
+        runtime.accept(
+          event,
+          async (text) => {
+            if (!current()) throw Error("receiver_stopped");
+            await reply(text);
+          },
+          read,
+        );
+    },
+    onReady() {
+      if (current()) runtime.state("ready");
+    },
+    onError() {
+      if (current()) runtime.state("interrupted");
+    },
+    onMessage(event) {
+      if (current()) runtime.accept(event);
+    },
+  }));
 }
 
 type ReceiverServer = Server & { worldQQ: Receiver };
