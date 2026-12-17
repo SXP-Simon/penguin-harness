@@ -4,6 +4,8 @@ import type { ClassCtx } from "@prismshadow/penguin-core/plugin";
 import { acquire } from "./receiver.js";
 
 type Inbound = {
+  full?: boolean;
+  mentioned?: boolean;
   kind: "group" | "c2c";
   openid: string;
   messageId: string;
@@ -12,6 +14,7 @@ type Inbound = {
 };
 type Connection = { close(): void };
 type Dial = (observer: {
+  receivesGroup(openid: string): boolean;
   owns(event: Inbound): boolean;
   onOwned(event: Inbound, reply: (text: string) => Promise<void>): void;
   onMessage(event: Inbound): void;
@@ -23,6 +26,7 @@ export type Receiver = {
   open(id: string, dial: Dial): Promise<Connection>;
 };
 export type Runtime = {
+  receivesGroup?(openid: string): boolean;
   server: Server;
   owns?(event: Inbound): boolean;
   accept(event: Inbound, reply?: (text: string) => Promise<void>): void;
@@ -64,6 +68,7 @@ export function ownGateway(appId: string, runtime: Runtime): Receiver {
       runtime.state("connecting");
       try {
         wire = await dial({
+          receivesGroup: (openid) => current === handle && runtime.receivesGroup?.(openid) === true,
           owns(event) {
             return current !== handle || runtime.owns?.(event) === true;
           },

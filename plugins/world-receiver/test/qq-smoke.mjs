@@ -16,6 +16,7 @@ const world = resolve(process.argv[2]);
 const { qqPeer } = await import(pathToFileURL(resolve(world, "src/qq-receiver.mjs")).href);
 const appId = "1001";
 const channels = ["group", "private"].map((kind) => ({
+  ...(kind === "group" ? { receive: "all" } : {}),
   name: kind,
   kind,
   peer: qqPeer(appId, kind, "same"),
@@ -86,13 +87,21 @@ await host(world, { appId, channels }, async ({ transport, call }) => {
     assert.equal(sockets.length, 1);
     const group = { on: "qq/group", match: "mention", subscription: "group", consumer: "agent" };
     const dm = { on: "qq/private", match: "message", subscription: "dm", consumer: "agent" };
-    for (const spec of [group, dm]) await call("subscriptions.create", spec);
+    const passive = { ...group, match: "message", subscription: "observe" };
+    for (const spec of [group, dm, passive]) await call("subscriptions.create", spec);
     frame(sockets[0], "GROUP_MESSAGE_CREATE", 2);
     frame(sockets[0], "C2C_MESSAGE_CREATE", 3);
     frame(sockets[0], "GROUP_AT_MESSAGE_CREATE", 4);
     frame(sockets[0], "GROUP_AT_MESSAGE_CREATE", 5);
     await until(() => received.length === 3 && requests.some((f) => f.op === 1));
     const first = await call("inbox.pull", group);
+    const plain = await call("inbox.pull", passive);
+    assert.equal(plain.event.mentioned, false);
+    assert.equal(first.event.mentioned, true);
+    assert.equal(first.event.eventId, plain.event.eventId);
+    assert.equal((await call("ls", { on: group.on })).fullEventObserved, true);
+    await call("inbox.ack", { ...passive, deliveryId: plain.deliveryId });
+    assert.equal(await call("inbox.pull", passive), null);
     const second = await call("inbox.pull", dm);
     assert.equal(first.event.text, "group");
     assert.equal(second.event.text, "dm");

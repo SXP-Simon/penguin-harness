@@ -97,6 +97,9 @@ export type QQChatKind = "c2c" | "group";
  * also the send endpoint's path segment, so it doubles as the chat id.
  */
 export interface QQInboundEvent {
+  /** Only set on an explicitly selected GROUP_MESSAGE_CREATE frame. */
+  full?: boolean;
+  mentioned?: boolean;
   kind: QQChatKind;
   /** `author.user_openid` for a single chat, `group_openid` for a group. */
   openid: string;
@@ -192,6 +195,7 @@ export interface QQBotClient {
 }
 
 export interface QQGatewayHandlers {
+  receivesGroup?(openid: string): boolean;
   onMessage(evt: QQInboundEvent): void | Promise<void>;
   /** The gateway completed a handshake (fires again after an automatic reconnect). */
   onReady?(): void;
@@ -913,7 +917,7 @@ class GatewaySession {
       this.onHandshake();
       return;
     }
-    const evt = normalizeDispatch(frame);
+    const evt = normalizeDispatch(frame, this.handlers.receivesGroup);
     if (evt !== null) void this.handlers.onMessage(evt);
   }
 
@@ -1033,10 +1037,12 @@ export interface QQGatewayFrame {
  * group event too and is empty there, so reading it would quietly yield blanks.
  *
  * `GROUP_MESSAGE_CREATE` — every group message rather than only the @-mentions — rides the
- * same intent when a console switch is on, and is deliberately dropped: a bot that answered
- * everything said in a group is not what binding a conversation to it asks for.
+ * same intent. Ignore it unless the receiver selected this group explicitly.
  */
-export function normalizeDispatch(frame: QQGatewayFrame): QQInboundEvent | null {
+export function normalizeDispatch(
+  frame: QQGatewayFrame,
+  receivesGroup?: (openid: string) => boolean,
+): QQInboundEvent | null {
   const d = frame.d as
     | {
         id?: string;
@@ -1045,10 +1051,17 @@ export function normalizeDispatch(frame: QQGatewayFrame): QQInboundEvent | null 
         author?: { user_openid?: string; member_openid?: string };
         message_type?: number;
         attachments?: unknown;
+        mentions?: unknown;
         msg_elements?: unknown;
       }
     | undefined;
-  if (d === undefined || typeof d.id !== "string" || d.id === "") return null;
+  if (!d || typeof d.id !== "string" || d.id === "") return null;
+  const full = frame.t === "GROUP_MESSAGE_CREATE";
+  if (
+    full &&
+    (!d.group_openid || typeof d.group_openid !== "string" || !receivesGroup?.(d.group_openid))
+  )
+    return null;
   // The platform strips the "@bot" prefix but not the space it sat in.
   const content = typeof d.content === "string" ? d.content.trim() : "";
   const attachments = attachmentsOf(d.attachments);
@@ -1062,12 +1075,22 @@ export function normalizeDispatch(frame: QQGatewayFrame): QQInboundEvent | null 
     if (typeof openid !== "string" || openid === "") return null;
     return { kind: "c2c", openid, messageId: d.id, content, senderOpenid: openid, ...extras };
   }
-  if (frame.t === "GROUP_AT_MESSAGE_CREATE") {
+  if (frame.t === "GROUP_AT_MESSAGE_CREATE" || full) {
     const openid = d.group_openid;
     if (typeof openid !== "string" || openid === "") return null;
     const sender = d.author?.member_openid;
     return {
       kind: "group",
+      ...(full
+        ? {
+            full: true,
+            mentioned:
+              Array.isArray(d.mentions) &&
+              d.mentions.some(
+                (m) => m?.is_you === true && typeof m.id === "string" && m.id.length > 0,
+              ),
+          }
+        : {}),
       openid,
       messageId: d.id,
       content,
