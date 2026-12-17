@@ -21,7 +21,7 @@ export type HookInput = Presentation & {
   back: Destination;
   observe: boolean;
 };
-export type Hook = HookInput & { id: string; version: number };
+export type Hook = HookInput & { id: string; version: number; managedBy?: string };
 export type Filter = { scope?: string; session?: string };
 
 export function pathOf(value: unknown) {
