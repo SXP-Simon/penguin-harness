@@ -27,11 +27,10 @@ export class Routes {
         const version = this.db.prepare("PRAGMA user_version").get()?.user_version;
         if (tag === 0x57545247) {
           check(version === 1, "unsupported_trigger_schema");
-          return;
-        }
-        const occupied = this.db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get();
-        check(tag === 0 && version === 0 && !occupied, "not_a_trigger_database");
-        this.db.exec(`
+        } else {
+          const occupied = this.db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get();
+          check(tag === 0 && version === 0 && !occupied, "not_a_trigger_database");
+          this.db.exec(`
       PRAGMA application_id=0x57545247;
       PRAGMA user_version=1;
       CREATE TABLE IF NOT EXISTS bindings (
@@ -41,6 +40,15 @@ export class Routes {
       CREATE TABLE IF NOT EXISTS plans (
         delivery TEXT PRIMARY KEY, rule TEXT NOT NULL, rev INTEGER NOT NULL, event TEXT NOT NULL);
     `);
+        }
+        this.db.exec(`
+        CREATE TABLE IF NOT EXISTS sessions (
+          alias TEXT PRIMARY KEY, scope TEXT NOT NULL, id TEXT UNIQUE NOT NULL);
+        CREATE TABLE IF NOT EXISTS executions (
+          event TEXT PRIMARY KEY, alias TEXT NOT NULL, phase TEXT NOT NULL);
+        CREATE UNIQUE INDEX IF NOT EXISTS one_active ON executions(alias)
+          WHERE phase='running';
+        `);
       });
     } catch (error) {
       this.db.close();
@@ -125,6 +133,10 @@ export class Routes {
   }
 
   explain(name: string, input: unknown) {
+    return this.decide(name, input, true);
+  }
+
+  private decide(name: string, input: unknown, simulation: boolean) {
     const rule = this.get(name);
     const e = delivery(input);
     if (!rule) return { action: "skip", reason: "unbound" } as const;
@@ -133,7 +145,7 @@ export class Routes {
     if (e.self) return { action: "skip", reason: "self" } as const;
     if (rule.match === "mention" && !e.mentioned)
       return { action: "skip", reason: "not_mentioned" } as const;
-    if (this.db.prepare("SELECT 1 FROM plans WHERE delivery=?").get(e.deliveryId))
+    if (simulation && this.db.prepare("SELECT 1 FROM plans WHERE delivery=?").get(e.deliveryId))
       return { action: "skip", reason: "duplicate" } as const;
     return {
       action: "would_run",
@@ -154,6 +166,52 @@ export class Routes {
           .prepare("INSERT INTO plans VALUES (?,?,?,?)")
           .run(p.deliveryId, name, p.revision, p.eventId);
       return p;
+    });
+  }
+
+  // Commit the claim before any external I/O. An ambiguous Task keeps the
+  // alias blocked until an operator inspects it and moves to a fresh alias.
+  claim(name: string, input: unknown, scope: string) {
+    return this.change(() => {
+      const p = this.decide(name, input, false);
+      if (p.action === "skip") return p;
+      const old = this.db.prepare("SELECT phase FROM executions WHERE event=?").get(p.eventId);
+      if (old)
+        return {
+          action: "skip",
+          reason: old.phase === "running" ? "pending" : "consumed",
+        } as const;
+      const s = this.db.prepare("SELECT id,scope FROM sessions WHERE alias=?").get(p.session);
+      check(!s || s.scope === scope, "session_scope_changed");
+      check(
+        !this.db
+          .prepare("SELECT 1 FROM executions WHERE alias=? AND phase='running'")
+          .get(p.session),
+        "session_busy",
+      );
+      this.db.prepare("INSERT INTO executions VALUES (?,?,'running')").run(p.eventId, p.session);
+      return { ...p, action: "run", sessionId: s ? String(s.id) : undefined } as const;
+    });
+  }
+
+  complete(name: string, eventId: string, revision: number, scope: string, sessionId: string) {
+    return this.change(() => {
+      const row = this.db
+        .prepare(
+          "UPDATE executions SET phase='consumed' WHERE event=? AND phase='running' RETURNING alias",
+        )
+        .get(eventId);
+      check(row, "missing_claim");
+      const alias = String(row.alias);
+      this.db
+        .prepare("INSERT INTO sessions VALUES (?,?,?) ON CONFLICT(alias) DO NOTHING")
+        .run(alias, scope, identifier(sessionId));
+      const s = this.db.prepare("SELECT id,scope FROM sessions WHERE alias=?").get(alias);
+      check(s?.id === sessionId && s.scope === scope, "session_mismatch");
+      const current = this.get(name);
+      return (
+        current?.revision === revision && current.session === alias && current.back === "origin"
+      );
     });
   }
 

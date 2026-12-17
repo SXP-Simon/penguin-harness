@@ -36,6 +36,27 @@ function setup(back: "none" | "origin" = "origin") {
   r.set({ ...spec, back });
   return r;
 }
+test("live claims survive replay, ignore simulations and reject stale replies", () => {
+  const r = setup();
+  r.plan("dev", packet);
+  expect(r.claim("dev", packet, "local")).toMatchObject({ action: "run", sessionId: undefined });
+  expect(r.claim("dev", packet, "local")).toMatchObject({ reason: "pending" });
+  const id = digest(["message.created", key, "next"]);
+  const next = {
+    ...packet,
+    event: { ...packet.event, messageId: "next", eventId: id },
+    deliveryId: digest(["agent", "ask", id]),
+  };
+  expect(() => r.claim("dev", next, "local")).toThrow("session_busy");
+  expect(r.complete("dev", eventId, 1, "local", "real")).toBe(true);
+  expect(r.claim("dev", packet, "local")).toMatchObject({ reason: "consumed" });
+  expect(() => r.claim("dev", next, "another")).toThrow("scope_changed");
+  expect(r.claim("dev", next, "local")).toMatchObject({ sessionId: "real" });
+  expect(() => r.complete("dev", id, 1, "local", "foreign")).toThrow("mismatch");
+  r.replace("dev", "s1", 1, "s2");
+  expect(r.complete("dev", id, 1, "local", "real")).toBe(false);
+  r.close();
+});
 test("explain is read only, repeated plans are suppressed, chat text cannot move a binding", () => {
   const r = setup();
   expect(r.explain("dev", packet).action).toBe("would_run");
