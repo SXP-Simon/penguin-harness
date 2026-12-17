@@ -100,6 +100,51 @@ export async function dispatch(
     (text.trim() || e.media.length) && (o.expectInput === undefined || o.expectInput === text),
     "unexpected_input",
   );
+  const input = await taskInput(
+    e,
+    text,
+    call,
+    row.media?.subscription === subscription && row.media.consumer === consumer,
+  );
+  const claim = r.claim(name, packet, scope, rule.revision);
+  const receipt = { ...source, deliveryId: e.deliveryId };
+  if (claim.action === "skip") {
+    if (claim.reason === "consumed") await call("inbox.ack", receipt);
+    return claim;
+  }
+  const result = await run({
+    ...config,
+    ...(claim.sessionId ? { sessionId: claim.sessionId } : {}),
+    ...input,
+  });
+  const send = r.complete(name, e.eventId, claim.revision, scope, result.sessionId);
+  if (send) {
+    check(
+      result.text.trim() && (o.expectReply === undefined || o.expectReply === result.text),
+      "unexpected_reply",
+    );
+    const response = (await call("reply", {
+      ...receipt,
+      eventId: e.eventId,
+      text: result.text,
+    })) as { replied: string };
+    check(response.replied === e.eventId, "wrong_receipt");
+  }
+  await call("inbox.ack", receipt);
+  return {
+    action: send ? "replied" : "completed_without_reply",
+    sessionId: result.sessionId,
+    eventId: e.eventId,
+  };
+}
+
+export async function taskInput(
+  e: ReturnType<typeof delivery>,
+  text: string,
+  call: Call,
+  canRead: boolean,
+) {
+  const source = { subscription: e.subscription, consumer: e.consumer };
   const images: string[] = [];
   const attachments: {
     kind: string;
@@ -108,10 +153,7 @@ export async function dispatch(
     note?: string;
   }[] = [];
   if (e.media.length) {
-    check(
-      row.media?.subscription === subscription && row.media.consumer === consumer,
-      "media_not_enabled",
-    );
+    check(canRead, "media_not_enabled");
     const data = (await call("media.read", {
       ...source,
       deliveryId: e.deliveryId,
@@ -161,15 +203,8 @@ export async function dispatch(
       }
     }
   }
-  const claim = r.claim(name, packet, scope, rule.revision);
-  const receipt = { ...source, deliveryId: e.deliveryId };
-  if (claim.action === "skip") {
-    if (claim.reason === "consumed") await call("inbox.ack", receipt);
-    return claim;
-  }
-  const result = await run({
-    ...config,
-    ...(claim.sessionId ? { sessionId: claim.sessionId } : {}),
+
+  return {
     ...(images.length ? { images } : {}),
     text:
       e.kind === "group" || attachments.length
@@ -179,24 +214,5 @@ export async function dispatch(
             ...(attachments.length ? { attachments } : {}),
           })
         : text,
-  });
-  const send = r.complete(name, e.eventId, claim.revision, scope, result.sessionId);
-  if (send) {
-    check(
-      result.text.trim() && (o.expectReply === undefined || o.expectReply === result.text),
-      "unexpected_reply",
-    );
-    const response = (await call("reply", {
-      ...receipt,
-      eventId: e.eventId,
-      text: result.text,
-    })) as { replied: string };
-    check(response.replied === e.eventId, "wrong_receipt");
-  }
-  await call("inbox.ack", receipt);
-  return {
-    action: send ? "replied" : "completed_without_reply",
-    sessionId: result.sessionId,
-    eventId: e.eventId,
   };
 }

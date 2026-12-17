@@ -1,0 +1,206 @@
+import { test, expect, vi } from "vitest";
+import { digest, scopeIdentity } from "../src/delivery.js";
+import { Manager } from "../src/manager.js";
+import { Hooks } from "../src/hooks.js";
+import { Worker } from "../src/worker.js";
+import type { Runner } from "../src/dispatch.js";
+
+const target = { projectId: "p", agentId: "a", workspace: ".", port: 7364 };
+const chat = { name: "chat", scope: "qq1/dev", session: "s1", back: "origin" } as const;
+const notes = {
+  name: "notes",
+  scope: chat.scope,
+  session: "s2",
+  observe: true,
+  on: "message",
+} as const;
+function fixture(run: Runner = async ({ sessionId }) => ({ sessionId: sessionId!, text: "ok" })) {
+  const hooks = new Hooks(":memory:", "p");
+  const pending = new Map<string, any[]>();
+  const feeds = new Map<string, any>();
+  const replies: string[] = [];
+  const session = vi.fn(async ({ sessionId, rotate }: { sessionId: string; rotate: boolean }) => ({
+    sessionId: rotate ? "s3" : sessionId,
+  }));
+  const resource = (on: string) => {
+    const channel = {
+      platform: "qq",
+      bot: "q",
+      kind: "group",
+      peer: on.split("/")[1],
+      topic: null,
+    };
+    return {
+      key: scopeIdentity(channel).key,
+      on,
+      channel,
+      events: ["message", "mention"],
+      reply: { subscription: channel.peer, consumer: "agent" },
+    };
+  };
+  const m = new Manager(hooks, target, session, async (action, v) => {
+    const p = v as any;
+    const q = pending.get(p.subscription) ?? [];
+    switch (action) {
+      case "ls":
+        return resource(p.on);
+      case "subscriptions.create": {
+        const f = { ...p, key: resource(p.on).key };
+        feeds.set(p.subscription, f);
+        pending.set(p.subscription, q);
+        return f;
+      }
+      case "inbox.pending":
+        return structuredClone(q);
+      case "inbox.ack":
+        q.splice(
+          q.findIndex((x) => x.deliveryId === p.deliveryId),
+          1,
+        );
+        return {};
+      case "reply": {
+        expect(q[0].event.eventId).toBe(p.eventId);
+        replies.push(p.text);
+        return { replied: p.eventId };
+      }
+      default:
+        throw Error(action);
+    }
+  });
+  const push = (id: string, text: string, extra: object = {}, on = chat.scope as string) => {
+    for (const f of feeds.values()) {
+      const { channel, key } = resource(on);
+      const eventId = digest(["message.created", key, id]);
+      const event = {
+        version: 1,
+        type: "message.created",
+        eventId,
+        channel,
+        key,
+        messageId: id,
+        sender: "a",
+        self: false,
+        mentioned: true,
+        text,
+        canRotate: true,
+        original: true,
+        ...extra,
+      };
+      if (f.key !== key || (f.match === "mention" && !event.mentioned)) continue;
+      pending.get(f.subscription)!.push({
+        subscription: f.subscription,
+        consumer: f.consumer,
+        event,
+        deliveryId: digest([f.consumer, f.subscription, eventId]),
+      });
+    }
+  };
+  let now = 0;
+  const worker = new Worker(
+    m,
+    run,
+    () => {},
+    () => now,
+  );
+  const cycle = async () => {
+    await worker.tick();
+    await worker.drain();
+  };
+  return {
+    worker,
+    m,
+    session,
+    replies,
+    push,
+    hooks,
+    cycle,
+    expire: () => {
+      now += 300001;
+    },
+  };
+}
+test("fan-out to Tasks and isolated observers, no model for observers, repeat events run once", async () => {
+  const calls: string[] = [];
+  const { worker, m, hooks, cycle, push, expire, replies } = fixture(async ({ sessionId }) => {
+    calls.push(sessionId!);
+    return { sessionId: sessionId!, text: "ok" };
+  });
+  await m.set(chat);
+  await m.set({ ...chat, session: "s4", name: "other", back: "none" });
+  await m.set(notes);
+  await m.set({ ...notes, name: "qa", scope: "qq1/ops" });
+  push("1", "plain", { mentioned: false });
+  push("1", "other channel", { mentioned: false }, "qq1/ops");
+  await cycle();
+  expect(calls).toEqual([]);
+  for (let i = 0; i < 2; i++) {
+    push("2", "ask");
+    await cycle();
+  }
+  expect(calls.sort()).toEqual(["s1", "s4"]);
+  expect(replies).toEqual(["ok"]);
+  expect(worker.observations("notes", "s2").map((x) => x.text)).toEqual(["plain", "ask"]);
+  expect(worker.observations("qa", "s2").map((x) => x.text)).toEqual(["other channel"]);
+  expect(() => worker.observations("qa", "s1")).toThrow();
+  expire();
+  expect(worker.observations("notes", "s2")).toEqual([]);
+  hooks.close();
+});
+test("control skips old Task even during a slow turn; replays reuse rotation, next turn goes to fresh Session", async () => {
+  let release!: () => void;
+  const wait = new Promise<void>((r) => {
+    release = r;
+  });
+  const calls: string[] = [];
+  const { worker, m, hooks, push, cycle, session, replies } = fixture(async ({ sessionId }) => {
+    calls.push(sessionId!);
+    if (sessionId === "s1") await wait;
+    return { sessionId: sessionId!, text: sessionId! };
+  });
+  await m.set(chat);
+  await m.set(notes);
+  push("m1", "answer me");
+  await worker.tick();
+  await vi.waitFor(() => expect(calls).toEqual(["s1"]));
+  push("m2", "/new");
+  await worker.tick();
+  expect(hooks.get("chat")?.session).toBe("s3");
+  release();
+  await worker.drain();
+  expect(replies).toEqual([]);
+  push("m2", "/new");
+  await cycle();
+  push("m3", "hello");
+  await cycle();
+  expect(session.mock.calls.filter(([x]) => x.rotate)).toHaveLength(1);
+  expect(calls).toEqual(["s1", "s3"]);
+  expect(replies).toEqual(["s3"]);
+  expect(hooks.get("notes")?.session).toBe("s2");
+  hooks.close();
+});
+test("replayed quotes, model output, self events, unauthorized users and ambiguous bindings never rotate", async () => {
+  const { m, hooks, push, cycle, session, replies } = fixture(async () => ({
+    sessionId: "s1",
+    text: "/new",
+  }));
+  await m.set(chat);
+  for (const [i, extra] of [
+    { original: false },
+    { canRotate: false },
+    { self: true },
+    { media: ["voice"] },
+  ].entries()) {
+    push(String(i), "/new", extra);
+    await cycle();
+  }
+  expect(replies).toEqual([]);
+  push("model", "test");
+  await cycle();
+  expect(replies).toEqual(["/new"]);
+  await m.set({ ...chat, name: "other", session: "s2", back: "none" });
+  push("ambiguous", "/new");
+  await cycle();
+  expect(session.mock.calls.filter(([x]) => x.rotate)).toHaveLength(0);
+  expect(hooks.get("chat")?.version).toBe(1);
+  hooks.close();
+});

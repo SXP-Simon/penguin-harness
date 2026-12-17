@@ -1,0 +1,230 @@
+import { setTimeout as delay } from "node:timers/promises";
+import { check } from "./delivery.js";
+import { taskInput, type Runner } from "./dispatch.js";
+import type { Hook } from "./hooks.js";
+import { Manager, incoming, type Input, type Feed } from "./manager.js";
+
+type Audit = (status: string, hook?: string) => void;
+type Active = { input: Input; feed: Feed; hook: Hook };
+type Observation = { eventId: string; sender: string; text: string; at: number };
+const receipt = (f: Feed) => ({ consumer: f.consumer, subscription: f.subscription });
+
+export class Worker {
+  private readonly active = new Map<string, Active>();
+  private readonly busy = new Map<string, { deliveryId: string; work: Promise<void> }>();
+  private readonly sessions = new Map<string, Promise<void>>();
+  private readonly observed = new Map<string, Observation[]>();
+  private readonly rotating = new Map<string, Promise<Hook>>();
+  private stopped = false;
+  constructor(
+    readonly manager: Manager,
+    private readonly run: Runner,
+    private readonly audit: Audit = () => {},
+    private readonly now: () => number = Date.now,
+  ) {}
+  private get hooks() {
+    return this.manager.hooks;
+  }
+
+  private remember(h: Hook, e: Input) {
+    const slot = h.id + ":" + h.version;
+    const list = this.observed.get(slot) ?? [];
+    if (!list.some((x) => x.eventId === e.eventId))
+      list.push({ eventId: e.eventId, sender: e.sender, text: e.text, at: this.now() });
+    this.observed.set(slot, list.slice(-32));
+    this.audit("observed", h.name);
+  }
+  private sweep() {
+    const slots = new Set(
+      this.hooks
+        .list()
+        .filter((h) => h.observe)
+        .map((h) => h.id + ":" + h.version),
+    );
+    for (const [key, list] of this.observed) {
+      const valid = list.filter((x) => x.at > this.now() - 300000);
+      if (!slots.has(key) || !valid.length) this.observed.delete(key);
+      else this.observed.set(key, valid);
+    }
+  }
+  observations(name: string, session: string) {
+    this.sweep();
+    const h = this.hooks.get(name);
+    check(h?.observe && h.session === session, "no_observation_access");
+    return structuredClone(this.observed.get(h.id + ":" + h.version) ?? []);
+  }
+  private async pending(f: Feed) {
+    const data = await this.manager.call("inbox.pending", receipt(f));
+    check(Array.isArray(data) && data.length <= 16, "invalid_pending");
+    return data.map((item) => incoming(item, f));
+  }
+  private async live(f: Feed, e: Input) {
+    return (
+      !this.stopped &&
+      (await this.pending(f)).some(
+        (x) =>
+          x.deliveryId === e.deliveryId &&
+          x.sender === e.sender &&
+          x.original === e.original &&
+          x.canRotate === e.canRotate &&
+          x.mentioned === e.mentioned &&
+          x.text === e.text,
+      )
+    );
+  }
+  private rotate({ input, feed, hook }: Active) {
+    const prior = this.rotating.get(input.eventId);
+    if (prior) return prior;
+    const work = this.manager
+      .rotateCurrent(input, hook, () => this.live(feed, input))
+      .finally(() => this.rotating.delete(input.eventId));
+    this.rotating.set(input.eventId, work);
+    return work;
+  }
+  // Only a currently running Task can delegate --current. No historical
+  // event lookup and no guesses based on the most recent active Session.
+  async current(eventId: string, session?: string) {
+    const a = this.active.get(eventId);
+    check(a && (!session || a.hook.session === session), "no_current_input");
+    return this.rotate(a);
+  }
+  private async control(feed: Feed, e: Input) {
+    try {
+      const h = this.manager.candidate(e);
+      if (h.on !== feed.match) return;
+      await this.rotate({ input: e, feed, hook: h });
+      this.audit("rotated", h.name);
+    } catch {
+      this.audit("control_refused");
+    }
+  }
+  private async ack(f: Feed, e: Input) {
+    await this.manager.call("inbox.ack", { ...receipt(f), deliveryId: e.deliveryId });
+  }
+  private async execute(h: Hook, f: Feed, e: Input) {
+    if (!this.hooks.matches(h) || !(await this.live(f, e))) return;
+    if (!this.hooks.claim(h, e.eventId)) return;
+    try {
+      check(e.text.trim() || e.media.length, "empty_input");
+      const prompt = await taskInput(e, e.text, this.manager.call, f.media);
+      if (!this.hooks.matches(h) || this.stopped) throw Error("stale_hook");
+      try {
+        if (this.manager.candidate(e).id === h.id)
+          this.active.set(e.eventId, { hook: h, feed: f, input: e });
+      } catch {
+        /* A normal Task needs no control grant. */
+      }
+      const result = await this.run({ ...this.manager.target, sessionId: h.session, ...prompt });
+      check(result.sessionId === h.session, "session_mismatch");
+      const fresh = await this.live(f, e);
+      const send = this.hooks.finish(h, e.eventId, fresh);
+      if (send) {
+        check(result.text.trim(), "empty_reply");
+        const answer = (await this.manager.call("reply", {
+          ...receipt(f),
+          deliveryId: e.deliveryId,
+          eventId: e.eventId,
+          text: result.text,
+        })) as { replied: string };
+        check(answer.replied === e.eventId, "wrong_receipt");
+        this.audit("replied", h.name);
+      } else this.audit("completed_without_reply", h.name);
+    } catch {
+      this.hooks.finish(h, e.eventId, false);
+      this.audit("task_or_reply_failed", h.name);
+    } finally {
+      if (this.active.get(e.eventId)?.hook.id === h.id) this.active.delete(e.eventId);
+    }
+  }
+  private task(h: Hook, f: Feed, e: Input) {
+    const previous = this.sessions.get(h.session) ?? Promise.resolve();
+    const next = previous
+      .then(() => this.execute(h, f, e))
+      .catch(() => this.audit("input_unavailable", h.name));
+    this.sessions.set(h.session, next);
+    return next.finally(() => {
+      if (this.sessions.get(h.session) === next) this.sessions.delete(h.session);
+    });
+  }
+  private async poll(group: Hook[]) {
+    const first = group[0]!;
+    const row = await this.manager.resource(first.scope);
+    check(row.key === first.key, "changed_scope");
+    const f = this.manager.feed(
+      row,
+      first.on,
+      group.some((h) => h.back === "origin") ? "origin" : "none",
+    );
+    await this.manager.subscribe(f);
+    const pending = await this.pending(f);
+    const head = pending[0];
+    if (!head || this.stopped) return;
+    const busy = this.busy.get(f.subscription);
+    if (busy && busy.deliveryId !== head.deliveryId) return;
+    // A direct /new may overtake the one already-running Task, never another
+    // queued turn. An observer's copy cannot invoke the Task Hook a second time.
+    const e = busy ? pending[1] : head;
+    if (!e) return;
+    if (e.text.trim() === "/new") {
+      await this.control(f, e);
+      await this.ack(f, e);
+      return;
+    }
+    if (busy) return;
+    const work = async () => {
+      if (!e.self) {
+        const tasks: Promise<void>[] = [];
+        for (const h of group) {
+          if (!this.hooks.matches(h)) continue;
+          if (h.observe) this.remember(h, e);
+          else tasks.push(this.task(h, f, e));
+        }
+        await Promise.all(tasks);
+      }
+      await this.ack(f, e);
+    };
+    this.busy.set(f.subscription, {
+      deliveryId: e.deliveryId,
+      work: work()
+        .catch(() => this.audit("delivery_unconfirmed", first.name))
+        .finally(() => this.busy.delete(f.subscription)),
+    });
+  }
+  async tick() {
+    this.sweep();
+    const groups = new Map<string, Hook[]>();
+    for (const h of this.hooks.list()) {
+      const id = h.key + ":" + h.on;
+      const group = groups.get(id) ?? [];
+      group.push(h);
+      groups.set(id, group);
+    }
+    for (const group of groups.values()) {
+      try {
+        await this.poll(group);
+      } catch {
+        this.audit("scope_unavailable", group[0]?.name);
+      }
+    }
+  }
+  async drain() {
+    await Promise.all([...this.busy.values()].map((x) => x.work));
+  }
+  async serve(signal: AbortSignal) {
+    const stop = () => {
+      this.stopped = true;
+    };
+    signal.addEventListener("abort", stop, { once: true });
+    try {
+      while (!signal.aborted) {
+        await this.tick();
+        await delay(500, undefined, { signal }).catch(() => {});
+      }
+    } finally {
+      stop();
+      signal.removeEventListener("abort", stop);
+      await this.drain();
+      this.observed.clear();
+    }
+  }
+}
