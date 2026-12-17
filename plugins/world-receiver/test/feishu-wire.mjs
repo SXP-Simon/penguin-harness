@@ -25,6 +25,8 @@ const httpInstance = {
     if (url.includes("/bot/v3/info")) return { code: 0, bot: { open_id: "ou_self" } };
     assert.match(url, /\/im\/v1\/messages/);
     requests.push({ path: new URL(url).pathname, data, params });
+    if (new URL(url).pathname.endsWith("/reactions"))
+      return { code: 0, msg: "ok", data: { reaction_id: "reaction_one" } };
     return { code: 0, msg: "ok", data: { message_id: "om_ack_" + requests.length } };
   },
 };
@@ -63,6 +65,9 @@ function topic(n) {
     recent: 4,
     controllers: [digest([key, "ou_user"])],
     reply: { subscription: "fs" + n, consumer: "penguin" },
+    ...(n === 42
+      ? { reactions: { subscription: "fs42", consumer: "penguin", choices: ["THUMBSUP"] } }
+      : {}),
   };
 }
 export const fs = {

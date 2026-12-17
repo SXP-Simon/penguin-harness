@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { resolve } from "node:path";
+import { promisify } from "node:util";
 import { feishuHost } from "./feishu-wire.mjs";
 
 const qq = {
@@ -37,6 +40,45 @@ await feishuHost(
         eventId: event.eventId,
         deliveryId,
       };
+      const actions = async () => (await call("ls", { on: sub.on, eventId: p.eventId })).actions;
+      if (!i) {
+        assert.deepEqual(await actions(), ["reply", "reaction.add"]);
+        const args = [
+          resolve(process.argv[2], "src/cli.mjs"),
+          "call",
+          "reaction.add",
+          sub.on,
+          "--event",
+          p.eventId,
+          "--scope-id",
+          event.key,
+          "--delivery",
+          deliveryId,
+          "--consumer",
+          sub.consumer,
+          "--subscription",
+          sub.subscription,
+          "--value",
+          "THUMBSUP",
+          "--live",
+          "--json",
+        ];
+        const run = () =>
+          promisify(execFile)(process.execPath, args, {
+            windowsHide: true,
+            env: {
+              SystemRoot: process.env.SystemRoot,
+              WORLD_PORT: process.env.WORLD_PORT,
+              WORLD_TOKEN: process.env.WORLD_TOKEN,
+            },
+          });
+        assert.equal(JSON.parse((await run()).stdout).applied, "reaction.add");
+        await assert.rejects(run(), /no_action_permit/);
+        const first = requests.shift();
+        assert.equal(first.path, "/open-apis/im/v1/messages/om_42/reactions");
+        assert.deepEqual(first.data, { reaction_type: { emoji_type: "THUMBSUP" } });
+      }
+      assert.deepEqual(await actions(), ["reply"]);
       await call("reply", {
         ...p,
         text: "**reply**",
@@ -75,7 +117,7 @@ await feishuHost(
     assert.equal(requests.at(-1).data.receive_id, "oc_report");
     assert.equal(requests.at(-1).params.receive_id_type, "chat_id");
     console.log(
-      "PASS: two roots, two original topic replies, one legacy event and one independent report (SDK HTTP stub)",
+      "PASS: two roots, two original topic replies, one reaction, one legacy event and one independent report (SDK HTTP stub)",
     );
   },
   qq,
