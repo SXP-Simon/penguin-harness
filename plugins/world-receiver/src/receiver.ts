@@ -9,8 +9,8 @@ async function load() {
   return (await import(entry.href)).server as (token: string) => Server;
 }
 
-const key = "world-receiver:demo:v1";
-type Lease = { port: number; token: string; refs: number; ready: Promise<Server> };
+const key = "world-receiver:operator:v2";
+type Lease = { port: number; token: string; profile: string; refs: number; ready: Promise<Server> };
 
 async function listen(port: number, token: string, factory: typeof load) {
   const serve = await factory();
@@ -29,7 +29,8 @@ export async function acquire(
   resources: ClassCtx["resources"],
   env: NodeJS.ProcessEnv,
   factory = load,
-): Promise<() => void> {
+  profile = "demo",
+): Promise<(() => void) & { server: Server }> {
   const token = env.WORLD_TOKEN;
   const port = Number(env.WORLD_PORT ?? "17473");
   if (!token || !/^[A-Za-z0-9_-]{32,128}$/.test(token)) throw Error("invalid_token");
@@ -38,11 +39,13 @@ export async function acquire(
   // Reserve before any await. Concurrent boots join one attempt. Registration
   // identity protects a later generation against a stale release.
   let active = resources.claim<Lease & { remove(): void }>(key);
-  if (active && (active.port !== port || active.token !== token)) throw Error("receiver_conflict");
+  if (active && (active.port !== port || active.token !== token || active.profile !== profile))
+    throw Error("receiver_conflict");
   if (!active) {
     let closed = false;
     let bound: Server | undefined;
     const close = (s: Server) => {
+      s.emit("world-stop");
       s.close();
       s.closeAllConnections();
     };
@@ -54,7 +57,7 @@ export async function acquire(
       bound = s;
       return s;
     });
-    const lease = { port, token, refs: 0, ready, remove: () => {} };
+    const lease = { port, token, profile, refs: 0, ready, remove: () => {} };
     lease.remove = resources.register(key, lease, () => {
       closed = true;
       if (bound) close(bound);
@@ -70,8 +73,7 @@ export async function acquire(
     if (--current.refs === 0) current.remove();
   };
   try {
-    await current.ready;
-    return release;
+    return Object.assign(release, { server: await current.ready });
   } catch (error) {
     release();
     throw error;

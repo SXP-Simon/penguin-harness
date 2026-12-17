@@ -37,6 +37,7 @@ try {
   const port = portProbe.address().port;
   portProbe.close();
   process.env.PENGUIN_WORLD_DEMO = "1";
+  delete process.env.PENGUIN_WORLD_QQ;
   process.env.WORLD_TOKEN = randomBytes(32).toString("hex");
   process.env.WORLD_PORT = String(port);
 
@@ -59,7 +60,12 @@ try {
     },
   };
   const published = {
-    ifaces: { PluginLibraryModule: { library: { methods: {}, slots: { cards } } } },
+    ifaces: {
+      PluginLibraryModule: { library: { methods: {}, slots: { cards } } },
+      QQTransportProvider: {
+        qqTransport: { methods: {}, slots: { receivers: { data: { version: "1" }, code: {} } } },
+      },
+    },
     values: {},
   };
   const boot = () => bootModules(def, { resources, ifaces: table.ifaces, published });
