@@ -24,6 +24,7 @@ function fixture(run: Runner = async ({ sessionId }) => ({ sessionId: sessionId!
   const operations: string[] = [];
   let seq = 0;
   const replies: string[] = [];
+  const audit: string[] = [];
   const session = vi.fn(async ({ sessionId, rotate }: { sessionId: string; rotate: boolean }) => ({
     sessionId: rotate ? "s3" : sessionId,
   }));
@@ -115,7 +116,7 @@ function fixture(run: Runner = async ({ sessionId }) => ({ sessionId: sessionId!
   const worker = new Worker(
     m,
     run,
-    () => {},
+    (status) => audit.push(status),
     () => now,
   );
   const cycle = async () => {
@@ -130,6 +131,7 @@ function fixture(run: Runner = async ({ sessionId }) => ({ sessionId: sessionId!
     operations,
     session,
     replies,
+    audit,
     push,
     hooks,
     cycle,
@@ -138,6 +140,34 @@ function fixture(run: Runner = async ({ sessionId }) => ({ sessionId: sessionId!
     },
   };
 }
+test("distinguishes model timeout, busy and failed delivery without exposing message text", async () => {
+  const { m, cycle, push, hooks, replies, audit } = fixture(async ({ sessionId }) => {
+    if (audit.length === 0) throw Error("task_timeout");
+    if (audit.length === 1) throw Error("session_busy");
+    if (audit.length === 2) throw Error("private diagnostic");
+    return { sessionId: sessionId!, text: "answer" };
+  });
+  const call = m.call;
+  vi.spyOn(m, "call").mockImplementation(async (op, p) => {
+    if (op === "reply") throw Error("private diagnostic");
+    return call(op, p);
+  });
+  await m.set(chat);
+  for (const id of ["1", "2", "3", "4", "4"]) {
+    push(id, "private");
+    await cycle();
+  }
+  expect(audit).toEqual([
+    "task_timeout",
+    "session_busy",
+    "task_failed",
+    "reply_unconfirmed",
+    "duplicate_or_stale",
+  ]);
+  expect(replies).toEqual([]);
+  hooks.close();
+});
+
 test("one renewed subscription per shared feed, reconnect after loss and release on last removal", async () => {
   const { m, cycle, expire, feeds, operations, hooks } = fixture();
   await m.set(chat);

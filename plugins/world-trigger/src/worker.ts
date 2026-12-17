@@ -141,7 +141,11 @@ export class Worker {
   }
   private async execute(h: Hook, f: Feed, e: Input) {
     if (!this.hooks.matches(h) || !(await this.live(f, e))) return;
-    if (!this.hooks.claim(h, e.eventId)) return;
+    if (!this.hooks.claim(h, e.eventId)) {
+      this.audit("duplicate_or_stale", h.name);
+      return;
+    }
+    let failure = "input_failed";
     try {
       check(e.text.trim() || e.media.length, "empty_input");
       const prompt = await taskInput(e, e.text, this.manager.call, f.media);
@@ -152,16 +156,19 @@ export class Worker {
       } catch {
         /* A normal Task needs no control grant. */
       }
+      failure = "task_failed";
       const result = await this.run({ ...this.manager.target, sessionId: h.session, ...prompt });
       // Close the delegation window before resolving a late reply. A command
       // already submitted by this Task must settle before the version check.
       if (this.active.get(e.eventId)?.hook.id === h.id) this.active.delete(e.eventId);
       await this.rotating.get(e.eventId);
       check(result.sessionId === h.session, "session_mismatch");
+      failure = "reply_check_failed";
       const fresh = await this.refresh(f, e);
       const send = this.hooks.finish(h, e.eventId, !!fresh, fresh?.replyAvailable === true);
       if (send) {
         check(result.text.trim(), "empty_reply");
+        failure = "reply_unconfirmed";
         const answer = (await this.manager.call("reply", {
           ...receipt(f),
           deliveryId: e.deliveryId,
@@ -170,10 +177,20 @@ export class Worker {
         })) as { replied: string };
         check(answer.replied === e.eventId, "wrong_receipt");
         this.audit("replied", h.name);
-      } else this.audit("completed_without_reply", h.name);
-    } catch {
+      } else if (!fresh) this.audit("input_expired", h.name);
+      else if (!this.hooks.matches(h)) this.audit("stale_hook", h.name);
+      else if (h.back === "origin" && !fresh.replyAvailable)
+        this.audit("reply_not_available", h.name);
+      else this.audit("completed_without_reply", h.name);
+    } catch (err) {
       this.hooks.finish(h, e.eventId, false);
-      this.audit("task_or_reply_failed", h.name);
+      if (
+        failure === "task_failed" &&
+        err instanceof Error &&
+        ["task_timeout", "session_busy", "incomplete_task", "unsafe_session"].includes(err.message)
+      )
+        failure = err.message;
+      this.audit(failure, h.name);
     } finally {
       if (this.active.get(e.eventId)?.hook.id === h.id) this.active.delete(e.eventId);
     }

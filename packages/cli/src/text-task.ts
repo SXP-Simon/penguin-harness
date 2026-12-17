@@ -147,13 +147,8 @@ export function localTextTask(t: Messages): Run {
           }
         },
       });
-      if (
-        result.timedOut ||
-        result.end.status !== "completed" ||
-        !closed ||
-        !matched ||
-        !answer.trim()
-      )
+      if (result.timedOut) throw Error("task_timeout");
+      if (result.end.status !== "completed" || !closed || !matched || !answer.trim())
         throw Error("incomplete_task");
       return { sessionId: id, text: answer };
     } finally {
