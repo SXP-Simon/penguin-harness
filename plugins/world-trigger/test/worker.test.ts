@@ -107,6 +107,9 @@ function fixture(run: Runner = async ({ sessionId }) => ({ sessionId: sessionId!
     sessionId: rotate ? "s3" : sessionId,
   }));
   const catalog = new Map<string, string>();
+  const account = new Set<string>();
+  let allocations = 0;
+  const create = vi.fn(async () => ({ sessionId: "auto" + ++allocations }));
   const resource = (on: string) => {
     const channel = {
       platform: "qq",
@@ -117,6 +120,7 @@ function fixture(run: Runner = async ({ sessionId }) => ({ sessionId: sessionId!
     };
     catalog.set(scopeIdentity(channel).key, on);
     return {
+      ...(account.has(on) ? { autoSession: true } : {}),
       key: scopeIdentity(channel).key,
       on,
       channel,
@@ -124,41 +128,49 @@ function fixture(run: Runner = async ({ sessionId }) => ({ sessionId: sessionId!
       reply: { subscription: channel.peer, consumer: "agent" },
     };
   };
-  const m = new Manager(hooks, target, session, async (action, v) => {
-    const p = v as any;
-    operations.push(action);
-    const q = pending.get(p.subscription) ?? [];
-    switch (action) {
-      case "ls":
-        return resource(p.on ?? catalog.get(p.scopeId));
-      case "subscriptions.create": {
-        const f = { ...p, key: resource(p.on).key, cursor: { epoch: "one", seq } };
-        feeds.set(p.subscription, f);
-        pending.set(p.subscription, q);
-        return f;
+  const m = new Manager(
+    hooks,
+    target,
+    session,
+    async (action, v) => {
+      const p = v as any;
+      operations.push(action);
+      const q = pending.get(p.subscription) ?? [];
+      switch (action) {
+        case "ls":
+          if (!p.on && !p.scopeId) return [{ platform: "qq", on: "qq1", bot: "q" }];
+          if (p.on === "q") return Array.from(account, resource);
+          return resource(p.on ?? catalog.get(p.scopeId));
+        case "subscriptions.create": {
+          const f = { ...p, key: resource(p.on).key, cursor: { epoch: "one", seq } };
+          feeds.set(p.subscription, f);
+          pending.set(p.subscription, q);
+          return f;
+        }
+        case "inbox.pending":
+          if (!feeds.has(p.subscription)) throw Error("no_access");
+          return structuredClone(q);
+        case "subscriptions.release":
+          feeds.delete(p.subscription);
+          pending.delete(p.subscription);
+          return {};
+        case "inbox.ack":
+          q.splice(
+            q.findIndex((x) => x.deliveryId === p.deliveryId),
+            1,
+          );
+          return {};
+        case "reply": {
+          expect(q[0].event.eventId).toBe(p.eventId);
+          replies.push(p.text);
+          return { replied: p.eventId };
+        }
+        default:
+          throw Error(action);
       }
-      case "inbox.pending":
-        if (!feeds.has(p.subscription)) throw Error("no_access");
-        return structuredClone(q);
-      case "subscriptions.release":
-        feeds.delete(p.subscription);
-        pending.delete(p.subscription);
-        return {};
-      case "inbox.ack":
-        q.splice(
-          q.findIndex((x) => x.deliveryId === p.deliveryId),
-          1,
-        );
-        return {};
-      case "reply": {
-        expect(q[0].event.eventId).toBe(p.eventId);
-        replies.push(p.text);
-        return { replied: p.eventId };
-      }
-      default:
-        throw Error(action);
-    }
-  });
+    },
+    create,
+  );
   const push = (id: string, text: string, extra: object = {}, on = chat.scope as string) => {
     seq++;
     for (const f of feeds.values()) {
@@ -203,6 +215,8 @@ function fixture(run: Runner = async ({ sessionId }) => ({ sessionId: sessionId!
   };
   return {
     worker,
+    account,
+    create,
     m,
     pending,
     feeds,
@@ -218,6 +232,110 @@ function fixture(run: Runner = async ({ sessionId }) => ({ sessionId: sessionId!
     },
   };
 }
+test("the first direct mention provisions once and shares a single delivery with observation", async () => {
+  const sessions: string[] = [];
+  const { m, create, account, hooks, worker, cycle, push, replies } = fixture(
+    async ({ sessionId }) => {
+      sessions.push(sessionId!);
+      return { sessionId: sessionId!, text: "ok" };
+    },
+  );
+  const here = chat.scope,
+    other = "qq1/lab";
+  account.add(here);
+  account.add(other);
+  await m.set({ ...notes, on: "mention" });
+  await m.enroll({
+    account: "qq1",
+    agent: "a",
+    name: "team",
+    back: "origin",
+    selection: (await m.preview("qq1")).selection,
+  });
+  for (const [id, body, extra] of [
+    ["regular", "ordinary", { mentioned: false }],
+    ["self", "hello", { self: true }],
+    ["quote", "hello", { original: false }],
+    ["control", "/new", {}],
+    ["empty", "", {}],
+    ["file", "image", { media: ["image"] }],
+  ] as const) {
+    push(id, body, extra);
+    await cycle();
+  }
+  expect(create).not.toHaveBeenCalled();
+  expect(hooks.list().map((h) => h.name)).toEqual(["notes"]);
+  push("m1", "start");
+  push("m1", "start");
+  push("m2", "later");
+  await cycle();
+  await cycle();
+  await cycle();
+  expect(create).toHaveBeenCalledTimes(1);
+  expect(sessions).toEqual(["auto1", "auto1"]);
+  expect(worker.observations("notes", "s2").filter((o) => o.text === "start")).toHaveLength(1);
+  const h = hooks.list().find((h) => h.managedBy)!;
+  expect(worker.activity.read(h).counts).toMatchObject({
+    task_completed: 2,
+    session_created: 1,
+    replied: 2,
+  });
+  push("other", "second topic", {}, other);
+  await cycle();
+  expect(create).toHaveBeenCalledTimes(2);
+  push("new", "/new");
+  await cycle();
+  push("new", "/new");
+  await cycle();
+  expect(hooks.get(h.name)).toMatchObject({ session: "s3", version: 2, managedBy: "team" });
+  push("m3", "next");
+  await cycle();
+  expect(sessions).toEqual(["auto1", "auto1", "auto2", "s3"]);
+  expect(replies).toHaveLength(4);
+  account.delete(here);
+  push("off", "stop");
+  await cycle();
+  push("new_off", "/new");
+  await cycle();
+  expect(sessions).toHaveLength(4);
+  expect(hooks.get(h.name)?.version).toBe(2);
+  expect(worker.observations("notes", "s2").at(-1)?.text).toEqual("stop");
+  hooks.close();
+});
+test("a manual pin arriving during allocation receives only subsequent input", async () => {
+  const { m, worker, create, hooks, account, push, cycle, replies } = fixture();
+  account.add(chat.scope);
+  await m.enroll({
+    account: "qq1",
+    name: "team",
+    agent: "a",
+    back: "origin",
+    selection: (await m.preview("qq1")).selection,
+  });
+  let go!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    go = resolve;
+  });
+  create.mockImplementationOnce(async () => {
+    await waiting;
+    return { sessionId: "unused" };
+  });
+  push("m1", "first");
+  await worker.tick();
+  await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+  await worker.tick();
+  await m.set(chat);
+  go();
+  await worker.drain();
+  expect(replies).toEqual([]);
+  push("m2", "second");
+  await cycle();
+  expect(replies).toEqual(["ok"]);
+  expect(hooks.list().map((h) => h.session)).toEqual(["s1"]);
+  expect(create).toHaveBeenCalledTimes(1);
+  hooks.close();
+});
+
 test("one Task, three messages: each = three, final = last, none = no output", async () => {
   for (const emit of ["each", "final", "none"] as const) {
     const { hooks, m, cycle, replies, push } = fixture(async ({ sessionId, onPublicText }) => {

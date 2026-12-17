@@ -8,6 +8,8 @@ import { OutputWatches } from "./output-watches.js";
 import { plan } from "./output-policy.js";
 import { taskInput, type Runner } from "./dispatch.js";
 import type { Hook } from "./hooks.js";
+import type { Pending } from "./accounts.js";
+type Source = Hook | Pending;
 import { Manager, incoming, admitted, type Input, type Feed } from "./manager.js";
 
 type Audit = (status: string, hook?: string) => void;
@@ -48,6 +50,10 @@ export class Worker {
     this.activity.record(status, h, this.now());
     this.audit(status, h.name);
   };
+  private report(status: string, source: Source) {
+    if ("session" in source) this.record(status, source);
+    else this.audit(status, source.name);
+  }
   private get hooks() {
     return this.manager.hooks;
   }
@@ -249,6 +255,7 @@ export class Worker {
     await this.manager.call("inbox.ack", { ...receipt(f), deliveryId: e.deliveryId });
   }
   private async execute(h: Hook, f: Feed, e: Input) {
+    if (h.managedBy) await this.manager.binding(h);
     if (!this.hooks.matches(h) || !(await this.live(f, e))) return;
     if (!this.hooks.claim(h, e.eventId)) {
       this.record("duplicate_or_stale", h);
@@ -358,19 +365,23 @@ export class Worker {
       if (this.sessions.get(h.session) === next) this.sessions.delete(h.session);
     });
   }
-  private async subscription(id: string, group: Hook[]) {
+  private async subscription(id: string, group: Source[]) {
     const first = group[0]!;
     const origin = group.some((h) => h.back === "origin");
     const cached = this.feeds.get(id);
     if (cached && cached.origin === origin && cached.until > this.now()) return cached.feed;
-    const row = await this.manager.binding(first);
+    // A separately approved observer can share this subscription without
+    // inheriting, or depending on, the account's allocation authority.
+    const row = await this.manager.binding({ key: first.key, scope: first.scope });
+    if (!group.some((h) => "session" in h && !h.managedBy))
+      check(row.autoSession === true, "account_scope_disabled");
     check(first.on !== "none", "output_only");
     const f = this.manager.feed(row, first.on, origin ? "origin" : "none");
     await this.manager.subscribe(f);
     this.feeds.set(id, { feed: f, origin, until: this.now() + 10000 });
     return f;
   }
-  private async poll(id: string, group: Hook[]) {
+  private async poll(id: string, group: Source[]) {
     const first = group[0]!;
     const f = await this.subscription(id, group);
     const pending = await this.pending(f);
@@ -390,6 +401,24 @@ export class Worker {
     if (busy) return;
     const work = async () => {
       if (!e.self) {
+        // Provision in the same delivery, before resolving the Task list.
+        // This preserves the first input, with no synthetic or replayed turn.
+        const slot = group.find((h): h is Pending => !("session" in h));
+        if (
+          slot &&
+          admitted(slot, e) &&
+          e.mentioned &&
+          e.original &&
+          e.text.trim() &&
+          !e.media.length
+        ) {
+          try {
+            const created = await this.manager.provision(slot, () => this.live(f, e));
+            this.record("session_created", created);
+          } catch {
+            this.report("allocation_unconfirmed", slot);
+          }
+        }
         const tasks: Promise<void>[] = [];
         for (const h of this.hooks.list()) {
           if (h.key !== f.key || h.on !== f.match || !admitted(h, e)) continue;
@@ -403,17 +432,17 @@ export class Worker {
     this.busy.set(f.subscription, {
       deliveryId: e.deliveryId,
       work: work()
-        .catch(() => this.record("delivery_unconfirmed", first))
+        .catch(() => this.report("delivery_unconfirmed", first))
         .finally(() => this.busy.delete(f.subscription)),
     });
   }
   async tick() {
     this.sweep();
     this.watches?.sync();
-    const groups = new Map<string, Hook[]>();
+    const groups = new Map<string, Source[]>();
     const active = this.hooks.list();
     this.activity.prune(active);
-    for (const h of active) {
+    for (const h of [...active, ...this.hooks.accounts.pending()]) {
       if (h.on === "none") continue;
       const id = h.key + ":" + h.on;
       const group = groups.get(id) ?? [];
@@ -421,13 +450,13 @@ export class Worker {
       groups.set(id, group);
     }
     for (const key of this.feeds.keys()) if (!groups.has(key)) this.feeds.delete(key);
-    await this.manager.releaseUnused();
+    await this.manager.releaseUnused(new Set(this.busy.keys()));
     for (const [id, group] of groups) {
       try {
         await this.poll(id, group);
       } catch {
         this.feeds.delete(id);
-        for (const h of group) this.record("scope_unavailable", h);
+        for (const h of group) this.report("scope_unavailable", h);
       }
     }
   }

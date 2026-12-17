@@ -68,6 +68,7 @@ export function positive(version: unknown): number {
 }
 
 export class Manager {
+  private enrolling = 0;
   private readonly leases = new Map<string, Feed>();
   private get lease() {
     const { projectId, agentId, workspace } = this.target;
@@ -95,6 +96,14 @@ export class Manager {
     return this.feed(row, "mention", back);
   }
   async enroll(o: AccountEdit) {
+    this.enrolling++;
+    try {
+      return await this.installAccount(o);
+    } finally {
+      this.enrolling--;
+    }
+  }
+  private async installAccount(o: AccountEdit) {
     check(this.create, "allocation_host_required");
     check(identifier(o.agent) === this.target.agentId, "wrong_account_host");
     if (o.version !== undefined) positive(o.version);
@@ -196,10 +205,15 @@ export class Manager {
     return cursor(result.cursor);
   }
   async releaseUnused(busy: ReadonlySet<string> = new Set()) {
-    const active = [...this.hooks.list(), ...this.hooks.accounts.pending()];
+    const inUse = () =>
+      new Set(
+        [...this.hooks.list(), ...this.hooks.accounts.pending()].map((h) => h.key + ":" + h.on),
+      );
+    let active = inUse();
     for (const [subscription, f] of this.leases) {
+      if (this.enrolling) return;
       if (busy.has(subscription)) continue;
-      if (active.some((h) => h.key === f.key && h.on === f.match)) continue;
+      if (active.has(f.key + ":" + f.match)) continue;
       this.leases.delete(subscription);
       // Even on disconnect, a non-renewed lease expires at the Receiver.
       await this.call("subscriptions.release", {
@@ -208,6 +222,7 @@ export class Manager {
         key: f.key,
         lease: this.lease,
       }).catch(() => {});
+      active = inUse();
     }
   }
   async set(o: SetHook, expectedKey?: string) {
@@ -304,6 +319,7 @@ export class Manager {
     return targets[0]!;
   }
   async rotateCurrent(input: Input, selected: Hook, admitted: () => Promise<boolean>) {
+    if (selected.managedBy) await this.binding(selected);
     const live = () => {
       const h = this.candidate(input);
       return h.id === selected.id && h.version === selected.version;
@@ -314,6 +330,7 @@ export class Manager {
       selected.version,
       async (session) => {
         const id = await this.allocate(session);
+        if (selected.managedBy) await this.binding(selected);
         check(await admitted(), "expired_event");
         return id;
       },
