@@ -53,7 +53,7 @@ const frame = (socket, t, s, extra = {}) =>
     }),
   );
 
-await host(world, { appId, channels }, async ({ transport, call }) => {
+await host(world, { appId, channels, alias: "qq1" }, async ({ transport, call }) => {
   const gateway = new WebSocketServer({ host: "127.0.0.1", port: 0 });
   await once(gateway, "listening");
   const original = globalThis.fetch;
@@ -110,8 +110,14 @@ await host(world, { appId, channels }, async ({ transport, call }) => {
     await until(() => ready === 1);
     await assert.rejects(transport.openGateway(credentials, handlers), /receiver_busy/);
     assert.equal(sockets.length, 1);
-    const group = { on: "qq/group", match: "mention", subscription: "group", consumer: "agent" };
-    const dm = { on: "qq/private", match: "message", subscription: "dm", consumer: "agent" };
+    assert.deepEqual(
+      (await call("ls")).map((x) => x.on),
+      ["qq1"],
+    );
+    assert.equal((await call("ls", { on: "qq1" })).length, 3);
+    await assert.rejects(call("ls", { on: "qq/group" }), /unknown_channel/);
+    const group = { on: "qq1/group", match: "mention", subscription: "group", consumer: "agent" };
+    const dm = { on: "qq1/private", match: "message", subscription: "dm", consumer: "agent" };
     const passive = { ...group, match: "message", subscription: "observe" };
     for (const spec of [group, dm, passive]) await call("subscriptions.create", spec);
     frame(sockets[0], "GROUP_MESSAGE_CREATE", 2);
@@ -161,7 +167,7 @@ await host(world, { appId, channels }, async ({ transport, call }) => {
     await assert.rejects(call("media.read", request), /no_media_access/);
     assert.equal((await call("status")).gaps, 1);
     assert.equal((await call("status")).connection, "ready");
-    const limited = { ...group, on: "qq/limited", subscription: "limited" };
+    const limited = { ...group, on: "qq1/limited", subscription: "limited" };
     await call("subscriptions.create", limited);
     const input = { group_openid: "limited", content: "@bot hello" };
     frame(sockets[1], "GROUP_MESSAGE_CREATE", 8, { ...input, id: "ordinary" });

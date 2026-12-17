@@ -124,7 +124,7 @@ type ReceiverServer = Server & { worldQQ: Receiver };
 
 export async function enableQQ(ctx: ClassCtx, env: NodeJS.ProcessEnv, config: string) {
   if (env.PENGUIN_WORLD_DEMO === "1") throw Error("mode_conflict");
-  const { appId, channels } = JSON.parse(config);
+  const { appId, channels, alias } = JSON.parse(config);
   if (typeof appId !== "string" || !/^\d{1,32}$/.test(appId) || !Array.isArray(channels))
     throw Error("invalid_config");
   const profile = createHash("sha256").update(config).digest("hex");
@@ -135,7 +135,7 @@ export async function enableQQ(ctx: ClassCtx, env: NodeJS.ProcessEnv, config: st
       const entry = new URL("../local-world/qq-receiver.mjs", import.meta.url);
       const { qqReceiver } = await import(entry.href);
       return (token: string) => {
-        const runtime: Runtime = qqReceiver(token, { appId, channels });
+        const runtime: Runtime = qqReceiver(token, { appId, channels, alias });
         return Object.assign(runtime.server, { worldQQ: ownGateway(appId, runtime) });
       };
     },
