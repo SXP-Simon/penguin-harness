@@ -1,5 +1,51 @@
 # QQ 收件、原消息回复与验证
 
+## 挂到 Penguin 的三条 Hook
+
+从 [双群实测](HOOK-BENCH.md) 看实际结果。从 [IM Hook 指南](https://github.com/SXP-Simon/penguin-harness/blob/feat/world-trigger/plugins/world-trigger/IM-HOOK.md) 看服务启动、命令、版本检查及回滚。这里使用 World W37 以后的接口。两个分支的角色不同，#3 提供服务端和原有 QQ Transport，#2 提供 CLI 和 Hook 进程，使用同一个本机 World 端口。不能同时为同一个机器人启动两条网关连接。
+
+按下文“开发服启用与回退”准备现有 QQ 绑定、插件和 World 运行时。下面的 PENGUIN_WORLD_QQ 为示例，替换 appId、群指纹和获准控制人的指纹。配置里不含 QQ 密钥。
+
+```json
+{
+  "appId": "12345",
+  "alias": "qq1",
+  "channels": [
+    {
+      "name": "group4",
+      "kind": "group",
+      "peer": "<对照群的 64 位小写十六进制指纹>",
+      "receive": "mention",
+      "exclusive": true
+    },
+    {
+      "name": "group5",
+      "kind": "group",
+      "peer": "<全量群的 64 位小写十六进制指纹>",
+      "receive": "all",
+      "reply": { "subscription": "chat", "consumer": "agent" },
+      "controllers": ["<该群授权成员的 64 位小写十六进制指纹>"]
+    }
+  ]
+}
+```
+
+| 配置 | 只影响本范围的行为 |
+| --- | --- |
+| receive | 群默认 mention。all 接纳已由平台投递的普通消息，不能代替群主开通权限。私聊省略此项 |
+| exclusive | 开启后占用指定会话的点名与私聊输入。未配 reply 时只收不发，旧 QQ 处理器不会再答。无 Hook 时该范围也可能保持静默 |
+| reply | 自动开启独占。只把有效原事件的一次回复许可交给指定订阅。取消 Hook 时不会自动归还给旧处理器 |
+| controllers | 默认空。仅原始私聊或直接点名的发言者有机会执行控制命令。引用、附件、回放和正文自报身份都不能授权 |
+| recent | 可选的 World 最近消息缓存，0 或缺省关闭。1 到 100 为条数，最长一小时，解绑时清除。它和每条 observe 挂载的短期缓存相互独立 |
+
+**配置控制人**　用可信绑定中的 openid 计算 peer。首次可先省略 controllers，用受信任的本机操作员运行 `world watch qq1/group5 --event mention --json`，在另一个渠道和实际管理员核对约定的测试消息、时间及发言人后，取该条的 sender。不能按昵称、第一位说话人或自称管理员自动授权。指纹的算法是 World 的 `digest([row.key, senderOpenid])`，row.key 可从 `world ls qq1/group5 --json` 取得。另一个群或同一人的私聊要分别核对。不要把指纹、令牌或消息日志贴到公开 PR。
+
+**上线前核对**　用 `world status --json` 确认 ready。上述组合应为 qq-origin-reply。逐群检查 `world ls <scope> --json` 的 exclusive、events、actions 和可用的 reply 描述。先检查 4 人群没有 reply，再用专用测试会话建立挂载。共享只读模式下旧连接器仍可能回复，单独设置 --observe 不能关闭旧连接器。
+
+**回退**　先停止 im serve，再调整或移除本机专用范围配置并重启 Receiver。恢复旧路径前先核对其是否会处理真实消息。不要删除旧 Session 和历史。下文保留了按开发阶段记录的实测结果。
+
+## 兼容的路径设置
+
 使用 World W27 或更高版本时，可以在 PENGUIN_WORLD_QQ 的 appId 同级设置 `"alias":"qq1"`，用 `world ls qq1` 查子级。未配置时沿用 qq。改名只改变可读路径，账号和会话标识保持稳定。插件仍按单个 appId 绑定网关。
 
 ## 群权限实测 · 12 月 17 日
