@@ -21,6 +21,7 @@ function fixture(run: Runner = async ({ sessionId }) => ({ sessionId: sessionId!
   const hooks = new Hooks(":memory:", "p");
   const pending = new Map<string, any[]>();
   const feeds = new Map<string, any>();
+  const operations: string[] = [];
   let seq = 0;
   const replies: string[] = [];
   const session = vi.fn(async ({ sessionId, rotate }: { sessionId: string; rotate: boolean }) => ({
@@ -46,6 +47,7 @@ function fixture(run: Runner = async ({ sessionId }) => ({ sessionId: sessionId!
   };
   const m = new Manager(hooks, target, session, async (action, v) => {
     const p = v as any;
+    operations.push(action);
     const q = pending.get(p.subscription) ?? [];
     switch (action) {
       case "ls":
@@ -57,7 +59,12 @@ function fixture(run: Runner = async ({ sessionId }) => ({ sessionId: sessionId!
         return f;
       }
       case "inbox.pending":
+        if (!feeds.has(p.subscription)) throw Error("no_access");
         return structuredClone(q);
+      case "subscriptions.release":
+        feeds.delete(p.subscription);
+        pending.delete(p.subscription);
+        return {};
       case "inbox.ack":
         q.splice(
           q.findIndex((x) => x.deliveryId === p.deliveryId),
@@ -119,6 +126,8 @@ function fixture(run: Runner = async ({ sessionId }) => ({ sessionId: sessionId!
     worker,
     m,
     pending,
+    feeds,
+    operations,
     session,
     replies,
     push,
@@ -129,6 +138,31 @@ function fixture(run: Runner = async ({ sessionId }) => ({ sessionId: sessionId!
     },
   };
 }
+test("one renewed subscription per shared feed, reconnect after loss and release on last removal", async () => {
+  const { m, cycle, expire, feeds, operations, hooks } = fixture();
+  await m.set(chat);
+  await m.set({ ...chat, observe: true, back: "none", name: "spy", session: "s2" });
+  await cycle();
+  operations.length = 0;
+  for (let i = 0; i < 4; i++) await cycle();
+  expect(operations).toEqual(Array(4).fill("inbox.pending"));
+  expire();
+  await cycle();
+  expect(operations.slice(-3)).toEqual(["ls", "subscriptions.create", "inbox.pending"]);
+  feeds.clear();
+  await cycle();
+  await cycle();
+  expect(feeds.size).toBe(1);
+  hooks.remove("spy", 1);
+  await cycle();
+  expect(feeds.size).toBe(1);
+  hooks.remove("chat", 1);
+  await cycle();
+  expect(feeds.size).toBe(0);
+  expect(operations.filter((x) => x === "subscriptions.release")).toHaveLength(1);
+  hooks.close();
+});
+
 test("a scoped caller can inspect and rotate the current Task only, and retry without a second allocation", async () => {
   let release!: () => void;
   const hold = new Promise<void>((r) => {

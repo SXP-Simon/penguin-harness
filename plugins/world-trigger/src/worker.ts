@@ -15,6 +15,7 @@ export class Worker {
   private readonly sessions = new Map<string, Promise<void>>();
   private readonly observed = new Map<string, Observation[]>();
   private readonly rotating = new Map<string, Promise<Hook>>();
+  private readonly feeds = new Map<string, { feed: Feed; origin: boolean; until: number }>();
   private stopped = false;
   constructor(
     readonly manager: Manager,
@@ -187,15 +188,20 @@ export class Worker {
       if (this.sessions.get(h.session) === next) this.sessions.delete(h.session);
     });
   }
-  private async poll(group: Hook[]) {
+  private async subscription(id: string, group: Hook[]) {
     const first = group[0]!;
+    const origin = group.some((h) => h.back === "origin");
+    const cached = this.feeds.get(id);
+    if (cached && cached.origin === origin && cached.until > this.now()) return cached.feed;
     const row = await this.manager.binding(first);
-    const f = this.manager.feed(
-      row,
-      first.on,
-      group.some((h) => h.back === "origin") ? "origin" : "none",
-    );
+    const f = this.manager.feed(row, first.on, origin ? "origin" : "none");
     await this.manager.subscribe(f);
+    this.feeds.set(id, { feed: f, origin, until: this.now() + 10000 });
+    return f;
+  }
+  private async poll(id: string, group: Hook[]) {
+    const first = group[0]!;
+    const f = await this.subscription(id, group);
     const pending = await this.pending(f);
     const head = pending[0];
     if (!head || this.stopped) return;
@@ -239,10 +245,13 @@ export class Worker {
       group.push(h);
       groups.set(id, group);
     }
-    for (const group of groups.values()) {
+    for (const key of this.feeds.keys()) if (!groups.has(key)) this.feeds.delete(key);
+    await this.manager.releaseUnused();
+    for (const [id, group] of groups) {
       try {
-        await this.poll(group);
+        await this.poll(id, group);
       } catch {
+        this.feeds.delete(id);
         this.audit("scope_unavailable", group[0]?.name);
       }
     }

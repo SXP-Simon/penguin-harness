@@ -64,6 +64,11 @@ export function positive(version: unknown): number {
 }
 
 export class Manager {
+  private readonly leases = new Map<string, Feed>();
+  private get lease() {
+    const { projectId, agentId, workspace } = this.target;
+    return digest(["penguin-im", projectId, agentId, workspace]);
+  }
   constructor(
     readonly hooks: Hooks,
     readonly target: Target,
@@ -104,19 +109,36 @@ export class Manager {
     const { subscription, consumer, on, match } = f;
     const result = (await this.call("subscriptions.create", {
       checkpoint: true,
+      lease: this.lease,
       subscription,
       consumer,
       on,
       match,
-    })) as Receipt & { key: string; match: string; cursor: unknown };
+    })) as Receipt & { key: string; match: string; cursor: unknown; lease?: string };
     check(
       result.key === f.key &&
+        result.lease === this.lease &&
         result.match === match &&
         result.subscription === subscription &&
         result.consumer === consumer,
       "wrong_subscription",
     );
+    this.leases.set(subscription, f);
     return cursor(result.cursor);
+  }
+  async releaseUnused() {
+    const active = this.hooks.list();
+    for (const [subscription, f] of this.leases) {
+      if (active.some((h) => h.key === f.key && h.on === f.match)) continue;
+      this.leases.delete(subscription);
+      // Even on disconnect, a non-renewed lease expires at the Receiver.
+      await this.call("subscriptions.release", {
+        subscription,
+        consumer: f.consumer,
+        key: f.key,
+        lease: this.lease,
+      }).catch(() => {});
+    }
   }
   async set(o: SetHook) {
     const { name, scope, session, on = "mention", back = "none", observe = false } = o;
