@@ -105,6 +105,8 @@ import type {
   QQBotClient,
   QQChatKind,
   QQCredentials,
+  QQGatewayConnection,
+  QQGatewayHandlers,
   QQInboundEvent,
   QQTransport,
 } from "./qq-api.js";
@@ -112,7 +114,7 @@ import type { QQFileType } from "./qq-upload.js";
 import { QQ_BODY_INDEPENDENT_SEND_CODES, QQApiError, createQQTransport } from "./qq-api.js";
 import { qqMarkdownOf } from "./qq-markdown.js";
 import { Bind, Component, Interface, Module, Provide, Use } from "@prismshadow/penguin-core/kernel";
-import type { ClassCtx, Opaque } from "@prismshadow/penguin-core/kernel";
+import type { ClassCtx, Opaque, Slot } from "@prismshadow/penguin-core/kernel";
 import type { MessagingClock } from "./ports.js";
 
 /** The QQ binding's stored config document (`messaging_bindings.config_json`). */
@@ -812,10 +814,72 @@ export class QqMessaging {
 export abstract class QQTransportHandle {
   abstract transport: Opaque<"QQTransport", QQTransport>;
 }
+
+/** A receiver may run one connection. Credentials, outbound methods, error
+ * payloads, attachment URLs and quoted material stay in the messaging layer. */
+export interface QQGatewayReceiver {
+  accepts(appId: string): boolean;
+  open(
+    appId: string,
+    dial: (observer: QQGatewayHandlers) => Promise<QQGatewayConnection>,
+  ): Promise<QQGatewayConnection>;
+}
+
+export interface QQTransportHandleSlots {
+  receivers: Slot<{ version: number }, QQGatewayReceiver>;
+}
+
+export function withQQReceivers(
+  transport: QQTransport,
+  receivers: QQGatewayReceiver[],
+): QQTransport {
+  if (!receivers.length) return transport;
+  return {
+    createClient: (creds) => transport.createClient(creds),
+    fetchAttachment: (...args) => transport.fetchAttachment(...args),
+    openGateway(creds, legacy) {
+      const owners = receivers.filter((r) => r.accepts(creds.appId));
+      if (!owners.length) return transport.openGateway(creds, legacy);
+      if (owners.length !== 1) return Promise.reject(new Error("ambiguous_qq_receiver"));
+      let dialed = false;
+      return owners[0]!.open(creds.appId, (observer) => {
+        if (dialed) return Promise.reject(new Error("qq_already_dialed"));
+        dialed = true;
+        return transport.openGateway(creds, {
+          onReady() {
+            legacy.onReady?.();
+            observer.onReady?.();
+          },
+          onError(error) {
+            legacy.onError?.(error);
+            observer.onError?.(undefined);
+          },
+          onMessage(event) {
+            const { kind, openid, messageId, content, senderOpenid } = event;
+            void Promise.resolve()
+              .then(() =>
+                observer.onMessage({
+                  kind,
+                  openid,
+                  messageId,
+                  content,
+                  senderOpenid,
+                }),
+              )
+              .catch(() => {});
+            return legacy.onMessage(event);
+          },
+        });
+      });
+    },
+  };
+}
+
 @Module()
 export class QQTransportProvider {
   @Provide() qqTransport!: QQTransportHandle;
-  setup() {
-    this.qqTransport = { transport: createQQTransport() };
+  setup({ contributions }: ClassCtx) {
+    const receivers = (contributions.receivers ?? []).map((c) => c.code as QQGatewayReceiver);
+    this.qqTransport = { transport: withQQReceivers(createQQTransport(), receivers) };
   }
 }
