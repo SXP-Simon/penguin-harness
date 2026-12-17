@@ -17,9 +17,9 @@ type Options = {
   expectInput?: string;
   expectReply?: string;
 };
-type Call = (action: string, params: object) => Promise<unknown>;
+export type Call = (action: string, params: object) => Promise<unknown>;
 
-async function world(action: string, params: object) {
+export async function world(action: string, params: object) {
   const { WORLD_TOKEN: token, WORLD_PORT: port } = process.env;
   check(
     token && /^[a-zA-Z0-9_-]{32,128}$/.test(token) && port && /^\d{1,5}$/.test(port),

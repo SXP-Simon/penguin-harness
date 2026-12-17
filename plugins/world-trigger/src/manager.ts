@@ -1,0 +1,162 @@
+import type { CliCommandContext } from "@prismshadow/penguin-core/cli";
+import { check, delivery, digest, identifier, scopeIdentity } from "./delivery.js";
+import { Hooks, pathOf, type Hook, type Mode } from "./hooks.js";
+import { world, type Call } from "./dispatch.js";
+
+export type Target = { port: number; projectId: string; agentId: string; workspace: string };
+export type ManageSession = NonNullable<CliCommandContext["imSession"]>;
+export type SetHook = {
+  name: string;
+  scope: string;
+  session: string;
+  on?: Mode;
+  back?: "none" | "origin";
+  observe?: boolean;
+  version?: number;
+  shareContext?: boolean;
+};
+export type Receipt = { subscription: string; consumer: string };
+export type Feed = Receipt & { key: string; on: string; match: Mode; media: boolean };
+type Resource = {
+  on: string;
+  channel: { kind: "private" | "group" };
+  key: string;
+  events: Mode[];
+  reply?: Receipt;
+  media?: Receipt;
+  dryRunOnly?: boolean;
+};
+export type Input = ReturnType<typeof delivery> & {
+  text: string;
+  original: boolean;
+  canRotate: boolean;
+};
+
+export function incoming(raw: unknown, feed: Feed): Input {
+  const e = delivery(raw);
+  const { event } = raw as { event: { text: string; original?: boolean; canRotate?: boolean } };
+  check(
+    e.key === feed.key && e.subscription === feed.subscription && e.consumer === feed.consumer,
+    "wrong_source",
+  );
+  check(feed.match !== "mention" || e.mentioned, "missing_mention");
+  return {
+    ...e,
+    text: event.text,
+    original: event.original === true,
+    canRotate: event.canRotate === true,
+  };
+}
+export function positive(version: unknown): number {
+  check(
+    typeof version === "number" && Number.isSafeInteger(version) && version > 0,
+    "invalid_version",
+  );
+  return version;
+}
+
+export class Manager {
+  constructor(
+    readonly hooks: Hooks,
+    readonly target: Target,
+    readonly session: ManageSession,
+    readonly call: Call = world,
+  ) {}
+  async resource(scope: string) {
+    const row = (await this.call("ls", { on: pathOf(scope) })) as Resource;
+    check(row?.on === scope && Array.isArray(row.events) && !row.dryRunOnly, "unavailable_scope");
+    check(scopeIdentity(row.channel).key === row.key, "invalid_scope");
+    return row;
+  }
+  feed(row: Resource, match: Mode, back: string): Feed {
+    check(row.events.includes(match), "outside_scope");
+    const eligible = row.channel.kind === "private" || match === "mention";
+    check(back !== "origin" || (eligible && row.reply), "reply_not_enabled");
+    const owner = eligible ? (row.reply ?? row.media) : undefined;
+    const subscription = identifier(
+      owner?.subscription ?? "im_" + digest([this.target.projectId, row.key, match]),
+    );
+    const consumer = identifier(owner?.consumer ?? "penguin");
+    const media = row.media?.consumer === consumer && row.media?.subscription === subscription;
+    return { key: row.key, on: row.on, subscription, consumer, match, media };
+  }
+  async subscribe(f: Feed) {
+    const { subscription, consumer, on, match } = f;
+    const result = (await this.call("subscriptions.create", {
+      subscription,
+      consumer,
+      on,
+      match,
+    })) as Receipt & { key: string; match: string };
+    check(
+      result.key === f.key &&
+        result.match === match &&
+        result.subscription === subscription &&
+        result.consumer === consumer,
+      "wrong_subscription",
+    );
+  }
+  async set(o: SetHook) {
+    const { name, scope, session, on = "mention", back = "none", observe = false } = o;
+    identifier(name);
+    identifier(session);
+    if (o.version !== undefined) positive(o.version);
+    check(on === "mention" || on === "message", "invalid_match");
+    check(
+      (back === "none" || back === "origin") &&
+        typeof observe === "boolean" &&
+        !(observe && back === "origin"),
+      "invalid_mode",
+    );
+    const sessionInfo = await this.session({ ...this.target, sessionId: session, rotate: false });
+    check(sessionInfo.sessionId === session, "wrong_session");
+    const row = await this.resource(scope);
+    const f = this.feed(row, on, back);
+    await this.subscribe(f);
+    return this.hooks.set(
+      { name, scope, session, on, back, observe, key: row.key, kind: row.channel.kind },
+      o.version,
+      o.shareContext,
+    );
+  }
+  async rotate(name: string, version: number) {
+    return this.hooks.rotate(identifier(name), positive(version), this.allocate);
+  }
+  private allocate = async (sessionId: string) =>
+    (await this.session({ ...this.target, sessionId, rotate: true })).sessionId;
+  // Input comes only from an authenticated pending delivery. Never select
+  // by most recent Session, text, alias or a caller-supplied Hook name.
+  candidate(input: Input): Hook {
+    check(
+      input.original &&
+        input.canRotate &&
+        !input.self &&
+        !input.media.length &&
+        (input.kind === "private" || input.mentioned),
+      "control_denied",
+    );
+    const targets = this.hooks
+      .list()
+      .filter((h) => h.key === input.key && !h.observe && (h.on === "message" || input.mentioned));
+    check(targets.length === 1, "ambiguous_current");
+    return targets[0]!;
+  }
+  async rotateCurrent(input: Input, selected: Hook, admitted: () => Promise<boolean>) {
+    const live = () => {
+      const h = this.candidate(input);
+      return h.id === selected.id && h.version === selected.version;
+    };
+    check(live() && (await admitted()), "stale_hook");
+    return this.hooks.rotate(
+      selected.name,
+      selected.version,
+      async (session) => {
+        const id = await this.allocate(session);
+        check(await admitted(), "expired_event");
+        return id;
+      },
+      input.eventId,
+      live,
+    );
+  }
+}
