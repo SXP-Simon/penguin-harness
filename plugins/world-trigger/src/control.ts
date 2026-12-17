@@ -65,7 +65,8 @@ export function controls(worker: Worker, admin: string, grants: Record<string, s
     }
     if (p.op === "rotate" && p.current === true) {
       check(p.name === undefined && p.version === undefined, "current_only");
-      return worker.current(identifier(p.event), session);
+      check(session, "current_session_required");
+      return worker.current(p.event === undefined ? undefined : identifier(p.event), session);
     }
     check(!session, "denied");
     switch (p.op) {
@@ -89,7 +90,7 @@ export function controls(worker: Worker, admin: string, grants: Record<string, s
     const session = key ? sessions.get(key) : undefined;
     if (
       req.method !== "POST" ||
-      req.url !== "/im/hook" ||
+      (req.url !== "/v1/hook" && req.url !== "/im/hook") ||
       req.headers.origin ||
       req.headers["content-type"] !== "application/json" ||
       (key !== admin && !session)

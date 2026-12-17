@@ -112,9 +112,14 @@ export class Worker {
       eventId: input.eventId,
     };
   }
-  async current(eventId: string, session?: string) {
+  async current(eventId: string | undefined, session: string) {
+    if (eventId === undefined) {
+      const matches = [...this.active.values()].filter((a) => a.hook.session === session);
+      check(matches.length === 1 && matches[0], "no_current_input");
+      eventId = matches[0].input.eventId;
+    }
     const a = this.active.get(eventId);
-    check(a && (!session || a.hook.session === session), "no_current_input");
+    check(a && a.hook.session === session, "no_current_input");
     if (a.result) {
       check(
         (await this.live(a.feed, a.input)) && this.active.get(eventId) === a,

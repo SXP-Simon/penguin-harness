@@ -269,14 +269,26 @@ test("a scoped caller can inspect and rotate the current Task only, and retry wi
     await expect(rotate("wrong")).rejects.toThrow("no_current_input");
     await expect(rotate(eventId, other)).rejects.toThrow("no_current_input");
     await expect(context(other)).rejects.toThrow("no_current_input");
-    const result = await rotate(eventId);
+    await expect(rotate(eventId, admin)).rejects.toThrow("current_session_required");
+    const viaWorld = async (key: string) => {
+      const r = await fetch("http://127.0.0.1:" + port + "/v1/hook", {
+        method: "POST",
+        headers: { authorization: "Bearer " + key, "content-type": "application/json" },
+        body: JSON.stringify({ op: "rotate", current: true }),
+      });
+      return r.json();
+    };
+    expect(await viaWorld(other)).toEqual({ error: "no_current_input" });
+    const { result } = (await viaWorld(owner)) as { result: unknown };
     expect(result).toMatchObject({ version: 2, session: "s3" });
     expect(await rotate(eventId)).toEqual(result);
+    expect(await viaWorld(owner)).toEqual({ result });
     expect(session.mock.calls.filter(([x]) => x.rotate)).toHaveLength(1);
     release();
     await worker.drain();
     expect(replies).toEqual([]);
     await expect(rotate(eventId)).rejects.toThrow("no_current_input");
+    expect(await viaWorld(owner)).toEqual({ error: "no_current_input" });
   } finally {
     release();
     await worker.drain();
