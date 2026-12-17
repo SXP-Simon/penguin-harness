@@ -30,7 +30,13 @@ const key = (group) =>
     topic: null,
   });
 const channels = [
-  { name: "group4", kind: "group", peer: qqPeer(appId, "group", "four"), receive: "mention" },
+  {
+    name: "group4",
+    kind: "group",
+    peer: qqPeer(appId, "group", "four"),
+    receive: "mention",
+    exclusive: true,
+  },
   {
     name: "group5",
     kind: "group",
@@ -59,7 +65,14 @@ await host(world, { appId, alias: "qq1", channels }, async ({ receiver }) => {
     },
     [receiver],
   );
-  const conn = await transport.openGateway({ appId, appSecret: "offline" }, { onMessage() {} });
+  const conn = await transport.openGateway(
+    { appId, appSecret: "offline" },
+    {
+      onMessage() {
+        assert.fail("legacy path received an exclusive event");
+      },
+    },
+  );
   try {
     wire.onReady();
     const deliver = async (group, id, text, at = true, sender = "member", extra = {}) => {

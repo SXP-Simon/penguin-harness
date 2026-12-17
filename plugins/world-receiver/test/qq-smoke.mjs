@@ -22,7 +22,12 @@ const channels = ["group", "private"].map((kind) => ({
   kind,
   peer: qqPeer(appId, kind, "same"),
 }));
-channels.push({ name: "limited", kind: "group", peer: qqPeer(appId, "group", "limited") });
+channels.push({
+  name: "limited",
+  kind: "group",
+  peer: qqPeer(appId, "group", "limited"),
+  exclusive: true,
+});
 const credentials = { appId, appSecret: "offline" };
 const frame = (socket, t, s, extra = {}) =>
   socket.send(
@@ -182,6 +187,14 @@ await host(world, { appId, channels, alias: "qq1" }, async ({ transport, call })
     assert.equal(tagged.event.text, input.content);
     await call("inbox.ack", { ...limited, deliveryId: tagged.deliveryId });
     assert.equal(await call("inbox.pull", limited), null);
+    // A GROUP_AT event ordinarily also enters the legacy handler. A pure
+    // observation scope can claim it without owning a send callback.
+    frame(sockets[1], "GROUP_AT_MESSAGE_CREATE", 10, { ...input, id: "exclusive" });
+    await until(async () => !!(await call("inbox.pull", limited)));
+    const [only] = await call("inbox.pending", limited);
+    assert.equal(only.replyAvailable, false);
+    assert.equal(only.event.text, input.content);
+    assert.equal((await call("ls", { on: limited.on })).exclusive, true);
     assert.equal(received.length, 4);
     connection.close();
     await assert.rejects(call("inbox.pull", dm), /no_access/);
