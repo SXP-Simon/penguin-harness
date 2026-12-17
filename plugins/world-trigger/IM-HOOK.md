@@ -109,7 +109,24 @@ world binding ls --session s4 --status
 
 独立输出只跟随未归档的普通用户会话。会话不能属于组织，也不能已有旧消息绑定。同一项目、Agent、工作区与审批检查仍生效。该会话可同时旁听多个范围。旁听文字不自动进入提示。已登记 IM 任务历史的会话不能开启独立输出，曾经独立输出的会话也不能改成 IM 任务入口。解绑后仍保留这项隔离。需要转换用途时另开会话。
 
-确认 `listener=watching` 后再启动本地用户任务。`pending`、`connecting`、`retrying` 期间不能保证接住任务。重连不补发历史或中途接入的任务，排除工具、子任务、思考和压缩记录。QQ 原消息只给一次纯文本回复，配置逐条、分行、富文本或独立外发会失败。[飞书接入](https://github.com/SXP-Simon/penguin-harness/blob/feat/world-receiver/plugins/world-receiver/FEISHU.md) 支持按目标授权。
+确认 `listener=watching` 后再启动本地用户任务。`pending`、`connecting`、`retrying` 期间不能保证接住任务。重连不补发历史或中途接入的任务，排除工具、子任务、思考和压缩记录。[飞书接入](https://github.com/SXP-Simon/penguin-harness/blob/feat/world-receiver/plugins/world-receiver/FEISHU.md) 支持按目标授权。
+
+### QQ 独立输出
+
+仅发一次时直接用 [World 的发送命令](https://github.com/SXP-Simon/world-im/blob/feat/cli-events/SCOPES.md#qq-主动发送)。需要持续把指定 Session 的公开最终回答发往一个 QQ 会话时，先由操作员在 [Receiver](https://github.com/SXP-Simon/penguin-harness/blob/feat/world-receiver/plugins/world-receiver/QQ.md#主动文本与权限) 对该会话开启 `send`。核对普通 `ls` 的 key 并设置 `KEY`，再显式查询权限。
+
+```sh
+world ls qq1/group5 --permissions --scope-id "$KEY" --json
+```
+
+仅当目标无误、`localSend=true` 且 `proactive=allowed` 时，再为一个专门对外输出的普通用户 Session 建立挂载。此后的任务结果会向群成员公开，不要绑定含有私聊资料的会话。
+
+```sh
+world binding set bulletin --scope qq1/group5 --scope-id "$KEY" --session s4 --on none --back scope --emit final
+world binding ls --session s4 --status
+```
+
+QQ 每次仅允许一条纯文本。逐条、分行或 Markdown 会被拒绝。输出前重新读取目标，Receiver 随后再查平台开关。收到 `output_refused_or_unconfirmed` 时先核对原会话，不能直接重跑任务。停止持续外发用 `world binding rm bulletin --if-version <当前版本>`，再按需关闭 Receiver 的 `send` 权限。`--back origin` 的原事件回复不依赖主动开关。
 
 ## 新建并关联、选择已有会话、解除
 
