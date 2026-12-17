@@ -24,6 +24,55 @@ const notes: HookInput = {
   observe: true,
 };
 const qa: HookInput = { ...notes, name: "qa", key: "b".repeat(64), scope: "qq1/dev" };
+test("output-only and input Task history stay separate after rm and restart; observers can share", async () => {
+  const root = mkdtempSync(join(tmpdir(), "im-output-"));
+  try {
+    const path = join(root, "hooks.db");
+    const db = new Hooks(path, "project");
+    const daily: HookInput = {
+      ...chat,
+      name: "daily",
+      on: "none",
+      back: "scope",
+      session: "s2",
+      emit: "each",
+      split: "line",
+      markdown: true,
+    };
+    db.set(notes);
+    const output = db.set(daily);
+    expect(db.claim(output, "event")).toBe(false);
+    expect(() => db.set({ ...daily, name: "duplicate" })).toThrow("duplicate_output");
+    const next = await db.rotate("daily", 1, async () => "s3");
+    expect(next).toMatchObject({
+      version: 2,
+      session: "s3",
+      on: "none",
+      emit: "each",
+      split: "line",
+      markdown: true,
+    });
+    db.remove("daily", 2);
+    db.set({ ...chat, emit: "none" });
+    const quiet = db.get(chat.name)!;
+    expect(db.claim(quiet, "quiet")).toBe(true);
+    expect(db.finish(quiet, "quiet", true)).toBe(false);
+    db.remove(chat.name, 1);
+    db.close();
+    const restored = new Hooks(path, "project");
+    expect(() => restored.set({ ...daily, session: "s1" }, undefined, true)).toThrow(
+      "im_history_not_exportable",
+    );
+    for (const session of ["s2", "s3"])
+      expect(() => restored.set({ ...chat, session }, undefined, true)).toThrow(
+        "separate_output_session",
+      );
+    expect(restored.list()).toHaveLength(1);
+    restored.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 test("fan out and fan in, reverse lookup, replace by version and reject competing replies", () => {
   const h = new Hooks(":memory:", "project");
   const a = h.set(chat);

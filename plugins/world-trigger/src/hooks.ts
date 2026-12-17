@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import { check, identifier } from "./delivery.js";
+import { plan, type Destination, type Presentation } from "./output-policy.js";
 
 export type Mode = "message" | "mention";
 export type Cursor = { epoch: string; seq: number };
@@ -9,15 +10,15 @@ export function cursor(input: unknown): Cursor {
   check(c && Number.isSafeInteger(c.seq) && c.seq >= 0, "invalid_checkpoint");
   return { epoch: identifier(c.epoch), seq: c.seq };
 }
-export type HookInput = {
+export type HookInput = Presentation & {
   after?: Cursor;
   name: string;
   scope: string;
   key: string;
   kind: "group" | "private";
   session: string;
-  on: Mode;
-  back: "none" | "origin";
+  on: Mode | "none";
+  back: Destination;
   observe: boolean;
 };
 export type Hook = HookInput & { id: string; version: number };
@@ -37,12 +38,7 @@ function valid(spec: HookInput) {
   pathOf(spec.scope);
   check(/^[a-f0-9]{64}$/.test(spec.key), "invalid_scope");
   check(spec.kind === "group" || spec.kind === "private", "invalid_kind");
-  check(spec.on === "mention" || spec.on === "message", "invalid_match");
-  check(spec.back === "origin" || spec.back === "none", "invalid_return");
-  check(
-    typeof spec.observe === "boolean" && !(spec.observe && spec.back === "origin"),
-    "invalid_observe",
-  );
+  plan(spec);
 }
 
 // One project per file. Never open a legacy Trigger store as a Hook database.
@@ -74,7 +70,7 @@ export class Hooks {
         }
         check(
           this.db.prepare("PRAGMA application_id").get()?.application_id === 0x494d4831 &&
-            this.db.prepare("PRAGMA user_version").get()?.user_version === 1,
+            [1, 2].includes(Number(this.db.prepare("PRAGMA user_version").get()?.user_version)),
           "not_hook_database",
         );
         check(this.db.prepare("SELECT id FROM project").get()?.id === project, "wrong_project");
@@ -83,6 +79,7 @@ export class Hooks {
             hook TEXT,event TEXT,version INTEGER NOT NULL,state TEXT NOT NULL,
             PRIMARY KEY(hook,event));
           CREATE TABLE IF NOT EXISTS replies (event TEXT PRIMARY KEY,hook TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS output_sessions (session TEXT PRIMARY KEY);
           CREATE TABLE IF NOT EXISTS rotations (
             event TEXT PRIMARY KEY,hook TEXT NOT NULL,state TEXT NOT NULL,result TEXT);
         `);
@@ -151,6 +148,15 @@ export class Hooks {
   private write(input: HookInput, before: Hook | undefined, share: boolean) {
     const { name, scope, session, key, kind, on, observe, back } = input;
     const id = before?.id ?? randomUUID();
+    const format = plan(input);
+    // Do not let a v1 Worker silently reinterpret a v2 policy as final reply.
+    if (
+      on === "none" ||
+      format.emit !== (back === "origin" ? "final" : "none") ||
+      format.markdown ||
+      format.split === "line"
+    )
+      this.db.exec("PRAGMA user_version=2");
     if (back === "origin")
       check(
         !this.db
@@ -160,7 +166,23 @@ export class Hooks {
       );
     // An observation is scoped and never enters a model automatically.
     // Remember all past Task sources: unbinding doesn't erase model history.
-    if (!observe) {
+    if (on === "none") {
+      check(
+        !this.db.prepare("SELECT 1 FROM contexts WHERE session=?").get(session),
+        "im_history_not_exportable",
+      );
+      check(
+        !this.db
+          .prepare("SELECT 1 FROM hooks WHERE session=? AND source=? AND back='scope' AND id<>?")
+          .get(session, key, id),
+        "duplicate_output",
+      );
+      this.db.prepare("INSERT OR IGNORE INTO output_sessions VALUES (?)").run(session);
+    } else if (!observe) {
+      check(
+        !this.db.prepare("SELECT 1 FROM output_sessions WHERE session=?").get(session),
+        "separate_output_session",
+      );
       const prior = this.db.prepare("SELECT source FROM contexts WHERE session=?").all(session);
       check(
         !prior.length || prior.some((row) => row.source === key) || share === true,
@@ -185,6 +207,7 @@ export class Hooks {
       on,
       observe,
       back,
+      ...format,
     };
     this.db
       .prepare(
@@ -208,7 +231,7 @@ export class Hooks {
   }
   claim(h: Hook, event: string) {
     return this.change(() => {
-      if (!this.matches(h) || h.observe) return false;
+      if (!this.matches(h) || h.observe || h.on === "none") return false;
       return (
         this.db
           .prepare("INSERT OR IGNORE INTO runs VALUES (?,?,?,'started')")
@@ -225,7 +248,15 @@ export class Hooks {
           "UPDATE runs SET state=? WHERE hook=? AND event=? AND version=? AND state='started'",
         )
         .run(success ? "completed" : "failed", h.id, event, h.version).changes;
-      if (!changed || !success || !permit || !this.matches(h) || h.back !== "origin") return false;
+      if (
+        !changed ||
+        !success ||
+        !permit ||
+        !this.matches(h) ||
+        h.back !== "origin" ||
+        plan(h).emit !== "final"
+      )
+        return false;
       return (
         this.db.prepare("INSERT OR IGNORE INTO replies VALUES (?,?)").run(event, h.id).changes === 1
       );

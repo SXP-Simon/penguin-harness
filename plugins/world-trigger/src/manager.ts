@@ -189,6 +189,7 @@ export class Manager {
       .filter(
         (h) =>
           h.key === input.key &&
+          h.on !== "none" &&
           !h.observe &&
           admitted(h, input) &&
           (h.on === "message" || input.mentioned),

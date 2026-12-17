@@ -259,6 +259,7 @@ export class Worker {
     const cached = this.feeds.get(id);
     if (cached && cached.origin === origin && cached.until > this.now()) return cached.feed;
     const row = await this.manager.binding(first);
+    check(first.on !== "none", "output_only");
     const f = this.manager.feed(row, first.on, origin ? "origin" : "none");
     await this.manager.subscribe(f);
     this.feeds.set(id, { feed: f, origin, until: this.now() + 10000 });
@@ -305,6 +306,7 @@ export class Worker {
     this.sweep();
     const groups = new Map<string, Hook[]>();
     for (const h of this.hooks.list()) {
+      if (h.on === "none") continue;
       const id = h.key + ":" + h.on;
       const group = groups.get(id) ?? [];
       group.push(h);
