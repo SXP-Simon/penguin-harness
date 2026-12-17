@@ -62,6 +62,7 @@ function topic(n) {
     chatId: "oc_team",
     threadId,
     receive: "all",
+    autoSession: true,
     recent: 4,
     controllers: [digest([key, "ou_user"])],
     reply: { subscription: "fs" + n, consumer: "penguin" },

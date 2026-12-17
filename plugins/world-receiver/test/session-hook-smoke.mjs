@@ -1,10 +1,7 @@
 // The two UI entry points use identical operations. Exercise both actual CLIs
 // against an isolated Server, with no project settings, model or remote IM I/O.
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import { resolve } from "node:path";
-import { promisify } from "node:util";
-import { tmpdir } from "node:os";
+import { labCLI } from "./lab-cli.mjs";
 import { agentLab } from "./agent-lab.mjs";
 import { feishuHost } from "./feishu-wire.mjs";
 import { until } from "./hook-host.mjs";
@@ -15,59 +12,7 @@ await agentLab(
   trigger,
   async ({ chat, history }) => {
     await feishuHost(world, async ({ requests, inject }) => {
-      const {
-        PENGUIN_HOME,
-        PENGUIN_WORLD_HOOK,
-        WORLD_PORT,
-        WORLD_TOKEN,
-        WORLD_HOOK_PORT,
-        WORLD_HOOK_TOKEN,
-        PORT,
-      } = process.env;
-      const { projectId, agentId, workspace } = JSON.parse(PENGUIN_WORLD_HOOK);
-      const exec = async (path, args, env) => {
-        const { stdout } = await promisify(execFile)(process.execPath, [path, ...args, "--json"], {
-          windowsHide: true,
-          cwd: workspace,
-          timeout: 18000,
-          env: {
-            SystemRoot: process.env.SystemRoot,
-            PATH: process.env.PATH,
-            TEMP: tmpdir(),
-            TMP: tmpdir(),
-            USERPROFILE: PENGUIN_HOME,
-            HOME: PENGUIN_HOME,
-            ...env,
-          },
-        });
-        return JSON.parse(stdout);
-      };
-      const session = (...args) =>
-        exec(
-          resolve(trigger, "packages/cli/dist/penguin.js"),
-          [
-            "session",
-            ...args,
-            "--server",
-            "http://localhost:" + PORT,
-            "--project-id",
-            projectId,
-            "--agent-id",
-            agentId,
-          ],
-          { PENGUIN_HOME },
-        );
-      const cli = (...args) =>
-        exec(
-          resolve(world, "src/cli.mjs"),
-          args,
-          ["binding", "hook"].includes(args[0])
-            ? { WORLD_HOOK_PORT, WORLD_HOOK_TOKEN }
-            : { WORLD_PORT, WORLD_TOKEN },
-        );
-      const binding = (...args) => cli("binding", ...args);
-      const make = async () =>
-        (await session("create", "--approve", "always-ask", "--workspace", workspace)).sessionId;
+      const { agentId, make, session, cli, binding } = labCLI(world, trigger);
       const scope = "fs1/team/thread/42";
       const find = async (name) => (await binding("ls")).find((h) => h.name === name);
       // Start with a session, then find the topic. One input, one observer.
@@ -177,6 +122,38 @@ await agentLab(
       assert.equal((await find("study")).session, reader);
       assert.equal((await find("daily")).session, reader);
       assert.equal((await find("chat")).version, 4);
+      const preview = await binding("ls", "--account", "fs1");
+      const automatic = preview.scopes.find((r) => r.scope === adjacent.on);
+      assert.equal(preview.scopes.length, 2);
+      assert.equal(automatic.state, "new");
+      assert.equal(preview.scopes.find((r) => r.key === topic.key).state, "fixed");
+      const rule = await binding(
+        "set",
+        "team",
+        "--scope",
+        "fs1",
+        "--agent",
+        agentId,
+        "--selection",
+        preview.selection,
+        "--back",
+        "origin",
+      );
+      assert.equal(rule.version, 1);
+      const state = async () =>
+        (await binding("ls", "--accounts"))[0].entries.find((e) => e.key === automatic.key).state;
+      assert.equal(await state(), "pending");
+      await binding("set", "team", "--pause", automatic.key, "--if-version", "1");
+      assert.equal(await state(), "paused");
+      await assert.rejects(
+        binding("set", "team", "--resume", automatic.key, "--if-version", "1"),
+        /stale_hook/,
+      );
+      await binding("set", "team", "--resume", automatic.key, "--if-version", "2");
+      assert.equal(await state(), "pending");
+      await binding("rm", "team", "--if-version", "3");
+      assert.deepEqual(await binding("ls", "--accounts"), []);
+      assert.equal((await find("chat")).session, next);
       const visible = new Set((await session("ls")).map((r) => r.sessionId));
       assert.ok(visible.has(fresh), "old user session must remain visible");
       assert.ok(visible.has(next), "the new target must be in the same session picker");
@@ -191,7 +168,7 @@ await agentLab(
       }
       assert.equal(requests.length, 0);
       console.log(
-        "PASS: two CLIs, both entry points, existing + new session, stale edit and cross-context refused, /new once, 0 model tasks or sends",
+        "PASS: two CLIs, both entry points, /new, account preview, fixed priority, pause + resume, 0 model tasks or sends",
       );
     });
   },
