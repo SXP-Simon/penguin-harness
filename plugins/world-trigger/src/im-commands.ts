@@ -29,6 +29,7 @@ export function registerIM(
     .option("--scope <path>")
     .option("--session <id>")
     .option("--messages", "Show recent authorized observations for this session")
+    .option("--status", "Show in-memory activity counters for current Hook versions")
     .option("--current", "Inspect this Session's unique authorized input during its Task")
     .action((o) =>
       invoke({
@@ -36,6 +37,7 @@ export function registerIM(
         scope: o.scope,
         session: o.session,
         messages: o.messages,
+        status: o.status,
         current: o.current,
       }),
     );

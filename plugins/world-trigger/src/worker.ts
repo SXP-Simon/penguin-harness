@@ -1,3 +1,4 @@
+import { Activity } from "./activity.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { CurrentGrants, actionOf, type CurrentAction } from "./current-action.js";
 import { check } from "./delivery.js";
@@ -22,6 +23,7 @@ type Observation = { eventId: string; sender: string; text: string; at: number }
 const receipt = (f: Feed) => ({ consumer: f.consumer, subscription: f.subscription });
 
 export class Worker {
+  readonly activity = new Activity();
   private readonly active = new Map<string, Active>();
   private readonly busy = new Map<string, { deliveryId: string; work: Promise<void> }>();
   private readonly sessions = new Map<string, Promise<void>>();
@@ -39,9 +41,13 @@ export class Worker {
     private readonly resolveCommand = commands(),
     watch?: Watch,
   ) {
-    this.output = new Output(manager, audit);
-    if (watch) this.watches = new OutputWatches(manager, watch, this.output, audit);
+    this.output = new Output(manager, this.record);
+    if (watch) this.watches = new OutputWatches(manager, watch, this.output, this.record);
   }
+  private readonly record = (status: string, h: Hook) => {
+    this.activity.record(status, h, this.now());
+    this.audit(status, h.name);
+  };
   private get hooks() {
     return this.manager.hooks;
   }
@@ -52,7 +58,7 @@ export class Worker {
     if (!list.some((x) => x.eventId === e.eventId))
       list.push({ eventId: e.eventId, sender: e.sender, text: e.text, at: this.now() });
     this.observed.set(slot, list.slice(-32));
-    this.audit("observed", h.name);
+    this.record("observed", h);
   }
   private sweep() {
     const slots = new Set(
@@ -127,7 +133,7 @@ export class Worker {
         !a.grants.approve(action, this.now())
       )
         return false;
-      this.audit("agent_approved", a.hook.name);
+      this.record("agent_approved", a.hook);
       return true;
     } catch {
       return false;
@@ -152,7 +158,7 @@ export class Worker {
     const reply = await this.canReply(a);
     check(await valid(), "denied");
     if (action.op === "inspect") {
-      this.audit("agent_inspected", a.hook.name);
+      this.record("agent_inspected", a.hook);
       return {
         kind: a.input.kind,
         match: a.hook.on,
@@ -175,15 +181,15 @@ export class Worker {
     );
     check(count === 1, "denied");
     a.sent = true;
-    this.audit("agent_replied", a.hook.name);
+    this.record("agent_replied", a.hook);
     return { replied: true };
   }
   async agentRotate(eventId: string) {
     const a = this.active.get(eventId);
     check(a && !this.stopped, "denied");
     a.grants.take({ op: "rotate" }, this.now());
-    await this.current(eventId, a.hook.session);
-    this.audit("agent_rotated", a.hook.name);
+    const next = await this.current(eventId, a.hook.session);
+    this.record("agent_rotated", next);
     return { rotated: true };
   }
   // Only a currently running Task can delegate --current. No historical
@@ -232,8 +238,8 @@ export class Worker {
     try {
       const h = this.manager.candidate(e);
       if (h.on !== feed.match) return;
-      await this.rotate({ input: e, feed, hook: h, grants: new CurrentGrants() });
-      this.audit("rotated", h.name);
+      const next = await this.rotate({ input: e, feed, hook: h, grants: new CurrentGrants() });
+      this.record("rotated", next);
     } catch {
       this.hooks.refuseRotation(e.eventId);
       this.audit("control_refused");
@@ -245,7 +251,7 @@ export class Worker {
   private async execute(h: Hook, f: Feed, e: Input) {
     if (!this.hooks.matches(h) || !(await this.live(f, e))) return;
     if (!this.hooks.claim(h, e.eventId)) {
-      this.audit("duplicate_or_stale", h.name);
+      this.record("duplicate_or_stale", h);
       return;
     }
     let failure = "input_failed";
@@ -284,6 +290,7 @@ export class Worker {
       }
       failure = "task_failed";
       const a = this.active.get(e.eventId);
+      this.activity.record("task_attempted", h, this.now());
       const result = await this.run({
         ...this.manager.target,
         sessionId: h.session,
@@ -304,6 +311,7 @@ export class Worker {
       await this.rotating.get(e.eventId);
       await tail;
       check(result.sessionId === h.session, "session_mismatch");
+      this.activity.record("task_completed", h, this.now());
       failure = "reply_unconfirmed";
       check(!failed, "unconfirmed");
       failure = "reply_check_failed";
@@ -319,12 +327,11 @@ export class Worker {
       }
       this.hooks.finish(h, e.eventId, !!fresh, false);
       if (sent || a?.sent) return;
-      if (a?.grants.replying) this.audit("agent_reply_unconfirmed", h.name);
-      else if (!fresh) this.audit("input_expired", h.name);
-      else if (!this.hooks.matches(h)) this.audit("stale_hook", h.name);
-      else if (h.back === "origin" && !fresh.replyAvailable)
-        this.audit("reply_not_available", h.name);
-      else this.audit("completed_without_reply", h.name);
+      if (a?.grants.replying) this.record("agent_reply_unconfirmed", h);
+      else if (!fresh) this.record("input_expired", h);
+      else if (!this.hooks.matches(h)) this.record("stale_hook", h);
+      else if (h.back === "origin" && !fresh.replyAvailable) this.record("reply_not_available", h);
+      else this.record("completed_without_reply", h);
     } catch (err) {
       accepting = false;
       failed = true;
@@ -336,7 +343,7 @@ export class Worker {
         ["task_timeout", "session_busy", "incomplete_task", "unsafe_session"].includes(err.message)
       )
         failure = err.message;
-      this.audit(failure, h.name);
+      this.record(failure, h);
     } finally {
       if (this.active.get(e.eventId)?.hook.id === h.id) this.active.delete(e.eventId);
     }
@@ -345,7 +352,7 @@ export class Worker {
     const previous = this.sessions.get(h.session) ?? Promise.resolve();
     const next = previous
       .then(() => this.execute(h, f, e))
-      .catch(() => this.audit("input_unavailable", h.name));
+      .catch(() => this.record("input_unavailable", h));
     this.sessions.set(h.session, next);
     return next.finally(() => {
       if (this.sessions.get(h.session) === next) this.sessions.delete(h.session);
@@ -396,7 +403,7 @@ export class Worker {
     this.busy.set(f.subscription, {
       deliveryId: e.deliveryId,
       work: work()
-        .catch(() => this.audit("delivery_unconfirmed", first.name))
+        .catch(() => this.record("delivery_unconfirmed", first))
         .finally(() => this.busy.delete(f.subscription)),
     });
   }
@@ -404,7 +411,9 @@ export class Worker {
     this.sweep();
     this.watches?.sync();
     const groups = new Map<string, Hook[]>();
-    for (const h of this.hooks.list()) {
+    const active = this.hooks.list();
+    this.activity.prune(active);
+    for (const h of active) {
       if (h.on === "none") continue;
       const id = h.key + ":" + h.on;
       const group = groups.get(id) ?? [];
@@ -418,7 +427,7 @@ export class Worker {
         await this.poll(id, group);
       } catch {
         this.feeds.delete(id);
-        this.audit("scope_unavailable", group[0]?.name);
+        for (const h of group) this.record("scope_unavailable", h);
       }
     }
   }

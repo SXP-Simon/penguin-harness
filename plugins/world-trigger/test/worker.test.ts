@@ -682,3 +682,47 @@ test("an expired, inactive or replaced grant cannot send or switch to automatic 
     }
   }
 });
+
+test("status is bounded to the caller and binding generation, with no message bodies", async () => {
+  const { worker, m, hooks, push, cycle } = fixture();
+  const admin = "x".repeat(43),
+    viewer = "v".repeat(43);
+  const server = controls(worker, admin, { s2: viewer });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const port = (server.address() as AddressInfo).port;
+  const status = async (token = admin) =>
+    (await request({ op: "ls", status: true }, port, token)) as any[];
+  try {
+    await m.set(chat);
+    await m.set(notes);
+    push("m1", "private_marker");
+    await cycle();
+    const rows = await status();
+    expect(rows[0].activity.counts).toMatchObject({
+      task_attempted: 1,
+      task_completed: 1,
+      replied: 1,
+    });
+    expect(rows[1].activity.counts).toEqual({ observed: 1 });
+    expect(JSON.stringify(rows)).not.toContain("private_marker");
+    expect(await status(viewer)).toEqual([rows[1]]);
+    expect(await request({ op: "ls" }, port, admin)).not.toContainEqual(
+      expect.objectContaining({ activity: expect.anything() }),
+    );
+    await expect(
+      request({ op: "ls", status: true, messages: true, session: "s2" }, port, admin),
+    ).rejects.toThrow("invalid_status");
+    push("newest", "/new");
+    await cycle();
+    const rotated = (await status())[0];
+    expect(rotated.version).toBe(2);
+    expect(rotated.activity.counts).toEqual({ rotated: 1 });
+    await m.set({ ...notes, version: 1, session: "different" });
+    expect(await status(viewer)).toEqual([]);
+    expect((await status())[1].activity.counts).toEqual({});
+  } finally {
+    server.close();
+    hooks.close();
+  }
+});

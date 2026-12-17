@@ -7,7 +7,7 @@ import type { Manager, Input, Feed } from "./manager.js";
 export type Watch = NonNullable<CliCommandContext["watchIMOutput"]>;
 type Message = Parameters<Parameters<Watch>[0]["onText"]>[0];
 type Origin = { event: Input; feed: Feed; check(): Promise<boolean> };
-type Audit = (status: string, name: string) => void;
+type Audit = (status: string, name: Hook) => void;
 
 export class Output {
   constructor(
@@ -85,7 +85,7 @@ export class Output {
       }
       hooks.confirmOutput(h, msg.taskId, part);
       sent++;
-      this.audit(origin ? "replied" : "sent", h.name);
+      this.audit(origin ? "replied" : "sent", h);
     }
     return sent;
   }

@@ -22,7 +22,7 @@ export class OutputWatches {
     private manager: Manager,
     private watch: Watch,
     private out: Output,
-    private audit: (status: string, hook: string) => void,
+    private audit: (status: string, hook: Hook) => void,
   ) {}
   describe(h: Hook) {
     if (h.on !== "none") return h;
@@ -80,7 +80,7 @@ export class OutputWatches {
           ready: () => {
             slot.state = "watching";
             ready();
-            this.audit("output_listening", h.name);
+            this.audit("output_listening", h);
           },
           onText: async (msg) => {
             if (!live() || (emit === "final") !== msg.final) return;
@@ -88,7 +88,7 @@ export class OutputWatches {
               await this.out.route(h, msg, live);
               backoff = 1000;
             } catch {
-              this.audit("output_refused_or_unconfirmed", h.name);
+              this.audit("output_refused_or_unconfirmed", h);
             }
           },
         });
@@ -98,7 +98,7 @@ export class OutputWatches {
       if (!live()) break;
       slot.state = "retrying";
       ready();
-      this.audit("output_unavailable", h.name);
+      this.audit("output_unavailable", h);
       await delay(backoff, undefined, { signal }).catch(() => {});
       backoff = Math.min(30000, backoff * 2);
     }

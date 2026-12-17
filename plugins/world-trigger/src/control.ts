@@ -4,7 +4,14 @@ import { positive, type SetHook } from "./manager.js";
 import type { Worker } from "./worker.js";
 
 export type Request =
-  | { op: "ls"; scope?: string; session?: string; messages?: boolean; current?: boolean }
+  | {
+      op: "ls";
+      scope?: string;
+      session?: string;
+      messages?: boolean;
+      current?: boolean;
+      status?: boolean;
+    }
   | ({ op: "set" } & SetHook)
   | { op: "rm"; name: string; version: number }
   | { op: "rotate"; name?: string; version?: number; current?: boolean; event?: string };
@@ -50,6 +57,8 @@ export function controls(
   async function handle(p: Request, session?: string) {
     const { manager } = worker;
     if (p.op === "ls") {
+      if (p.status !== undefined)
+        check(p.status === true && !p.messages && !p.current, "invalid_status");
       check(!session || !p.session || session === p.session, "denied");
       const filter = { session: session ?? p.session, scope: p.scope };
       if (p.current === true) {
@@ -67,7 +76,11 @@ export function controls(
           .filter((h) => h.key === row.key)
           .map((h) => ({ ...h, scope: row.on }));
       }
-      if (!p.messages) return rows.map((h) => worker.watches?.describe(h) ?? h);
+      if (!p.messages)
+        return rows.map((h) => {
+          const row = worker.watches?.describe(h) ?? h;
+          return p.status ? { ...row, activity: worker.activity.read(h) } : row;
+        });
       check(filter.session, "session_required");
       return rows.map((h) =>
         h.observe ? { ...h, messages: worker.observations(h.name, h.session) } : h,
@@ -126,7 +139,11 @@ export function controls(
         parts.push(part);
       }
       const input = JSON.parse(Buffer.concat(parts).toString());
-      if (req.url === "/v2/hook") check(input?.op === "set", "unknown_operation");
+      if (req.url === "/v2/hook")
+        check(
+          input?.op === "set" || (input?.op === "ls" && input.status === true),
+          "unknown_operation",
+        );
       if (tool) {
         if (current) {
           try {
@@ -160,12 +177,13 @@ export async function request(
   token = secret(process.env.PENGUIN_IM_TOKEN),
 ) {
   const v2 =
-    input.op === "set" &&
-    (input.on === "none" ||
-      input.back === "scope" ||
-      input.emit !== undefined ||
-      input.markdown !== undefined ||
-      input.split !== undefined);
+    (input.op === "ls" && input.status === true) ||
+    (input.op === "set" &&
+      (input.on === "none" ||
+        input.back === "scope" ||
+        input.emit !== undefined ||
+        input.markdown !== undefined ||
+        input.split !== undefined));
   const res = await fetch("http://127.0.0.1:" + port + (v2 ? "/v2/hook" : "/im/hook"), {
     method: "POST",
     headers: { "content-type": "application/json", authorization: "Bearer " + token },
