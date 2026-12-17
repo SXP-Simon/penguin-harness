@@ -1,5 +1,7 @@
 # Penguin Trigger · World IM 投递与任务
 
+**多对多挂载请从 [IM Hook 指南](IM-HOOK.md) 开始。** 使用 `penguin im serve` 加 `penguin im hook`，可验证双群旁听、按事件回发和 `/new`。下文保留旧版 `trigger` 一次性执行器的用法与历史记录，两者使用不同数据库。
+
 ## 群消息和媒体的使用范围
 
 配合 [Receiver 的 QQ 配置](https://github.com/SXP-Simon/penguin-harness/blob/feat/world-receiver/plugins/world-receiver/QQ.md)，保留群规则的 `--event mention`。若需要观察普通群消息，在 Receiver 逐群开启 receive=all，用另外的 World 订阅或 watch 查看。一次性执行器遇到未点名的群消息返回 observation_only，不下载、不启动模型、不确认。请勿让这个执行器充当普通消息订阅的消费者。
