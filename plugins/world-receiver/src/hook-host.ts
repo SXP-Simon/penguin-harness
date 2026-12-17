@@ -31,10 +31,16 @@ export function hookPlan(env: NodeJS.ProcessEnv) {
   const token = required(env.WORLD_HOOK_TOKEN, secret);
   const world = required(env.WORLD_TOKEN, secret);
   let agentEnv: NodeJS.ProcessEnv = {};
-  if (env.WORLD_AGENT_ENTRY !== undefined || env.WORLD_AGENT_TOKEN !== undefined) {
+  const profile = env.WORLD_AGENT_PROFILE;
+  if (profile !== undefined && profile !== "conversation") throw Error("invalid_agent_profile");
+  if (profile || env.WORLD_AGENT_ENTRY !== undefined || env.WORLD_AGENT_TOKEN !== undefined) {
     const tool = required(env.WORLD_AGENT_TOKEN, secret);
     if ([token, world, env.PENGUIN_API_TOKEN].includes(tool)) throw Error("agent_token_conflict");
-    agentEnv = { WORLD_AGENT_ENTRY: path(env.WORLD_AGENT_ENTRY), WORLD_AGENT_TOKEN: tool };
+    agentEnv = {
+      WORLD_AGENT_ENTRY: path(env.WORLD_AGENT_ENTRY),
+      WORLD_AGENT_TOKEN: tool,
+      ...(profile ? { WORLD_AGENT_PROFILE: profile } : {}),
+    };
   }
   if (
     new Set([host, runtime, control]).size !== 3 ||

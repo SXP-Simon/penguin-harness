@@ -60,6 +60,12 @@ test("optional Agent tool enrollment requires both a trusted path and a separate
   const plan = hookPlan(options);
   expect(plan.env.WORLD_AGENT_ENTRY).toBe(entry);
   expect(plan.env.WORLD_AGENT_TOKEN).toBe(token);
+  expect(plan.env.WORLD_AGENT_PROFILE).toBeUndefined();
+  expect(
+    hookPlan({ ...options, WORLD_AGENT_PROFILE: "conversation" }).env.WORLD_AGENT_PROFILE,
+  ).toBe("conversation");
+  expect(() => hookPlan({ ...env, WORLD_AGENT_PROFILE: "conversation" })).toThrow();
+  expect(() => hookPlan({ ...options, WORLD_AGENT_PROFILE: "admin" })).toThrow();
   expect(plan.args).not.toContain(token);
   for (const override of [
     { WORLD_AGENT_TOKEN: undefined },
