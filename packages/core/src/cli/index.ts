@@ -188,6 +188,16 @@ export interface CliCommandContext<M extends CliCommandMessages = CliCommandMess
     approveCurrentAction?(
       action: { op: "inspect"; event: string } | { op: "reply"; event: string; text: string },
     ): Promise<boolean>;
+    /** Task-scoped grants only. Proposals require separate operator confirmation.
+     * The host resolves the live event, permitted group bindings and approved files.
+     * No caller-selected send destination, file path or platform token. */
+    approveDelegatedAction?(
+      action:
+        | { op: "bindings"; event: string }
+        | { op: "propose"; event: string; mode: "share" | "split"; names: string[] }
+        | { op: "report"; event: string; text: string }
+        | { op: "send"; event: string; artifactId: string },
+    ): Promise<boolean>;
     /** One callback for each completed public assistant text, in order. */
     onPublicText?(text: string): void;
   }): Promise<{ sessionId: string; text: string }>;
