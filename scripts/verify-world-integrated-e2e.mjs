@@ -151,6 +151,8 @@ try {
     "explain",
     "interaction.guard",
     "delivery.checked",
+    "setup.guide",
+    "diagnostics",
   ]) {
     assert.ok(statusRes.json.worldFeatures.includes(feat), `missing world feature: ${feat}`);
   }
@@ -511,6 +513,91 @@ try {
   assert.ok(deliveriesRes.json.summary.blocked_target_changed >= 1, `Expected >=1 blocked_target_changed: ${JSON.stringify(deliveriesRes.json.summary)}`);
   assert.ok(deliveriesRes.json.summary.uncertain >= 1, `Expected >=1 uncertain: ${JSON.stringify(deliveriesRes.json.summary)}`);
   console.log("PASS Round 3 sendChecked & deferred delivery summary:", deliveriesRes.json.summary);
+
+  // 3d. Round 4: Declarative setupGuides + Staged Connection Diagnostics (zero secret leak) + First-Message Auto-Discovery
+  const ovR4 = await api.request("/api/world/overview");
+  assert.equal(ovR4.status, 200);
+  for (const p of ["qq", "feishu", "telegram", "discord"]) {
+    assert.ok(ovR4.json.setupGuides?.[p]?.quickstartSteps?.length >= 3, `missing setupGuide for ${p}`);
+  }
+  const fakeSecret = "r4_super_secret_should_never_leak_9981";
+  const diagRes = await api.request("/api/world/accounts/test", {
+    method: "POST",
+    body: {
+      platform: "qq",
+      botId: "10088001",
+      credentials: { appId: "10088001", appSecret: fakeSecret },
+    },
+  });
+  assert.equal(diagRes.status, 200, `accounts/test failed: ${JSON.stringify(diagRes.json)}`);
+  assert.equal(diagRes.json.steps?.length, 5, `expected 5 diagnostic stages: ${JSON.stringify(diagRes.json)}`);
+  assert.ok(!JSON.stringify(diagRes.json).includes(fakeSecret), "Diagnostic response MUST redact raw secret");
+
+  // Register a safe whitelist-only bot (autoSession: false) and verify first-message auto-discovery without calling AI
+  const wlAcc = await api.request("/api/world/accounts", {
+    method: "POST",
+    body: {
+      platform: "qq",
+      botId: "10088099",
+      botLabel: "白名单发现测试机器人",
+      agentId: "default_agent",
+      autoSession: false,
+      credentials: { appId: "10088099", appSecret: fakeSecret },
+    },
+  });
+  assert.equal(wlAcc.status, 201, `whitelist account create failed: ${JSON.stringify(wlAcc.json)}`);
+  assert.ok(!JSON.stringify(wlAcc.json).includes(fakeSecret), "Account response MUST NOT echo secret");
+
+  const discoveredScopeKey = "qq/10088099/group/qq_real_new_group_99";
+  const discRes = await api.request("/api/world/runtime/ingest", {
+    method: "POST",
+    body: {
+      platform: "qq",
+      botId: "10088099",
+      scopeKey: discoveredScopeKey,
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: {
+          id: "qq_msg_e2e_discover_001",
+          group_openid: "qq_real_new_group_99",
+          content: "你好，我是刚拉机器人进来的新群",
+          author: { member_openid: "qq_user_newcomer" },
+        },
+      },
+    },
+  });
+  assert.equal(discRes.status, 200);
+  assert.equal(discRes.json.outcome, "discovered_unbound", `Expected discovered_unbound: ${JSON.stringify(discRes.json)}`);
+  assert.ok(discRes.json.whitelistHint, "Expected plain-Chinese whitelistHint");
+
+  const ovAfterDisc = await api.request("/api/world/overview");
+  assert.equal(ovAfterDisc.status, 200);
+  const discNode = ovAfterDisc.json.scopes.find((s) => s.scopeKey === discoveredScopeKey);
+  assert.ok(discNode?.discovered === true, `Expected discovered:true scope node in overview`);
+  assert.ok(!JSON.stringify(ovAfterDisc.json).includes(fakeSecret), "Overview MUST NOT leak secret");
+
+  // Binding the newly discovered group clears its discovered state cleanly
+  const bindDisc = await api.request("/api/world/bindings", {
+    method: "POST",
+    body: {
+      name: "b-qq-discovered-99",
+      scopeKey: discoveredScopeKey,
+      sessionId: qqSession,
+      botId: "10088099",
+      platform: "qq",
+      chatKind: "group",
+      chatLabel: "新发现测试群",
+      on: "mention",
+      back: "reply",
+      emit: "final",
+      retainHistory: false,
+    },
+  });
+  assert.equal(bindDisc.status, 201);
+  const ovAfterBind = await api.request("/api/world/overview");
+  const boundNode = ovAfterBind.json.scopes.find((s) => s.scopeKey === discoveredScopeKey);
+  assert.ok(boundNode && !boundNode.discovered, "Discovered group must transition to bound after POST /bindings");
+  console.log("PASS Round 4 setupGuides + 5-stage diagnostic (redacted) + first-message auto-discovery");
 
   // Verify the Session trace stored on disk is parseable as a native External IM Envelope!
   const qqHistSession = await api.request(`/api/sessions/${encodeURIComponent(qqSession)}/history`);
