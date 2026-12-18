@@ -29,6 +29,88 @@ export interface WorldPlatformManifestEvent {
   matchFilters?: string[];
 }
 
+export interface WorldSetupGuideField {
+  key: string;
+  label: string;
+  placeholder: string;
+  hint: string;
+  required: boolean;
+  secret?: boolean;
+}
+
+export interface WorldSetupGuideChecklistItem {
+  id: string;
+  title: string;
+  detail: string;
+}
+
+export interface WorldSetupGuideTroubleshootItem {
+  symptom: string;
+  cause: string;
+  fix: string;
+}
+
+export interface WorldPlatformSetupGuide {
+  displayName: string;
+  tagline: string;
+  helpUrl?: string;
+  helpLabel?: string;
+  supportsQrScan?: boolean;
+  quickstartSteps: string[];
+  fields: WorldSetupGuideField[];
+  checklist: WorldSetupGuideChecklistItem[];
+  troubleshooting: WorldSetupGuideTroubleshootItem[];
+  friendlyHint: string;
+  capabilitiesSummary: string[];
+}
+
+export type WorldDiagnosticStage =
+  | "credential.verify"
+  | "permission.check"
+  | "connection.start"
+  | "message.receive"
+  | "message.send";
+
+export interface WorldDiagnosticStep {
+  stage: WorldDiagnosticStage;
+  stageLabel: string;
+  status: "passed" | "warning" | "failed" | "skipped";
+  detail: string;
+  fixHint?: string;
+}
+
+export interface WorldDiagnosticResult {
+  ok: boolean;
+  platform: WorldPlatform;
+  botId: string;
+  status: "healthy" | "warning" | "error";
+  statusLabel: string;
+  stage: WorldDiagnosticStage;
+  stageLabel: string;
+  title: string;
+  summary: string;
+  fixHint?: string;
+  checkedAt: string;
+  referenceId: string;
+  steps: WorldDiagnosticStep[];
+  copyText: string;
+}
+
+export interface WorldDiscoveredScope {
+  scopeKey: string;
+  platform: WorldPlatform;
+  botId: string;
+  chatKind: WorldChatKind;
+  chatLabel: string;
+  topicLabel?: string;
+  senderId?: string;
+  firstMessagePreview?: string;
+  discoveredAt: string;
+  lastSeenAt: string;
+  messageCount: number;
+  whitelistHint: string;
+}
+
 export interface WorldPlatformManifest {
   platform: string;
   adapter: string;
@@ -39,6 +121,7 @@ export interface WorldPlatformManifest {
   optionalActions: string[];
   platformSpecificActions: string[];
   dynamicConditions?: Record<string, string>;
+  setupGuide?: WorldPlatformSetupGuide;
 }
 
 export interface WorldConsumerAcceptRule {
@@ -221,6 +304,8 @@ export interface WorldBotInfo {
   autoSession: boolean;
   agentId?: string;
   scopeCount: number;
+  hasCredentials?: boolean;
+  lastDiagnostic?: WorldDiagnosticResult;
 }
 
 export interface WorldScopeNode {
@@ -237,6 +322,11 @@ export interface WorldScopeNode {
   boundSessionIds: string[];
   bindingNames: string[];
   compatibility?: WorldCompatibilityResult;
+  /** True when auto-discovered from an authentic first inbound message without a bound session yet. */
+  discovered?: boolean;
+  lastSeenAt?: string;
+  firstMessagePreview?: string;
+  whitelistHint?: string;
 }
 
 export interface WorldBindingRecord {
@@ -353,6 +443,19 @@ export interface WorldResolveApprovalResponse {
   guardStatus?: "accepted" | "duplicate";
 }
 
+export interface WorldAccountTestRequest {
+  platform: WorldPlatform;
+  botId: string;
+  botLabel?: string;
+  agentId?: string;
+  credentials?: {
+    appId?: string;
+    appSecret?: string;
+    token?: string;
+    botToken?: string;
+  };
+}
+
 export interface WorldOverviewResponse {
   bots: WorldBotInfo[];
   scopes: WorldScopeNode[];
@@ -361,4 +464,7 @@ export interface WorldOverviewResponse {
   approvals: WorldApprovalRecord[];
   runtime?: WorldRuntimeStatus;
   deliveries?: WorldDeliveryRecord[];
+  setupGuides?: Partial<Record<WorldPlatform, WorldPlatformSetupGuide>>;
+  discoveredScopes?: WorldDiscoveredScope[];
+  diagnosticsByBot?: Record<string, WorldDiagnosticResult>;
 }

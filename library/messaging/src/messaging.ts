@@ -14,6 +14,7 @@ import type {
   ResolveApprovalGuardedResult,
   UpsertWorldAccountInput,
   UpsertWorldBindingInput,
+  UpsertWorldDiscoveredScopeInput,
 } from "./repos/world-state.js";
 import type {
   WorldAccountRecord,
@@ -21,6 +22,7 @@ import type {
   WorldApprovalRecord,
   WorldApprovalStatus,
   WorldBindingRecord,
+  WorldDiscoveredScope,
   WorldHistoryPolicy,
   WorldScopeMessagesResponse,
 } from "./world-vocabulary.js";
@@ -125,4 +127,7 @@ export abstract class WorldState {
     decision: "approved" | "rejected",
     effect?: WorldApprovalEffect,
   ): void;
+  abstract upsertDiscoveredScope(input: UpsertWorldDiscoveredScopeInput): WorldDiscoveredScope;
+  abstract listDiscoveredScopes(): WorldDiscoveredScope[];
+  abstract deleteDiscoveredScope(scopeKey: string): boolean;
 }

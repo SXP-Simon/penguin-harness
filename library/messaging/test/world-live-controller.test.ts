@@ -28,10 +28,13 @@ import {
 } from "../src/world-live-controller.js";
 import { worldRoutes } from "../src/world-routes.js";
 import type {
+  WorldAccountRecord,
   WorldApprovalEffect,
   WorldApprovalRecord,
   WorldCompatibilityResult,
   WorldDeliveryRecord,
+  WorldDiagnosticResult,
+  WorldDiscoveredScope,
   WorldExplainResponse,
   WorldOutboxReceipt,
   WorldOverviewResponse,
@@ -207,6 +210,7 @@ async function createLiveHarness(opts: {
     taskCalls,
     sessions,
     seedSession,
+    db: stores.db,
   };
 }
 
@@ -1302,5 +1306,228 @@ describe("WorldLiveController end-to-end closed loop", () => {
     expect(listBody.summary.blocked_target_changed).toBe(2);
     expect(listBody.summary.reply_expired).toBe(1);
     expect(listBody.summary.uncertain).toBe(1);
+  });
+
+  it("auto-discovers unbound real groups in safe whitelist mode (zero AI calls) and transitions cleanly to bound on POST /bindings", async () => {
+    const { client, worldState, controller, taskCalls } = await createLiveHarness();
+
+    // Register a QQ bot with autoSession=false (safe default whitelist mode)
+    const accRes = await client.post("/api/world/accounts", {
+      name: "qq-whitelist-bot",
+      platform: "qq",
+      botId: "qqbot_wl",
+      botLabel: "校园助手机器人",
+      agentId: "agent-default",
+      autoSession: false,
+      credentials: { appId: "qqbot_wl", appSecret: "qq_secret_super_private_9988" },
+    });
+    expect(accRes.status).toBe(201);
+
+    // 1. First authentic inbound message from an unbound QQ group -> discovered_unbound (NO AI task, NO reply!)
+    const firstRes = await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId: "qqbot_wl",
+      waitForReplyMs: 1_500,
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: {
+          id: "qq-wl-msg-1",
+          group_openid: "grp_real_4_members",
+          group_name: "4 人测试群",
+          content: "<@!qqbot_wl> 大家好，机器人进群啦！",
+          author: { member_openid: "mem_alice", username: "小明" },
+        },
+      },
+    });
+    expect(firstRes.status).toBe(200);
+    const firstBody = (await firstRes.json()) as {
+      outcome: string;
+      scopeKey: string;
+      discoveredScope?: WorldDiscoveredScope;
+      whitelistHint?: string;
+    };
+    expect(firstBody.outcome).toBe("discovered_unbound");
+    expect(firstBody.scopeKey).toBe("qq/qqbot_wl/group/grp_real_4_members");
+    expect(firstBody.discoveredScope?.chatLabel).toBe("4 人测试群");
+    expect(firstBody.discoveredScope?.firstMessagePreview).toBe("大家好，机器人进群啦！");
+    expect(firstBody.discoveredScope?.messageCount).toBe(1);
+    expect(firstBody.whitelistHint).toContain("出于安全默认未自动回复");
+
+    // Verify ZERO AI model task calls and ZERO outbound replies!
+    expect(taskCalls).toHaveLength(0);
+    expect(controller.getOutbox()).toHaveLength(0);
+
+    // 2. Second message in the same unbound group increments messageCount while preserving firstMessagePreview
+    const secondRes = await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId: "qqbot_wl",
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: {
+          id: "qq-wl-msg-2",
+          group_openid: "grp_real_4_members",
+          group_name: "4 人测试群",
+          content: "<@!qqbot_wl> 再发一句测试",
+          author: { member_openid: "mem_bob", username: "小红" },
+        },
+      },
+    });
+    expect(secondRes.status).toBe(200);
+    const secondBody = (await secondRes.json()) as {
+      outcome: string;
+      discoveredScope?: WorldDiscoveredScope;
+    };
+    expect(secondBody.outcome).toBe("discovered_unbound");
+    expect(secondBody.discoveredScope?.messageCount).toBe(2);
+    expect(secondBody.discoveredScope?.firstMessagePreview).toBe("大家好，机器人进群啦！");
+    expect(taskCalls).toHaveLength(0);
+
+    // Persisted in SQLite world_discovered_scopes
+    expect(worldState.listDiscoveredScopes()).toHaveLength(1);
+
+    // 3. Appears immediately in GET /api/world/overview with discovered: true
+    const ovBefore = (await (await client.get("/api/world/overview")).json()) as WorldOverviewResponse;
+    expect(ovBefore.discoveredScopes).toHaveLength(1);
+    const discoveredNode = ovBefore.scopes.find(
+      (s) => s.scopeKey === "qq/qqbot_wl/group/grp_real_4_members",
+    );
+    expect(discoveredNode).toBeDefined();
+    expect(discoveredNode?.discovered).toBe(true);
+    expect(discoveredNode?.statusLabel).toBe("刚发现 · 待绑定");
+    expect(discoveredNode?.firstMessagePreview).toBe("大家好，机器人进群啦！");
+    expect(discoveredNode?.whitelistHint).toContain("出于安全默认未自动回复");
+
+    // 4. Bind the discovered group via POST /api/world/bindings -> transitions cleanly to bound!
+    const bindRes = await client.post("/api/world/bindings", {
+      name: "qq-4-members-bound",
+      scopeKey: "qq/qqbot_wl/group/grp_real_4_members",
+      sessionId: "sess-main",
+      botId: "qqbot_wl",
+      platform: "qq",
+      chatKind: "group",
+      chatLabel: "4 人测试群",
+      on: "mention",
+      back: "reply",
+    });
+    expect(bindRes.status).toBe(201);
+    expect(worldState.listDiscoveredScopes()).toHaveLength(0);
+
+    const ovAfter = (await (await client.get("/api/world/overview")).json()) as WorldOverviewResponse;
+    expect(ovAfter.discoveredScopes).toHaveLength(0);
+    const boundNode = ovAfter.scopes.find(
+      (s) => s.scopeKey === "qq/qqbot_wl/group/grp_real_4_members",
+    );
+    expect(boundNode?.discovered).toBeUndefined();
+    expect(boundNode?.statusLabel).toBe("已挂载");
+    expect(boundNode?.boundSessionIds).toEqual(["sess-main"]);
+
+    // 5. Now an inbound @ message DOES trigger the real AI task and reply!
+    const thirdRes = await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId: "qqbot_wl",
+      waitForReplyMs: 2_000,
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: {
+          id: "qq-wl-msg-3",
+          group_openid: "grp_real_4_members",
+          group_name: "4 人测试群",
+          content: "<@!qqbot_wl> 现在可以帮我们总结今天安排吗？",
+          author: { member_openid: "mem_alice", username: "小明" },
+        },
+      },
+    });
+    expect(thirdRes.status).toBe(200);
+    const thirdBody = (await thirdRes.json()) as {
+      outcome: string;
+      receipts: WorldOutboxReceipt[];
+    };
+    expect(thirdBody.outcome).toBe("dispatched");
+    expect(taskCalls).toHaveLength(1);
+    expect(thirdBody.receipts).toHaveLength(1);
+  });
+
+  it("runs staged controller diagnostics via POST /api/world/accounts/test with strict secret redaction", async () => {
+    const { client, db } = await createLiveHarness();
+    const feishuAppId = "cli_a1b2c3d4e5f6";
+    const secretVal = "fs_secret_DO_NOT_LEAK_XYZ12345";
+
+    // Before saving account: missing credentials -> error
+    const missingRes = await client.post("/api/world/accounts/test", {
+      platform: "feishu",
+      botId: feishuAppId,
+    });
+    expect(missingRes.status).toBe(200);
+    const missing = (await missingRes.json()) as WorldDiagnosticResult;
+    expect(missing.ok).toBe(false);
+    expect(missing.status).toBe("error");
+    expect(missing.stage).toBe("credential.verify");
+
+    // Malformed Telegram token -> error & redacted
+    const badTgToken = "bad_tg_secret_not_valid_999";
+    const badTgRes = await client.post("/api/world/accounts/test", {
+      platform: "telegram",
+      botId: "tg_bad_1",
+      credentials: { botToken: badTgToken },
+    });
+    expect(badTgRes.status).toBe(200);
+    const badTgRaw = await badTgRes.text();
+    expect(badTgRaw).not.toContain(badTgToken);
+    const badTg = JSON.parse(badTgRaw) as WorldDiagnosticResult;
+    expect(badTg.ok).toBe(false);
+    expect(badTg.stage).toBe("credential.verify");
+
+    // Unified save with credentials -> marks hasCredentials=true, never persists secret in world_accounts.config_json
+    const saveRes = await client.post("/api/world/accounts", {
+      name: "feishu-diag-bot",
+      platform: "feishu",
+      botId: feishuAppId,
+      botLabel: "飞书诊断机器人",
+      agentId: "agent-default",
+      autoSession: false,
+      credentials: { appId: feishuAppId, appSecret: secretVal },
+    });
+    expect(saveRes.status).toBe(201);
+    const saveText = await saveRes.text();
+    expect(saveText).not.toContain(secretVal);
+    const saveBody = JSON.parse(saveText) as {
+      account: WorldAccountRecord;
+      hasCredentials: boolean;
+      diagnostic: WorldDiagnosticResult;
+    };
+    expect(saveBody.hasCredentials).toBe(true);
+    expect(saveBody.diagnostic.ok).toBe(true);
+    expect(saveBody.diagnostic.status).toBe("healthy");
+    expect(saveBody.diagnostic.copyText).not.toContain(secretVal);
+
+    const dbRow = db
+      .prepare("SELECT config_json FROM world_accounts WHERE name = ?")
+      .get("feishu-diag-bot") as { config_json: string };
+    expect(dbRow.config_json).not.toContain(secretVal);
+
+    // Explicit test with secret supplied -> healthy & completely redacted
+    const testRes = await client.post("/api/world/accounts/test", {
+      platform: "feishu",
+      botId: feishuAppId,
+      credentials: { appId: feishuAppId, appSecret: secretVal },
+    });
+    expect(testRes.status).toBe(200);
+    const testRaw = await testRes.text();
+    expect(testRaw).not.toContain(secretVal);
+    const testDiag = JSON.parse(testRaw) as WorldDiagnosticResult;
+    expect(testDiag.ok).toBe(true);
+    expect(testDiag.status).toBe("healthy");
+    expect(testDiag.steps).toHaveLength(5);
+    expect(testDiag.steps.every((s) => s.status === "passed")).toBe(true);
+
+    // Overview exposes bot.hasCredentials, bot.lastDiagnostic, diagnosticsByBot, and setupGuides
+    const ovRaw = await (await client.get("/api/world/overview")).text();
+    expect(ovRaw).not.toContain(secretVal);
+    const ov = JSON.parse(ovRaw) as WorldOverviewResponse;
+    expect(ov.diagnosticsByBot?.[`feishu:${feishuAppId}`]?.status).toBe("healthy");
+    const fsBot = ov.bots.find((b) => b.platform === "feishu" && b.botId === feishuAppId);
+    expect(fsBot?.hasCredentials).toBe(true);
+    expect(fsBot?.lastDiagnostic?.status).toBe("healthy");
+    expect(ov.setupGuides?.feishu?.quickstartSteps.length).toBeGreaterThanOrEqual(3);
   });
 });

@@ -26,13 +26,18 @@ import type { ResolveApprovalGuardedResult } from "./repos/world-state.js";
 import {
   checkBindingCompatibility,
   DELIVERY_STATE_LABELS,
+  diagnoseBotSetupFallback,
   evaluateExplain,
+  extractKnownSecrets,
   getPlatformManifest,
+  getSetupGuides,
+  sanitizeDiagnosticResult,
   type BindingCompatibilityInput,
   type WorldImCapabilitiesHooks,
 } from "./world-capabilities.js";
 import type {
   WorldAccountRecord,
+  WorldAccountTestRequest,
   WorldApprovalEffect,
   WorldApprovalRecord,
   WorldBindingRecord,
@@ -40,6 +45,8 @@ import type {
   WorldCompatibilityResult,
   WorldDeliveryRecord,
   WorldDeliveryState,
+  WorldDiagnosticResult,
+  WorldDiscoveredScope,
   WorldExplainRequest,
   WorldExplainResponse,
   WorldHistoryAttachment,
@@ -47,6 +54,7 @@ import type {
   WorldOutboxReceipt,
   WorldPlatform,
   WorldPlatformManifest,
+  WorldPlatformSetupGuide,
   WorldRuntimeReceiverInfo,
   WorldRuntimeStatus,
 } from "./world-vocabulary.js";
@@ -67,6 +75,8 @@ const MAX_DEDUPE_ENTRIES = 5_000;
 const WATCHER_SAFETY_TTL_MS = 10 * 60_000;
 const UNAVAILABLE_SENTINEL = "内容不可用，请勿猜测";
 const SAFE_OPAQUE_ID_RE = /^[A-Za-z0-9_.:/@-]{1,160}$/;
+const DEFAULT_WHITELIST_HINT =
+  "已收到来自该聊天的新消息，出于安全默认未自动回复。请在「我的机器人与群」中为它关联对话后再开始回复。";
 
 const PLATFORM_LABELS: Readonly<Record<WorldPlatform, string>> = {
   qq: "QQ",
@@ -181,6 +191,7 @@ export interface WorldIngestResult {
     | "observed"
     | "duplicate"
     | "ignored"
+    | "discovered_unbound"
     | "rotated"
     | "approval_requested"
     | "approval_resolved"
@@ -201,6 +212,8 @@ export interface WorldIngestResult {
   receipts?: WorldOutboxReceipt[];
   delivery?: WorldDeliveryRecord;
   pending?: boolean;
+  discoveredScope?: WorldDiscoveredScope;
+  whitelistHint?: string;
 }
 
 export interface WorldOutboxFilter {
@@ -1063,6 +1076,8 @@ export class WorldLiveController {
   private readonly outbox: WorldOutboxReceipt[] = [];
   private readonly deliveries: WorldDeliveryRecord[] = [];
   private readonly activeWatchers = new Set<() => void>();
+  private readonly botCredentialPresence = new Map<string, boolean>();
+  private readonly botDiagnostics = new Map<string, WorldDiagnosticResult>();
 
   constructor(private readonly deps: WorldLiveControllerDeps) {
     this.now = deps.now ?? (() => Date.now());
@@ -1202,6 +1217,103 @@ export class WorldLiveController {
   /** Returns declarative Platform Manifest (from loaded `world-im` or built-in Contract 1 fallback). */
   getManifest(platform: string): WorldPlatformManifest {
     return getPlatformManifest(platform, this.worldMod);
+  }
+
+  /** Returns plain-Chinese setup guides (preferring loaded `world-im` manifests with fallback). */
+  getSetupGuides(): Record<WorldPlatform, WorldPlatformSetupGuide> {
+    return getSetupGuides(this.worldMod);
+  }
+
+  /** Records in-memory credential presence for a bot without ever persisting raw secrets to World SQLite. */
+  markBotCredentialsSaved(platform: WorldPlatform, botId: string, hasCredentials: boolean): void {
+    const key = `${platform}:${botId}`;
+    if (hasCredentials) {
+      this.botCredentialPresence.set(key, true);
+    } else {
+      this.botCredentialPresence.delete(key);
+    }
+  }
+
+  /** Returns whether credentials have been recorded for this bot. */
+  hasBotCredentials(platform: WorldPlatform, botId: string): boolean {
+    return this.botCredentialPresence.get(`${platform}:${botId}`) === true;
+  }
+
+  /** Returns a shallow copy of cached staged diagnostics keyed by `${platform}:${botId}`. */
+  getDiagnosticsByBot(): Record<string, WorldDiagnosticResult> {
+    const out: Record<string, WorldDiagnosticResult> = {};
+    for (const [k, v] of this.botDiagnostics.entries()) {
+      out[k] = { ...v, steps: v.steps.map((s) => ({ ...s })) };
+    }
+    return out;
+  }
+
+  /**
+   * Runs the 5-stage connection & setup diagnostic (`credential.verify` -> `permission.check` ->
+   * `connection.start` -> `message.receive` -> `message.send`), delegating to loaded `world-im`
+   * `diagnoseBotSetup` when available or `diagnoseBotSetupFallback` otherwise.
+   * NEVER echoes raw secrets; caches the result per `${platform}:${botId}`.
+   */
+  testAccountConnection(req: WorldAccountTestRequest): WorldDiagnosticResult {
+    const key = `${req.platform}:${req.botId}`;
+    const hasCredentials = this.hasBotCredentials(req.platform, req.botId);
+    const receiverEntry = this.mounted.get(key);
+    const receiverReady = Boolean(this.online && receiverEntry?.connection === "ready");
+    const hasBindings = this.deps.worldState
+      .listBindings()
+      .some((b) => b.enabled && b.platform === req.platform && b.botId === req.botId);
+    const discoveredCount = this.deps.worldState
+      .listDiscoveredScopes()
+      .filter((d) => d.platform === req.platform && d.botId === req.botId).length;
+    const knownSecrets = extractKnownSecrets(req.credentials);
+
+    let result: WorldDiagnosticResult | null = null;
+    const hasWorldImManifest = Boolean(
+      this.worldMod?.getManifest?.(req.platform) ?? this.worldMod?.manifests?.[req.platform],
+    );
+    if (typeof this.worldMod?.diagnoseBotSetup === "function" && hasWorldImManifest) {
+      try {
+        const external = this.worldMod.diagnoseBotSetup({
+          platform: req.platform,
+          botId: req.botId,
+          ...(req.credentials ? { credentials: req.credentials } : {}),
+          hasCredentials,
+          receiverReady,
+          now: this.now,
+        });
+        if (
+          external &&
+          typeof external === "object" &&
+          Array.isArray(external.steps) &&
+          external.steps.length > 0 &&
+          typeof external.copyText === "string"
+        ) {
+          result = sanitizeDiagnosticResult(
+            {
+              ...external,
+              platform: req.platform,
+              botId: req.botId,
+            },
+            knownSecrets,
+          );
+        }
+      } catch {
+        // Fall back to deterministic built-in 5-stage diagnostic cleanly.
+      }
+    }
+
+    if (!result) {
+      result = diagnoseBotSetupFallback(req, {
+        hasCredentials,
+        receiverReady,
+        hasBindings,
+        discoveredCount,
+        now: this.now,
+      });
+    }
+
+    this.botDiagnostics.set(key, result);
+    return result;
   }
 
   /** Evaluates Platform & Consumer Manifest compatibility for a binding or event specification. */
@@ -1379,9 +1491,21 @@ export class WorldLiveController {
     if (bindings.length === 0) {
       const created = await this.tryAutoSession(scopeKey, normalized);
       if (created) {
+        this.deps.worldState.deleteDiscoveredScope(scopeKey);
         bindings = [created];
         autoCreatedSession = true;
       } else {
+        const discovered = this.tryRecordDiscoveredScope(scopeKey, normalized, nowMs);
+        if (discovered) {
+          return {
+            outcome: "discovered_unbound",
+            reason: "unbound_whitelist_default",
+            scopeKey,
+            eventId: normalized.eventId,
+            discoveredScope: discovered,
+            whitelistHint: discovered.whitelistHint,
+          };
+        }
         return {
           outcome: "ignored",
           reason: "unbound",
@@ -2477,6 +2601,52 @@ export class WorldLiveController {
       },
       frame.timestampMs,
     );
+  }
+
+  private tryRecordDiscoveredScope(
+    scopeKey: string,
+    frame: NormalizedFrame,
+    nowMs: number,
+  ): WorldDiscoveredScope | null {
+    const accounts = this.deps.worldState.listAccounts();
+    const matchingAccount = accounts.find(
+      (a) =>
+        a.enabled &&
+        a.platform === frame.platform &&
+        (a.botId === frame.botId || frame.botId === "default"),
+    );
+    const hasExistingBotBinding = this.deps.worldState
+      .listBindings()
+      .some((b) => b.platform === frame.platform && b.botId === frame.botId);
+    const hasMountedReceiver = this.mounted.has(`${frame.platform}:${frame.botId}`);
+
+    if (!matchingAccount && !hasExistingBotBinding && !hasMountedReceiver) {
+      return null;
+    }
+
+    const effectiveBotId = matchingAccount?.botId ?? frame.botId;
+    const rawPreview = frame.text.trim();
+    const safePreview =
+      rawPreview !== ""
+        ? isSensitiveOrControlText(rawPreview)
+          ? "（已隐藏敏感或控制消息）"
+          : rawPreview.slice(0, 120)
+        : frame.historyAttachments[0]
+          ? `[${frame.historyAttachments[0].label}]`
+          : undefined;
+
+    return this.deps.worldState.upsertDiscoveredScope({
+      scopeKey,
+      platform: frame.platform,
+      botId: effectiveBotId,
+      chatKind: frame.chatKind,
+      chatLabel: frame.chatLabel,
+      ...(frame.topicLabel ? { topicLabel: frame.topicLabel } : {}),
+      senderId: frame.senderLabel || frame.senderId,
+      ...(safePreview ? { firstMessagePreview: safePreview } : {}),
+      whitelistHint: DEFAULT_WHITELIST_HINT,
+      seenAt: new Date(nowMs).toISOString(),
+    });
   }
 
   private async tryAutoSession(

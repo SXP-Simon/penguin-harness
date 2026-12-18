@@ -16,6 +16,7 @@ import type {
   WorldBackMode,
   WorldBindingRecord,
   WorldChatKind,
+  WorldDiscoveredScope,
   WorldEmitMode,
   WorldOnMode,
   WorldPlatform,
@@ -130,6 +131,30 @@ function mapApprovalRow(r: Record<string, unknown>): WorldApprovalRecord {
   };
 }
 
+function mapDiscoveredScopeRow(r: Record<string, unknown>): WorldDiscoveredScope {
+  const topicLabel = typeof r.topic_label === "string" && r.topic_label !== "" ? r.topic_label : undefined;
+  const senderId = typeof r.sender_id === "string" && r.sender_id !== "" ? r.sender_id : undefined;
+  const firstMessagePreview =
+    typeof r.first_message_preview === "string" && r.first_message_preview !== ""
+      ? r.first_message_preview
+      : undefined;
+  const rawCount = Number(r.message_count);
+  return {
+    scopeKey: r.scope_key as string,
+    platform: r.platform as WorldPlatform,
+    botId: r.bot_id as string,
+    chatKind: (r.chat_kind === "private" ? "private" : "group") as WorldChatKind,
+    chatLabel: r.chat_label as string,
+    ...(topicLabel ? { topicLabel } : {}),
+    ...(senderId ? { senderId } : {}),
+    ...(firstMessagePreview ? { firstMessagePreview } : {}),
+    whitelistHint: r.whitelist_hint as string,
+    messageCount: Number.isFinite(rawCount) && rawCount >= 1 ? Math.floor(rawCount) : 1,
+    discoveredAt: r.discovered_at as string,
+    lastSeenAt: r.last_seen_at as string,
+  };
+}
+
 export interface UpsertWorldBindingInput {
   name: string;
   scopeKey: string;
@@ -175,6 +200,19 @@ export interface UpsertWorldAccountInput {
   retainHistory?: boolean;
   enabled?: boolean;
   config?: Record<string, unknown>;
+}
+
+export interface UpsertWorldDiscoveredScopeInput {
+  scopeKey: string;
+  platform: WorldPlatform;
+  botId: string;
+  chatKind: WorldChatKind;
+  chatLabel: string;
+  topicLabel?: string;
+  senderId?: string;
+  firstMessagePreview?: string;
+  whitelistHint: string;
+  seenAt?: string;
 }
 
 export interface CreateWorldApprovalInput {
@@ -297,6 +335,22 @@ export class WorldStateRepo implements WorldState {
         created_at     TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_world_interaction_approval ON world_interaction_receipts(approval_id);
+
+      CREATE TABLE IF NOT EXISTS world_discovered_scopes (
+        scope_key             TEXT PRIMARY KEY,
+        platform              TEXT NOT NULL,
+        bot_id                TEXT NOT NULL,
+        chat_kind             TEXT NOT NULL,
+        chat_label            TEXT NOT NULL,
+        topic_label           TEXT,
+        sender_id             TEXT,
+        first_message_preview TEXT,
+        whitelist_hint        TEXT NOT NULL,
+        message_count         INTEGER NOT NULL DEFAULT 1,
+        discovered_at         TEXT NOT NULL,
+        last_seen_at          TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_world_discovered_scopes_seen ON world_discovered_scopes(last_seen_at DESC);
     `);
     // Non-breaking additive migration for existing SQLite databases created before Round 3.
     try {
@@ -686,5 +740,88 @@ export class WorldStateRepo implements WorldState {
          ON CONFLICT(interaction_id) DO UPDATE SET response_json = excluded.response_json`,
       )
       .run(trimmed, approvalId, decision, responseJson, now);
+  }
+
+  // ---- Auto-Discovered Unbound Scopes (Safe Default Whitelist) ----
+
+  upsertDiscoveredScope(input: UpsertWorldDiscoveredScopeInput): WorldDiscoveredScope {
+    this.ensureSchema();
+    const now = input.seenAt ?? new Date().toISOString();
+    const existing = this.db
+      .prepare("SELECT * FROM world_discovered_scopes WHERE scope_key = ?")
+      .get(input.scopeKey) as Record<string, unknown> | undefined;
+
+    if (!existing) {
+      this.db
+        .prepare(
+          `INSERT INTO world_discovered_scopes
+             (scope_key, platform, bot_id, chat_kind, chat_label, topic_label, sender_id,
+              first_message_preview, whitelist_hint, message_count, discovered_at, last_seen_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+        )
+        .run(
+          input.scopeKey,
+          input.platform,
+          input.botId,
+          input.chatKind,
+          input.chatLabel,
+          input.topicLabel ?? null,
+          input.senderId ?? null,
+          input.firstMessagePreview ?? null,
+          input.whitelistHint,
+          now,
+          now,
+        );
+    } else {
+      const existingPreview =
+        typeof existing.first_message_preview === "string" && existing.first_message_preview !== ""
+          ? existing.first_message_preview
+          : null;
+      this.db
+        .prepare(
+          `UPDATE world_discovered_scopes
+             SET platform = ?, bot_id = ?, chat_kind = ?, chat_label = ?,
+                 topic_label = COALESCE(?, topic_label),
+                 sender_id = COALESCE(?, sender_id),
+                 first_message_preview = ?,
+                 whitelist_hint = ?,
+                 message_count = message_count + 1,
+                 last_seen_at = ?
+           WHERE scope_key = ?`,
+        )
+        .run(
+          input.platform,
+          input.botId,
+          input.chatKind,
+          input.chatLabel,
+          input.topicLabel ?? null,
+          input.senderId ?? null,
+          existingPreview ?? input.firstMessagePreview ?? null,
+          input.whitelistHint,
+          now,
+          input.scopeKey,
+        );
+    }
+
+    const row = this.db
+      .prepare("SELECT * FROM world_discovered_scopes WHERE scope_key = ?")
+      .get(input.scopeKey) as Record<string, unknown>;
+    return mapDiscoveredScopeRow(row);
+  }
+
+  listDiscoveredScopes(): WorldDiscoveredScope[] {
+    this.ensureSchema();
+    const rows = this.db
+      .prepare("SELECT * FROM world_discovered_scopes ORDER BY last_seen_at DESC, scope_key ASC")
+      .all() as Record<string, unknown>[];
+    return rows.map(mapDiscoveredScopeRow);
+  }
+
+  deleteDiscoveredScope(scopeKey: string): boolean {
+    this.ensureSchema();
+    const res = this.db
+      .prepare("DELETE FROM world_discovered_scopes WHERE scope_key = ?")
+      .run(scopeKey);
+    return Number(res.changes ?? 0) > 0;
   }
 }

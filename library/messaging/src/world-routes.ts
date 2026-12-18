@@ -26,10 +26,13 @@ import type { MessagingBindings, MessagingHistory, WorldState } from "./messagin
 import type { WorldLiveController } from "./world-live-controller.js";
 import {
   checkBindingCompatibility,
+  diagnoseBotSetupFallback,
   evaluateExplain,
+  getSetupGuides,
   type BindingCompatibilityInput,
 } from "./world-capabilities.js";
 import type {
+  WorldAccountTestRequest,
   WorldApprovalKind,
   WorldApprovalStatus,
   WorldBackMode,
@@ -38,6 +41,7 @@ import type {
   WorldChatKind,
   WorldCompatibilityResult,
   WorldDeliveryState,
+  WorldDiagnosticResult,
   WorldEmitMode,
   WorldExplainPreset,
   WorldExplainRequest,
@@ -52,9 +56,87 @@ import type {
 export interface WorldRouteDeps {
   worldState: WorldState;
   messagingHistory: MessagingHistory;
-  messagingRepo?: Pick<MessagingBindings, "listAll">;
+  messagingRepo?: Pick<MessagingBindings, "listAll"> & Partial<Pick<MessagingBindings, "upsert">>;
   messaging?: Pick<MessagingBridge, "statusOf">;
   controller?: WorldLiveController;
+}
+
+interface RouteFallbackState {
+  credentialPresence: Map<string, boolean>;
+  diagnostics: Map<string, WorldDiagnosticResult>;
+}
+
+function parseCredentialsInput(raw: unknown): WorldAccountTestRequest["credentials"] | undefined {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const pick = (key: string) =>
+    typeof obj[key] === "string" && obj[key].trim() !== "" ? obj[key].trim() : undefined;
+  const appId = pick("appId");
+  const appSecret = pick("appSecret");
+  const token = pick("token");
+  const botToken = pick("botToken");
+  if (!appId && !appSecret && !token && !botToken) return undefined;
+  return {
+    ...(appId ? { appId } : {}),
+    ...(appSecret ? { appSecret } : {}),
+    ...(token ? { token } : {}),
+    ...(botToken ? { botToken } : {}),
+  };
+}
+
+function hasSecretCredential(creds?: WorldAccountTestRequest["credentials"]): boolean {
+  if (!creds) return false;
+  return Boolean(creds.appSecret || creds.token || creds.botToken);
+}
+
+function legacyRowHasCredentials(channel: string, config: Record<string, unknown>): boolean {
+  if (channel === "qq" || channel === "feishu") {
+    return typeof config.appSecret === "string" && config.appSecret.trim().length > 0;
+  }
+  if (channel === "telegram" || channel === "wechat") {
+    return typeof config.botToken === "string" && config.botToken.trim().length > 0;
+  }
+  return false;
+}
+
+function persistLegacyCredentials(
+  deps: WorldRouteDeps,
+  platform: WorldPlatform,
+  botId: string,
+  sessionId: string | undefined,
+  credentials: WorldAccountTestRequest["credentials"] | undefined,
+): void {
+  if (!sessionId || !credentials || !deps.messagingRepo?.upsert) return;
+  if (platform === "qq" && credentials.appSecret) {
+    deps.messagingRepo.upsert({
+      sessionId,
+      channel: "qq",
+      accountId: credentials.appId ?? botId,
+      config: {
+        appId: credentials.appId ?? botId,
+        appSecret: credentials.appSecret,
+      },
+    });
+  } else if (platform === "feishu" && credentials.appSecret) {
+    deps.messagingRepo.upsert({
+      sessionId,
+      channel: "feishu",
+      accountId: credentials.appId ?? botId,
+      config: {
+        appId: credentials.appId ?? botId,
+        appSecret: credentials.appSecret,
+      },
+    });
+  } else if (platform === "telegram" && (credentials.botToken || credentials.token)) {
+    deps.messagingRepo.upsert({
+      sessionId,
+      channel: "telegram",
+      accountId: botId,
+      config: {
+        botToken: credentials.botToken ?? credentials.token,
+      },
+    });
+  }
 }
 
 const PLATFORM_LABELS: Readonly<Record<WorldPlatform, string>> = {
@@ -174,7 +256,10 @@ function friendlyBotState(
   return { state: "configured", statusLabel: "已配置待激活" };
 }
 
-function buildOverview(deps: WorldRouteDeps): WorldOverviewResponse {
+function buildOverview(
+  deps: WorldRouteDeps,
+  fallbackState: RouteFallbackState,
+): WorldOverviewResponse {
   const rawBindings = deps.worldState.listBindings();
   const bindings: WorldBindingRecord[] = rawBindings.map((b) => ({
     ...b,
@@ -197,6 +282,7 @@ function buildOverview(deps: WorldRouteDeps): WorldOverviewResponse {
   // Build unified bot catalog from World accounts, World bindings, and legacy messaging bindings.
   const botMap = new Map<string, WorldBotInfo>();
   const botKey = (platform: WorldPlatform, botId: string) => `${platform}:${botId}`;
+  const legacyCredBots = new Set<string>();
 
   for (const acc of accounts) {
     const key = botKey(acc.platform, acc.botId);
@@ -219,6 +305,9 @@ function buildOverview(deps: WorldRouteDeps): WorldOverviewResponse {
   for (const legacy of deps.messagingRepo?.listAll() ?? []) {
     if (!isWorldPlatform(legacy.channel)) continue;
     const key = botKey(legacy.channel, legacy.accountId);
+    if (legacyRowHasCredentials(legacy.channel, legacy.config)) {
+      legacyCredBots.add(key);
+    }
     const runtime = deps.messaging?.statusOf(legacy.sessionId, legacy.channel);
     const mapped = friendlyBotState(runtime?.state, legacy.enabled);
     const existing = botMap.get(key);
@@ -315,6 +404,54 @@ function buildOverview(deps: WorldRouteDeps): WorldOverviewResponse {
     }
   }
 
+  // Merge auto-discovered unbound scopes into the tree (safe default whitelist).
+  const discoveredScopes = deps.worldState
+    .listDiscoveredScopes()
+    .filter((d) => !scopeMap.has(d.scopeKey));
+
+  for (const d of discoveredScopes) {
+    const bKey = botKey(d.platform, d.botId);
+    if (!botMap.has(bKey)) {
+      botMap.set(bKey, {
+        botId: d.botId,
+        platform: d.platform,
+        platformLabel: PLATFORM_LABELS[d.platform],
+        label: `${PLATFORM_LABELS[d.platform]} (${d.botId})`,
+        state: "connected",
+        statusLabel: "已就绪",
+        hint: PLATFORM_HINTS[d.platform],
+        autoSession: false,
+        scopeCount: 0,
+      });
+    }
+    const policy = policies.get(d.scopeKey);
+    const count = deps.messagingHistory.countScope(d.scopeKey);
+    scopeMap.set(d.scopeKey, {
+      scopeKey: d.scopeKey,
+      botId: d.botId,
+      platform: d.platform,
+      platformLabel: PLATFORM_LABELS[d.platform],
+      chatKind: d.chatKind,
+      chatLabel: d.chatLabel,
+      ...(d.topicLabel ? { topicLabel: d.topicLabel } : {}),
+      statusLabel: "刚发现 · 待绑定",
+      hint: d.whitelistHint,
+      capabilities: {
+        mentionOnly: d.platform === "qq",
+        observeAll: false,
+        proactiveSend: d.platform !== "qq" && d.platform !== "wechat",
+        localHistoryEnabled: Boolean(policy?.retain),
+        localHistoryCount: count,
+      },
+      boundSessionIds: [],
+      bindingNames: [],
+      discovered: true,
+      lastSeenAt: d.lastSeenAt,
+      ...(d.firstMessagePreview ? { firstMessagePreview: d.firstMessagePreview } : {}),
+      whitelistHint: d.whitelistHint,
+    });
+  }
+
   // Also include any scope that has an explicit history policy even if currently unbound.
   for (const [scopeKey, policy] of policies.entries()) {
     if (scopeMap.has(scopeKey)) continue;
@@ -380,7 +517,28 @@ function buildOverview(deps: WorldRouteDeps): WorldOverviewResponse {
     }
   }
 
+  const diagnosticsByBot: Record<string, WorldDiagnosticResult> = {};
+  for (const [k, v] of fallbackState.diagnostics.entries()) {
+    diagnosticsByBot[k] = v;
+  }
+  if (deps.controller) {
+    Object.assign(diagnosticsByBot, deps.controller.getDiagnosticsByBot());
+  }
+
+  for (const [key, bot] of botMap.entries()) {
+    bot.hasCredentials = Boolean(
+      deps.controller?.hasBotCredentials(bot.platform, bot.botId) ||
+        fallbackState.credentialPresence.get(key) ||
+        legacyCredBots.has(key),
+    );
+    const diag = diagnosticsByBot[key];
+    if (diag) {
+      bot.lastDiagnostic = diag;
+    }
+  }
+
   const deliveries = deps.controller?.getDeliveries({ limit: 30 }) ?? [];
+  const setupGuides = deps.controller ? deps.controller.getSetupGuides() : getSetupGuides();
 
   return {
     bots: [...botMap.values()],
@@ -390,14 +548,21 @@ function buildOverview(deps: WorldRouteDeps): WorldOverviewResponse {
     approvals,
     ...(runtime ? { runtime } : {}),
     deliveries,
+    setupGuides,
+    discoveredScopes,
+    diagnosticsByBot,
   };
 }
 
 /** Mounted at `/api/world`. */
 export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
+  const fallbackState: RouteFallbackState = {
+    credentialPresence: new Map(),
+    diagnostics: new Map(),
+  };
 
-  app.get("/overview", (c) => c.json(buildOverview(deps)));
+  app.get("/overview", (c) => c.json(buildOverview(deps, fallbackState)));
 
   // ---- Live World Runtime endpoints ----
 
@@ -757,6 +922,9 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
       enabled,
     });
 
+    // Clear any auto-discovered unbound record so the scope transitions seamlessly to bound.
+    deps.worldState.deleteDiscoveredScope(scopeKey);
+
     // Explicitly synchronize opt-in history policy (default OFF).
     deps.messagingHistory.setPolicy(scopeKey, { retain: retainHistory });
     deps.controller?.sync();
@@ -857,7 +1025,62 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
     return c.json({ ok: true, name });
   });
 
-  // ---- Agent-to-Bot Account autoSession rules ----
+  // ---- Agent-to-Bot Account autoSession rules & Staged Connection Test ----
+
+  app.post("/accounts/test", async (c) => {
+    const body = await readJson(c);
+    const rawPlatform = (body as { platform?: unknown }).platform;
+    if (!isWorldPlatform(rawPlatform)) {
+      throw badRequest("platform 必须为 qq、feishu、telegram、discord 或 wechat 之一。");
+    }
+    const botId = requireString(body, "botId", { minLen: 1, maxLen: 200 }).trim();
+    const botLabel = optionalString(body, "botLabel", { maxLen: 120 })?.trim();
+    const agentId = optionalString(body, "agentId", { maxLen: 200 })?.trim();
+    const credentials = parseCredentialsInput((body as { credentials?: unknown }).credentials);
+
+    const testReq: WorldAccountTestRequest = {
+      platform: rawPlatform,
+      botId,
+      ...(botLabel ? { botLabel } : {}),
+      ...(agentId ? { agentId } : {}),
+      ...(credentials ? { credentials } : {}),
+    };
+
+    const key = `${rawPlatform}:${botId}`;
+    const legacyHasCreds = (deps.messagingRepo?.listAll() ?? []).some(
+      (row) =>
+        row.channel === rawPlatform &&
+        row.accountId === botId &&
+        legacyRowHasCredentials(row.channel, row.config),
+    );
+
+    if (deps.controller) {
+      if (legacyHasCreds && !deps.controller.hasBotCredentials(rawPlatform, botId)) {
+        deps.controller.markBotCredentialsSaved(rawPlatform, botId, true);
+      }
+      const result = deps.controller.testAccountConnection(testReq);
+      return c.json(result, 200);
+    }
+
+    const hasCredentials = fallbackState.credentialPresence.get(key) === true || legacyHasCreds;
+    const receiverReady = deps.worldState
+      .listAccounts()
+      .some((a) => a.enabled && a.platform === rawPlatform && a.botId === botId);
+    const hasBindings = deps.worldState
+      .listBindings()
+      .some((b) => b.enabled && b.platform === rawPlatform && b.botId === botId);
+    const discoveredCount = deps.worldState
+      .listDiscoveredScopes()
+      .filter((d) => d.platform === rawPlatform && d.botId === botId).length;
+    const result = diagnoseBotSetupFallback(testReq, {
+      hasCredentials,
+      receiverReady,
+      hasBindings,
+      discoveredCount,
+    });
+    fallbackState.diagnostics.set(key, result);
+    return c.json(result, 200);
+  });
 
   app.post("/accounts", async (c) => {
     const body = await readJson(c);
@@ -885,6 +1108,9 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
     const autoSession = optionalBoolean(body, "autoSession") ?? true;
     const retainHistory = optionalBoolean(body, "retainHistory") ?? false;
     const enabled = optionalBoolean(body, "enabled") ?? true;
+    const sessionId = optionalString(body, "sessionId", { maxLen: 200 })?.trim();
+    const runDiagnostic = optionalBoolean(body, "runDiagnostic") ?? false;
+    const credentials = parseCredentialsInput((body as { credentials?: unknown }).credentials);
     const rawConfig = (body as { config?: unknown }).config;
     const config =
       rawConfig !== null && typeof rawConfig === "object" && !Array.isArray(rawConfig)
@@ -894,6 +1120,14 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
     const safeConfig = Object.fromEntries(
       Object.entries(config).filter(([k]) => !/secret|token|password|key/i.test(k)),
     );
+
+    const key = `${rawPlatform}:${botId}`;
+    const suppliedSecret = hasSecretCredential(credentials);
+    if (suppliedSecret) {
+      fallbackState.credentialPresence.set(key, true);
+      deps.controller?.markBotCredentialsSaved(rawPlatform, botId, true);
+      persistLegacyCredentials(deps, rawPlatform, botId, sessionId, credentials);
+    }
 
     const account = deps.worldState.upsertAccount({
       name,
@@ -909,7 +1143,40 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
       config: safeConfig,
     });
     deps.controller?.sync();
-    return c.json({ account }, 201);
+
+    const legacyHasCreds = (deps.messagingRepo?.listAll() ?? []).some(
+      (row) =>
+        row.channel === rawPlatform &&
+        row.accountId === botId &&
+        legacyRowHasCredentials(row.channel, row.config),
+    );
+    const hasCredentials = Boolean(
+      deps.controller?.hasBotCredentials(rawPlatform, botId) ||
+        fallbackState.credentialPresence.get(key) ||
+        legacyHasCreds,
+    );
+
+    let diagnostic: WorldDiagnosticResult | undefined;
+    if (credentials || runDiagnostic) {
+      const testReq: WorldAccountTestRequest = {
+        platform: rawPlatform,
+        botId,
+        botLabel,
+        agentId,
+        ...(credentials ? { credentials } : {}),
+      };
+      if (deps.controller) {
+        diagnostic = deps.controller.testAccountConnection(testReq);
+      } else {
+        diagnostic = diagnoseBotSetupFallback(testReq, {
+          hasCredentials,
+          receiverReady: enabled,
+        });
+        fallbackState.diagnostics.set(key, diagnostic);
+      }
+    }
+
+    return c.json({ account, hasCredentials, ...(diagnostic ? { diagnostic } : {}) }, 201);
   });
 
   app.delete("/accounts/:name", (c) => {

@@ -14,6 +14,7 @@ import type {
   WorldApprovalRecord,
   WorldBindingRecord,
   WorldCompatibilityResult,
+  WorldDiagnosticResult,
   WorldExplainResponse,
   WorldOverviewResponse,
   WorldResolveApprovalResponse,
@@ -48,7 +49,14 @@ function createWorldHarness() {
     }),
   );
 
-  return { app, client: testClient(app, user), messagingHistory, worldState };
+  return {
+    app,
+    client: testClient(app, user),
+    messagingHistory,
+    worldState,
+    messagingRepo: stores.messagingRepo,
+    db: stores.db,
+  };
 }
 
 describe("World Management HTTP API (/api/world/...)", () => {
@@ -408,5 +416,102 @@ describe("World Management HTTP API (/api/world/...)", () => {
     expect(explained.matches[0]!.decision).toBe("skipped");
     expect(explained.matches[0]!.code).toBe("not_mentioned");
     expect(explained.actions.some((a) => a.name === "reply" && a.available)).toBe(true);
+  });
+
+  it("supports staged POST /api/world/accounts/test (missing, malformed Telegram token, healthy) and never leaks secrets", async () => {
+    const { client, db } = createWorldHarness();
+
+    // 1. Missing credentials -> error at credential.verify
+    const missingRes = await client.post("/api/world/accounts/test", {
+      platform: "qq",
+      botId: "102030405",
+    });
+    expect(missingRes.status).toBe(200);
+    const missingDiag = (await missingRes.json()) as WorldDiagnosticResult;
+    expect(missingDiag.ok).toBe(false);
+    expect(missingDiag.status).toBe("error");
+    expect(missingDiag.stage).toBe("credential.verify");
+    expect(missingDiag.steps).toHaveLength(5);
+    expect(missingDiag.steps[0]!.status).toBe("failed");
+    expect(missingDiag.steps[1]!.status).toBe("skipped");
+    expect(missingDiag.fixHint).toBeTruthy();
+
+    // 2. Malformed Telegram token -> error at credential.verify AND raw secret strictly redacted
+    const badTgSecret = "bad_token_secret_987654321";
+    const badTgRes = await client.post("/api/world/accounts/test", {
+      platform: "telegram",
+      botId: "tg-bot-1",
+      credentials: { botToken: badTgSecret },
+    });
+    expect(badTgRes.status).toBe(200);
+    const badTgRaw = await badTgRes.text();
+    expect(badTgRaw).not.toContain(badTgSecret);
+    const badTgDiag = JSON.parse(badTgRaw) as WorldDiagnosticResult;
+    expect(badTgDiag.ok).toBe(false);
+    expect(badTgDiag.status).toBe("error");
+    expect(badTgDiag.stage).toBe("credential.verify");
+    expect(badTgDiag.summary).toContain("格式不正确");
+    expect(badTgDiag.copyText).not.toContain(badTgSecret);
+
+    // 3. Unified POST /api/world/accounts with credentials + sessionId:
+    //    NEVER leaks secret into SQLite world_accounts.config_json or overview, while setting hasCredentials: true
+    const realTgToken = "123456789:AAH_SuperSecretTelegramTokenValue_XYZ999";
+    const saveRes = await client.post("/api/world/accounts", {
+      name: "tg-prod",
+      platform: "telegram",
+      botId: "123456789",
+      botLabel: "生产 TG 机器人",
+      agentId: "agent-main",
+      autoSession: false,
+      sessionId: "sess-1",
+      credentials: { botToken: realTgToken },
+      config: { selfUsername: "my_prod_bot", botToken: realTgToken },
+    });
+    expect(saveRes.status).toBe(201);
+    const saveRaw = await saveRes.text();
+    expect(saveRaw).not.toContain(realTgToken);
+    const saveBody = JSON.parse(saveRaw) as {
+      account: WorldAccountRecord;
+      hasCredentials: boolean;
+      diagnostic?: WorldDiagnosticResult;
+    };
+    expect(saveBody.hasCredentials).toBe(true);
+    expect(saveBody.account.config).toEqual({ selfUsername: "my_prod_bot" });
+    expect(saveBody.diagnostic?.ok).toBe(true);
+    expect(saveBody.diagnostic?.status).toBe("healthy");
+
+    // Verify raw SQLite world_accounts.config_json has ZERO trace of secret
+    const dbRow = db
+      .prepare("SELECT config_json FROM world_accounts WHERE name = ?")
+      .get("tg-prod") as { config_json: string };
+    expect(dbRow.config_json).not.toContain(realTgToken);
+    expect(JSON.parse(dbRow.config_json)).toEqual({ selfUsername: "my_prod_bot" });
+
+    // 4. Subsequent testAccountConnection with saved credentials -> healthy
+    const healthyRes = await client.post("/api/world/accounts/test", {
+      platform: "telegram",
+      botId: "123456789",
+    });
+    expect(healthyRes.status).toBe(200);
+    const healthyDiag = (await healthyRes.json()) as WorldDiagnosticResult;
+    expect(healthyDiag.ok).toBe(true);
+    expect(healthyDiag.status).toBe("healthy");
+    expect(healthyDiag.steps.every((s) => s.status === "passed")).toBe(true);
+
+    // 5. GET /api/world/overview populates setupGuides, diagnosticsByBot, bot.hasCredentials & bot.lastDiagnostic without leaking secret
+    const ovRes = await client.get("/api/world/overview");
+    expect(ovRes.status).toBe(200);
+    const ovRaw = await ovRes.text();
+    expect(ovRaw).not.toContain(realTgToken);
+    const ov = JSON.parse(ovRaw) as WorldOverviewResponse;
+    expect(ov.setupGuides?.qq?.displayName).toBe("QQ 机器人");
+    expect(ov.setupGuides?.feishu?.displayName).toBe("飞书机器人");
+    expect(ov.setupGuides?.telegram?.displayName).toBe("Telegram 机器人");
+    expect(ov.setupGuides?.discord?.displayName).toBe("Discord 机器人");
+    expect(ov.setupGuides?.wechat?.displayName).toBe("微信机器人");
+    expect(ov.diagnosticsByBot?.["telegram:123456789"]?.status).toBe("healthy");
+    const tgBot = ov.bots.find((b) => b.platform === "telegram" && b.botId === "123456789");
+    expect(tgBot?.hasCredentials).toBe(true);
+    expect(tgBot?.lastDiagnostic?.status).toBe("healthy");
   });
 });

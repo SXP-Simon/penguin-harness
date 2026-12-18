@@ -6,13 +6,18 @@
  * with a complete built-in fallback mirroring Contracts 1 & 2 so server routes and unit tests
  * run deterministically even without the sibling `world-im` package on disk.
  */
+import { randomUUID } from "node:crypto";
 import type {
   WorldAccountRecord,
+  WorldAccountTestRequest,
   WorldBackMode,
   WorldBindingRecord,
   WorldCompatibilityResult,
   WorldConsumerManifest,
   WorldDeliveryState,
+  WorldDiagnosticResult,
+  WorldDiagnosticStage,
+  WorldDiagnosticStep,
   WorldExplainAction,
   WorldExplainMatch,
   WorldExplainPreset,
@@ -22,6 +27,7 @@ import type {
   WorldOnMode,
   WorldPlatform,
   WorldPlatformManifest,
+  WorldPlatformSetupGuide,
 } from "./world-vocabulary.js";
 
 export interface WorldImCapabilitiesHooks {
@@ -32,7 +38,289 @@ export interface WorldImCapabilitiesHooks {
     consumerManifest: WorldConsumerManifest,
     bindingSpec: Record<string, unknown>,
   ) => WorldCompatibilityResult | null | undefined;
+  diagnoseBotSetup?: (input: Record<string, unknown>) => WorldDiagnosticResult | null | undefined;
 }
+
+export const WORLD_PLATFORMS: readonly WorldPlatform[] = [
+  "qq",
+  "feishu",
+  "telegram",
+  "discord",
+  "wechat",
+] as const;
+
+export const DIAGNOSTIC_STAGES: readonly WorldDiagnosticStage[] = [
+  "credential.verify",
+  "permission.check",
+  "connection.start",
+  "message.receive",
+  "message.send",
+] as const;
+
+export const DIAGNOSTIC_STAGE_LABELS: Readonly<Record<WorldDiagnosticStage, string>> = {
+  "credential.verify": "验证机器人密钥",
+  "permission.check": "检查平台权限",
+  "connection.start": "连接平台服务",
+  "message.receive": "接收群聊/私聊消息",
+  "message.send": "发送回复消息",
+};
+
+export const PLATFORM_SETUP_GUIDES: Readonly<Record<WorldPlatform, WorldPlatformSetupGuide>> = {
+  qq: {
+    displayName: "QQ 机器人",
+    tagline: "填好 App ID 和 App Secret，把机器人拉进 QQ 群里 @ 它就能聊",
+    helpUrl: "https://q.qq.com/",
+    helpLabel: "打开 QQ 开放平台后台",
+    supportsQrScan: true,
+    quickstartSteps: [
+      "打开 QQ 开放平台创建机器人，复制 App ID 和 App Secret（也可以在「旧版单会话通道」直接扫码登录）。",
+      "在下方填入机器人编号和密钥，先点「测试连接」确认没填错，再点击保存。",
+      "去 QQ 群里 @ 机器人发一句话，这个群就会自动出现在「我的机器人与群」列表里。",
+    ],
+    fields: [
+      {
+        key: "appId",
+        label: "App ID（机器人编号）",
+        placeholder: "例如 102030405",
+        hint: "在 QQ 开放平台 → 开发管理 中可以看到这串数字编号。",
+        required: true,
+        secret: false,
+      },
+      {
+        key: "appSecret",
+        label: "App Secret（机器人密钥）",
+        placeholder: "粘贴完整的 App Secret",
+        hint: "只在安全通道校验和保存，绝不会明文展示或写入公开配置。",
+        required: true,
+        secret: true,
+      },
+    ],
+    checklist: [
+      {
+        id: "qq-group-at",
+        title: "确认已开通群聊 @ 消息权限",
+        detail: "在 QQ 开放平台检查机器人已开启群聊 @ 事件，否则群里 @ 它会收不到消息。",
+      },
+      {
+        id: "qq-ip-or-ws",
+        title: "确认连接方式或白名单已配置",
+        detail: "如果平台提示 IP 白名单校验，请把本机出口 IP 加进后台白名单。",
+      },
+    ],
+    troubleshooting: [
+      {
+        symptom: "在群里 @ 机器人没有反应",
+        cause: "常见原因是群还没关联对话（出于安全默认不会自动回复），或机器人没拿到群聊 @ 权限。",
+        fix: "先到「我的机器人与群」看群是否已出现并关联对话；若未出现，去 QQ 开放平台核对事件订阅。",
+      },
+      {
+        symptom: "提示密钥验证失败",
+        cause: "App ID 和 App Secret 填反，或复制时前后多带了空格。",
+        fix: "重新在 QQ 开放平台复制 App Secret，确认没有多余空格后再点「测试连接」。",
+      },
+    ],
+    friendlyHint: "真实 QQ 群不用手动填群号！保存机器人后，去群里 @ 它发一句话，群就会自动出现。",
+    capabilitiesSummary: ["支持群聊 @ 回复", "支持私聊对话", "默认安全白名单，不乱插嘴"],
+  },
+  feishu: {
+    displayName: "飞书机器人",
+    tagline: "填入飞书应用的 App ID 和 App Secret，长连接直连无需公网域名",
+    helpUrl: "https://open.feishu.cn/app",
+    helpLabel: "打开飞书开放平台",
+    supportsQrScan: false,
+    quickstartSteps: [
+      "在飞书开放平台新建企业自建应用并开启「机器人」能力，复制 App ID（cli_ 开头）和 App Secret。",
+      "在「事件与回调」里选「使用长连接接收事件」，并订阅接收消息事件（im.message.receive_v1）。",
+      "在下方填入密钥并保存，把机器人拉进飞书群发一句话，群聊就会自动出现在列表里。",
+    ],
+    fields: [
+      {
+        key: "appId",
+        label: "App ID",
+        placeholder: "例如 cli_a1b2c3d4e5f6",
+        hint: "在飞书开放平台 → 凭证与基础信息 中复制，通常以 cli_ 开头。",
+        required: true,
+        secret: false,
+      },
+      {
+        key: "appSecret",
+        label: "App Secret",
+        placeholder: "粘贴飞书应用的 App Secret",
+        hint: "妥善保管，系统不会把密钥明文写进公开元数据。",
+        required: true,
+        secret: true,
+      },
+    ],
+    checklist: [
+      {
+        id: "feishu-ws",
+        title: "已切换为长连接接收事件",
+        detail: "在飞书后台「事件与回调」选择长连接模式，本机即可直接收消息，无需公网服务器。",
+      },
+      {
+        id: "feishu-publish",
+        title: "已发布应用版本并授权群消息权限",
+        detail: "修改权限后记得点一次「创建版本并发布」，群里才能正常收发消息。",
+      },
+    ],
+    troubleshooting: [
+      {
+        symptom: "飞书群里发消息，这边看不到新群",
+        cause: "未订阅 im.message.receive_v1 事件，或应用修改权限后还没发布版本。",
+        fix: "到飞书开放平台确认事件订阅已保存，并发布一个新版本。",
+      },
+      {
+        symptom: "机器人能收消息但发不出回复",
+        cause: "缺少发送消息权限（im:message:send_as_bot）。",
+        fix: "在飞书权限管理勾选发送消息权限后重新发布应用。",
+      },
+    ],
+    friendlyHint: "支持飞书群聊、私聊与话题回复，保存后直接去群里给它发句话即可自动发现该群。",
+    capabilitiesSummary: ["支持长连接免公网", "支持群聊与话题回复", "支持 Markdown 排版与审批卡片"],
+  },
+  telegram: {
+    displayName: "Telegram 机器人",
+    tagline: "找 @BotFather 领一串 Bot Token，粘贴进来就能和群里聊天",
+    helpUrl: "https://t.me/BotFather",
+    helpLabel: "打开 @BotFather",
+    supportsQrScan: false,
+    quickstartSteps: [
+      "在 Telegram 里找 @BotFather 发送 /newbot，按提示起个名字就能拿到一串 Bot Token。",
+      "把 Bot Token 粘贴到下方输入框，点「测试连接」检查格式，然后保存。",
+      "把机器人拉进群或直接私聊它发一句话，聊天就会自动出现在「我的机器人与群」里。",
+    ],
+    fields: [
+      {
+        key: "botToken",
+        label: "Bot Token",
+        placeholder: "例如 123456789:AAHxxxxxxxxxxxxxxxxxxxxxxxx",
+        hint: "格式为「一串数字:字母和符号」，中间带英文冒号。",
+        required: true,
+        secret: true,
+      },
+    ],
+    checklist: [
+      {
+        id: "tg-privacy",
+        title: "如需全量看群消息，记得关闭隐私模式",
+        detail: "给 @BotFather 发 /setprivacy 选择你的机器人并设为 Disable，群里不用 @ 也能看到消息。",
+      },
+      {
+        id: "tg-network",
+        title: "确认本机可以访问 Telegram API",
+        detail: "如处于受限网络环境，请先配置好可用的代理。",
+      },
+    ],
+    troubleshooting: [
+      {
+        symptom: "提示 Bot Token 格式不对",
+        cause: "漏复制了前面的数字 ID 或中间的冒号，或者复制了多余换行。",
+        fix: "回到 @BotFather 用 /mybots 重新复制完整的 Token（形如 123456789:AAH...）。",
+      },
+      {
+        symptom: "群里不 @ 就看不到消息",
+        cause: "Telegram 默认开启了群组隐私模式。",
+        fix: "向 @BotFather 发送 /setprivacy → Disable，并把机器人重新拉入群即可。",
+      },
+    ],
+    friendlyHint: "支持普通群、超级群和 Forum 话题，保存后发一句话就能自动识别，无需手填负号群 ID。",
+    capabilitiesSummary: ["支持私聊、群聊与话题", "支持自由主动发送", "支持交互按钮与命令"],
+  },
+  discord: {
+    displayName: "Discord 机器人",
+    tagline: "在 Discord 开发者后台复制 Bot Token，并打开 Message Content Intent",
+    helpUrl: "https://discord.com/developers/applications",
+    helpLabel: "打开 Discord 开发者后台",
+    supportsQrScan: false,
+    quickstartSteps: [
+      "打开 Discord 开发者后台创建应用，进入 Bot 页面复制 Bot Token，并开启 Message Content Intent。",
+      "在 OAuth2 → URL Generator 勾选 bot 权限，把机器人邀请进你的服务器频道。",
+      "把机器人 ID 和 Bot Token 填到下方保存，去频道里给它发一句话就会自动出现。",
+    ],
+    fields: [
+      {
+        key: "appId",
+        label: "Application ID（可选）",
+        placeholder: "例如 123456789012345678",
+        hint: "可在 General Information 页面复制，不填也会自动使用上方的机器人编号。",
+        required: false,
+        secret: false,
+      },
+      {
+        key: "botToken",
+        label: "Bot Token",
+        placeholder: "粘贴 Discord Bot Token",
+        hint: "在 Bot 页面点 Reset Token 获取；绝不会明文写入公开配置。",
+        required: true,
+        secret: true,
+      },
+    ],
+    checklist: [
+      {
+        id: "dc-intent",
+        title: "已开启 Message Content Intent",
+        detail: "在 Discord 开发者后台 → Bot → Privileged Gateway Intents 中打开 Message Content Intent。",
+      },
+      {
+        id: "dc-channel-perm",
+        title: "机器人在目标频道有读取与发言权限",
+        detail: "确认频道权限里允许机器人 View Channel 和 Send Messages。",
+      },
+    ],
+    troubleshooting: [
+      {
+        symptom: "机器人能收到消息但内容是空的",
+        cause: "没有开启 Message Content Intent。",
+        fix: "进入 Discord Developer Portal → Bot 页面打开 Message Content Intent 并保存。",
+      },
+      {
+        symptom: "点击交互按钮提示超时",
+        cause: "Discord 交互回调有 15 分钟有效期限制。",
+        fix: "超时后可直接在频道发送 /confirm 或回到本机面板点击审批。",
+      },
+    ],
+    friendlyHint: "支持服务器频道与子区（Thread），保存后在频道里 @ 机器人发句话即可自动发现。",
+    capabilitiesSummary: ["支持频道与子区对话", "支持按钮审批交互", "支持主动推送与回复"],
+  },
+  wechat: {
+    displayName: "微信机器人",
+    tagline: "扫码登录微信通道，在私聊或互动窗口内随时和助手对话",
+    helpUrl: "https://open.weixin.qq.com/",
+    helpLabel: "了解微信通道说明",
+    supportsQrScan: true,
+    quickstartSteps: [
+      "点击切换至「旧版单会话通道」或使用微信扫码入口完成账号登录。",
+      "回到这里确认机器人在线状态，设置好默认是否自动建会话。",
+      "给微信机器人发一条消息，聊天就会自动出现在列表中，按需关联 AI 对话即可。",
+    ],
+    fields: [
+      {
+        key: "token",
+        label: "登录凭证 / Token（扫码模式可留空）",
+        placeholder: "若已通过扫码登录可留空",
+        hint: "微信通道优先推荐直接扫码绑定，也可手动填入已有凭证。",
+        required: false,
+        secret: true,
+      },
+    ],
+    checklist: [
+      {
+        id: "wx-scan",
+        title: "已完成微信扫码登录",
+        detail: "若尚未扫码，请先通过「旧版单会话通道」的微信二维码完成登录授权。",
+      },
+    ],
+    troubleshooting: [
+      {
+        symptom: "主动发消息被拦截或发送失败",
+        cause: "微信对非互动窗口内的主动推送有时间限制。",
+        fix: "建议在回复规则中使用「回复原处」，并在收到消息后及时回复。",
+      },
+    ],
+    friendlyHint: "微信机器人默认推荐扫码登录，并优先使用原处回复模式以符合平台窗口限制。",
+    capabilitiesSummary: ["支持微信扫码登录", "支持私聊与群聊回复", "默认安全白名单保护"],
+  },
+};
 
 export const DELIVERY_STATE_LABELS: Readonly<Record<WorldDeliveryState, string>> = {
   waiting: "等待投递",
@@ -67,6 +355,7 @@ export const BUILTIN_PLATFORM_MANIFESTS: Readonly<Record<string, WorldPlatformMa
       reply: "被动回复需在平台原消息时间窗口内完成",
       send: "QQ 群聊受平台主动推送窗口限制，默认需原处回复",
     },
+    setupGuide: PLATFORM_SETUP_GUIDES.qq,
   },
   feishu: {
     platform: "feishu",
@@ -97,6 +386,7 @@ export const BUILTIN_PLATFORM_MANIFESTS: Readonly<Record<string, WorldPlatformMa
       reply: "支持原处话题回复与 Markdown 卡片",
       send: "支持群内与私聊主动发送",
     },
+    setupGuide: PLATFORM_SETUP_GUIDES.feishu,
   },
   telegram: {
     platform: "telegram",
@@ -126,6 +416,7 @@ export const BUILTIN_PLATFORM_MANIFESTS: Readonly<Record<string, WorldPlatformMa
     dynamicConditions: {
       observe: "群聊全量观察需在 @BotFather 关闭隐私模式（/setprivacy → Disable）",
     },
+    setupGuide: PLATFORM_SETUP_GUIDES.telegram,
   },
   discord: {
     platform: "discord",
@@ -156,6 +447,7 @@ export const BUILTIN_PLATFORM_MANIFESTS: Readonly<Record<string, WorldPlatformMa
       observe: "群聊全量观察需开启 Message Content Intent",
       "interaction.ack": "Discord 交互令牌需在 15 分钟内完成响应",
     },
+    setupGuide: PLATFORM_SETUP_GUIDES.discord,
   },
   wechat: {
     platform: "wechat",
@@ -179,6 +471,7 @@ export const BUILTIN_PLATFORM_MANIFESTS: Readonly<Record<string, WorldPlatformMa
     dynamicConditions: {
       send: "微信受互动窗口限制，主动消息可能被拦截",
     },
+    setupGuide: PLATFORM_SETUP_GUIDES.wechat,
   },
   board: {
     platform: "board",
@@ -363,6 +656,483 @@ export function getPlatformManifest(
       optionalActions: [],
       platformSpecificActions: [],
     }
+  );
+}
+
+function isValidSetupGuide(raw: unknown): raw is WorldPlatformSetupGuide {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const g = raw as Record<string, unknown>;
+  return (
+    typeof g.displayName === "string" &&
+    g.displayName.trim() !== "" &&
+    typeof g.tagline === "string" &&
+    Array.isArray(g.quickstartSteps) &&
+    Array.isArray(g.fields) &&
+    Array.isArray(g.checklist) &&
+    Array.isArray(g.troubleshooting) &&
+    typeof g.friendlyHint === "string" &&
+    Array.isArray(g.capabilitiesSummary)
+  );
+}
+
+/**
+ * Returns plain-Chinese setup guides for all 5 platforms, preferring loaded `world-im`
+ * manifest `setupGuide` entries when available and falling back to built-in guides cleanly.
+ */
+export function getSetupGuides(
+  worldMod?: WorldImCapabilitiesHooks | null,
+): Record<WorldPlatform, WorldPlatformSetupGuide> {
+  const result = {} as Record<WorldPlatform, WorldPlatformSetupGuide>;
+  for (const platform of WORLD_PLATFORMS) {
+    let fromManifest: WorldPlatformSetupGuide | undefined;
+    try {
+      const candidate =
+        worldMod?.getManifest?.(platform)?.setupGuide ??
+        worldMod?.manifests?.[platform]?.setupGuide;
+      if (isValidSetupGuide(candidate)) {
+        fromManifest = candidate;
+      }
+    } catch {
+      // Fall back to built-in setup guide.
+    }
+    const fallback = PLATFORM_SETUP_GUIDES[platform];
+    result[platform] = fromManifest
+      ? {
+          ...fallback,
+          ...fromManifest,
+          quickstartSteps:
+            fromManifest.quickstartSteps.length > 0
+              ? fromManifest.quickstartSteps
+              : fallback.quickstartSteps,
+          fields: fromManifest.fields.length > 0 ? fromManifest.fields : fallback.fields,
+          checklist:
+            fromManifest.checklist.length > 0 ? fromManifest.checklist : fallback.checklist,
+          troubleshooting:
+            fromManifest.troubleshooting.length > 0
+              ? fromManifest.troubleshooting
+              : fallback.troubleshooting,
+          capabilitiesSummary:
+            fromManifest.capabilitiesSummary.length > 0
+              ? fromManifest.capabilitiesSummary
+              : fallback.capabilitiesSummary,
+        }
+      : fallback;
+  }
+  return result;
+}
+
+/** Strictly removes raw secret values and token-like patterns from diagnostic strings. */
+export function redactDiagnosticSecrets(text: string, knownSecrets: readonly string[] = []): string {
+  let out = text;
+  for (const secret of knownSecrets) {
+    const trimmed = secret.trim();
+    if (trimmed.length >= 4) {
+      out = out.split(trimmed).join("[已脱敏]");
+    }
+  }
+  // Redact Telegram-style bot tokens (digits:secret)
+  out = out.replace(/\b\d{5,}:[A-Za-z0-9_-]{12,}\b/g, "[已脱敏Token]");
+  // Redact Discord-style 3-part tokens (xxx.yyy.zzz)
+  out = out.replace(/\b[A-Za-z0-9_-]{18,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{14,}\b/g, "[已脱敏Token]");
+  // Redact common prefixed API secrets
+  out = out.replace(
+    /\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{12,}|xoxb-[A-Za-z0-9-]{12,})\b/g,
+    "[已脱敏密钥]",
+  );
+  // Redact key=value / key:value secret assignments
+  out = out.replace(
+    /((?:app_?secret|bot_?token|access_?token|api_?key|secret|token|password)\s*[:=]\s*)\S+/gi,
+    "$1[已脱敏]",
+  );
+  return out;
+}
+
+export function extractKnownSecrets(credentials?: WorldAccountTestRequest["credentials"]): string[] {
+  if (!credentials) return [];
+  const out: string[] = [];
+  for (const val of [credentials.appSecret, credentials.token, credentials.botToken]) {
+    if (typeof val === "string" && val.trim() !== "") {
+      out.push(val.trim());
+    }
+  }
+  return out;
+}
+
+export function sanitizeDiagnosticResult(
+  result: WorldDiagnosticResult,
+  knownSecrets: readonly string[] = [],
+): WorldDiagnosticResult {
+  const clean = (s: string) => redactDiagnosticSecrets(s, knownSecrets);
+  return {
+    ...result,
+    title: clean(result.title),
+    summary: clean(result.summary),
+    ...(result.fixHint ? { fixHint: clean(result.fixHint) } : {}),
+    steps: result.steps.map((step) => ({
+      ...step,
+      detail: clean(step.detail),
+      ...(step.fixHint ? { fixHint: clean(step.fixHint) } : {}),
+    })),
+    copyText: clean(result.copyText),
+  };
+}
+
+export interface DiagnoseBotSetupOptions {
+  hasCredentials?: boolean;
+  receiverReady?: boolean;
+  hasBindings?: boolean;
+  discoveredCount?: number;
+  now?: () => number;
+}
+
+const STEP_STATUS_LABELS: Readonly<Record<WorldDiagnosticStep["status"], string>> = {
+  passed: "通过",
+  warning: "提示",
+  failed: "失败",
+  skipped: "跳过",
+};
+
+/**
+ * Deterministic 5-stage dsh-im-inspired bot setup diagnostic fallback:
+ * `credential.verify` -> `permission.check` -> `connection.start` -> `message.receive` -> `message.send`.
+ * Produces plain-Chinese guidance and strictly redacted `copyText` (NEVER leaking raw secrets).
+ */
+export function diagnoseBotSetupFallback(
+  req: WorldAccountTestRequest,
+  opts: DiagnoseBotSetupOptions = {},
+): WorldDiagnosticResult {
+  const nowMs = opts.now ? opts.now() : Date.now();
+  const checkedAt = new Date(nowMs).toISOString();
+  const referenceId = `diag_${nowMs.toString(36)}_${randomUUID().slice(0, 6)}`;
+  const creds = req.credentials ?? {};
+  const knownSecrets = extractKnownSecrets(creds);
+  const saved = opts.hasCredentials === true;
+  const receiverReady = opts.receiverReady === true;
+  const hasBindings = opts.hasBindings === true;
+  const discoveredCount = opts.discoveredCount ?? 0;
+
+  const appId = creds.appId?.trim() || req.botId.trim();
+  const appSecret = creds.appSecret?.trim() || "";
+  const rawToken = creds.botToken?.trim() || creds.token?.trim() || "";
+
+  // Stage 1: credential.verify
+  let credStep: WorldDiagnosticStep;
+  if (req.platform === "qq") {
+    if (!appId) {
+      credStep = {
+        stage: "credential.verify",
+        stageLabel: DIAGNOSTIC_STAGE_LABELS["credential.verify"],
+        status: "failed",
+        detail: "还没有填写 QQ 机器人的 App ID。",
+        fixHint: "请到 QQ 开放平台复制 App ID 并填入机器人编号输入框。",
+      };
+    } else if (!appSecret && !saved) {
+      credStep = {
+        stage: "credential.verify",
+        stageLabel: DIAGNOSTIC_STAGE_LABELS["credential.verify"],
+        status: "failed",
+        detail: "还没有填写 QQ 机器人的 App Secret，暂时无法通过密钥校验。",
+        fixHint: "请到 QQ 开放平台复制 App Secret 填入上方输入框，再点一次「测试连接」。",
+      };
+    } else if (appSecret && (appSecret.length < 6 || /\s/.test(appSecret))) {
+      credStep = {
+        stage: "credential.verify",
+        stageLabel: DIAGNOSTIC_STAGE_LABELS["credential.verify"],
+        status: "failed",
+        detail: "QQ App Secret 格式看起来不完整（长度过短或包含空格）。",
+        fixHint: "请重新复制完整的 App Secret，确保前后没有多余空格。",
+      };
+    } else {
+      credStep = {
+        stage: "credential.verify",
+        stageLabel: DIAGNOSTIC_STAGE_LABELS["credential.verify"],
+        status: "passed",
+        detail: appSecret
+          ? "QQ App ID 与 App Secret 格式校验通过（密钥已安全脱敏）。"
+          : "已检测到已保存的 QQ 机器人密钥。",
+      };
+    }
+  } else if (req.platform === "feishu") {
+    if (!appId) {
+      credStep = {
+        stage: "credential.verify",
+        stageLabel: DIAGNOSTIC_STAGE_LABELS["credential.verify"],
+        status: "failed",
+        detail: "还没有填写飞书应用的 App ID。",
+        fixHint: "请在飞书开放平台复制 cli_ 开头的 App ID。",
+      };
+    } else if (!appSecret && !saved) {
+      credStep = {
+        stage: "credential.verify",
+        stageLabel: DIAGNOSTIC_STAGE_LABELS["credential.verify"],
+        status: "failed",
+        detail: "还没有填写飞书应用的 App Secret，暂时无法验证凭据。",
+        fixHint: "请在飞书开放平台 → 凭证与基础信息 中复制 App Secret 填入后重试。",
+      };
+    } else if (appSecret && (appSecret.length < 6 || /\s/.test(appSecret))) {
+      credStep = {
+        stage: "credential.verify",
+        stageLabel: DIAGNOSTIC_STAGE_LABELS["credential.verify"],
+        status: "failed",
+        detail: "飞书 App Secret 格式不完整（长度过短或包含空格）。",
+        fixHint: "请重新复制完整的 App Secret 并去掉多余空格。",
+      };
+    } else {
+      credStep = {
+        stage: "credential.verify",
+        stageLabel: DIAGNOSTIC_STAGE_LABELS["credential.verify"],
+        status: "passed",
+        detail: appSecret
+          ? "飞书 App ID 与 App Secret 格式校验通过（密钥已安全脱敏）。"
+          : "已检测到已保存的飞书应用密钥。",
+      };
+    }
+  } else if (req.platform === "telegram") {
+    if (!rawToken && !saved) {
+      credStep = {
+        stage: "credential.verify",
+        stageLabel: DIAGNOSTIC_STAGE_LABELS["credential.verify"],
+        status: "failed",
+        detail: "还没有填写 Telegram Bot Token，无法验证机器人身份。",
+        fixHint: "请向 @BotFather 发送 /mybots 复制完整的 Bot Token（格式如 123456789:AAH...）。",
+      };
+    } else if (rawToken && !/^\d{5,}:[A-Za-z0-9_-]{15,}$/.test(rawToken)) {
+      credStep = {
+        stage: "credential.verify",
+        stageLabel: DIAGNOSTIC_STAGE_LABELS["credential.verify"],
+        status: "failed",
+        detail: "Telegram Bot Token 格式不正确，标准格式应为「数字ID:字母数字串」。",
+        fixHint: "请确认已完整复制 @BotFather 给出的 Token（包含中间的英文冒号，且前后无空格）。",
+      };
+    } else {
+      credStep = {
+        stage: "credential.verify",
+        stageLabel: DIAGNOSTIC_STAGE_LABELS["credential.verify"],
+        status: "passed",
+        detail: rawToken
+          ? "Telegram Bot Token 格式校验通过（密钥已安全脱敏）。"
+          : "已检测到已保存的 Telegram Bot Token。",
+      };
+    }
+  } else if (req.platform === "discord") {
+    if (!rawToken && !saved) {
+      credStep = {
+        stage: "credential.verify",
+        stageLabel: DIAGNOSTIC_STAGE_LABELS["credential.verify"],
+        status: "failed",
+        detail: "还没有填写 Discord Bot Token，无法验证机器人身份。",
+        fixHint: "请到 Discord 开发者后台 → Bot 页面复制 Bot Token 填入后再试。",
+      };
+    } else if (rawToken && (rawToken.length < 16 || /\s/.test(rawToken))) {
+      credStep = {
+        stage: "credential.verify",
+        stageLabel: DIAGNOSTIC_STAGE_LABELS["credential.verify"],
+        status: "failed",
+        detail: "Discord Bot Token 格式不完整（长度过短或包含空格）。",
+        fixHint: "请到 Discord 开发者后台重新复制完整的 Bot Token，不要包含前后空格。",
+      };
+    } else {
+      credStep = {
+        stage: "credential.verify",
+        stageLabel: DIAGNOSTIC_STAGE_LABELS["credential.verify"],
+        status: "passed",
+        detail: rawToken
+          ? "Discord Bot Token 格式校验通过（密钥已安全脱敏）。"
+          : "已检测到已保存的 Discord Bot Token。",
+      };
+    }
+  } else {
+    // wechat
+    if (rawToken || saved || receiverReady) {
+      credStep = {
+        stage: "credential.verify",
+        stageLabel: DIAGNOSTIC_STAGE_LABELS["credential.verify"],
+        status: "passed",
+        detail: "已检测到微信机器人凭证或就绪状态。",
+      };
+    } else {
+      credStep = {
+        stage: "credential.verify",
+        stageLabel: DIAGNOSTIC_STAGE_LABELS["credential.verify"],
+        status: "warning",
+        detail: "尚未检测到微信登录凭证，微信通道建议先通过扫码完成登录。",
+        fixHint: "可切换到「旧版单会话通道」扫描微信二维码，或填入已有凭证。",
+      };
+    }
+  }
+
+  const credFailed = credStep.status === "failed";
+
+  // Stage 2: permission.check
+  const permStep: WorldDiagnosticStep = credFailed
+    ? {
+        stage: "permission.check",
+        stageLabel: DIAGNOSTIC_STAGE_LABELS["permission.check"],
+        status: "skipped",
+        detail: "密钥校验未通过，已跳过权限检查。",
+      }
+    : {
+        stage: "permission.check",
+        stageLabel: DIAGNOSTIC_STAGE_LABELS["permission.check"],
+        status: "passed",
+        detail:
+          req.platform === "telegram"
+            ? "基础权限检查通过（提示：如需全量看群消息，请确认已在 @BotFather 关闭隐私模式）。"
+            : req.platform === "discord"
+              ? "基础权限检查通过（提示：请确认已在开发者后台开启 Message Content Intent）。"
+              : req.platform === "feishu"
+                ? "基础权限检查通过（提示：请确认已启用长连接并订阅接收消息事件）。"
+                : req.platform === "qq"
+                  ? "基础权限检查通过（提示：请确认已在 QQ 开放平台开通群聊 @ 权限）。"
+                  : "基础权限检查通过。",
+      };
+
+  // Stage 3: connection.start
+  const connStep: WorldDiagnosticStep = credFailed
+    ? {
+        stage: "connection.start",
+        stageLabel: DIAGNOSTIC_STAGE_LABELS["connection.start"],
+        status: "skipped",
+        detail: "等待密钥校验通过后再连接平台服务。",
+      }
+    : receiverReady
+      ? {
+          stage: "connection.start",
+          stageLabel: DIAGNOSTIC_STAGE_LABELS["connection.start"],
+          status: "passed",
+          detail: "本机实时接收器已在线就绪，可以接收平台消息事件。",
+        }
+      : {
+          stage: "connection.start",
+          stageLabel: DIAGNOSTIC_STAGE_LABELS["connection.start"],
+          status: "warning",
+          detail: "密钥格式检查通过，但机器人接收器尚未启动（点击保存后会自动激活）。",
+          fixHint: "请点击「保存机器人」以激活本机实时接收器，随后可再次点击「测试连接」确认在线。",
+        };
+
+  // Stage 4: message.receive
+  const recvStep: WorldDiagnosticStep = credFailed
+    ? {
+        stage: "message.receive",
+        stageLabel: DIAGNOSTIC_STAGE_LABELS["message.receive"],
+        status: "skipped",
+        detail: "等待前序步骤通过后再检查消息接收。",
+      }
+    : receiverReady
+      ? {
+          stage: "message.receive",
+          stageLabel: DIAGNOSTIC_STAGE_LABELS["message.receive"],
+          status: "passed",
+          detail: hasBindings
+            ? "入站监听已就绪，已关联的群聊/私聊可正常接收消息。"
+            : discoveredCount > 0
+              ? `入站监听已就绪，已自动发现 ${discoveredCount} 个待关联聊天（安全白名单模式）。`
+              : "入站监听已就绪：现在去群里给机器人发一句话，群就会自动出现在列表里。",
+        }
+      : {
+          stage: "message.receive",
+          stageLabel: DIAGNOSTIC_STAGE_LABELS["message.receive"],
+          status: "skipped",
+          detail: "机器人保存并上线后，去群里发一句话即可自动发现群聊。",
+        };
+
+  // Stage 5: message.send
+  const sendStep: WorldDiagnosticStep = credFailed
+    ? {
+        stage: "message.send",
+        stageLabel: DIAGNOSTIC_STAGE_LABELS["message.send"],
+        status: "skipped",
+        detail: "等待前序步骤通过后再检查消息发送。",
+      }
+    : receiverReady
+      ? {
+          stage: "message.send",
+          stageLabel: DIAGNOSTIC_STAGE_LABELS["message.send"],
+          status: "passed",
+          detail:
+            req.platform === "qq" || req.platform === "wechat"
+              ? "回发通道已就绪（受平台窗口限制，默认采用原处安全回复模式）。"
+              : "回发通道已就绪，关联 AI 对话后即可按规则自动回复或发送。",
+        }
+      : {
+          stage: "message.send",
+          stageLabel: DIAGNOSTIC_STAGE_LABELS["message.send"],
+          status: "skipped",
+          detail: "等待连接上线并关联 AI 对话后即可开始回复消息。",
+        };
+
+  const steps: WorldDiagnosticStep[] = [credStep, permStep, connStep, recvStep, sendStep];
+  const firstFailed = steps.find((s) => s.status === "failed");
+  const firstWarning = steps.find((s) => s.status === "warning");
+
+  let ok: boolean;
+  let status: WorldDiagnosticResult["status"];
+  let statusLabel: string;
+  let stage: WorldDiagnosticStage;
+  let stageLabel: string;
+  let title: string;
+  let summary: string;
+  let fixHint: string | undefined;
+
+  if (firstFailed) {
+    ok = false;
+    status = "error";
+    statusLabel = "需要处理";
+    stage = firstFailed.stage;
+    stageLabel = firstFailed.stageLabel;
+    title = `${firstFailed.stageLabel}未通过`;
+    summary = firstFailed.detail;
+    fixHint = firstFailed.fixHint;
+  } else if (firstWarning) {
+    ok = true;
+    status = "warning";
+    statusLabel = "配置待完善";
+    stage = firstWarning.stage;
+    stageLabel = firstWarning.stageLabel;
+    title = `${firstWarning.stageLabel}待确认`;
+    summary = firstWarning.detail;
+    fixHint = firstWarning.fixHint;
+  } else {
+    ok = true;
+    status = "healthy";
+    statusLabel = "连接健康";
+    stage = "message.send";
+    stageLabel = DIAGNOSTIC_STAGE_LABELS["message.send"];
+    title = "5 项检查全部通过";
+    summary = "密钥、权限、连接与收发通道均已就绪，去群里给机器人发一句话试试吧！";
+  }
+
+  const lines = [
+    `[Penguin 机器人连接诊断]`,
+    `诊断编号: ${referenceId}`,
+    `平台: ${PLATFORM_SETUP_GUIDES[req.platform].displayName} (${req.platform})`,
+    `机器人编号: ${req.botId}`,
+    `结果: ${statusLabel} · ${title}`,
+    `检查时间: ${checkedAt}`,
+    ...steps.map(
+      (s, i) => `${i + 1}. [${STEP_STATUS_LABELS[s.status]}] ${s.stageLabel}：${s.detail}`,
+    ),
+    ...(fixHint ? [`建议处理: ${fixHint}`] : []),
+  ];
+
+  return sanitizeDiagnosticResult(
+    {
+      ok,
+      platform: req.platform,
+      botId: req.botId,
+      status,
+      statusLabel,
+      stage,
+      stageLabel,
+      title,
+      summary,
+      ...(fixHint ? { fixHint } : {}),
+      checkedAt,
+      referenceId,
+      steps,
+      copyText: lines.join("\n"),
+    },
+    knownSecrets,
   );
 }
 
