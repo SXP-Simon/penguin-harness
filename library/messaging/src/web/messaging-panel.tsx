@@ -22,8 +22,15 @@
  * the one gesture that unmounts this body, and a route change such as opening another
  * conversation. Hiding the dock takes nothing away and asks nothing.
  */
-import { useEffect } from "react";
-import { Button, Skeleton, guardLeave, useUnsavedChanges } from "@prismshadow/penguin-ui";
+import { useEffect, useState } from "react";
+import {
+  Badge,
+  Button,
+  Segmented,
+  Skeleton,
+  guardLeave,
+  useUnsavedChanges,
+} from "@prismshadow/penguin-ui";
 import { S, setCloseGuard } from "@prismshadow/penguin-web/internal";
 import { tabKey } from "@prismshadow/penguin-web/internal-hub";
 import {
@@ -31,9 +38,14 @@ import {
   MessagingBindingHelp,
   useMessagingBinding,
 } from "./messaging-binding-editor";
+import { WorldWorkspacePanel } from "./world/world-workspace-panel";
+
+type MessagingPanelTab = "channels" | "world";
 
 export function MessagingPanel({ sessionId, active }: { sessionId: string; active: boolean }) {
-  const b = useMessagingBinding(sessionId, { poll: active });
+  const [panelTab, setPanelTab] = useState<MessagingPanelTab>("channels");
+  const [pendingApprovals, setPendingApprovals] = useState(0);
+  const b = useMessagingBinding(sessionId, { poll: active && panelTab === "channels" });
   const scope = `messaging-panel:${sessionId}`;
   useUnsavedChanges(b.unsavedAny, { scope, discard: b.discard });
   const dirty = b.unsavedAny;
@@ -46,7 +58,40 @@ export function MessagingPanel({ sessionId, active }: { sessionId: string; activ
 
   return (
     <div className="h-full overflow-y-auto p-3">
-      {b.form === null ? (
+      <div className="mb-3">
+        <Segmented<MessagingPanelTab>
+          cols={2}
+          value={panelTab}
+          onChange={setPanelTab}
+          options={[
+            { value: "channels", label: "通道配置" },
+            {
+              value: "world",
+              label: "World 空间与挂载",
+              ...(pendingApprovals > 0
+                ? {
+                    badge: {
+                      name: `${pendingApprovals} 项待审批`,
+                      node: (
+                        <Badge tone="attention" variant="solid" size="sm">
+                          {pendingApprovals}
+                        </Badge>
+                      ),
+                    },
+                  }
+                : {}),
+            },
+          ]}
+        />
+      </div>
+
+      {panelTab === "world" ? (
+        <WorldWorkspacePanel
+          sessionId={sessionId}
+          active={active}
+          onPendingApprovalsChange={setPendingApprovals}
+        />
+      ) : b.form === null ? (
         b.access.reason !== null ? (
           <MessagingBindingBody b={b} />
         ) : (
