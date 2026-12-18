@@ -208,3 +208,39 @@ it("a malformed successful body cannot confirm a claimed origin", async () => {
   await expect(client.sendMessage(origin)).rejects.toThrow("send_unconfirmed");
   expect(request).toHaveBeenCalledTimes(2);
 });
+
+it.each([{ err_code: 1 }, { code: 0, err_code: 1 }, { err_code: 0, code: 1 }])(
+  "rejects contradictory proactive receipts and permissions (%j)",
+  async (errors) => {
+    const { request, client } = setup(
+      Response.json({ ...errors, allow_proactive_msg: true }),
+      Response.json({ ...errors, id: "ignored" }),
+    );
+    await expect(client.permissions!("group", "target")).rejects.toThrow("permission_unavailable");
+    await expect(client.sendProactive!("group", "target", "hello", () => true)).rejects.toThrow(
+      "send_unconfirmed",
+    );
+    expect(request).toHaveBeenCalledTimes(3);
+  },
+);
+it.each([
+  [401, {}],
+  [200, { file_info: "ignored", err_code: 1 }],
+  [200, { file_info: "ignored", code: 1 }],
+  [202, { file_info: "ignored" }],
+] as const)("does not retry or commit an unconfirmed registration (%s)", async (status, data) => {
+  const { request, client } = setup(
+    Response.json(data, { status }),
+    Response.json({ access_token: "second", expires_in: 7200 }),
+    Response.json({ file_info: "unexpected" }),
+  );
+  await expect(
+    client.prepareMedia!(
+      "group",
+      "peer",
+      { kind: "file", name: "report.txt", data: Buffer.from("fixture") },
+      () => true,
+    ),
+  ).rejects.toThrow("upload_failed");
+  expect(request).toHaveBeenCalledTimes(2);
+});

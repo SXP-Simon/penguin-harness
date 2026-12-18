@@ -77,7 +77,12 @@ export function qqAccess(
     if (kind === "c2c" && data?.code === 40184001) throw Error("relationship_missing");
     if (send && (data?.code === 40034105 || data?.code === 40034101 || response.status === 403))
       throw Error("send_denied");
-    if (response.status !== 200 || !data || (data.code !== undefined && data.code !== 0))
+    if (
+      response.status !== 200 ||
+      !data ||
+      (data.code !== undefined && data.code !== 0) ||
+      (data.err_code !== undefined && data.err_code !== 0)
+    )
       throw Error(unknown);
     return data;
   }

@@ -515,7 +515,7 @@ function createProductionClient(
     payload: Record<string, unknown>,
     what: string,
     timeoutMs = CALL_TIMEOUT_MS,
-    policy: "legacy" | "once" | "origin" = "legacy",
+    policy: "legacy" | "once" | "origin" | "registration" = "legacy",
     current?: () => boolean,
   ): Promise<unknown> => {
     const token = await tokens.get();
@@ -537,20 +537,19 @@ function createProductionClient(
       if (policy === "origin") throw Error("send_unconfirmed");
       throw new MessagingChannelError(`${what} failed: ${fetchErrorText(err)}`, true);
     }
-    if (policy === "origin") {
+    if (policy === "origin" || policy === "registration") {
       // 202 may still be under review. Do not replay an unknown submission,
       // including a 401, or pass the platform's body back to the model.
       if (res.status === 401) tokens.invalidate();
       const ack = (await res.json().catch(() => null)) as (QQErrorBody & { id?: unknown }) | null;
       if (
         res.status !== 200 ||
-        typeof ack?.id !== "string" ||
-        !ack.id.trim() ||
-        (ack.code !== undefined && ack.code !== 0) ||
-        (ack.err_code !== undefined && ack.err_code !== 0)
+        (policy === "origin" && (typeof ack?.id !== "string" || !ack.id.trim())) ||
+        (ack?.code !== undefined && ack.code !== 0) ||
+        (ack?.err_code !== undefined && ack.err_code !== 0)
       )
         throw Error("send_unconfirmed");
-      return;
+      return ack;
     }
     if (res.status >= 200 && res.status < 300) return res.json().catch(() => null);
     const body = (await res.json().catch(() => null)) as QQErrorBody | null;
@@ -602,7 +601,8 @@ function createProductionClient(
     ...qqAccess(QQ_API_BASE, tokens, userAgent, (args, current) =>
       uploadQQMedia(
         {
-          post: (path, body, timeout) => post(path, body, "Upload", timeout, "legacy", current),
+          post: (path, body, timeout) =>
+            post(path, body, "Upload", timeout, "registration", current),
           async put(url, bytes) {
             if (!current() || new URL(url).protocol !== "https:") throw Error("send_denied");
             await put(url, bytes);
