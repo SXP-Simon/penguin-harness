@@ -78,3 +78,21 @@ test("reject a replacement subscription, missing evidence or version drift", () 
     expect(() => delivery({ ...packet, event: { ...event, ...change } })).toThrow();
   }
 });
+
+test("preserves structured Message Chain parts when provided and validates shape", () => {
+  const richEvent = {
+    ...event,
+    parts: [
+      { type: "mention", target: "bob" },
+      { type: "text", text: "hello" },
+    ],
+  };
+  const parsed = delivery({ ...packet, event: richEvent });
+  expect(parsed.parts).toEqual([
+    { type: "mention", target: "bob" },
+    { type: "text", text: "hello" },
+  ]);
+  expect(() =>
+    delivery({ ...packet, event: { ...event, parts: [{ text: "missing type" }] } }),
+  ).toThrow("invalid_parts");
+});

@@ -30,6 +30,9 @@ import { worldRoutes } from "../src/world-routes.js";
 import type {
   WorldApprovalEffect,
   WorldApprovalRecord,
+  WorldCompatibilityResult,
+  WorldDeliveryRecord,
+  WorldExplainResponse,
   WorldOutboxReceipt,
   WorldOverviewResponse,
   WorldRuntimeStatus,
@@ -837,5 +840,467 @@ describe("WorldLiveController end-to-end closed loop", () => {
     expect(res.receipts).toHaveLength(1);
     expect(res.receipts![0]!.viaWorldRuntime).toBe(true);
     expect(taskCalls).toHaveLength(1);
+  });
+
+  it("checks Platform/Consumer compatibility with live world-im and preserves Message Chain parts end-to-end", async () => {
+    const { client, taskCalls } = await createLiveHarness();
+
+    // 1. Hard-incompatible board binding -> 422
+    const boardRes = await client.post("/api/world/bindings", {
+      name: "board-reject",
+      scopeKey: "board/b1/board/kanban_1",
+      sessionId: "sess-main",
+      botId: "b1",
+      platform: "board",
+      resourceKind: "board",
+      chatLabel: "看板",
+    });
+    expect(boardRes.status).toBe(422);
+    const boardBody = (await boardRes.json()) as { compatibility: WorldCompatibilityResult };
+    expect(boardBody.compatibility.status).toBe("incompatible");
+
+    // 2. Compatible Discord group binding -> 201
+    const dcBindRes = await client.post("/api/world/bindings", {
+      name: "dc-parts",
+      scopeKey: "discord/998877665544/group/112233445599",
+      sessionId: "sess-main",
+      botId: "998877665544",
+      platform: "discord",
+      chatKind: "group",
+      chatLabel: "消息链频道",
+      on: "mention",
+      back: "reply",
+    });
+    expect(dcBindRes.status).toBe(201);
+    const dcBindBody = (await dcBindRes.json()) as { compatibility: WorldCompatibilityResult };
+    expect(dcBindBody.compatibility.status).toBe("compatible");
+
+    // 3. Ingest inbound message carrying structured Message Chain `parts`
+    const ingestRes = await client.post("/api/world/runtime/ingest", {
+      platform: "discord",
+      botId: "998877665544",
+      waitForReplyMs: 2_000,
+      frame: {
+        t: "MESSAGE_CREATE",
+        d: {
+          id: "880099112233",
+          guild_id: "770011223344",
+          channel_id: "112233445599",
+          author: { id: "660011223344", username: "alice", bot: false },
+          content: "<@998877665544> 请核对发版清单",
+          mentions: [{ id: "998877665544" }],
+          parts: [
+            { type: "mention", target: "998877665544" },
+            { type: "text", text: "请核对发版清单" },
+          ],
+        },
+      },
+    });
+    expect(ingestRes.status).toBe(200);
+    expect(taskCalls).toHaveLength(1);
+    const payload = taskCalls[0]!.input[0]!.payload as { role: string; type: string; text: string };
+    // Still parses cleanly as a native External IM Envelope AND preserves structured `parts`!
+    const parsedMeta = parseExternalMessage({ nested: false }, payload);
+    expect(parsedMeta?.platform).toBe("discord");
+    const rawEnvelope = JSON.parse(payload.text) as { parts?: Array<{ type: string; target?: string; text?: string }> };
+    expect(rawEnvelope.parts).toEqual([
+      { type: "mention", target: "998877665544" },
+      { type: "text", text: "请核对发版清单" },
+    ]);
+  });
+
+  it("evaluates side-effect-free POST /api/world/runtime/explain across all 6 scenarios with ZERO writes/tasks/sends", async () => {
+    const { client, controller, messagingHistory, worldState, taskCalls } = await createLiveHarness();
+    const dcScope = "discord/998877665544/group/112233445577";
+
+    await client.post("/api/world/bindings", {
+      name: "dc-explain-target",
+      scopeKey: dcScope,
+      sessionId: "sess-main",
+      botId: "998877665544",
+      platform: "discord",
+      chatKind: "group",
+      chatLabel: "预演测试频道",
+      on: "mention",
+      back: "reply",
+      retainHistory: true,
+    });
+
+    const presets = [
+      "plain_group",
+      "mention_group",
+      "rich_parts",
+      "channel_button",
+      "topic_button",
+      "board_event",
+    ] as const;
+
+    const results: Record<string, WorldExplainResponse> = {};
+    for (const preset of presets) {
+      const res = await client.post("/api/world/runtime/explain", {
+        preset,
+        ...(preset === "board_event" ? { platform: "board" } : { scopeKey: dcScope, platform: "discord" }),
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as WorldExplainResponse;
+      expect(body.sideEffects).toBe(false);
+      results[preset] = body;
+    }
+
+    // 1. plain_group (unmentioned on mention-only binding) -> skipped (not_mentioned)
+    expect(results.plain_group!.matches[0]!.decision).toBe("skipped");
+    expect(results.plain_group!.matches[0]!.code).toBe("not_mentioned");
+
+    // 2. mention_group -> matched
+    expect(results.mention_group!.matches[0]!.decision).toBe("matched");
+    expect(results.mention_group!.actions.some((a) => a.name === "reply" && a.available)).toBe(true);
+
+    // 3. rich_parts -> matched + hasParts=true + parts.preserve available
+    expect(results.rich_parts!.eventSummary.hasParts).toBe(true);
+    expect(results.rich_parts!.matches[0]!.decision).toBe("matched");
+    expect(results.rich_parts!.actions.some((a) => a.name === "parts.preserve" && a.available)).toBe(true);
+
+    // 4. channel_button -> interaction.created v2 + interaction.ack available
+    expect(results.channel_button!.eventSummary.type).toBe("interaction.created");
+    expect(results.channel_button!.eventSummary.version).toBe(2);
+    expect(results.channel_button!.matches[0]!.decision).toBe("matched");
+    expect(results.channel_button!.actions.some((a) => a.name === "interaction.ack" && a.available)).toBe(true);
+
+    // 5. topic_button -> interaction.created v2 matched
+    expect(results.topic_button!.eventSummary.type).toBe("interaction.created");
+    expect(results.topic_button!.matches[0]!.decision).toBe("matched");
+
+    // 6. board_event -> incompatible + reply unavailable (readOnly)
+    expect(results.board_event!.eventSummary.kind).toBe("board");
+    expect(results.board_event!.matches.some((m) => m.decision === "incompatible")).toBe(true);
+    expect(results.board_event!.actions.some((a) => a.name === "reply" && !a.available)).toBe(true);
+
+    // STRICT ZERO-SIDE-EFFECT ASSERTIONS:
+    expect(taskCalls).toHaveLength(0);
+    expect(messagingHistory.countScope(dcScope)).toBe(0);
+    expect(worldState.listApprovals()).toHaveLength(0);
+    expect(controller.getOutbox()).toHaveLength(0);
+    expect(controller.getDeliveries()).toHaveLength(0);
+    expect(controller.status().inboundCount).toBe(0);
+    expect(controller.status().outboundCount).toBe(0);
+  });
+
+  it("guards structured interaction.created and /confirm text fallback with interactionId idempotency, viewVersion, and concurrent conflict", async () => {
+    const { client, controller, worldState, sessions } = await createLiveHarness();
+
+    await client.post("/api/world/bindings", {
+      name: "dc-guard",
+      scopeKey: "discord/998877665544/group/112233445588",
+      sessionId: "sess-main",
+      botId: "998877665544",
+      platform: "discord",
+      chatKind: "group",
+      chatLabel: "审批并发群",
+      on: "mention",
+      back: "reply",
+    });
+
+    // Naturally trigger a group_reopen approval via /new
+    const reqRes = await client.post("/api/world/runtime/ingest", {
+      platform: "discord",
+      botId: "998877665544",
+      frame: {
+        t: "MESSAGE_CREATE",
+        d: {
+          id: "880011220001",
+          guild_id: "770011223344",
+          channel_id: "112233445588",
+          author: { id: "660011220001", username: "alice", bot: false },
+          content: "<@998877665544> /new",
+          mentions: [{ id: "998877665544" }],
+        },
+      },
+    });
+    const reqOut = (await reqRes.json()) as { outcome: string; approval: WorldApprovalRecord };
+    expect(reqOut.outcome).toBe("approval_requested");
+    const approvalId = reqOut.approval.id;
+    expect(reqOut.approval.viewVersion).toBe(1);
+
+    const sessionsBefore = sessions.size;
+    const outboxBefore = controller.getOutbox().length;
+
+    // 1. Outdated viewVersion via Discord INTERACTION_CREATE -> conflict (stale_view)
+    const staleIntRes = await client.post("/api/world/runtime/ingest", {
+      platform: "discord",
+      botId: "998877665544",
+      frame: {
+        t: "INTERACTION_CREATE",
+        d: {
+          id: "dc-int-stale",
+          user: { id: "u_admin", username: "admin1" },
+          data: { custom_id: `approve:${approvalId}:v0` },
+        },
+      },
+    });
+    const staleInt = (await staleIntRes.json()) as { outcome: string; conflictCode: string; reason: string };
+    expect(staleInt.outcome).toBe("conflict");
+    expect(staleInt.conflictCode).toBe("stale_view");
+    expect(staleInt.reason).toContain("审批视图已过期");
+    expect(sessions.size).toBe(sessionsBefore);
+
+    // 2. First valid structured button click -> rotates session ONCE
+    const validClickRes = await client.post("/api/world/runtime/ingest", {
+      platform: "discord",
+      botId: "998877665544",
+      frame: {
+        t: "INTERACTION_CREATE",
+        d: {
+          id: "dc-int-ok-1",
+          user: { id: "u_admin", username: "admin1" },
+          data: { custom_id: `approve:${approvalId}:v1` },
+        },
+      },
+    });
+    const validClick = (await validClickRes.json()) as {
+      outcome: string;
+      approval: WorldApprovalRecord;
+      effect: WorldApprovalEffect;
+    };
+    expect(validClick.outcome).toBe("approval_resolved");
+    expect(validClick.approval.status).toBe("approved");
+    expect(validClick.approval.viewVersion).toBe(2);
+    expect(validClick.effect.applied).toBe(true);
+    const rotatedSessionId = validClick.effect.newSessionId!;
+    expect(sessions.size).toBe(sessionsBefore + 1);
+    const outboxAfterFirst = controller.getOutbox().length;
+    expect(outboxAfterFirst).toBe(outboxBefore + 1);
+
+    // 3. Replaying the EXACT same interactionId -> idempotent duplicate, ZERO second session or send!
+    const replayClickRes = await client.post("/api/world/runtime/ingest", {
+      platform: "discord",
+      botId: "998877665544",
+      frame: {
+        t: "INTERACTION_CREATE",
+        d: {
+          id: "dc-int-ok-1",
+          user: { id: "u_admin", username: "admin1" },
+          data: { custom_id: `approve:${approvalId}:v1` },
+        },
+      },
+    });
+    const replayClick = (await replayClickRes.json()) as {
+      outcome: string;
+      duplicate: boolean;
+      effect: WorldApprovalEffect;
+    };
+    expect(replayClick.outcome).toBe("duplicate");
+    expect(replayClick.duplicate).toBe(true);
+    expect(replayClick.effect.newSessionId).toBe(rotatedSessionId);
+    expect(sessions.size).toBe(sessionsBefore + 1);
+    expect(controller.getOutbox().length).toBe(outboxAfterFirst);
+
+    // 4. Second concurrent user clicks via canonical interaction.created (without stale v1) -> already_resolved!
+    const secondUserRes = await client.post("/api/world/runtime/ingest", {
+      platform: "discord",
+      botId: "998877665544",
+      frame: {
+        type: "interaction.created",
+        interactionId: "int-user-2",
+        approvalId,
+        decision: "approve",
+        sender: "admin2",
+      },
+    });
+    const secondUser = (await secondUserRes.json()) as { outcome: string; conflictCode: string; reason: string };
+    expect(secondUser.outcome).toBe("conflict");
+    expect(secondUser.conflictCode).toBe("already_resolved");
+    expect(secondUser.reason).toContain("已批准");
+
+    // 5. Text fallback parity: create a second approval and resolve it with `/confirm <id>`, then race a 2nd user!
+    const apr2 = worldState.createApproval({
+      kind: "file_send",
+      title: "文本回退审批测试",
+      summary: "测试 /confirm 文本回退指令",
+      impact: "仅用于验证文本指令与按钮走同一状态机。",
+      sourceScopeKey: "discord/998877665544/group/112233445588",
+      targetScopeKey: "discord/998877665544/group/112233445588",
+    });
+
+    const txtConfirm1 = await client.post("/api/world/runtime/ingest", {
+      platform: "discord",
+      botId: "998877665544",
+      frame: {
+        t: "MESSAGE_CREATE",
+        d: {
+          id: "880011220002",
+          guild_id: "770011223344",
+          channel_id: "112233445588",
+          author: { id: "660011220002", username: "bob", bot: false },
+          content: `<@998877665544> /confirm ${apr2.id}`,
+          mentions: [{ id: "998877665544" }],
+        },
+      },
+    });
+    const txtOut1 = (await txtConfirm1.json()) as { outcome: string; approval: WorldApprovalRecord };
+    expect(txtOut1.outcome).toBe("approval_resolved");
+    expect(txtOut1.approval.status).toBe("approved");
+    expect(txtOut1.approval.viewVersion).toBe(2);
+
+    // Second user sends `/confirm <apr2.id>` -> hits the EXACT SAME already_resolved conflict guard!
+    const txtConfirm2 = await client.post("/api/world/runtime/ingest", {
+      platform: "discord",
+      botId: "998877665544",
+      frame: {
+        t: "MESSAGE_CREATE",
+        d: {
+          id: "880011220003",
+          guild_id: "770011223344",
+          channel_id: "112233445588",
+          author: { id: "660011220003", username: "carol", bot: false },
+          content: `<@998877665544> /confirm ${apr2.id}`,
+          mentions: [{ id: "998877665544" }],
+        },
+      },
+    });
+    const txtOut2 = (await txtConfirm2.json()) as { outcome: string; conflictCode: string; reason: string };
+    expect(txtOut2.outcome).toBe("conflict");
+    expect(txtOut2.conflictCode).toBe("already_resolved");
+    expect(txtOut2.reason).toContain("已批准");
+  });
+
+  it("tracks deferred delivery states & enforces sendChecked (display rename allowed, account/scope drift blocked, reply_expired never downgrades, uncertain never auto-retries)", async () => {
+    let releaseDeferred!: () => void;
+    let deferNext = false;
+    const { client, controller, worldState } = await createLiveHarness({
+      autoReply: async (call, ch) => {
+        ch.emit(call.sessionId, "server_event", { type: "task_state", state: "running" });
+        if (deferNext) {
+          deferNext = false;
+          await new Promise<void>((resolve) => {
+            releaseDeferred = resolve;
+          });
+        }
+        ch.emit(call.sessionId, "amsp", {
+          type: "model_msg",
+          payload: { role: "assistant", type: "text", text: "校验后投递回复" },
+        });
+        ch.emit(call.sessionId, "server_event", { type: "task_state", state: "idle" });
+      },
+    });
+
+    const scopeKey = "qq/bot_dlv/group/grp_dlv";
+    await client.post("/api/world/bindings", {
+      name: "dlv-binding",
+      scopeKey,
+      sessionId: "sess-main",
+      botId: "bot_dlv",
+      platform: "qq",
+      chatKind: "group",
+      chatLabel: "原始群名",
+      on: "mention",
+      back: "reply",
+      emit: "final",
+    });
+
+    // 1. Foreground timeout -> `running_deferred` -> rename display chatLabel ONLY -> `delivered`!
+    deferNext = true;
+    const defRes = await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId: "bot_dlv",
+      waitForReplyMs: 25,
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: { id: "dlv-ev-1", group_openid: "grp_dlv", content: "慢任务测试", author: { member_openid: "u1" } },
+      },
+    });
+    const defOut = (await defRes.json()) as { pending: boolean; delivery: WorldDeliveryRecord };
+    expect(defOut.pending).toBe(true);
+    expect(defOut.delivery.state).toBe("running_deferred");
+
+    // Rename display label ONLY (stable scopeKey & accountFingerprint unchanged) -> ALLOWED!
+    worldState.patchBinding("dlv-binding", { chatLabel: "改名后的群名" });
+    releaseDeferred();
+    await new Promise((r) => setTimeout(r, 40));
+
+    const dlvAfterRename = controller.getDeliveries({ scopeKey })[0]!;
+    expect(dlvAfterRename.state).toBe("delivered");
+    expect(dlvAfterRename.chatLabel).toBe("改名后的群名");
+    expect(dlvAfterRename.receiptId).toBeTruthy();
+    expect(controller.getOutbox({ scopeKey })).toHaveLength(1);
+
+    // 2. Account fingerprint drift -> `blocked_target_changed`, ZERO outbox receipt!
+    const accDriftRes = await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId: "bot_dlv",
+      waitForReplyMs: 2_000,
+      simulateTargetDrift: "account",
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: { id: "dlv-ev-2", group_openid: "grp_dlv", content: "账号漂移测试", author: { member_openid: "u1" } },
+      },
+    });
+    const accDrift = (await accDriftRes.json()) as { receipts: WorldOutboxReceipt[]; delivery: WorldDeliveryRecord };
+    expect(accDrift.receipts).toHaveLength(0);
+    expect(accDrift.delivery.state).toBe("blocked_target_changed");
+    expect(controller.getOutbox({ scopeKey })).toHaveLength(1);
+
+    // 3. Stable scopeKey drift -> `blocked_target_changed`, ZERO outbox receipt!
+    const scopeDriftRes = await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId: "bot_dlv",
+      waitForReplyMs: 2_000,
+      simulateTargetDrift: "scope",
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: { id: "dlv-ev-3", group_openid: "grp_dlv", content: "目标漂移测试", author: { member_openid: "u1" } },
+      },
+    });
+    const scopeDrift = (await scopeDriftRes.json()) as { receipts: WorldOutboxReceipt[]; delivery: WorldDeliveryRecord };
+    expect(scopeDrift.receipts).toHaveLength(0);
+    expect(scopeDrift.delivery.state).toBe("blocked_target_changed");
+    expect(controller.getOutbox({ scopeKey })).toHaveLength(1);
+
+    // 4. Reply TTL expired -> `reply_expired`, NEVER silently downgrades to proactive send!
+    const expiredRes = await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId: "bot_dlv",
+      waitForReplyMs: 2_000,
+      replyTtlMs: -10,
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: { id: "dlv-ev-4", group_openid: "grp_dlv", content: "回复过期测试", author: { member_openid: "u1" } },
+      },
+    });
+    const expired = (await expiredRes.json()) as { receipts: WorldOutboxReceipt[]; delivery: WorldDeliveryRecord };
+    expect(expired.receipts).toHaveLength(0);
+    expect(expired.delivery.state).toBe("reply_expired");
+    expect(expired.delivery.reason).toContain("绝不静默降级");
+    expect(controller.getOutbox({ scopeKey })).toHaveLength(1);
+
+    // 5. Ambiguous transport error -> `uncertain`, NEVER auto-retries!
+    const uncRes = await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId: "bot_dlv",
+      waitForReplyMs: 2_000,
+      simulateUncertainError: true,
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: { id: "dlv-ev-5", group_openid: "grp_dlv", content: "结果未知测试", author: { member_openid: "u1" } },
+      },
+    });
+    const unc = (await uncRes.json()) as { receipts: WorldOutboxReceipt[]; delivery: WorldDeliveryRecord };
+    expect(unc.receipts).toHaveLength(0);
+    expect(unc.delivery.state).toBe("uncertain");
+    expect(unc.delivery.reason).toContain("绝不自动重发");
+    expect(controller.getOutbox({ scopeKey })).toHaveLength(1);
+
+    // Verify GET /api/world/runtime/deliveries exposes all 5 records & summary!
+    const listRes = await client.get("/api/world/runtime/deliveries");
+    expect(listRes.status).toBe(200);
+    const listBody = (await listRes.json()) as {
+      deliveries: WorldDeliveryRecord[];
+      count: number;
+      summary: Record<string, number>;
+    };
+    expect(listBody.count).toBe(5);
+    expect(listBody.summary.delivered).toBe(1);
+    expect(listBody.summary.blocked_target_changed).toBe(2);
+    expect(listBody.summary.reply_expired).toBe(1);
+    expect(listBody.summary.uncertain).toBe(1);
   });
 });
