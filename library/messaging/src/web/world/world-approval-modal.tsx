@@ -19,22 +19,53 @@ const STATUS_META = {
   rejected: { label: "已拒绝", tone: "neutral" },
 } as const;
 
+export interface ApprovalResolveMeta {
+  note?: string;
+  viewVersion: number;
+  interactionId: string;
+}
+
 export function WorldApprovalModal({
   open,
   approvals,
   busyId,
+  conflictBanner,
+  onClearConflict,
+  onRefresh,
   onClose,
   onResolve,
 }: {
   open: boolean;
   approvals: readonly WorldApprovalRecord[];
   busyId: string | null;
+  conflictBanner?: string | null;
+  onClearConflict?: () => void;
+  onRefresh?: () => Promise<void>;
   onClose: () => void;
-  onResolve: (id: string, decision: "approve" | "reject", note?: string) => Promise<void>;
+  onResolve: (
+    id: string,
+    decision: "approve" | "reject",
+    meta?: ApprovalResolveMeta,
+  ) => Promise<void>;
 }) {
   const [notes, setNotes] = useState<Record<string, string>>({});
+  const [refreshing, setRefreshing] = useState(false);
   const pending = approvals.filter((a) => a.status === "pending");
   const resolved = approvals.filter((a) => a.status !== "pending");
+
+  const makeInteractionId = (approvalId: string, decision: "approve" | "reject", viewVersion: number) =>
+    `ui_${approvalId}_v${viewVersion}_${decision}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+
+  const handleRefresh = async () => {
+    if (!onRefresh) return;
+    setRefreshing(true);
+    try {
+      await onRefresh();
+      onClearConflict?.();
+    } finally {
+      setRefreshing(false);
+    }
+  };
 
   return (
     <Modal
@@ -43,7 +74,17 @@ export function WorldApprovalModal({
       title="本机敏感操作确认"
       widthClass="sm:max-w-lg"
       footer={
-        <div className="flex justify-end">
+        <div className="flex justify-end gap-2">
+          {onRefresh && (
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={refreshing}
+              onClick={() => void handleRefresh()}
+            >
+              {refreshing ? "刷新中…" : "刷新最新状态"}
+            </Button>
+          )}
           <Button variant="secondary" size="sm" onClick={onClose}>
             关闭
           </Button>
@@ -55,6 +96,24 @@ export function WorldApprovalModal({
           涉及跨群共享消息、单群重新开启授权或向外部群聊发送文件时，系统会先暂停并在此请求你的本机确认。
         </Notice>
 
+        {conflictBanner && (
+          <Notice tone="attention">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span>{conflictBanner}</span>
+              {onRefresh && (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={refreshing}
+                  onClick={() => void handleRefresh()}
+                >
+                  {refreshing ? "刷新中…" : "刷新查看最新状态"}
+                </Button>
+              )}
+            </div>
+          </Notice>
+        )}
+
         {pending.length === 0 ? (
           <EmptyState
             title="当前没有待确认项"
@@ -65,6 +124,7 @@ export function WorldApprovalModal({
             {pending.map((item) => {
               const acting = busyId === item.id;
               const note = notes[item.id] ?? "";
+              const viewVersion = item.viewVersion ?? 1;
               return (
                 <div
                   key={item.id}
@@ -77,9 +137,14 @@ export function WorldApprovalModal({
                       </Badge>
                       <span className="text-sm font-medium text-fg">{item.title}</span>
                     </div>
-                    <Badge tone="attention" size="sm">
-                      待确认
-                    </Badge>
+                    <div className="flex items-center gap-1.5">
+                      <Badge tone="neutral" size="sm">
+                        版本 v{viewVersion}
+                      </Badge>
+                      <Badge tone="attention" size="sm">
+                        待确认
+                      </Badge>
+                    </div>
                   </div>
 
                   <p className="text-xs leading-relaxed text-fg">{item.summary}</p>
@@ -110,7 +175,13 @@ export function WorldApprovalModal({
                       variant="secondary"
                       size="sm"
                       disabled={acting}
-                      onClick={() => void onResolve(item.id, "reject", note.trim() || undefined)}
+                      onClick={() =>
+                        void onResolve(item.id, "reject", {
+                          note: note.trim() || undefined,
+                          viewVersion,
+                          interactionId: makeInteractionId(item.id, "reject", viewVersion),
+                        })
+                      }
                     >
                       拒绝
                     </Button>
@@ -118,7 +189,13 @@ export function WorldApprovalModal({
                       variant="primary"
                       size="sm"
                       disabled={acting}
-                      onClick={() => void onResolve(item.id, "approve", note.trim() || undefined)}
+                      onClick={() =>
+                        void onResolve(item.id, "approve", {
+                          note: note.trim() || undefined,
+                          viewVersion,
+                          interactionId: makeInteractionId(item.id, "approve", viewVersion),
+                        })
+                      }
                     >
                       {acting ? "处理中…" : "批准执行"}
                     </Button>
@@ -145,6 +222,11 @@ export function WorldApprovalModal({
                     <div className="min-w-0">
                       <span className="font-medium text-fg">{item.title}</span>
                       <span className="ml-2 text-fg-muted">{item.kindLabel}</span>
+                      {item.viewVersion && (
+                        <span className="ml-1.5 text-[11px] text-fg-muted">
+                          (v{item.viewVersion})
+                        </span>
+                      )}
                       {item.resolutionNote && (
                         <div className="text-[11px] text-fg-muted">备注：{item.resolutionNote}</div>
                       )}

@@ -5,20 +5,44 @@
  */
 import type {
   WorldAccountRecord,
-  WorldApprovalEffect,
-  WorldApprovalRecord,
   WorldBackMode,
   WorldBindingRecord,
   WorldChatKind,
+  WorldCompatibilityResult,
+  WorldCompatibilityStatus,
+  WorldDeliveryRecord,
+  WorldDeliveryState,
   WorldEmitMode,
+  WorldExplainRequest,
+  WorldExplainResponse,
   WorldHistoryPolicy,
   WorldOnMode,
   WorldOverviewResponse,
   WorldPlatform,
+  WorldResolveApprovalResponse,
   WorldRuntimeStatus,
   WorldScopeMessagesResponse,
 } from "../../world-vocabulary";
 import { apiFetch } from "@prismshadow/penguin-web/internal";
+
+export const DELIVERY_BADGE_META: Readonly<
+  Record<WorldDeliveryState, { label: string; tone: "success" | "info" | "neutral" | "attention" | "danger" }>
+> = {
+  waiting: { label: "等待投递", tone: "neutral" },
+  running_deferred: { label: "后台运行·延迟投递", tone: "info" },
+  delivered: { label: "已送达", tone: "success" },
+  reply_expired: { label: "回复已过期", tone: "attention" },
+  blocked_target_changed: { label: "目标变更已拦截", tone: "danger" },
+  uncertain: { label: "结果待确认", tone: "attention" },
+};
+
+export const COMPATIBILITY_BADGE_META: Readonly<
+  Record<WorldCompatibilityStatus, { label: string; tone: "success" | "attention" | "danger" }>
+> = {
+  compatible: { label: "契约兼容", tone: "success" },
+  degraded: { label: "降级兼容", tone: "attention" },
+  incompatible: { label: "不兼容", tone: "danger" },
+};
 
 export function getWorldOverview(): Promise<WorldOverviewResponse> {
   return apiFetch<WorldOverviewResponse>("/api/world/overview", { server: null });
@@ -26,6 +50,32 @@ export function getWorldOverview(): Promise<WorldOverviewResponse> {
 
 export function getWorldRuntimeStatus(): Promise<WorldRuntimeStatus> {
   return apiFetch<WorldRuntimeStatus>("/api/world/runtime/status", { server: null });
+}
+
+export function explainWorldRouting(body: WorldExplainRequest): Promise<WorldExplainResponse> {
+  return apiFetch<WorldExplainResponse>("/api/world/runtime/explain", {
+    method: "POST",
+    body,
+    server: null,
+  });
+}
+
+export function getWorldDeliveries(
+  opts: { scopeKey?: string; bindingName?: string; state?: WorldDeliveryState; limit?: number } = {},
+): Promise<{
+  deliveries: WorldDeliveryRecord[];
+  count: number;
+  summary: Record<WorldDeliveryState, number>;
+}> {
+  return apiFetch("/api/world/runtime/deliveries", {
+    query: {
+      ...(opts.scopeKey ? { scopeKey: opts.scopeKey } : {}),
+      ...(opts.bindingName ? { bindingName: opts.bindingName } : {}),
+      ...(opts.state ? { state: opts.state } : {}),
+      ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
+    },
+    server: null,
+  });
 }
 
 export function getScopeMessages(
@@ -85,7 +135,7 @@ export interface CreateWorldBindingPayload {
 
 export function createWorldBinding(
   body: CreateWorldBindingPayload,
-): Promise<{ binding: WorldBindingRecord }> {
+): Promise<{ binding: WorldBindingRecord; compatibility?: WorldCompatibilityResult }> {
   return apiFetch("/api/world/bindings", { method: "POST", body, server: null });
 }
 
@@ -106,7 +156,7 @@ export interface PatchWorldBindingPayload {
 export function patchWorldBinding(
   name: string,
   body: PatchWorldBindingPayload,
-): Promise<{ binding: WorldBindingRecord }> {
+): Promise<{ binding: WorldBindingRecord; compatibility?: WorldCompatibilityResult }> {
   return apiFetch(`/api/world/bindings/${encodeURIComponent(name)}`, {
     method: "PATCH",
     body,
@@ -152,14 +202,27 @@ export function deleteWorldAccount(name: string): Promise<{ ok: true; name: stri
   });
 }
 
+export interface ResolveWorldApprovalOptions {
+  note?: string;
+  viewVersion?: number;
+  interactionId?: string;
+}
+
 export function resolveWorldApproval(
   id: string,
   decision: "approve" | "reject",
-  note?: string,
-): Promise<{ approval: WorldApprovalRecord; effect?: WorldApprovalEffect }> {
+  noteOrOpts?: string | ResolveWorldApprovalOptions,
+): Promise<WorldResolveApprovalResponse> {
+  const opts: ResolveWorldApprovalOptions =
+    typeof noteOrOpts === "string" ? { note: noteOrOpts } : (noteOrOpts ?? {});
   return apiFetch(`/api/world/approvals/${encodeURIComponent(id)}/resolve`, {
     method: "POST",
-    body: { decision, ...(note ? { note } : {}) },
+    body: {
+      decision,
+      ...(opts.note ? { note: opts.note } : {}),
+      ...(opts.viewVersion !== undefined ? { viewVersion: opts.viewVersion } : {}),
+      ...(opts.interactionId ? { interactionId: opts.interactionId } : {}),
+    },
     server: null,
   });
 }

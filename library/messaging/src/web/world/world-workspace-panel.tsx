@@ -31,12 +31,13 @@ import {
   type CreateWorldBindingPayload,
   type PatchWorldBindingPayload,
 } from "./world-api";
-import { WorldApprovalModal } from "./world-approval-modal";
+import { WorldApprovalModal, type ApprovalResolveMeta } from "./world-approval-modal";
 import { WorldBindingsView } from "./world-bindings-view";
+import { WorldExplainPanel } from "./world-explain-panel";
 import { WorldSetupWizard } from "./world-setup-wizard";
 import { WorldTreeView } from "./world-tree-view";
 
-type WorldSubView = "tree" | "bindings" | "wizard";
+type WorldSubView = "tree" | "bindings" | "explain" | "wizard";
 
 export function WorldWorkspacePanel({
   sessionId,
@@ -54,6 +55,7 @@ export function WorldWorkspacePanel({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [approvalOpen, setApprovalOpen] = useState(false);
+  const [approvalConflict, setApprovalConflict] = useState<string | null>(null);
   const [resolvingApprovalId, setResolvingApprovalId] = useState<string | null>(null);
   const [availableSessions, setAvailableSessions] = useState<
     { sessionId: string; title?: string | null }[]
@@ -104,8 +106,12 @@ export function WorldWorkspacePanel({
   const handleCreateBinding = async (payload: CreateWorldBindingPayload) => {
     setBusy(true);
     try {
-      await createWorldBinding(payload);
-      toastSuccess("已关联到目标会话");
+      const res = await createWorldBinding(payload);
+      if (res.compatibility?.status === "degraded") {
+        toastSuccess(`已关联到目标会话（提醒：${res.compatibility.reason}）`);
+      } else {
+        toastSuccess("已关联到目标会话");
+      }
       await refresh();
     } catch (err) {
       toastError(friendlyWorldError(err, "关联会话失败，请检查配置后重试。"));
@@ -219,12 +225,19 @@ export function WorldWorkspacePanel({
   const handleResolveApproval = async (
     id: string,
     decision: "approve" | "reject",
-    note?: string,
+    meta?: ApprovalResolveMeta,
   ) => {
     setResolvingApprovalId(id);
+    setApprovalConflict(null);
     try {
-      const { effect } = await resolveWorldApproval(id, decision, note);
-      if (decision === "approve") {
+      const { effect, duplicate } = await resolveWorldApproval(id, decision, {
+        ...(meta?.note ? { note: meta.note } : {}),
+        ...(meta?.viewVersion !== undefined ? { viewVersion: meta.viewVersion } : {}),
+        ...(meta?.interactionId ? { interactionId: meta.interactionId } : {}),
+      });
+      if (duplicate) {
+        toastSuccess("该交互已幂等处理完成，无需重复执行");
+      } else if (decision === "approve") {
         if (effect?.newSessionId) {
           toastSuccess(
             effect.kind === "cross_group_share"
@@ -241,7 +254,19 @@ export function WorldWorkspacePanel({
       }
       await Promise.all([refresh(), refreshSessions()]);
     } catch (err) {
-      toastError(friendlyWorldError(err, "处理审批失败，请稍后重试。"));
+      const code = (err as { code?: string; status?: number } | null)?.code;
+      const status = (err as { status?: number } | null)?.status;
+      if (status === 409 || code === "stale_view" || code === "already_resolved") {
+        const msg = friendlyWorldError(
+          err,
+          code === "stale_view"
+            ? "审批视图已过期，请刷新查看最新状态。"
+            : "该审批请求已由其他会话处理完成，请刷新查看最新状态。",
+        );
+        setApprovalConflict(msg);
+      } else {
+        toastError(friendlyWorldError(err, "处理审批失败，请稍后重试。"));
+      }
     } finally {
       setResolvingApprovalId(null);
     }
@@ -280,12 +305,13 @@ export function WorldWorkspacePanel({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="min-w-0 flex-1">
           <Segmented<WorldSubView>
-            cols={3}
+            cols={4}
             value={subView}
             onChange={setSubView}
             options={[
               { value: "tree", label: "World 资源树", shortLabel: "资源树" },
               { value: "bindings", label: "会话与账号", shortLabel: "绑定" },
+              { value: "explain", label: "路由预演", shortLabel: "预演" },
               { value: "wizard", label: "多平台向导", shortLabel: "向导" },
             ]}
           />
@@ -355,6 +381,8 @@ export function WorldWorkspacePanel({
             />
           )}
 
+          {subView === "explain" && <WorldExplainPanel overview={overview} />}
+
           {subView === "wizard" && (
             <WorldSetupWizard
               sessionId={sessionId}
@@ -373,7 +401,13 @@ export function WorldWorkspacePanel({
         open={approvalOpen}
         approvals={overview?.approvals ?? []}
         busyId={resolvingApprovalId}
-        onClose={() => setApprovalOpen(false)}
+        conflictBanner={approvalConflict}
+        onClearConflict={() => setApprovalConflict(null)}
+        onRefresh={refresh}
+        onClose={() => {
+          setApprovalOpen(false);
+          setApprovalConflict(null);
+        }}
         onResolve={handleResolveApproval}
       />
     </div>

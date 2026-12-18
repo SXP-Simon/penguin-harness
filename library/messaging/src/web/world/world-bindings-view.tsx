@@ -12,6 +12,7 @@ import {
   EmptyState,
   FieldLabel,
   Input,
+  Notice,
   Segmented,
   Switch,
 } from "@prismshadow/penguin-ui";
@@ -25,10 +26,12 @@ import type {
   WorldOverviewResponse,
   WorldPlatform,
 } from "../../world-vocabulary";
-import type {
-  CreateWorldAccountPayload,
-  CreateWorldBindingPayload,
-  PatchWorldBindingPayload,
+import {
+  COMPATIBILITY_BADGE_META,
+  DELIVERY_BADGE_META,
+  type CreateWorldAccountPayload,
+  type CreateWorldBindingPayload,
+  type PatchWorldBindingPayload,
 } from "./world-api";
 
 type InboundTriggerChoice = "observe" | "mention" | "all";
@@ -248,13 +251,21 @@ export function WorldBindingsView({
           />
         ) : (
           <div className="space-y-2.5">
-            {sessionBindings.map((b) => (
+            {sessionBindings.map((b) => {
+              const latestDelivery = (overview.deliveries ?? []).find(
+                (d) => d.bindingName === b.name || d.scopeKey === b.scopeKey,
+              );
+              const deliveryMeta = latestDelivery
+                ? DELIVERY_BADGE_META[latestDelivery.state]
+                : null;
+              const compat = b.compatibility;
+              return (
               <div
                 key={b.name}
                 className="space-y-2.5 rounded-xl border border-line bg-surface p-3"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex min-w-0 items-center gap-1.5">
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                     <Badge tone="info" size="sm">
                       {PLATFORM_LABELS[b.platform]}
                     </Badge>
@@ -265,6 +276,16 @@ export function WorldBindingsView({
                     <Badge tone="neutral" size="sm">
                       {b.chatKind === "private" ? "私聊" : "群聊"}
                     </Badge>
+                    {compat && (
+                      <Badge tone={COMPATIBILITY_BADGE_META[compat.status].tone} size="sm">
+                        {COMPATIBILITY_BADGE_META[compat.status].label}
+                      </Badge>
+                    )}
+                    {deliveryMeta && (
+                      <Badge tone={deliveryMeta.tone} size="sm">
+                        {deliveryMeta.label}
+                      </Badge>
+                    )}
                   </div>
                   <div className="flex items-center gap-2">
                     <Switch
@@ -282,6 +303,23 @@ export function WorldBindingsView({
                     </Button>
                   </div>
                 </div>
+
+                {compat && compat.status !== "compatible" && (
+                  <Notice tone={compat.status === "incompatible" ? "danger" : "attention"}>
+                    <span className="text-xs">{compat.reason}</span>
+                  </Notice>
+                )}
+
+                {latestDelivery && deliveryMeta && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line/60 bg-surface-subtle/40 px-2.5 py-1.5 text-[11px]">
+                    <div className="flex flex-wrap items-center gap-1.5 text-fg-subtle">
+                      <Badge tone={deliveryMeta.tone} size="sm">
+                        {deliveryMeta.label}
+                      </Badge>
+                      <span>{latestDelivery.reason}</span>
+                    </div>
+                  </div>
+                )}
 
                 {/* Trigger / Receive Mode */}
                 <div className="space-y-1">
@@ -349,7 +387,8 @@ export function WorldBindingsView({
                   />
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>

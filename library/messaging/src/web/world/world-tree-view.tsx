@@ -18,11 +18,14 @@ import {
 } from "@prismshadow/penguin-ui";
 import type {
   WorldBotInfo,
+  WorldDeliveryRecord,
   WorldOverviewResponse,
   WorldScopeMessagesResponse,
   WorldScopeNode,
 } from "../../world-vocabulary";
 import {
+  COMPATIBILITY_BADGE_META,
+  DELIVERY_BADGE_META,
   friendlyWorldError,
   getScopeMessages,
   purgeScopeMessages,
@@ -77,6 +80,20 @@ export function WorldTreeView({
     () => overview.scopes.find((s) => s.scopeKey === selectedScopeKey) ?? overview.scopes[0] ?? null,
     [overview.scopes, selectedScopeKey],
   );
+
+  const deliveriesByScope = useMemo(() => {
+    const map = new Map<string, WorldDeliveryRecord[]>();
+    for (const d of overview.deliveries ?? []) {
+      const list = map.get(d.scopeKey) ?? [];
+      list.push(d);
+      map.set(d.scopeKey, list);
+    }
+    return map;
+  }, [overview.deliveries]);
+
+  const selectedDeliveries = selectedScope
+    ? (deliveriesByScope.get(selectedScope.scopeKey) ?? [])
+    : [];
 
   useEffect(() => {
     setTargetSessionId(currentSessionId);
@@ -240,6 +257,7 @@ export function WorldTreeView({
                           <ScopeTreeRow
                             key={scope.scopeKey}
                             scope={scope}
+                            latestDelivery={deliveriesByScope.get(scope.scopeKey)?.[0]}
                             selected={selectedScope?.scopeKey === scope.scopeKey}
                             onSelect={() => setSelectedScopeKey(scope.scopeKey)}
                           />
@@ -270,15 +288,16 @@ export function WorldTreeView({
 
                           {chatOpen && (
                             <div className="space-y-1 border-t border-line/60 px-2 py-1.5">
-                              {chat.scopes.map((scope) => (
-                                <ScopeTreeRow
-                                  key={scope.scopeKey}
-                                  scope={scope}
-                                  nestedTopic
-                                  selected={selectedScope?.scopeKey === scope.scopeKey}
-                                  onSelect={() => setSelectedScopeKey(scope.scopeKey)}
-                                />
-                              ))}
+                                {chat.scopes.map((scope) => (
+                                  <ScopeTreeRow
+                                    key={scope.scopeKey}
+                                    scope={scope}
+                                    latestDelivery={deliveriesByScope.get(scope.scopeKey)?.[0]}
+                                    nestedTopic
+                                    selected={selectedScope?.scopeKey === scope.scopeKey}
+                                    onSelect={() => setSelectedScopeKey(scope.scopeKey)}
+                                  />
+                                ))}
                             </div>
                           )}
                         </div>
@@ -315,6 +334,55 @@ export function WorldTreeView({
               已关联 {selectedScope.boundSessionIds.length} 个会话
             </Badge>
           </div>
+
+          {/* Compatibility Advisory (if degraded or incompatible) */}
+          {selectedScope.compatibility && selectedScope.compatibility.status !== "compatible" && (
+            <Notice
+              tone={selectedScope.compatibility.status === "incompatible" ? "danger" : "attention"}
+            >
+              <div className="space-y-0.5 text-xs">
+                <div className="font-medium">
+                  {COMPATIBILITY_BADGE_META[selectedScope.compatibility.status].label}：
+                  {selectedScope.compatibility.reason}
+                </div>
+                {selectedScope.compatibility.warnings.length > 1 && (
+                  <div className="text-[11px] opacity-90">
+                    {selectedScope.compatibility.warnings.slice(1).join("；")}
+                  </div>
+                )}
+              </div>
+            </Notice>
+          )}
+
+          {/* Recent Delivery State Machine & Pre-Send Check Status */}
+          {selectedDeliveries.length > 0 && (
+            <div className="space-y-1.5 rounded-lg border border-line/70 bg-surface-subtle/40 p-2.5">
+              <div className="text-xs font-medium text-fg">最近投递状态与发送前复核</div>
+              <div className="space-y-1.5">
+                {selectedDeliveries.slice(0, 5).map((d) => {
+                  const meta = DELIVERY_BADGE_META[d.state];
+                  return (
+                    <div
+                      key={d.id}
+                      className="rounded-md border border-line/60 bg-surface px-2 py-1.5 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <Badge tone={meta.tone} size="sm">
+                          {meta.label}
+                        </Badge>
+                        <span className="text-[11px] text-fg-muted">
+                          {new Date(d.updatedAt).toLocaleTimeString()}
+                        </span>
+                      </div>
+                      <div className="mt-1 text-[11px] leading-relaxed text-fg-subtle">
+                        {d.reason}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {/* Session Mount Actions */}
           <div className="space-y-2 rounded-lg border border-line/70 bg-surface-subtle/40 p-2.5">
@@ -416,16 +484,20 @@ export function WorldTreeView({
 
 function ScopeTreeRow({
   scope,
+  latestDelivery,
   selected,
   nestedTopic = false,
   onSelect,
 }: {
   scope: WorldScopeNode;
+  latestDelivery?: WorldDeliveryRecord;
   selected: boolean;
   nestedTopic?: boolean;
   onSelect: () => void;
 }) {
   const cap = scope.capabilities;
+  const deliveryMeta = latestDelivery ? DELIVERY_BADGE_META[latestDelivery.state] : null;
+  const compat = scope.compatibility;
   return (
     <button
       type="button"
@@ -456,6 +528,16 @@ function ScopeTreeRow({
             ? `本地历史已开 (${cap.localHistoryCount})`
             : "本地历史未开"}
         </Badge>
+        {compat && compat.status !== "compatible" && (
+          <Badge tone={COMPATIBILITY_BADGE_META[compat.status].tone} size="sm">
+            {COMPATIBILITY_BADGE_META[compat.status].label}
+          </Badge>
+        )}
+        {deliveryMeta && (
+          <Badge tone={deliveryMeta.tone} size="sm">
+            {deliveryMeta.label}
+          </Badge>
+        )}
       </div>
     </button>
   );
