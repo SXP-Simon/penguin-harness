@@ -148,10 +148,59 @@ export interface WorldApprovalRecord {
   resolutionNote?: string;
 }
 
+export interface WorldRuntimeReceiverInfo {
+  platform: WorldPlatform;
+  botId: string;
+  mode: string;
+  connection: string;
+  scopeCount: number;
+  viaWorldRuntime: boolean;
+}
+
+export interface WorldRuntimeStatus {
+  online: boolean;
+  startedAt: string | null;
+  uptimeMs: number;
+  worldProtocolMajor: number | null;
+  worldRuntimePath: string | null;
+  worldFeatures: string[];
+  activeReceivers: WorldRuntimeReceiverInfo[];
+  bindingCount: number;
+  accountCount: number;
+  inboundCount: number;
+  outboundCount: number;
+  lastEventAt: string | null;
+}
+
+export interface WorldOutboxReceipt {
+  id: string;
+  scopeKey: string;
+  platform: WorldPlatform;
+  botId: string;
+  chatId: string;
+  threadId?: string;
+  replyToMessageId?: string;
+  sessionId: string;
+  text: string;
+  markdown: boolean;
+  deliveredAt: string;
+  viaWorldRuntime: boolean;
+}
+
+export interface WorldApprovalEffect {
+  applied: boolean;
+  kind: WorldApprovalKind;
+  summary: string;
+  newSessionId?: string;
+  updatedBindings?: string[];
+  receiptId?: string;
+}
+
 export interface WorldOverviewResponse {
   bots: WorldBotInfo[];
   scopes: WorldScopeNode[];
   bindings: WorldBindingRecord[];
   accounts: WorldAccountRecord[];
   approvals: WorldApprovalRecord[];
+  runtime?: WorldRuntimeStatus;
 }

@@ -23,6 +23,7 @@ import {
 } from "@prismshadow/penguin-library-http/validate";
 import type { MessagingBridge } from "./bridge.js";
 import type { MessagingBindings, MessagingHistory, WorldState } from "./messaging.js";
+import type { WorldLiveController } from "./world-live-controller.js";
 import type {
   WorldApprovalKind,
   WorldApprovalStatus,
@@ -33,6 +34,7 @@ import type {
   WorldOnMode,
   WorldOverviewResponse,
   WorldPlatform,
+  WorldRuntimeStatus,
   WorldScopeNode,
 } from "./world-vocabulary.js";
 
@@ -41,6 +43,7 @@ export interface WorldRouteDeps {
   messagingHistory: MessagingHistory;
   messagingRepo?: Pick<MessagingBindings, "listAll">;
   messaging?: Pick<MessagingBridge, "statusOf">;
+  controller?: WorldLiveController;
 }
 
 const PLATFORM_LABELS: Readonly<Record<WorldPlatform, string>> = {
@@ -291,12 +294,24 @@ function buildOverview(deps: WorldRouteDeps): WorldOverviewResponse {
     if (bot) bot.scopeCount += 1;
   }
 
+  const runtime = deps.controller?.status();
+  if (runtime?.online) {
+    for (const r of runtime.activeReceivers) {
+      const bot = botMap.get(botKey(r.platform, r.botId));
+      if (bot && r.connection === "ready") {
+        bot.state = "connected";
+        bot.statusLabel = r.viaWorldRuntime ? "运行时在线" : "已就绪";
+      }
+    }
+  }
+
   return {
     bots: [...botMap.values()],
     scopes: [...scopeMap.values()],
     bindings,
     accounts,
     approvals,
+    ...(runtime ? { runtime } : {}),
   };
 }
 
@@ -305,6 +320,82 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
 
   app.get("/overview", (c) => c.json(buildOverview(deps)));
+
+  // ---- Live World Runtime endpoints ----
+
+  app.get("/runtime/status", (c) => {
+    if (deps.controller) {
+      return c.json(deps.controller.status());
+    }
+    const fallback: WorldRuntimeStatus = {
+      online: false,
+      startedAt: null,
+      uptimeMs: 0,
+      worldProtocolMajor: null,
+      worldRuntimePath: null,
+      worldFeatures: [],
+      activeReceivers: [],
+      bindingCount: deps.worldState.listBindings().length,
+      accountCount: deps.worldState.listAccounts().length,
+      inboundCount: 0,
+      outboundCount: 0,
+      lastEventAt: null,
+    };
+    return c.json(fallback);
+  });
+
+  app.post("/runtime/ingest", async (c) => {
+    if (!deps.controller) {
+      throw new HttpError(503, "world_runtime_unavailable", "World 实时运行时未启动。");
+    }
+    const body = await readJson(c);
+    const rawPlatform = (body as { platform?: unknown }).platform;
+    if (!isWorldPlatform(rawPlatform)) {
+      throw badRequest("platform 必须为 qq、feishu、telegram、discord 或 wechat 之一。");
+    }
+    const rawFrame = (body as { frame?: unknown }).frame;
+    if (rawFrame === null || typeof rawFrame !== "object" || Array.isArray(rawFrame)) {
+      throw badRequest("frame 必须为平台原始协议帧对象。");
+    }
+    const botId = optionalString(body, "botId", { maxLen: 200 })?.trim();
+    const scopeKey = optionalString(body, "scopeKey", { maxLen: 200 })?.trim();
+    const waitRaw = (body as { waitForReplyMs?: unknown }).waitForReplyMs;
+    const waitForReplyMs =
+      typeof waitRaw === "number" && Number.isFinite(waitRaw) ? waitRaw : undefined;
+    const authorizedReopen = optionalBoolean(body, "authorizedReopen") ?? false;
+
+    const result = await deps.controller.ingestFrame({
+      platform: rawPlatform,
+      ...(botId ? { botId } : {}),
+      ...(scopeKey ? { scopeKey } : {}),
+      frame: rawFrame as Record<string, unknown>,
+      ...(waitForReplyMs !== undefined ? { waitForReplyMs } : {}),
+      ...(authorizedReopen ? { authorizedReopen: true } : {}),
+    });
+    return c.json(result);
+  });
+
+  app.get("/runtime/outbox", (c) => {
+    const scopeKey = c.req.query("scopeKey")?.trim();
+    const rawPlatform = c.req.query("platform")?.trim();
+    if (rawPlatform !== undefined && rawPlatform !== "" && !isWorldPlatform(rawPlatform)) {
+      throw badRequest("platform 必须为 qq、feishu、telegram、discord 或 wechat 之一。");
+    }
+    const sessionId = c.req.query("sessionId")?.trim();
+    const limitRaw = c.req.query("limit");
+    const limit = limitRaw !== undefined ? Number(limitRaw) : 100;
+    if (!Number.isFinite(limit) || limit < 1) {
+      throw badRequest("limit 必须为正整数。");
+    }
+    const receipts =
+      deps.controller?.getOutbox({
+        ...(scopeKey ? { scopeKey } : {}),
+        ...(rawPlatform && isWorldPlatform(rawPlatform) ? { platform: rawPlatform } : {}),
+        ...(sessionId ? { sessionId } : {}),
+        limit: Math.min(500, Math.floor(limit)),
+      }) ?? [];
+    return c.json({ receipts, count: receipts.length });
+  });
 
   // ---- Local message history per scope ----
 
@@ -359,6 +450,7 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
         deps.worldState.patchBinding(b.name, { retainHistory: retain });
       }
     }
+    deps.controller?.sync();
     return c.json({ policy });
   });
 
@@ -425,6 +517,7 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
 
     // Explicitly synchronize opt-in history policy (default OFF).
     deps.messagingHistory.setPolicy(scopeKey, { retain: retainHistory });
+    deps.controller?.sync();
 
     return c.json({ binding }, 201);
   });
@@ -482,6 +575,7 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
     if (retainHistory !== undefined && binding) {
       deps.messagingHistory.setPolicy(binding.scopeKey, { retain: retainHistory });
     }
+    deps.controller?.sync();
 
     return c.json({ binding });
   });
@@ -502,6 +596,7 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
         purgeOnDisable: purgeHistory,
       });
     }
+    deps.controller?.sync();
     return c.json({ ok: true, name });
   });
 
@@ -556,6 +651,7 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
       enabled,
       config: safeConfig,
     });
+    deps.controller?.sync();
     return c.json({ account }, 201);
   });
 
@@ -565,6 +661,7 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
     if (!removed) {
       throw new HttpError(404, "world_account_not_found", "未找到对应的机器人整号绑定规则。");
     }
+    deps.controller?.sync();
     return c.json({ ok: true, name });
   });
 
@@ -642,7 +739,11 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
     }
     const resolvedBy = c.var.user?.userId ?? "local_user";
     const approval = deps.worldState.resolveApproval(id, decision, resolvedBy, note);
-    return c.json({ approval });
+    if (!approval) {
+      throw new HttpError(404, "world_approval_not_found", "未找到对应的审批请求。");
+    }
+    const effect = deps.controller ? await deps.controller.executeApproval(approval) : undefined;
+    return c.json({ approval, ...(effect ? { effect } : {}) });
   });
 
   return app;
