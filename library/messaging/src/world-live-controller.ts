@@ -364,9 +364,9 @@ function normalizeAttachments(
       explicitKind === "unsupported"
     ) {
       kind = explicitKind;
-    } else if (mime.startsWith("audio/")) {
+    } else if (mime === "voice" || mime.startsWith("audio/")) {
       kind = "voice";
-    } else if (mime.startsWith("image/")) {
+    } else if (mime === "image" || mime.startsWith("image/")) {
       kind = "image";
     } else if (mime || fileName) {
       kind = "file";
@@ -375,7 +375,7 @@ function normalizeAttachments(
     }
 
     if (kind === "voice") {
-      const asrText = asNonEmptyString(item.content ?? item.asr_text ?? item.text);
+      const asrText = asNonEmptyString(item.content ?? item.asr_refer_text ?? item.asr_text ?? item.text);
       const explicitTranscript = item.transcript;
       const available =
         Boolean(asrText) &&

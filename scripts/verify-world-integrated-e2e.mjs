@@ -1,0 +1,444 @@
+#!/usr/bin/env node
+/**
+ * Zero-seed end-to-end verification of `feat/world-integrated`:
+ * - Boots a real integrated Penguin Server process with real Penguin Go model config
+ * - Exercises real `world-im` runtime across QQ, Feishu topic, Telegram topic, Discord thread
+ * - Verifies native external IM envelope -> real Penguin Go model reply -> platform outbox
+ * - Verifies deduplication, opt-in Server local history, and natural approval creation + execution
+ * - Kills the Penguin Server process and restarts it to verify 100% restart self-healing!
+ */
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
+const port = Number(process.env.WORLD_E2E_PORT || "7389");
+const baseUrl = `http://localhost:${port}`;
+const homeDir = join(tmpdir(), `penguin-world-integrated-e2e-${Date.now()}`);
+const sourceModelsDir = join(process.env.USERPROFILE || process.env.HOME || "", ".penguin", "data");
+
+mkdirSync(homeDir, { recursive: true });
+
+function startServer(seedPassword = "e2e-password-1234") {
+  const args = [
+    join(root, "scripts", "start-world-integrated.mjs"),
+    "--port",
+    String(port),
+    "--home",
+    homeDir,
+    "--seed-password",
+    seedPassword,
+  ];
+  if (existsSync(sourceModelsDir)) {
+    args.push("--copy-models-from", sourceModelsDir);
+  }
+  const child = spawn(process.execPath, args, {
+    cwd: root,
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+  });
+  let logs = "";
+  let claimUrl = "";
+  const ready = new Promise((resolveReady, rejectReady) => {
+    const timer = setTimeout(() => {
+      rejectReady(new Error(`Server boot timeout on port ${port}.\nLogs:\n${logs}`));
+    }, 30_000);
+    const onData = (chunk) => {
+      const text = chunk.toString("utf8");
+      logs += text;
+      const m = text.match(/http:\/\/localhost:\d+\/api\/auth\/claim\?token=\S+/);
+      if (m) claimUrl = m[0];
+      if (text.includes("penguin-server started:")) {
+        clearTimeout(timer);
+        (async () => {
+          for (let i = 0; i < 60; i++) {
+            try {
+              const r = await fetch(`${baseUrl}/api/install`);
+              if (r.status !== 503) return resolveReady({ claimUrl });
+            } catch {}
+            await new Promise((r) => setTimeout(r, 250));
+          }
+          rejectReady(new Error(`Server /api/install readiness timeout.\nLogs:\n${logs}`));
+        })();
+      }
+    };
+    child.stdout.on("data", onData);
+    child.stderr.on("data", onData);
+    child.once("exit", (code) => {
+      clearTimeout(timer);
+      rejectReady(new Error(`Server exited early (${code}).\nLogs:\n${logs}`));
+    });
+  });
+  return { child, ready, getLogs: () => logs };
+}
+
+async function stopServer(child) {
+  if (!child || child.exitCode !== null) return;
+  const exited = new Promise((res) => child.once("exit", res));
+  child.kill("SIGTERM");
+  await Promise.race([exited, new Promise((res) => setTimeout(res, 5000))]);
+  if (child.exitCode === null) child.kill("SIGKILL");
+}
+
+function createClient() {
+  let cookie = "";
+  async function request(path, init = {}) {
+    const headers = {
+      ...(init.body !== undefined ? { "content-type": "application/json" } : {}),
+      ...(cookie ? { cookie } : {}),
+      ...(init.headers || {}),
+    };
+    const res = await fetch(`${baseUrl}${path}`, {
+      ...init,
+      headers,
+      redirect: "manual",
+      body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
+    });
+    const setCookies = typeof res.headers.getSetCookie === "function"
+      ? res.headers.getSetCookie()
+      : (res.headers.get("set-cookie") ? [res.headers.get("set-cookie")] : []);
+    if (setCookies.length) {
+      cookie = setCookies.map((c) => c.split(";")[0]).join("; ");
+    }
+    const text = await res.text();
+    let json = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      json = text;
+    }
+    return { status: res.status, json, headers: res.headers };
+  }
+  async function signIn(claimUrl, password = "e2e-password-1234") {
+    if (claimUrl) {
+      await request(new URL(claimUrl).pathname + new URL(claimUrl).search);
+    }
+    const login = await request("/api/auth/login", {
+      method: "POST",
+      body: { userId: "admin", password },
+    });
+    assert.ok(login.status === 200 || login.status === 204, `login failed: ${login.status} ${JSON.stringify(login.json)}`);
+  }
+  return { request, signIn };
+}
+
+let server1, server2;
+try {
+  console.log("=== 1. Booting integrated Penguin Server #1 ===");
+  server1 = startServer();
+  const { claimUrl } = await server1.ready;
+  const api = createClient();
+  await api.signIn(claimUrl);
+
+  // Verify live world-im runtime loaded cleanly
+  const statusRes = await api.request("/api/world/runtime/status");
+  assert.equal(statusRes.status, 200);
+  assert.equal(statusRes.json.online, true, "World runtime must be online");
+  assert.equal(statusRes.json.worldProtocolMajor, 1, "world-im protocol v1 must be loaded");
+  for (const feat of ["qq.receiver", "feishu.receiver", "telegram.receiver", "discord.receiver", "cli.adapter", "interactions", "message.chain"]) {
+    assert.ok(statusRes.json.worldFeatures.includes(feat), `missing world feature: ${feat}`);
+  }
+  console.log("PASS runtime/status:", {
+    online: statusRes.json.online,
+    major: statusRes.json.worldProtocolMajor,
+    features: statusRes.json.worldFeatures.length,
+  });
+
+  // Check default model available from Penguin Go config
+  const modelsRes = await api.request("/api/projects/default_project/models");
+  assert.equal(modelsRes.status, 200);
+  const defaultModel = modelsRes.json.defaultModel;
+  console.log("Default model:", defaultModel);
+  assert.ok(defaultModel?.provider && defaultModel?.modelId, "Expected Penguin Go default model in isolated home");
+
+  // Create 4 real sessions via normal HTTP API (one per platform)
+  async function makeSession(title) {
+    const r = await api.request("/api/projects/default_project/agents/default_agent/sessions", {
+      method: "POST",
+      body: { provider: defaultModel.provider, modelId: defaultModel.modelId },
+    });
+    assert.equal(r.status, 201, `createSession failed: ${JSON.stringify(r.json)}`);
+    const sid = r.json.session.sessionId;
+    await api.request(`/api/sessions/${encodeURIComponent(sid)}`, { method: "PATCH", body: { title } });
+    return sid;
+  }
+
+  const qqSession = await makeSession("E2E QQ 群");
+  const fsSession = await makeSession("E2E 飞书话题");
+  const tgSession = await makeSession("E2E Telegram 话题");
+  const dcSession = await makeSession("E2E Discord 线程");
+
+  // Configure accounts & bindings across all 4 platforms through /api/world API (ZERO DB seeding!)
+  for (const acc of [
+    { platform: "qq", botId: "10088001", botLabel: "QQ 测试机器人", agentId: "default_agent", autoSession: true },
+    { platform: "feishu", botId: "cli_e2e_fs", botLabel: "飞书测试机器人", agentId: "default_agent", autoSession: true, config: { selfOpenId: "ou_bot_self", tenantKey: "tenant_e2e" } },
+    { platform: "telegram", botId: "77001122", botLabel: "Telegram 测试机器人", agentId: "default_agent", autoSession: true, config: { selfUsername: "tg_test_bot" } },
+    { platform: "discord", botId: "990011223344556677", botLabel: "Discord 测试机器人", agentId: "default_agent", autoSession: true, config: { guildId: "880000000000000001" } },
+  ]) {
+    const r = await api.request("/api/world/accounts", { method: "POST", body: acc });
+    assert.equal(r.status, 201, `account create failed: ${JSON.stringify(r.json)}`);
+  }
+
+  const qqScope = "qq/10088001/group/qq_grp_alpha";
+  const qqScopeBeta = "qq/10088001/group/qq_grp_beta";
+  const fsScope = "feishu/cli_e2e_fs/group/oc_dev_group/topic/omt_release_42";
+  const tgScope = "telegram/77001122/group/-100200300/topic/42";
+  const dcScope = "discord/990011223344556677/group/8800112233/topic/8800991122";
+
+  for (const b of [
+    { name: "b-qq-alpha", scopeKey: qqScope, sessionId: qqSession, botId: "10088001", platform: "qq", chatKind: "group", chatLabel: "4 人测试群", on: "mention", back: "reply", emit: "final", retainHistory: true },
+    { name: "b-qq-beta", scopeKey: qqScopeBeta, sessionId: qqSession, botId: "10088001", platform: "qq", chatKind: "group", chatLabel: "5 人测试群", on: "mention", back: "reply", emit: "final", retainHistory: false },
+    { name: "b-feishu", scopeKey: fsScope, sessionId: fsSession, botId: "cli_e2e_fs", platform: "feishu", chatKind: "group", chatLabel: "研发群", topicLabel: "发布话题42", on: "mention", back: "reply", emit: "final", retainHistory: true },
+    { name: "b-telegram", scopeKey: tgScope, sessionId: tgSession, botId: "77001122", platform: "telegram", chatKind: "group", chatLabel: "TG 超级群", topicLabel: "Topic 42", on: "mention", back: "reply", emit: "final", retainHistory: true },
+    { name: "b-discord", scopeKey: dcScope, sessionId: dcSession, botId: "990011223344556677", platform: "discord", chatKind: "group", chatLabel: "#general", topicLabel: "发布讨论", on: "mention", back: "reply", emit: "final", retainHistory: true },
+  ]) {
+    const r = await api.request("/api/world/bindings", { method: "POST", body: b });
+    assert.equal(r.status, 201, `binding create failed: ${JSON.stringify(r.json)}`);
+  }
+
+  console.log("=== 2. Ingesting REAL protocol frames across all 4 platforms (with REAL Penguin Go model!) ===");
+
+  // 2a. QQ group @ with voice ASR attachment
+  const qqFrame = {
+    t: "GROUP_AT_MESSAGE_CREATE",
+    d: {
+      id: "qq_msg_e2e_001",
+      group_openid: "qq_grp_alpha",
+      content: "请只回复：QQ收到7319",
+      author: { member_openid: "qq_user_alice" },
+      attachments: [
+        { content_type: "voice", asr_refer_text: "补充暗号是七三一九" },
+      ],
+    },
+  };
+  const qqRes = await api.request("/api/world/runtime/ingest", {
+    method: "POST",
+    body: { platform: "qq", botId: "10088001", scopeKey: qqScope, frame: qqFrame, waitForReplyMs: 45_000 },
+  });
+  assert.equal(qqRes.status, 200, `QQ ingest failed: ${JSON.stringify(qqRes.json)}`);
+  assert.equal(qqRes.json.outcome, "dispatched");
+  assert.ok(qqRes.json.receipts?.length >= 1, `Expected real model QQ reply receipt: ${JSON.stringify(qqRes.json)}`);
+  console.log("PASS QQ real-model reply:", qqRes.json.receipts[0].text.slice(0, 120));
+
+  // Verify deduplication on exact same QQ frame
+  const qqDup = await api.request("/api/world/runtime/ingest", {
+    method: "POST",
+    body: { platform: "qq", botId: "10088001", scopeKey: qqScope, frame: qqFrame, waitForReplyMs: 5000 },
+  });
+  assert.equal(qqDup.status, 200);
+  assert.equal(qqDup.json.outcome, "duplicate", `Expected duplicate suppression, got: ${JSON.stringify(qqDup.json)}`);
+  console.log("PASS QQ deduplication");
+
+  // Verify Server persisted local history captured BOTH inbound + outbound for qqScope
+  const qqHist = await api.request(`/api/world/scopes/${encodeURIComponent(qqScope)}/messages?limit=10`);
+  assert.equal(qqHist.status, 200);
+  assert.ok(qqHist.json.messages.length >= 2, `Expected >=2 local history messages (in+out), got ${qqHist.json.messages.length}`);
+  console.log("PASS Server local history (in+out):", qqHist.json.messages.length);
+
+  // 2b. Feishu topic @ with memorable secret code for post-restart recall test!
+  const fsRes = await api.request("/api/world/runtime/ingest", {
+    method: "POST",
+    body: {
+      platform: "feishu",
+      botId: "cli_e2e_fs",
+      scopeKey: fsScope,
+      frame: {
+        schema: "2.0",
+        header: { event_type: "im.message.receive_v1", app_id: "cli_e2e_fs", tenant_key: "tenant_e2e" },
+        event: {
+          sender: { sender_type: "user", sender_id: { open_id: "ou_bob" } },
+          message: {
+            message_id: "om_fs_e2e_001",
+            chat_id: "oc_dev_group",
+            chat_type: "group",
+            thread_id: "omt_release_42",
+            message_type: "text",
+            content: JSON.stringify({ text: "@_user_1 请记住飞书发布暗号是 8426，只回复：已记住8426" }),
+            mentions: [{ key: "@_user_1", id: { open_id: "ou_bot_self" }, name: "飞书测试机器人" }],
+          },
+        },
+      },
+      waitForReplyMs: 45_000,
+    },
+  });
+  assert.equal(fsRes.status, 200, `Feishu ingest failed: ${JSON.stringify(fsRes.json)}`);
+  assert.equal(fsRes.json.outcome, "dispatched");
+  assert.ok(fsRes.json.receipts?.length >= 1, `Expected Feishu real-model reply: ${JSON.stringify(fsRes.json)}`);
+  console.log("PASS Feishu topic real-model reply:", fsRes.json.receipts[0].text.slice(0, 120));
+
+  // 2c. Telegram forum topic @
+  const tgRes = await api.request("/api/world/runtime/ingest", {
+    method: "POST",
+    body: {
+      platform: "telegram",
+      botId: "77001122",
+      scopeKey: tgScope,
+      frame: {
+        update_id: 9001,
+        message: {
+          message_id: 501,
+          chat: { id: -100200300, type: "supergroup", title: "TG 超级群" },
+          message_thread_id: 42,
+          from: { id: 123456, username: "tg_carol", first_name: "Carol", is_bot: false },
+          text: "@tg_test_bot 只回复：TG话题收到",
+          entities: [{ type: "mention", offset: 0, length: 12 }],
+        },
+      },
+      waitForReplyMs: 45_000,
+    },
+  });
+  assert.equal(tgRes.status, 200, `Telegram ingest failed: ${JSON.stringify(tgRes.json)}`);
+  assert.equal(tgRes.json.outcome, "dispatched");
+  assert.ok(tgRes.json.receipts?.length >= 1, `Expected Telegram real-model reply: ${JSON.stringify(tgRes.json)}`);
+  console.log("PASS Telegram topic real-model reply:", tgRes.json.receipts[0].text.slice(0, 120));
+
+  // 2d. Discord thread @
+  const dcRes = await api.request("/api/world/runtime/ingest", {
+    method: "POST",
+    body: {
+      platform: "discord",
+      botId: "990011223344556677",
+      scopeKey: dcScope,
+      frame: {
+        t: "MESSAGE_CREATE",
+        d: {
+          id: "130000000000000001",
+          guild_id: "880000000000000001",
+          channel_id: "8800112233",
+          thread_id: "8800991122",
+          author: { id: "770000000000000001", username: "dc_dave", bot: false },
+          mentions: [{ id: "990011223344556677", username: "DiscordBot" }],
+          content: "<@990011223344556677> 只回复：Discord线程收到",
+        },
+      },
+      waitForReplyMs: 45_000,
+    },
+  });
+  assert.equal(dcRes.status, 200, `Discord ingest failed: ${JSON.stringify(dcRes.json)}`);
+  assert.equal(dcRes.json.outcome, "dispatched");
+  assert.ok(dcRes.json.receipts?.length >= 1, `Expected Discord real-model reply: ${JSON.stringify(dcRes.json)}`);
+  console.log("PASS Discord thread real-model reply:", dcRes.json.receipts[0].text.slice(0, 120));
+
+  console.log("=== 3. Natural approval trigger (ZERO DB seeding!) + live execution ===");
+  const apprTrigger = await api.request("/api/world/runtime/ingest", {
+    method: "POST",
+    body: {
+      platform: "qq",
+      botId: "10088001",
+      scopeKey: qqScope,
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: {
+          id: "qq_msg_e2e_reopen_002",
+          group_openid: "qq_grp_alpha",
+          content: "/new",
+          author: { member_openid: "qq_user_visitor" },
+        },
+      },
+    },
+  });
+  assert.equal(apprTrigger.status, 200);
+  assert.equal(apprTrigger.json.outcome, "approval_requested", `Expected natural approval_requested: ${JSON.stringify(apprTrigger.json)}`);
+  const approvalId = apprTrigger.json.approval.id;
+  assert.ok(approvalId);
+
+  const resolved = await api.request(`/api/world/approvals/${encodeURIComponent(approvalId)}/resolve`, {
+    method: "POST",
+    body: { decision: "approve", note: "E2E 本机批准重开" },
+  });
+  assert.equal(resolved.status, 200, `Approval resolve failed: ${JSON.stringify(resolved.json)}`);
+  assert.equal(resolved.json.effect?.applied, true, `Expected live approval side effect: ${JSON.stringify(resolved.json)}`);
+  assert.ok(resolved.json.effect?.newSessionId && resolved.json.effect.newSessionId !== qqSession, "Expected new rotated Session");
+  console.log("PASS natural approval -> real session rotation:", qqSession, "->", resolved.json.effect.newSessionId);
+
+  // Verify the Session trace stored on disk is parseable as a native External IM Envelope!
+  const qqHistSession = await api.request(`/api/sessions/${encodeURIComponent(qqSession)}/history`);
+  assert.equal(qqHistSession.status, 200);
+  const sseText = typeof qqHistSession.json === "string" ? qqHistSession.json : JSON.stringify(qqHistSession.json);
+  const traceRecords = [];
+  for (const line of sseText.split("\n")) {
+    if (!line.startsWith("data: ")) continue;
+    try {
+      const evt = JSON.parse(line.slice(6));
+      if (typeof evt.text === "string") {
+        for (const row of evt.text.split("\n").filter(Boolean)) {
+          try { traceRecords.push(JSON.parse(row)); } catch {}
+        }
+      }
+    } catch {}
+  }
+  const userRec = traceRecords.find((r) => r?.payload?.role === "user" && typeof r?.payload?.text === "string");
+  assert.ok(userRec, `Expected user record in session SSE history (${traceRecords.length} trace records parsed)`);
+  const envObj = JSON.parse(userRec.payload.text);
+  assert.equal(envObj.origin?.platform, "qq");
+  assert.equal(envObj.attachments?.[0]?.kind, "voice");
+  assert.equal(envObj.attachments?.[0]?.transcript, "platform_asr");
+  console.log("PASS canonical external IM envelope stored in Session trace:", envObj.origin.platform, envObj.attachments[0].transcript);
+
+  console.log("=== 4. KILL Penguin Server process and RESTART for true process-level self-healing ===");
+  await stopServer(server1.child);
+  server1 = null;
+
+  server2 = startServer();
+  const { claimUrl: claimUrl2 } = await server2.ready;
+  const api2 = createClient();
+  await api2.signIn(claimUrl2);
+
+  // Check rehydrated status & local history WITHOUT re-configuring anything!
+  const status2 = await api2.request("/api/world/runtime/status");
+  assert.equal(status2.status, 200);
+  assert.equal(status2.json.online, true);
+  assert.ok(status2.json.bindingCount >= 5, `Expected persisted bindings restored, got ${status2.json.bindingCount}`);
+  assert.ok(status2.json.accountCount >= 4, `Expected persisted accounts restored, got ${status2.json.accountCount}`);
+
+  const fsHistAfterRestart = await api2.request(`/api/world/scopes/${encodeURIComponent(fsScope)}/messages?limit=10`);
+  assert.equal(fsHistAfterRestart.status, 200);
+  assert.ok(fsHistAfterRestart.json.messages.length >= 2, "Expected persisted Feishu local history to survive process restart");
+
+  // Send follow-up Feishu message asking real Penguin Go model to recall the pre-restart secret code 8426!
+  const fsRecall = await api2.request("/api/world/runtime/ingest", {
+    method: "POST",
+    body: {
+      platform: "feishu",
+      botId: "cli_e2e_fs",
+      scopeKey: fsScope,
+      frame: {
+        schema: "2.0",
+        header: { event_type: "im.message.receive_v1", app_id: "cli_e2e_fs", tenant_key: "tenant_e2e" },
+        event: {
+          sender: { sender_type: "user", sender_id: { open_id: "ou_bob" } },
+          message: {
+            message_id: "om_fs_e2e_002_post_restart",
+            chat_id: "oc_dev_group",
+            chat_type: "group",
+            thread_id: "omt_release_42",
+            message_type: "text",
+            content: JSON.stringify({ text: "@_user_1 刚才记住的飞书发布暗号是什么数字？只回答四位数字" }),
+            mentions: [{ key: "@_user_1", id: { open_id: "ou_bot_self" }, name: "飞书测试机器人" }],
+          },
+        },
+      },
+      waitForReplyMs: 45_000,
+    },
+  });
+  assert.equal(fsRecall.status, 200, `Post-restart Feishu ingest failed: ${JSON.stringify(fsRecall.json)}`);
+  assert.equal(fsRecall.json.outcome, "dispatched");
+  assert.equal(fsRecall.json.sessionId, fsSession, "Must route to exact same persisted Feishu Session after restart");
+  assert.ok(fsRecall.json.receipts?.length >= 1, `Expected post-restart reply receipt: ${JSON.stringify(fsRecall.json)}`);
+  assert.ok(
+    fsRecall.json.receipts[0].text.includes("8426"),
+    `Expected Penguin Go model to recall pre-restart secret 8426, got: ${fsRecall.json.receipts[0].text}`,
+  );
+  console.log("PASS PROCESS-RESTART SELF-HEALING + CONTEXT RECALL:", fsRecall.json.receipts[0].text.trim());
+
+  console.log("\n=== ALL ZERO-SEED INTEGRATED E2E + REAL MODEL + PROCESS-RESTART CHECKS PASSED! ===");
+} finally {
+  await stopServer(server1?.child);
+  await stopServer(server2?.child);
+  try {
+    rmSync(homeDir, { recursive: true, force: true });
+  } catch {}
+}
