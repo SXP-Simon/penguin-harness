@@ -283,7 +283,27 @@ describe("World 5-Platform Live Transports & Supervisor", () => {
 
     await waitFor(() => inboundEvents.length >= 5);
 
-    expect(inboundEvents.some((e) => e.platform === "qq" && e.scopeKey?.includes("grp_alpha"))).toBe(true);
+    const qqIn = inboundEvents.find((e) => e.platform === "qq" && e.scopeKey?.includes("grp_alpha"));
+    expect(qqIn).toBeDefined();
+    expect(qqIn?.chatLabel).toBe("QQ 核心测试群");
+    expect((qqIn?.frame?.d as Record<string, unknown> | undefined)?.group_name).toBe("QQ 核心测试群");
+    const qqInfoAction = await supervisor.callAction("qq", mock.creds.qq.appId, {
+      scopeKey: `qq/${mock.creds.qq.appId}/group/grp_alpha`,
+      chatId: "grp_alpha",
+      chatKind: "group",
+      action: "qq.group.info",
+    });
+    expect(qqInfoAction.ok).toBe(true);
+    expect(qqInfoAction.result?.group_name).toBe("QQ 核心测试群");
+    // 11253 whitelist restriction gracefully returns null without crashing inbound handling
+    const qqNoPerm = await supervisor.callAction("qq", mock.creds.qq.appId, {
+      scopeKey: `qq/${mock.creds.qq.appId}/group/grp_no_perm`,
+      chatId: "grp_no_perm",
+      chatKind: "group",
+      action: "qq.group.info",
+    });
+    expect(qqNoPerm.ok).toBe(false);
+    expect(qqNoPerm.errorMessage).toContain("11253");
     const fsIn = inboundEvents.find((e) => e.platform === "feishu");
     expect(fsIn?.scopeKey).toContain("omt_thread_9");
     expect(inboundEvents.some((e) => e.platform === "discord" && e.scopeKey?.includes("6001"))).toBe(true);

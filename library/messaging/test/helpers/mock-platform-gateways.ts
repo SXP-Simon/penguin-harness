@@ -676,6 +676,22 @@ export class MockPlatformGateways {
       return;
     }
 
+    const infoMatch = /^\/v2\/groups\/([^/]+)\/info$/.exec(subpath);
+    if (method === "GET" && infoMatch) {
+      const groupId = decodeURIComponent(infoMatch[1]!);
+      this.actions.push({ platform: "qq", action: "qq.group.info", method, path: subpath, body: null });
+      if (groupId === "grp_no_perm") {
+        sendJson(res, 403, { code: 11253, message: "应用无接口访问权限" });
+        return;
+      }
+      sendJson(res, 200, {
+        group_openid: groupId,
+        group_name: groupId === "grp_alpha" ? "QQ 核心测试群" : `QQ 群 ${groupId}`,
+        group_member_num: 12,
+      });
+      return;
+    }
+
     const stateMatch = /^\/v2\/groups\/([^/]+)\/bot_state$/.exec(subpath);
     if (method === "GET" && stateMatch) {
       const groupId = decodeURIComponent(stateMatch[1]!);

@@ -59,6 +59,8 @@ export interface WorldTransportInboundPayload {
   botId: string;
   frame: Record<string, unknown>;
   scopeKey?: string;
+  /** Optional human-readable chat/group name resolved from platform metadata (e.g. QQ `group_name`). */
+  chatLabel?: string;
   interactionId?: string;
   attachments?: WorldHistoryAttachment[];
   /** WeChat iLink per-peer context_token for interactive reply window tracking. */

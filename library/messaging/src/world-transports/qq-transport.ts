@@ -62,6 +62,9 @@ function closeCodeInvalidatesSession(code: number): boolean {
   return code === 4006 || code === 4007 || (code >= 4900 && code <= 4913);
 }
 
+const GROUP_INFO_POSITIVE_TTL_MS = 30 * 60_000;
+const GROUP_INFO_NEGATIVE_TTL_MS = 10 * 60_000;
+
 export class QQWorldTransport implements WorldPlatformTransport {
   readonly platform = "qq" as const;
   readonly botId: string;
@@ -89,6 +92,7 @@ export class QQWorldTransport implements WorldPlatformTransport {
   private awaitingHeartbeatAck = false;
 
   private readonly replySeqByMsgId = new Map<string, number>();
+  private readonly groupNameCache = new Map<string, { name: string | null; expiresAtMs: number }>();
   private markdownRejectedByPlatform = false;
 
   private status: WorldTransportStatusInfo;
@@ -521,14 +525,69 @@ export class QQWorldTransport implements WorldPlatformTransport {
           if (staged) downloaded.push(staged);
         }
 
+        const existingGroupName =
+          !isPrivate && typeof d.group_name === "string" && d.group_name.trim() !== ""
+            ? d.group_name.trim()
+            : undefined;
+        const resolvedGroupName =
+          existingGroupName ?? (!isPrivate ? (await this.fetchGroupName(chatId)) ?? undefined : undefined);
+        const enrichedD =
+          resolvedGroupName && !existingGroupName ? { ...d, group_name: resolvedGroupName } : d;
+
         await this.opts.callbacks.onInbound({
           platform: "qq",
           botId: this.botId,
           scopeKey,
-          frame: { t, d, ...(payload.s !== undefined ? { s: payload.s } : {}) },
+          ...(resolvedGroupName ? { chatLabel: resolvedGroupName } : {}),
+          frame: { t, d: enrichedD, ...(payload.s !== undefined ? { s: payload.s } : {}) },
           ...(downloaded.length > 0 ? { attachments: downloaded } : {}),
         });
       }
+    }
+  }
+
+  /**
+   * Resolves a human-readable QQ group name via `GET /v2/groups/{group_openid}/info`
+   * with positive (30m) and negative (10m, e.g. 11253 whitelist restriction) TTL caching.
+   * Never throws and never blocks inbound message handling.
+   */
+  async fetchGroupName(groupOpenid: string): Promise<string | null> {
+    const key = groupOpenid.trim();
+    if (!key) return null;
+    const now = Date.now();
+    const cached = this.groupNameCache.get(key);
+    if (cached && now < cached.expiresAtMs) {
+      return cached.name;
+    }
+    try {
+      const res = await this.apiRequest<{ group_name?: string; name?: string }>(
+        "GET",
+        `/v2/groups/${encodeURIComponent(key)}/info`,
+      );
+      const rawName =
+        res.ok && res.data
+          ? typeof res.data.group_name === "string"
+            ? res.data.group_name.trim()
+            : typeof res.data.name === "string"
+              ? res.data.name.trim()
+              : ""
+          : "";
+      const name = rawName !== "" ? rawName : null;
+      this.groupNameCache.set(key, {
+        name,
+        expiresAtMs: now + (name ? GROUP_INFO_POSITIVE_TTL_MS : GROUP_INFO_NEGATIVE_TTL_MS),
+      });
+      if (this.groupNameCache.size > 500) {
+        const oldest = this.groupNameCache.keys().next().value;
+        if (oldest !== undefined) this.groupNameCache.delete(oldest);
+      }
+      return name;
+    } catch {
+      this.groupNameCache.set(key, {
+        name: null,
+        expiresAtMs: now + GROUP_INFO_NEGATIVE_TTL_MS,
+      });
+      return null;
     }
   }
 
@@ -725,6 +784,29 @@ export class QQWorldTransport implements WorldPlatformTransport {
     eventId?: string;
   }): Promise<WorldTransportActionResult> {
     try {
+      if (req.action === "qq.group.info") {
+        const res = await this.apiRequest<Record<string, unknown>>(
+          "GET",
+          `/v2/groups/${encodeURIComponent(req.chatId)}/info`,
+        );
+        if (!res.ok) {
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: `qq_group_info_${res.status}`,
+            errorMessage: redactSecrets(
+              `查询 QQ 群信息失败 (HTTP ${res.status})；若返回 11253 表示该机器人暂未开通群信息查询白名单，可在面板直接设置备注名。`,
+              this.secrets,
+            ),
+          };
+        }
+        return {
+          ok: true,
+          action: req.action,
+          result: res.data ?? { group_openid: req.chatId },
+        };
+      }
+
       if (req.action === "qq.group.state") {
         const res = await this.apiRequest<Record<string, unknown>>(
           "GET",
