@@ -4,7 +4,8 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { pluginFixture } from "./plugin-fixture.mjs";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { resolve, join } from "node:path";
@@ -19,7 +20,6 @@ const penguin = resolve(trigger, "packages/cli/dist/penguin.js");
 const cli = resolve(world, "src/cli.mjs");
 const root = await mkdtemp(join(tmpdir(), "world-host-"));
 const home = join(root, "profile");
-const plugin = join(root, "plugin");
 const project = join(home, "projects", "default_project");
 const workspace = join(root, "ws");
 const secret = () => randomBytes(32).toString("hex");
@@ -127,9 +127,7 @@ async function stop() {
 try {
   await mkdir(project, { recursive: true });
   await mkdir(workspace);
-  for (const name of ["dist", "package.json", "ifaces.json"])
-    await cp(new URL("../" + name, import.meta.url), join(plugin, name), { recursive: true });
-  await cp(resolve(world, "src"), join(plugin, "local-world"), { recursive: true });
+  const plugin = await pluginFixture(join(root, "plugin"), world);
   const entry = join(plugin, "dist", "index.js").replaceAll("\\", "/");
   await writeFile(
     join(project, ".project_config.toml"),
@@ -137,6 +135,7 @@ try {
   );
   await boot();
   assert.deepEqual(await run(["hook", "ls"], auth), []);
+  assert.equal((await run(["protocol"], runtime)).major, 1);
   assert.ok((await run(["ls"], runtime)).length);
   // A second manual Worker pointing at the same file but another port cannot consume.
   await assert.rejects(

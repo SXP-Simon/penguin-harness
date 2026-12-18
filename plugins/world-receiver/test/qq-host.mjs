@@ -6,24 +6,22 @@ import { HotResources } from "../../../packages/hmr/src/resources.ts";
 import { FeishuSdkProvider } from "../../../library/messaging/dist/feishu-connector.js";
 import { QQTransportProvider } from "../../../library/messaging/dist/qq-connector.js";
 import { randomBytes } from "node:crypto";
-import { cp, mkdtemp, readFile, rm } from "node:fs/promises";
+import { pluginFixture } from "./plugin-fixture.mjs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { once } from "node:events";
 import { createServer } from "node:net";
 import assert from "node:assert/strict";
 
 export async function host(world, config, run, feishuConfig) {
-  const source = resolve(world, "src");
   const root = await mkdtemp(join(tmpdir(), "receiver-qq-"));
   const resources = new HotResources();
   let tree;
   const saved = { ...process.env };
   try {
-    for (const file of ["package.json", "dist", "ifaces.json"])
-      await cp(new URL("../" + file, import.meta.url), join(root, file), { recursive: true });
-    await cp(source, join(root, "local-world"), { recursive: true });
+    const pluginRoot = await pluginFixture(root, world);
     const probe = createServer();
     probe.listen(0, "127.0.0.1");
     await once(probe, "listening");
@@ -39,11 +37,11 @@ export async function host(world, config, run, feishuConfig) {
       if (v === undefined) delete process.env[k];
       else process.env[k] = JSON.stringify(v);
     }
-    const table = readPluginTable(root);
+    const table = readPluginTable(pluginRoot);
     const platform = JSON.parse(
       await readFile(new URL("../../../packages/server/src/ifaces.json", import.meta.url), "utf8"),
     );
-    const plugin = (await import(pathToFileURL(join(root, "dist/index.js")).href)).default;
+    const plugin = (await import(pathToFileURL(join(pluginRoot, "dist/index.js")).href)).default;
     const manifests = { ...platform.modules, ...table.manifests };
     const ifaces = {
       ifaces: { ...platform.ifaces, ...table.ifaces.ifaces },
