@@ -178,7 +178,12 @@ export function WorldWorkspacePanel({
     }
     setBusy(true);
     try {
-      const created = await api.createSession(projectId, agentId, {}, null);
+      const current = await api.getSession(sessionId, null).catch(() => null);
+      const modelPair =
+        current?.session.provider && current?.session.modelId
+          ? { provider: current.session.provider, modelId: current.session.modelId }
+          : {};
+      const created = await api.createSession(projectId, agentId, modelPair, null);
       const title = `${scope.platformLabel} · ${scope.chatLabel}${scope.topicLabel ? ` / ${scope.topicLabel}` : ""}`;
       await api.patchSession(created.session.sessionId, { title }, null).catch(() => {});
       await createWorldBinding({
@@ -197,10 +202,19 @@ export function WorldWorkspacePanel({
         markdown: true,
         retainHistory: scope.capabilities.localHistoryEnabled,
       });
+      setAvailableSessions((prev) => [
+        { sessionId: created.session.sessionId, title },
+        ...prev.filter((s) => s.sessionId !== created.session.sessionId),
+      ]);
       toastSuccess("已新建专属会话并完成关联");
       await refresh();
     } catch (err) {
-      toastError(friendlyWorldError(err, "新建会话并关联失败，请稍后重试。"));
+      const raw = err instanceof Error ? err.message : "";
+      if (/default model|modelId|provider/i.test(raw)) {
+        toastError("当前项目尚未配置默认模型，请先在项目设置或会话中选择模型后再新建会话。");
+      } else {
+        toastError(friendlyWorldError(err, "新建会话并关联失败，请稍后重试。"));
+      }
     } finally {
       setBusy(false);
     }
@@ -237,7 +251,7 @@ export function WorldWorkspacePanel({
             onChange={setSubView}
             options={[
               { value: "tree", label: "World 资源树", shortLabel: "资源树" },
-              { value: "bindings", label: "会话与整号", shortLabel: "绑定" },
+              { value: "bindings", label: "会话与账号", shortLabel: "绑定" },
               { value: "wizard", label: "多平台向导", shortLabel: "向导" },
             ]}
           />

@@ -497,7 +497,7 @@ function MiniSwitchRow({
 }) {
   return (
     <div className="flex items-center justify-between gap-2 rounded-lg border border-line/60 bg-surface-subtle/40 px-2.5 py-1.5">
-      <span className="text-[11px] text-fg">{label}</span>
+      <span className="whitespace-nowrap text-[11px] text-fg">{label}</span>
       <Switch checked={checked} disabled={disabled} onChange={onChange} />
     </div>
   );

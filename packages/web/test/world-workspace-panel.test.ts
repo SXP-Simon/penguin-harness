@@ -212,7 +212,7 @@ describe("World Workspace Panel inside MessagingPanel", () => {
     await waitFor(() => document.body.textContent?.includes("已授权本机记录，暂未收到新消息") === true);
 
     // View 2: Session & Agent bindings
-    await click(button("会话与整号"));
+    await click(button("会话与账号"));
     await waitFor(() => document.body.textContent?.includes("Agent 绑定整号（自动按群建会话）") === true);
     expect(document.body.textContent).toContain("只发最终回复");
     expect(document.body.textContent).toContain("渲染 Markdown");
