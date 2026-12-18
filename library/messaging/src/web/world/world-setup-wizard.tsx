@@ -1,7 +1,9 @@
 /**
- * Zero-CLI multi-platform onboarding wizard (QQ, Feishu, Telegram, Discord).
- * Guides users through permissions and platform quirks in plain Chinese with an
- * interactive checklist and one-click Bot/Account + optional initial Scope setup.
+ * Unified 3-step Beginner-Friendly Bot Setup Wizard ("添加机器人"):
+ * Driven by `overview.setupGuides?.[platform]` with rich plain-Chinese fallbacks.
+ * Step 1: 选聊天软件 + 直达开放平台获取密钥
+ * Step 2: 填机器人信息（含密钥，仅存本机）+ 先测试连接（实时分阶段诊断）
+ * Step 3: 群聊自动出现说明（免手填群 ID）+ 简单开关 + 可折叠高级离线测试群 + 常见排查
  */
 import { useState } from "react";
 import {
@@ -13,188 +15,393 @@ import {
   Notice,
   Segmented,
   Switch,
+  toastError,
+  toastSuccess,
 } from "@prismshadow/penguin-ui";
-import type { WorldOnMode, WorldPlatform } from "../../world-vocabulary";
-import type { CreateWorldAccountPayload, CreateWorldBindingPayload } from "./world-api";
+import type {
+  WorldDiagnosticResult,
+  WorldOverviewResponse,
+  WorldPlatformSetupGuide,
+} from "../../world-vocabulary";
+import {
+  friendlyWorldError,
+  testWorldAccountConnection,
+  type CreateWorldAccountPayload,
+  type CreateWorldBindingPayload,
+  type WorldAccountCredentialsInput,
+} from "./world-api";
+import { WorldDiagnosticCard } from "./world-diagnostic-card";
 
 type WizardPlatform = "qq" | "feishu" | "telegram" | "discord";
 
-interface PlatformGuide {
-  id: WizardPlatform;
-  name: string;
-  tagline: string;
-  botIdLabel: string;
-  botIdPlaceholder: string;
-  scopeExampleLabel: string;
-  scopePlaceholder: string;
-  defaultOn: WorldOnMode;
-  capabilities: string[];
-  friendlyHint: string;
-  checklist: { id: string; title: string; detail: string }[];
-}
-
-const PLATFORM_GUIDES: Readonly<Record<WizardPlatform, PlatformGuide>> = {
+const FALLBACK_GUIDES: Readonly<Record<WizardPlatform, WorldPlatformSetupGuide>> = {
   qq: {
-    id: "qq",
-    name: "QQ",
-    tagline: "支持私聊与群聊 @ 回复，适合日常中文群协同",
-    botIdLabel: "QQ 机器人 App ID",
-    botIdPlaceholder: "例如：102030405",
-    scopeExampleLabel: "首个群聊名称（可选）",
-    scopePlaceholder: "例如：产品讨论群",
-    defaultOn: "mention",
-    capabilities: ["仅 @ 唤醒", "被动回复窗口", "语音参考转写"],
-    friendlyHint:
-      "QQ 群聊默认仅在被 @ 时唤醒；回复需在平台被动回复有效时间内送达，建议开启「只发最终回复」以节省额度。",
+    displayName: "QQ",
+    tagline: "支持 QQ 群里被 @ 回复与私聊，最适合日常中文群聊协同",
+    helpUrl: "https://q.qq.com/",
+    helpLabel: "前往开放平台获取密钥 ↗",
+    supportsQrScan: true,
+    quickstartSteps: [
+      "打开 QQ 开放平台创建一个机器人，复制 App ID 和 App Secret",
+      "把 App ID 和 App Secret 填在下面，点「先测试连接」确认没填错",
+      "保存后把机器人拉进 QQ 群并 @ 它说句话，群就会自动出现在列表里",
+    ],
+    fields: [
+      {
+        key: "appId",
+        label: "QQ 机器人 App ID",
+        placeholder: "例如：102030405",
+        hint: "一串数字，在 QQ 开放平台 → 开发设置中复制",
+        required: true,
+      },
+      {
+        key: "appSecret",
+        label: "QQ 机器人 App Secret（密钥）",
+        placeholder: "粘贴 App Secret",
+        hint: "仅保存在本机，用于让你的电脑登录机器人",
+        required: false,
+        secret: true,
+      },
+    ],
     checklist: [
       {
         id: "qq-app",
-        title: "已在 QQ 开放平台创建机器人并拿到 App ID",
-        detail: "也可先在左侧「通道配置」使用扫码接入，免手工复制密钥。",
+        title: "已拿到 QQ 机器人的 App ID 与 App Secret",
+        detail: "在 QQ 开放平台 → 开发设置页面即可查看。",
       },
       {
         id: "qq-group",
-        title: "已将机器人拉入目标测试群或开启沙箱私聊",
-        detail: "在群里 @ 机器人发一条消息即可自动激活对话窗口。",
+        title: "已把机器人加进测试群或沙箱环境",
+        detail: "加群后在群里 @ 机器人发一句“你好”即可自动发现该群。",
       },
     ],
+    troubleshooting: [
+      {
+        symptom: "群里 @ 机器人没有反应",
+        cause: "机器人还未加入沙箱群，或 App Secret 填写有误。",
+        fix: "点「先测试连接」确认密钥通过，再检查 QQ 开放平台是否已配置测试群。",
+      },
+      {
+        symptom: "提示「回复已过期」",
+        cause: "AI 思考时间超过了 QQ 被动回复的有效时间窗口。",
+        fix: "这是平台规则限制，重新 @ 机器人问一次即可，系统不会乱发消息。",
+      },
+    ],
+    friendlyHint: "QQ 群里只有被 @ 时才会唤醒 AI，平时不会乱插嘴，非常省心。",
+    capabilitiesSummary: ["群内被 @ 回复", "支持语音参考转写", "自动防乱发"],
   },
   feishu: {
-    id: "feishu",
-    name: "飞书",
-    tagline: "长连接免公网域名，支持群聊全量观察与富文本 Markdown 卡片",
-    botIdLabel: "飞书应用 App ID",
-    botIdPlaceholder: "例如：cli_a1b2c3d4e5",
-    scopeExampleLabel: "首个飞书群名称（可选）",
-    scopePlaceholder: "例如：研发同步群",
-    defaultOn: "mention",
-    capabilities: ["支持全量观察", "可主动发送", "Markdown 卡片"],
-    friendlyHint:
-      "飞书使用长连接方式接收事件，无需公网服务器或回调 URL；记得发布应用版本后权限才会生效。",
+    displayName: "飞书",
+    tagline: "长连接免公网服务器，支持群聊全员阅读与漂亮排版回复",
+    helpUrl: "https://open.feishu.cn/app",
+    helpLabel: "前往开放平台获取密钥 ↗",
+    supportsQrScan: false,
+    quickstartSteps: [
+      "在飞书开放平台新建自建应用，添加「机器人」能力，复制 App ID 和 App Secret",
+      "事件接收方式选「使用长连接接收事件」，勾选接收消息事件并发布应用版本",
+      "填好下面信息并测试连接，把机器人拉进飞书群发一句话即可自动出现",
+    ],
+    fields: [
+      {
+        key: "appId",
+        label: "飞书应用 App ID",
+        placeholder: "例如：cli_a1b2c3d4e5",
+        hint: "以 cli_ 开头，在「凭证与基础信息」中复制",
+        required: true,
+      },
+      {
+        key: "appSecret",
+        label: "飞书应用 App Secret（密钥）",
+        placeholder: "粘贴 App Secret",
+        hint: "仅保存在本机，用于建立飞书长连接",
+        required: false,
+        secret: true,
+      },
+    ],
     checklist: [
       {
         id: "fs-bot",
-        title: "已在飞书开放平台开启「机器人」能力",
+        title: "已为应用开启「机器人」能力",
         detail: "应用能力 → 添加机器人。",
       },
       {
         id: "fs-event",
-        title: "已切换为「使用长连接接收事件」并订阅接收消息事件",
-        detail: "事件与回调中勾选 im.message.receive_v1。",
+        title: "已选「长连接接收事件」并订阅接收消息事件",
+        detail: "事件与回调中勾选 im.message.receive_v1，不需要公网域名。",
       },
       {
         id: "fs-perm",
-        title: "已开通读取群聊消息与发送消息权限并发布新版本",
-        detail: "未发布版本时机器人无法收到群消息。",
+        title: "已开通收发群消息权限并发布了应用版本",
+        detail: "改完权限记得点一次「创建版本并发布」才会生效。",
       },
     ],
+    troubleshooting: [
+      {
+        symptom: "连接正常但群里说话没反应",
+        cause: "修改权限或事件订阅后忘记发布新版本。",
+        fix: "回到飞书开放平台 → 版本管理与发布，发布一个新版本即可。",
+      },
+    ],
+    friendlyHint: "飞书使用长连接收消息，不需要买云服务器，在自己电脑上就能直接用。",
+    capabilitiesSummary: ["免公网长连接", "可主动发消息", "漂亮卡片排版"],
   },
   telegram: {
-    id: "telegram",
-    name: "Telegram",
-    tagline: "支持私聊、超级群组与论坛话题（Forum Topics）分话题路由",
-    botIdLabel: "Telegram Bot ID（令牌冒号前的数字）",
-    botIdPlaceholder: "例如：7412345678",
-    scopeExampleLabel: "首个群组或话题名称（可选）",
-    scopePlaceholder: "例如：社区交流群",
-    defaultOn: "mention",
-    capabilities: ["支持话题分流", "可主动发送", "群内全量观察可选"],
-    friendlyHint:
-      "如果希望机器人在群里不被 @ 也能观察上下文，请务必在 @BotFather 中关闭群组隐私模式（发送 /setprivacy 选择 Disable）。",
+    displayName: "Telegram",
+    tagline: "支持私聊、群组以及论坛话题（Topics）分话题聊天",
+    helpUrl: "https://t.me/BotFather",
+    helpLabel: "前往 @BotFather 获取密钥 ↗",
+    supportsQrScan: false,
+    quickstartSteps: [
+      "在 Telegram 里找 @BotFather 发 /newbot，拿到一串 Bot Token",
+      "把 Bot Token 粘贴到下面（会自动识别机器人 ID），点「先测试连接」",
+      "保存后把机器人拉进群聊发一句话，群聊或话题就会自动出现",
+    ],
+    fields: [
+      {
+        key: "botToken",
+        label: "Telegram Bot Token（密钥）",
+        placeholder: "例如：7412345678:AAHxxxxxxx",
+        hint: "冒号前面的数字就是 Bot ID，填完会自动提取，仅保存在本机",
+        required: true,
+        secret: true,
+      },
+      {
+        key: "botId",
+        label: "Bot ID（可留空，自动从 Token 提取）",
+        placeholder: "例如：7412345678",
+        hint: "如果你暂时不填 Token，也可以只填 Bot ID 先保存配置",
+        required: false,
+      },
+    ],
     checklist: [
       {
         id: "tg-father",
-        title: "已通过 @BotFather 创建机器人并获取 Bot Token",
-        detail: "在「通道配置」填入 Token 后即可建立连接。",
+        title: "已通过 @BotFather 创建机器人并拿到 Bot Token",
+        detail: "格式为「一串数字:一串字母」。",
       },
       {
         id: "tg-privacy",
-        title: "如需群内全量观察，已在 @BotFather 关闭隐私模式（/setprivacy → Disable）",
-        detail: "未关闭时机器人只能收到被 @ 或命令消息。",
-      },
-      {
-        id: "tg-topic",
-        title: "如需使用论坛话题，已确认群组开启 Topics 功能",
-        detail: "World 资源树可按话题分别挂载到不同会话。",
+        title: "想让机器人看群里所有消息？在 @BotFather 关掉隐私模式",
+        detail: "发 /setprivacy 选择 Disable；不关也完全能用 @ 机器人。",
       },
     ],
+    troubleshooting: [
+      {
+        symptom: "群里不 @ 时机器人看不到消息",
+        cause: "Telegram 默认开启了群组隐私模式。",
+        fix: "给 @BotFather 发送 /setprivacy 并选 Disable，再把机器人重新拉进群。",
+      },
+    ],
+    friendlyHint: "支持 Telegram 论坛群按话题分别配不同 AI 对话，讨论互不串台。",
+    capabilitiesSummary: ["支持论坛话题", "可主动发消息", "Token 自动识别 ID"],
   },
   discord: {
-    id: "discord",
-    name: "Discord",
-    tagline: "支持服务器频道与子线程（Thread）精确挂载，适合社区与研发频道",
-    botIdLabel: "Discord Application ID",
-    botIdPlaceholder: "例如：123456789012345678",
-    scopeExampleLabel: "首个频道名称（可选）",
-    scopePlaceholder: "例如：#general",
-    defaultOn: "mention",
-    capabilities: ["支持子线程", "可主动发送", "支持全量观察"],
-    friendlyHint:
-      "Discord 机器人必须开启 Message Content Intent 才能读取普通消息正文，否则收到的群消息内容将为空。",
+    displayName: "Discord",
+    tagline: "支持服务器频道与子线程（Thread），适合社区和研发小组",
+    helpUrl: "https://discord.com/developers/applications",
+    helpLabel: "前往开放平台获取密钥 ↗",
+    supportsQrScan: false,
+    quickstartSteps: [
+      "在 Discord Developer Portal 新建应用，进入 Bot 页面复制 Token 和 Application ID",
+      "务必打开 Message Content Intent 开关，让机器人能读懂群消息文字",
+      "填好下面信息测试连接，邀请进服务器后在频道发句话就会自动出现",
+    ],
+    fields: [
+      {
+        key: "appId",
+        label: "Discord Application ID",
+        placeholder: "例如：123456789012345678",
+        hint: "在 General Information 页面复制 Application ID",
+        required: true,
+      },
+      {
+        key: "botToken",
+        label: "Discord Bot Token（密钥）",
+        placeholder: "粘贴 Bot Token",
+        hint: "在 Bot 页面点 Reset Token 获取，仅保存在本机",
+        required: false,
+        secret: true,
+      },
+    ],
     checklist: [
       {
         id: "dc-intent",
-        title: "已在 Discord Developer Portal 开启 Message Content Intent",
+        title: "已打开 Message Content Intent 开关",
         detail: "Bot → Privileged Gateway Intents → 勾选 Message Content Intent。",
       },
       {
         id: "dc-perm",
-        title: "邀请链接已授予 View Channels、Send Messages 与 Read Message History 权限",
-        detail: "如需在 Thread 回复，请同时勾选 Send Messages in Threads。",
+        title: "邀请机器人时勾选了查看频道、发送消息和读取历史权限",
+        detail: "如果在子线程里聊天，也记得勾选 Send Messages in Threads。",
       },
     ],
+    troubleshooting: [
+      {
+        symptom: "机器人在线但收到的消息内容是空的",
+        cause: "忘记在 Discord 开发者后台打开 Message Content Intent。",
+        fix: "打开 Bot → Privileged Gateway Intents → Message Content Intent 并保存。",
+      },
+    ],
+    friendlyHint: "一定要记得勾选 Message Content Intent，否则 Discord 不会把群消息文字发给机器人。",
+    capabilitiesSummary: ["支持频道与子线程", "可主动发消息", "支持全员阅读"],
   },
 };
 
+function extractBotId(
+  platform: WizardPlatform,
+  values: Record<string, string>,
+): string {
+  const explicit = (values.botId || values.appId || "").trim();
+  if (explicit) return explicit;
+  if (platform === "telegram") {
+    const tok = (values.botToken || values.token || "").trim();
+    const colon = tok.indexOf(":");
+    if (colon > 0) return tok.slice(0, colon).trim();
+  }
+  return "";
+}
+
+function buildCredentials(
+  platform: WizardPlatform,
+  values: Record<string, string>,
+): WorldAccountCredentialsInput | undefined {
+  const creds: WorldAccountCredentialsInput = {};
+  const appId = (values.appId || "").trim();
+  const appSecret = (values.appSecret || "").trim();
+  const botToken = (values.botToken || values.token || "").trim();
+  if (appId) creds.appId = appId;
+  if (appSecret) creds.appSecret = appSecret;
+  if (botToken) {
+    if (platform === "telegram" || platform === "discord") {
+      creds.botToken = botToken;
+      creds.token = botToken;
+    } else {
+      creds.token = botToken;
+    }
+  }
+  return Object.keys(creds).length > 0 ? creds : undefined;
+}
+
 export function WorldSetupWizard({
+  overview,
   sessionId,
   agents,
   defaultAgentId,
   busy,
   onCreateAccount,
   onCreateInitialBinding,
+  onSwitchToLegacyChannels,
   onDone,
 }: {
+  overview?: WorldOverviewResponse;
   sessionId: string;
   agents: ReadonlyArray<{ agentId: string; name?: string | null }>;
   defaultAgentId: string;
   busy: boolean;
   onCreateAccount: (payload: CreateWorldAccountPayload) => Promise<void>;
   onCreateInitialBinding: (payload: CreateWorldBindingPayload) => Promise<void>;
+  onSwitchToLegacyChannels?: () => void;
   onDone: () => void;
 }) {
   const [platform, setPlatform] = useState<WizardPlatform>("qq");
-  const [botId, setBotId] = useState("");
+  const [fieldValues, setFieldValues] = useState<Record<string, string>>({});
   const [botLabel, setBotLabel] = useState("");
   const [agentId, setAgentId] = useState(defaultAgentId || agents[0]?.agentId || "default_agent");
-  const [autoSession, setAutoSession] = useState(true);
+  const [autoSession, setAutoSession] = useState(false);
   const [retainHistory, setRetainHistory] = useState(false);
   const [initialChatLabel, setInitialChatLabel] = useState("");
   const [initialTopicLabel, setInitialTopicLabel] = useState("");
   const [checked, setChecked] = useState<Record<string, boolean>>({});
+  const [testing, setTesting] = useState(false);
+  const [diagnostic, setDiagnostic] = useState<WorldDiagnosticResult | null>(null);
 
-  const guide = PLATFORM_GUIDES[platform];
+  const serverGuide = overview?.setupGuides?.[platform];
+  const fallbackGuide = FALLBACK_GUIDES[platform];
+  const guide: WorldPlatformSetupGuide = {
+    ...fallbackGuide,
+    ...(serverGuide ?? {}),
+    fields:
+      serverGuide?.fields && serverGuide.fields.length > 0
+        ? serverGuide.fields
+        : fallbackGuide.fields,
+    checklist:
+      serverGuide?.checklist && serverGuide.checklist.length > 0
+        ? serverGuide.checklist
+        : fallbackGuide.checklist,
+    troubleshooting:
+      serverGuide?.troubleshooting && serverGuide.troubleshooting.length > 0
+        ? serverGuide.troubleshooting
+        : fallbackGuide.troubleshooting,
+    quickstartSteps:
+      serverGuide?.quickstartSteps && serverGuide.quickstartSteps.length > 0
+        ? serverGuide.quickstartSteps
+        : fallbackGuide.quickstartSteps,
+    capabilitiesSummary:
+      serverGuide?.capabilitiesSummary && serverGuide.capabilitiesSummary.length > 0
+        ? serverGuide.capabilitiesSummary
+        : fallbackGuide.capabilitiesSummary,
+  };
+
+  const resolvedBotId = extractBotId(platform, fieldValues);
   const checkedCount = guide.checklist.filter((item) => checked[item.id]).length;
   const allChecked = checkedCount === guide.checklist.length;
-  const canSubmit = botId.trim() !== "" && agentId.trim() !== "" && !busy;
+  const canSubmit = resolvedBotId !== "" && agentId.trim() !== "" && !busy;
+
+  const handlePlatformChange = (next: WizardPlatform) => {
+    setPlatform(next);
+    setDiagnostic(null);
+  };
+
+  const handleTestConnection = async () => {
+    if (!resolvedBotId) {
+      toastError("请先填写机器人 ID 或密钥，再点击测试连接。");
+      return;
+    }
+    setTesting(true);
+    try {
+      const credentials = buildCredentials(platform, fieldValues);
+      const res = await testWorldAccountConnection({
+        platform,
+        botId: resolvedBotId,
+        botLabel: botLabel.trim() || `${guide.displayName} 机器人`,
+        agentId: agentId.trim(),
+        ...(credentials ? { credentials } : {}),
+      });
+      setDiagnostic(res);
+      if (res.ok) {
+        toastSuccess("连接测试通过！");
+      } else {
+        toastError(res.fixHint || res.summary);
+      }
+    } catch (err) {
+      toastError(friendlyWorldError(err, "连接测试失败，请检查填写内容后重试。"));
+    } finally {
+      setTesting(false);
+    }
+  };
 
   const handleSubmit = async () => {
-    const cleanBotId = botId.trim();
-    const cleanLabel = botLabel.trim() || `${guide.name} 机器人 (${cleanBotId})`;
+    const cleanBotId = resolvedBotId;
+    const cleanLabel = botLabel.trim() || `${guide.displayName} 机器人 (${cleanBotId})`;
+    const credentials = buildCredentials(platform, fieldValues);
+
     await onCreateAccount({
       platform,
       botId: cleanBotId,
       botLabel: cleanLabel,
       agentId: agentId.trim(),
       autoSession,
-      defaultOn: guide.defaultOn,
+      defaultOn: "mention",
       defaultBack: platform === "qq" ? "reply" : "send",
       retainHistory,
       enabled: true,
+      sessionId,
+      ...(credentials ? { credentials } : {}),
       config: {
         checklistCompleted: allChecked,
       },
     });
+
     if (initialChatLabel.trim() !== "") {
       const chatSlug = initialChatLabel.trim().replace(/\s+/g, "-");
       const topic = initialTopicLabel.trim();
@@ -209,7 +416,7 @@ export function WorldSetupWizard({
         chatKind: "group",
         chatLabel: initialChatLabel.trim(),
         ...(topic ? { topicLabel: topic } : {}),
-        on: guide.defaultOn,
+        on: "mention",
         observe: false,
         back: platform === "qq" ? "reply" : "send",
         emit: "final",
@@ -218,21 +425,24 @@ export function WorldSetupWizard({
         retainHistory,
       });
     }
-    setBotId("");
+
+    setFieldValues({});
     setBotLabel("");
     setInitialChatLabel("");
     setInitialTopicLabel("");
+    setDiagnostic(null);
     onDone();
   };
 
   return (
     <div className="space-y-3">
-      <div className="space-y-1.5">
-        <div className="text-xs font-medium text-fg-subtle">第一步：选择要接入的即时通讯平台</div>
+      {/* Step 1: Choose platform */}
+      <div className="space-y-2 rounded-xl border border-line bg-surface p-3">
+        <div className="text-xs font-semibold text-fg">第 1 步：选聊天软件</div>
         <Segmented<WizardPlatform>
           cols={4}
           value={platform}
-          onChange={setPlatform}
+          onChange={handlePlatformChange}
           options={[
             { value: "qq", label: "QQ" },
             { value: "feishu", label: "飞书" },
@@ -240,100 +450,160 @@ export function WorldSetupWizard({
             { value: "discord", label: "Discord" },
           ]}
         />
-      </div>
 
-      <div className="space-y-2 rounded-xl border border-line bg-surface-subtle/50 p-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="text-sm font-medium text-fg">{guide.name} 接入指南</div>
+        <div className="space-y-2 rounded-lg border border-line/70 bg-surface-subtle/50 p-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-fg">{guide.displayName} 接入说明</span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {guide.helpUrl && (
+                <a
+                  href={guide.helpUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center rounded-control border border-line bg-surface px-2 py-1 text-[11px] font-medium text-accent hover:bg-surface-subtle"
+                >
+                  {guide.helpLabel || "前往开放平台获取密钥 ↗"}
+                </a>
+              )}
+            </div>
+          </div>
+
+          <p className="text-xs leading-relaxed text-fg-subtle">{guide.tagline}</p>
+
           <div className="flex flex-wrap gap-1">
-            {guide.capabilities.map((cap) => (
+            {guide.capabilitiesSummary.map((cap) => (
               <Badge key={cap} tone="neutral" size="sm">
                 {cap}
               </Badge>
             ))}
           </div>
-        </div>
-        <p className="text-xs text-fg-muted">{guide.tagline}</p>
-        <Notice tone="info">{guide.friendlyHint}</Notice>
-      </div>
 
-      <div className="space-y-2 rounded-xl border border-line bg-surface p-3">
-        <div className="flex items-center justify-between">
-          <div className="text-xs font-medium text-fg">第二步：权限与能力核对清单</div>
-          <Badge tone={allChecked ? "success" : "attention"} size="sm">
-            已完成 {checkedCount} / {guide.checklist.length}
-          </Badge>
-        </div>
-        <div className="space-y-2">
-          {guide.checklist.map((item) => (
-            <label
-              key={item.id}
-              className="flex cursor-pointer items-start gap-2 rounded-lg border border-line/60 bg-surface-subtle/40 px-2.5 py-2 text-xs hover:bg-surface-subtle"
-            >
-              <Checkbox
-                checked={checked[item.id] === true}
-                onChange={(next) =>
-                  setChecked((prev) => ({ ...prev, [item.id]: next }))
-                }
-              />
-              <div className="min-w-0">
-                <div className="font-medium text-fg">{item.title}</div>
-                <div className="mt-0.5 text-[11px] text-fg-muted">{item.detail}</div>
-              </div>
-            </label>
-          ))}
-        </div>
-      </div>
+          <Notice tone="info">{guide.friendlyHint}</Notice>
 
-      <div className="space-y-2.5 rounded-xl border border-line bg-surface p-3">
-        <div className="text-xs font-medium text-fg">第三步：填写机器人与默认挂载策略（无需命令行）</div>
-
-        <div className="space-y-1">
-          <FieldLabel required>{guide.botIdLabel}</FieldLabel>
-          <Input
-            value={botId}
-            onChange={(e) => setBotId(e.target.value)}
-            placeholder={guide.botIdPlaceholder}
-          />
-        </div>
-
-        <div className="space-y-1">
-          <FieldLabel>机器人显示名称</FieldLabel>
-          <Input
-            value={botLabel}
-            onChange={(e) => setBotLabel(e.target.value)}
-            placeholder={`例如：我的 ${guide.name} 助理`}
-          />
-        </div>
-
-        <div className="space-y-1">
-          <FieldLabel required>默认负责的智能体（Agent）</FieldLabel>
-          {agents.length > 0 ? (
-            <select
-              value={agentId}
-              onChange={(e) => setAgentId(e.target.value)}
-              className="h-8 w-full rounded-control border border-line bg-surface px-2.5 text-xs text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
-            >
-              {agents.map((a) => (
-                <option key={a.agentId} value={a.agentId}>
-                  {a.name ? `${a.name} (${a.agentId})` : a.agentId}
-                </option>
-              ))}
-            </select>
-          ) : (
-            <Input
-              value={agentId}
-              onChange={(e) => setAgentId(e.target.value)}
-              placeholder="例如：default_agent"
-            />
+          {guide.supportsQrScan && onSwitchToLegacyChannels && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line/60 bg-surface px-2.5 py-1.5 text-[11px]">
+              <span className="text-fg-muted">想免填密钥直接扫码？</span>
+              <button
+                type="button"
+                onClick={onSwitchToLegacyChannels}
+                className="font-medium text-accent hover:underline"
+              >
+                切到「旧版单会话通道」扫码 →
+              </button>
+            </div>
           )}
+
+          {/* Compact collapsible permission checklist */}
+          <details className="rounded-lg border border-line/60 bg-surface px-2.5 py-1.5 text-xs">
+            <summary className="flex cursor-pointer select-none items-center justify-between gap-2 font-medium text-fg-subtle">
+              <span>准备清单（勾选确认不踩坑）</span>
+              <Badge tone={allChecked ? "success" : "attention"} size="sm">
+                已完成 {checkedCount} / {guide.checklist.length}
+              </Badge>
+            </summary>
+            <div className="mt-2 space-y-1.5">
+              {guide.checklist.map((item) => (
+                <label
+                  key={item.id}
+                  className="flex cursor-pointer items-start gap-2 rounded-lg border border-line/60 bg-surface-subtle/40 px-2 py-1.5 text-xs hover:bg-surface-subtle"
+                >
+                  <Checkbox
+                    checked={checked[item.id] === true}
+                    onChange={(next) =>
+                      setChecked((prev) => ({ ...prev, [item.id]: next }))
+                    }
+                  />
+                  <div className="min-w-0">
+                    <div className="font-medium text-fg">{item.title}</div>
+                    <div className="mt-0.5 text-[11px] text-fg-muted">{item.detail}</div>
+                  </div>
+                </label>
+              ))}
+            </div>
+          </details>
         </div>
+      </div>
+
+      {/* Step 2: Fill credentials & test connection */}
+      <div className="space-y-2.5 rounded-xl border border-line bg-surface p-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="text-xs font-semibold text-fg">第 2 步：填机器人信息并测一测</div>
+          <span className="text-[11px] text-fg-muted">密钥只保存在本机电脑，安全不外泄</span>
+        </div>
+
+        {guide.fields.map((field) => (
+          <div key={field.key} className="space-y-1">
+            <FieldLabel required={field.required}>{field.label}</FieldLabel>
+            <Input
+              type={field.secret ? "password" : "text"}
+              value={fieldValues[field.key] ?? ""}
+              onChange={(e) =>
+                setFieldValues((prev) => ({ ...prev, [field.key]: e.target.value }))
+              }
+              placeholder={field.placeholder}
+            />
+            {field.hint && <div className="text-[11px] text-fg-muted">{field.hint}</div>}
+          </div>
+        ))}
+
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          <div className="space-y-1">
+            <FieldLabel>给机器人起个好记的名字</FieldLabel>
+            <Input
+              value={botLabel}
+              onChange={(e) => setBotLabel(e.target.value)}
+              placeholder={`例如：我的 ${guide.displayName} 助手`}
+            />
+          </div>
+
+          <div className="space-y-1">
+            <FieldLabel required>由哪个 AI 助手（Agent）来回复</FieldLabel>
+            {agents.length > 0 ? (
+              <select
+                value={agentId}
+                onChange={(e) => setAgentId(e.target.value)}
+                className="h-8 w-full rounded-control border border-line bg-surface px-2.5 text-xs text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+              >
+                {agents.map((a) => (
+                  <option key={a.agentId} value={a.agentId}>
+                    {a.name ? `${a.name} (${a.agentId})` : a.agentId}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <Input
+                value={agentId}
+                onChange={(e) => setAgentId(e.target.value)}
+                placeholder="例如：default_agent"
+              />
+            )}
+          </div>
+        </div>
+
+        {/* Inline Staged Diagnostic Test */}
+        <WorldDiagnosticCard
+          botLabel={botLabel.trim() || `${guide.displayName} 新机器人`}
+          diagnostic={diagnostic}
+          testing={testing}
+          testButtonLabel="先测试连接"
+          onRunTest={() => void handleTestConnection()}
+        />
+      </div>
+
+      {/* Step 3: Auto-discover groups + simple switches */}
+      <div className="space-y-2.5 rounded-xl border border-line bg-surface p-3">
+        <div className="text-xs font-semibold text-fg">第 3 步：群聊怎么自动出现？</div>
+
+        <Notice tone="info">
+          <strong>不用手填复杂的群 ID！</strong>
+          保存后把机器人拉进群发一句话，那个群就会自动出现在「我的机器人与群」里（默认不会乱插嘴，等你绑定对话后才会开始回复）。
+        </Notice>
 
         <div className="flex items-center justify-between gap-2 rounded-lg border border-line/70 bg-surface-subtle/40 px-2.5 py-2">
           <div className="min-w-0">
-            <div className="text-xs font-medium text-fg">自动按群新建独立会话</div>
+            <div className="text-xs font-medium text-fg">新群自动开独立对话</div>
             <div className="text-[11px] text-fg-muted">
-              开启后，每当新群聊或私聊接入该机器人时，自动为该群创建隔离会话。
+              关闭时更安全（新群先等你确认再回复）；开启后每拉进一个新群会自动新建专属对话。
             </div>
           </div>
           <Switch checked={autoSession} onChange={setAutoSession} />
@@ -341,39 +611,71 @@ export function WorldSetupWizard({
 
         <div className="flex items-center justify-between gap-2 rounded-lg border border-line/70 bg-surface-subtle/40 px-2.5 py-2">
           <div className="min-w-0">
-            <div className="text-xs font-medium text-fg">默认开启本机消息历史</div>
+            <div className="text-xs font-medium text-fg">默认保存本机聊天记录</div>
             <div className="text-[11px] text-fg-muted">
-              默认关闭以保护隐私；仅在你需要本机回顾局部聊天上下文时开启。
+              默认关闭以保护隐私；打开后会在本机电脑保存最近聊天记录方便回看。
             </div>
           </div>
           <Switch checked={retainHistory} onChange={setRetainHistory} />
         </div>
 
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-          <div className="space-y-1">
-            <FieldLabel>{guide.scopeExampleLabel}</FieldLabel>
-            <Input
-              value={initialChatLabel}
-              onChange={(e) => setInitialChatLabel(e.target.value)}
-              placeholder={guide.scopePlaceholder}
-            />
+        {/* Collapsible offline test group creation */}
+        <details className="rounded-lg border border-line/60 bg-surface-subtle/30 px-2.5 py-2 text-xs">
+          <summary className="cursor-pointer select-none font-medium text-fg-subtle">
+            高级：先提前建一个测试群（离线体验用）
+          </summary>
+          <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <div className="space-y-1">
+              <FieldLabel>测试群名称（可选）</FieldLabel>
+              <Input
+                value={initialChatLabel}
+                onChange={(e) => setInitialChatLabel(e.target.value)}
+                placeholder="例如：产品讨论群"
+              />
+            </div>
+            <div className="space-y-1">
+              <FieldLabel>话题 / 子线程（可选）</FieldLabel>
+              <Input
+                value={initialTopicLabel}
+                onChange={(e) => setInitialTopicLabel(e.target.value)}
+                placeholder="例如：发布讨论"
+              />
+            </div>
           </div>
-          <div className="space-y-1">
-            <FieldLabel>话题 / 子线程（可选）</FieldLabel>
-            <Input
-              value={initialTopicLabel}
-              onChange={(e) => setInitialTopicLabel(e.target.value)}
-              placeholder="例如：发布讨论"
-            />
-          </div>
-        </div>
+        </details>
 
         <div className="flex items-center justify-end gap-2 pt-1">
-          <Button variant="primary" size="sm" disabled={!canSubmit} onClick={() => void handleSubmit()}>
-            {busy ? "正在保存…" : "完成接入并启用"}
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={!canSubmit}
+            onClick={() => void handleSubmit()}
+          >
+            {busy ? "正在保存…" : "保存并启用机器人"}
           </Button>
         </div>
       </div>
+
+      {/* Collapsible Troubleshooting */}
+      {guide.troubleshooting.length > 0 && (
+        <details className="rounded-xl border border-line/80 bg-surface-subtle/40 px-3 py-2 text-xs">
+          <summary className="cursor-pointer select-none font-medium text-fg-subtle">
+            常见卡壳问题排查（{guide.troubleshooting.length} 条）
+          </summary>
+          <div className="mt-2 space-y-2">
+            {guide.troubleshooting.map((item, idx) => (
+              <div
+                key={`${item.symptom}-${idx}`}
+                className="space-y-0.5 rounded-lg border border-line/60 bg-surface p-2 text-[11px]"
+              >
+                <div className="font-medium text-fg">❓ {item.symptom}</div>
+                <div className="text-fg-muted">原因：{item.cause}</div>
+                <div className="text-fg-subtle">解决办法：{item.fix}</div>
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
     </div>
   );
 }

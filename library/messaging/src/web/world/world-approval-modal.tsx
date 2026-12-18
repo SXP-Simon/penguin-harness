@@ -1,7 +1,8 @@
 /**
  * Local visual approval modal for World actions:
  * cross-group sharing, group reopen authorization, and external file send approval.
- * Presents human-readable impact scope and one-click Approve / Reject controls.
+ * Presents human-readable impact scope, versioned concurrency protection, and a
+ * prominent post-approval confirmation banner with one-click jump to the new session.
  */
 import { useState } from "react";
 import { Badge, Button, EmptyState, Input, Modal, Notice } from "@prismshadow/penguin-ui";
@@ -19,10 +20,35 @@ const STATUS_META = {
   rejected: { label: "已拒绝", tone: "neutral" },
 } as const;
 
+const PLATFORM_NAMES: Record<string, string> = {
+  qq: "QQ",
+  feishu: "飞书",
+  telegram: "Telegram",
+  discord: "Discord",
+  wechat: "微信",
+};
+
+function formatFriendlyScope(scopeKey?: string): string {
+  if (!scopeKey) return "";
+  const parts = scopeKey.split("/").filter(Boolean);
+  if (parts.length < 4) return scopeKey;
+  const platform = PLATFORM_NAMES[parts[0]!] ?? parts[0]!;
+  const kind = parts[2] === "private" ? "私聊" : "群聊";
+  const chat = parts[3]!;
+  const topic = parts[4] === "topic" && parts[5] ? ` / 话题 ${parts[5]}` : "";
+  return `${platform} · ${kind} ${chat}${topic}`;
+}
+
 export interface ApprovalResolveMeta {
   note?: string;
   viewVersion: number;
   interactionId: string;
+}
+
+export interface ApprovedResultNotice {
+  title: string;
+  summary: string;
+  newSessionId?: string;
 }
 
 export function WorldApprovalModal({
@@ -30,6 +56,9 @@ export function WorldApprovalModal({
   approvals,
   busyId,
   conflictBanner,
+  lastApprovedResult,
+  onDismissApprovedResult,
+  onOpenSession,
   onClearConflict,
   onRefresh,
   onClose,
@@ -39,6 +68,9 @@ export function WorldApprovalModal({
   approvals: readonly WorldApprovalRecord[];
   busyId: string | null;
   conflictBanner?: string | null;
+  lastApprovedResult?: ApprovedResultNotice | null;
+  onDismissApprovedResult?: () => void;
+  onOpenSession?: (sessionId: string) => void;
   onClearConflict?: () => void;
   onRefresh?: () => Promise<void>;
   onClose: () => void;
@@ -53,7 +85,11 @@ export function WorldApprovalModal({
   const pending = approvals.filter((a) => a.status === "pending");
   const resolved = approvals.filter((a) => a.status !== "pending");
 
-  const makeInteractionId = (approvalId: string, decision: "approve" | "reject", viewVersion: number) =>
+  const makeInteractionId = (
+    approvalId: string,
+    decision: "approve" | "reject",
+    viewVersion: number,
+  ) =>
     `ui_${approvalId}_v${viewVersion}_${decision}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 
   const handleRefresh = async () => {
@@ -92,8 +128,46 @@ export function WorldApprovalModal({
       }
     >
       <div className="space-y-3">
+        {lastApprovedResult && (
+          <div className="space-y-2.5 rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-3">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0 space-y-1">
+                <div className="text-sm font-semibold text-emerald-700 dark:text-emerald-300">
+                  ✅ 操作已批准生效
+                </div>
+                <div className="text-xs font-medium text-fg">{lastApprovedResult.title}</div>
+                <div className="text-xs leading-relaxed text-fg-subtle">
+                  {lastApprovedResult.summary}
+                </div>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => onDismissApprovedResult?.()}
+              >
+                继续留在这里
+              </Button>
+              {lastApprovedResult.newSessionId && onOpenSession && (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={() => {
+                    onOpenSession(lastApprovedResult.newSessionId!);
+                    onDismissApprovedResult?.();
+                    onClose();
+                  }}
+                >
+                  打开新会话 →
+                </Button>
+              )}
+            </div>
+          </div>
+        )}
+
         <Notice tone="info">
-          涉及跨群共享消息、单群重新开启授权或向外部群聊发送文件时，系统会先暂停并在此请求你的本机确认。
+          遇到跨群转发消息、给群重新开新对话或向外发送文件时，系统会先停下来请你点一下确认，不会擅自执行。
         </Notice>
 
         {conflictBanner && (
@@ -150,13 +224,22 @@ export function WorldApprovalModal({
                   <p className="text-xs leading-relaxed text-fg">{item.summary}</p>
 
                   <div className="rounded-lg border border-line/80 bg-surface px-2.5 py-2 text-xs">
-                    <div className="font-medium text-fg-subtle">影响范围说明</div>
+                    <div className="font-medium text-fg-subtle">批准后会发生什么</div>
                     <div className="mt-1 leading-relaxed text-fg">{item.impact}</div>
                     {(item.sourceScopeKey || item.targetScopeKey) && (
                       <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-fg-muted">
-                        {item.sourceScopeKey && <span>来源：{item.sourceScopeKey}</span>}
+                        <span>涉及空间：</span>
+                        {item.sourceScopeKey && (
+                          <span title={item.sourceScopeKey}>
+                            {formatFriendlyScope(item.sourceScopeKey)}
+                          </span>
+                        )}
                         {item.sourceScopeKey && item.targetScopeKey && <span>→</span>}
-                        {item.targetScopeKey && <span>目标：{item.targetScopeKey}</span>}
+                        {item.targetScopeKey && (
+                          <span title={item.targetScopeKey}>
+                            {formatFriendlyScope(item.targetScopeKey)}
+                          </span>
+                        )}
                       </div>
                     )}
                   </div>
@@ -166,7 +249,7 @@ export function WorldApprovalModal({
                     onChange={(e) =>
                       setNotes((prev) => ({ ...prev, [item.id]: e.target.value }))
                     }
-                    placeholder="可选：填写审批备注（仅本机留档）"
+                    placeholder="可选：留一句备注（仅保存在本机）"
                     disabled={acting}
                   />
 

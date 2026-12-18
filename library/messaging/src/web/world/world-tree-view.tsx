@@ -1,9 +1,11 @@
 /**
- * World Resource Tree View:
- * Expandable 3-level hierarchy: Bot Account -> Group / Channel / DM -> Topic (Thread).
- * Each node shows plain Chinese capability badges (仅 @ / 全量观察 / 可主动发送 / 本地历史开关).
- * Selecting a node opens its authorized local message history viewer, one-click purge,
- * and one-click "关联已有会话" or "新建会话并关联" actions.
+ * Compact Split-Pane Bot & Group Workbench ("我的机器人与群"):
+ * - Collapsible tree / single-row dropdown switcher for tight bottom split-pane docks.
+ * - Highlights auto-discovered unbound real groups ("刚发现 · 待绑定") with first message
+ *   preview, whitelist safety hint, and one-click session bind buttons.
+ * - 4-tab Selected Scope Inspector (概览与连接 | 关联对话 | 本机记录 | 投递状态) to eliminate
+ *   cramped nested vertical scrolling.
+ * - Integrates the dsh-im-style Staged Connection Diagnostic Card with one-click live test.
  */
 import { useEffect, useMemo, useState } from "react";
 import {
@@ -11,6 +13,7 @@ import {
   Button,
   EmptyState,
   Notice,
+  Segmented,
   Skeleton,
   Switch,
   toastError,
@@ -19,6 +22,7 @@ import {
 import type {
   WorldBotInfo,
   WorldDeliveryRecord,
+  WorldDiagnosticResult,
   WorldOverviewResponse,
   WorldScopeMessagesResponse,
   WorldScopeNode,
@@ -30,8 +34,10 @@ import {
   getScopeMessages,
   purgeScopeMessages,
   setScopeHistoryPolicy,
+  testWorldAccountConnection,
   type CreateWorldBindingPayload,
 } from "./world-api";
+import { WorldDiagnosticCard } from "./world-diagnostic-card";
 
 interface ChatGroup {
   chatKey: string;
@@ -39,6 +45,8 @@ interface ChatGroup {
   chatKind: "private" | "group";
   scopes: WorldScopeNode[];
 }
+
+type InspectorTab = "overview" | "sessions" | "history" | "deliveries";
 
 const BOT_TONE = {
   connected: "success",
@@ -54,6 +62,7 @@ export function WorldTreeView({
   busy,
   onBindSession,
   onCreateSessionAndBind,
+  onOpenSession,
   onRefresh,
   onOpenWizard,
 }: {
@@ -63,23 +72,65 @@ export function WorldTreeView({
   busy: boolean;
   onBindSession: (payload: CreateWorldBindingPayload) => Promise<void>;
   onCreateSessionAndBind: (scope: WorldScopeNode) => Promise<void>;
+  onOpenSession?: (sessionId: string) => void;
   onRefresh: () => Promise<void>;
   onOpenWizard: () => void;
 }) {
+  const [treeCollapsed, setTreeCollapsed] = useState(false);
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>("overview");
   const [expandedBots, setExpandedBots] = useState<Record<string, boolean>>({});
   const [expandedChats, setExpandedChats] = useState<Record<string, boolean>>({});
   const [selectedScopeKey, setSelectedScopeKey] = useState<string | null>(
     overview.scopes[0]?.scopeKey ?? null,
   );
+  const [selectedBotKey, setSelectedBotKey] = useState<string | null>(
+    overview.bots[0] ? `${overview.bots[0].platform}:${overview.bots[0].botId}` : null,
+  );
   const [targetSessionId, setTargetSessionId] = useState<string>(currentSessionId);
   const [historyData, setHistoryData] = useState<WorldScopeMessagesResponse | null>(null);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyBusy, setHistoryBusy] = useState(false);
+  const [testingBotKey, setTestingBotKey] = useState<string | null>(null);
+  const [localDiagnostics, setLocalDiagnostics] = useState<Record<string, WorldDiagnosticResult>>({});
 
   const selectedScope = useMemo(
     () => overview.scopes.find((s) => s.scopeKey === selectedScopeKey) ?? overview.scopes[0] ?? null,
     [overview.scopes, selectedScopeKey],
   );
+
+  const activeBot: WorldBotInfo | null = useMemo(() => {
+    if (selectedScope) {
+      return (
+        overview.bots.find(
+          (b) => b.platform === selectedScope.platform && b.botId === selectedScope.botId,
+        ) ?? null
+      );
+    }
+    if (selectedBotKey) {
+      return (
+        overview.bots.find((b) => `${b.platform}:${b.botId}` === selectedBotKey) ??
+        overview.bots[0] ??
+        null
+      );
+    }
+    return overview.bots[0] ?? null;
+  }, [overview.bots, selectedBotKey, selectedScope]);
+
+  const activeBotKey = activeBot ? `${activeBot.platform}:${activeBot.botId}` : null;
+  const activeDiagnostic: WorldDiagnosticResult | null = activeBotKey
+    ? (localDiagnostics[activeBotKey] ??
+      overview.diagnosticsByBot?.[activeBotKey] ??
+      activeBot?.lastDiagnostic ??
+      null)
+    : null;
+
+  const sessionTitleById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const s of availableSessions) {
+      if (s.title) map.set(s.sessionId, s.title);
+    }
+    return map;
+  }, [availableSessions]);
 
   const deliveriesByScope = useMemo(() => {
     const map = new Map<string, WorldDeliveryRecord[]>();
@@ -141,16 +192,40 @@ export function WorldTreeView({
     });
   }, [overview.bots, overview.scopes]);
 
+  const handleTestBot = async (bot: WorldBotInfo) => {
+    const key = `${bot.platform}:${bot.botId}`;
+    setTestingBotKey(key);
+    try {
+      const res = await testWorldAccountConnection({
+        platform: bot.platform,
+        botId: bot.botId,
+        botLabel: bot.label,
+        ...(bot.agentId ? { agentId: bot.agentId } : {}),
+      });
+      setLocalDiagnostics((prev) => ({ ...prev, [key]: res }));
+      if (res.ok) {
+        toastSuccess("连接检测通过，机器人状态正常");
+      } else {
+        toastError(res.fixHint || res.summary);
+      }
+      await onRefresh();
+    } catch (err) {
+      toastError(friendlyWorldError(err, "连接检测暂时不可用，请稍后重试。"));
+    } finally {
+      setTestingBotKey(null);
+    }
+  };
+
   const toggleHistory = async (scope: WorldScopeNode, retain: boolean) => {
     setHistoryBusy(true);
     try {
       await setScopeHistoryPolicy(scope.scopeKey, { retain });
-      toastSuccess(retain ? "已为该空间开启本机局部历史" : "已关闭该空间的本机历史记录");
+      toastSuccess(retain ? "已开启本机聊天记录" : "已关闭本机聊天记录");
       await onRefresh();
       const refreshed = await getScopeMessages(scope.scopeKey, { limit: 30 });
       setHistoryData(refreshed);
     } catch (err) {
-      toastError(friendlyWorldError(err, "更新本机历史设置失败，请稍后重试。"));
+      toastError(friendlyWorldError(err, "更新本机记录开关失败，请稍后重试。"));
     } finally {
       setHistoryBusy(false);
     }
@@ -165,14 +240,14 @@ export function WorldTreeView({
       const refreshed = await getScopeMessages(scope.scopeKey, { limit: 30 });
       setHistoryData(refreshed);
     } catch (err) {
-      toastError(friendlyWorldError(err, "清空本机记录失败，请稍后重试。"));
+      toastError(friendlyWorldError(err, "清空记录失败，请稍后重试。"));
     } finally {
       setHistoryBusy(false);
     }
   };
 
-  const handleAttachExisting = async (scope: WorldScopeNode) => {
-    const sid = targetSessionId || currentSessionId;
+  const handleAttachExisting = async (scope: WorldScopeNode, explicitSessionId?: string) => {
+    const sid = explicitSessionId || targetSessionId || currentSessionId;
     await onBindSession({
       scopeKey: scope.scopeKey,
       sessionId: sid,
@@ -195,11 +270,11 @@ export function WorldTreeView({
     return (
       <div className="space-y-3">
         <EmptyState
-          title="还没有接入任何聊天机器人"
-          description="点击下方按钮，按向导 1 分钟接入 QQ、飞书、Telegram 或 Discord，无需输入命令行。"
+          title="还没有添加任何聊天机器人"
+          description="点下方按钮，按 3 步引导接入 QQ、飞书、Telegram 或 Discord，完全不用敲命令。"
           action={
             <Button variant="primary" size="sm" onClick={onOpenWizard}>
-              前往多平台接入向导
+              + 添加第一个机器人
             </Button>
           }
         />
@@ -207,87 +282,165 @@ export function WorldTreeView({
     );
   }
 
+  const historyCount =
+    historyData?.count ?? selectedScope?.capabilities.localHistoryCount ?? 0;
+
   return (
-    <div className="space-y-3">
-      {/* Level 1-3 Tree */}
-      <div className="space-y-2">
-        {tree.map(({ bot, chats }) => {
-          const bKey = `${bot.platform}:${bot.botId}`;
-          const botOpen = expandedBots[bKey] ?? true;
-          return (
-            <div key={bKey} className="rounded-xl border border-line bg-surface-subtle/40">
-              <button
-                type="button"
-                onClick={() => setExpandedBots((p) => ({ ...p, [bKey]: !botOpen }))}
-                className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-surface-subtle/80"
+    <div className="space-y-2.5">
+      {/* Compact switcher & fold bar for split-pane comfort */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line/80 bg-surface-subtle/40 px-2.5 py-1.5">
+        {treeCollapsed ? (
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+            <span className="shrink-0 text-[11px] font-medium text-fg-subtle">当前查看：</span>
+            {overview.scopes.length > 0 ? (
+              <select
+                aria-label="当前查看的群聊或私聊"
+                value={selectedScope?.scopeKey ?? ""}
+                onChange={(e) => setSelectedScopeKey(e.target.value)}
+                className="h-7 min-w-[10rem] flex-1 rounded-control border border-line bg-surface px-2 text-xs text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
               >
-                <div className="flex min-w-0 items-center gap-2">
-                  <span className="text-xs text-fg-muted">{botOpen ? "▾" : "▸"}</span>
-                  <Badge tone="info" size="sm">
-                    {bot.platformLabel}
-                  </Badge>
-                  <span className="truncate text-xs font-medium text-fg">{bot.label}</span>
-                  {bot.autoSession && (
-                    <Badge tone="neutral" size="sm">
-                      自动建会话
+                {overview.scopes.map((s) => (
+                  <option key={s.scopeKey} value={s.scopeKey}>
+                    [{s.platformLabel}] {s.chatLabel}
+                    {s.topicLabel ? ` / ${s.topicLabel}` : ""}
+                    {s.discovered ? "（刚发现 · 待绑定）" : ""}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <select
+                aria-label="当前查看的机器人"
+                value={activeBotKey ?? ""}
+                onChange={(e) => setSelectedBotKey(e.target.value)}
+                className="h-7 min-w-[10rem] flex-1 rounded-control border border-line bg-surface px-2 text-xs text-fg"
+              >
+                {overview.bots.map((b) => (
+                  <option key={`${b.platform}:${b.botId}`} value={`${b.platform}:${b.botId}`}>
+                    [{b.platformLabel}] {b.label}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+        ) : (
+          <span className="text-xs font-medium text-fg-subtle">
+            全部机器人与群（{overview.bots.length} 个机器人 · {overview.scopes.length} 个对话空间）
+          </span>
+        )}
+
+        <div className="flex items-center gap-1.5">
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => setTreeCollapsed((v) => !v)}
+          >
+            {treeCollapsed ? "展开全部机器人与群" : "收起列表，专心看详情"}
+          </Button>
+          <Button variant="secondary" size="sm" onClick={onOpenWizard}>
+            + 添加机器人
+          </Button>
+        </div>
+      </div>
+
+      {/* Expandable 3-level Bot -> Group -> Topic tree */}
+      {!treeCollapsed && (
+        <div className="space-y-2">
+          {tree.map(({ bot, chats }) => {
+            const bKey = `${bot.platform}:${bot.botId}`;
+            const botOpen = expandedBots[bKey] ?? true;
+            const botDiag =
+              localDiagnostics[bKey] ?? overview.diagnosticsByBot?.[bKey] ?? bot.lastDiagnostic;
+            return (
+              <div key={bKey} className="rounded-xl border border-line bg-surface-subtle/40">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedBotKey(bKey);
+                    setExpandedBots((p) => ({ ...p, [bKey]: !botOpen }));
+                  }}
+                  className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-surface-subtle/80"
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span className="text-xs text-fg-muted">{botOpen ? "▾" : "▸"}</span>
+                    <Badge tone="info" size="sm">
+                      {bot.platformLabel}
                     </Badge>
-                  )}
-                </div>
-                <Badge tone={BOT_TONE[bot.state]} size="sm">
-                  {bot.statusLabel}
-                </Badge>
-              </button>
+                    <span className="truncate text-xs font-medium text-fg">{bot.label}</span>
+                    {bot.autoSession && (
+                      <Badge tone="neutral" size="sm">
+                        新群自动开对话
+                      </Badge>
+                    )}
+                    {botDiag && (
+                      <Badge
+                        tone={
+                          botDiag.status === "healthy"
+                            ? "success"
+                            : botDiag.status === "warning"
+                              ? "attention"
+                              : "danger"
+                        }
+                        size="sm"
+                      >
+                        {botDiag.statusLabel}
+                      </Badge>
+                    )}
+                  </div>
+                  <Badge tone={BOT_TONE[bot.state]} size="sm">
+                    {bot.statusLabel}
+                  </Badge>
+                </button>
 
-              {botOpen && (
-                <div className="space-y-1.5 border-t border-line/70 px-2.5 py-2">
-                  <div className="px-1 text-[11px] leading-relaxed text-fg-muted">{bot.hint}</div>
+                {botOpen && (
+                  <div className="space-y-1.5 border-t border-line/70 px-2.5 py-2">
+                    <div className="px-1 text-[11px] leading-relaxed text-fg-muted">{bot.hint}</div>
 
-                  {chats.length === 0 ? (
-                    <div className="rounded-lg border border-dashed border-line px-2.5 py-2 text-xs text-fg-muted">
-                      暂未发现群聊或私聊空间；在对应平台向机器人发一条消息，或前往「会话与整号」手动挂载。
-                    </div>
-                  ) : (
-                    chats.map((chat) => {
-                      const hasTopics = chat.scopes.some((s) => Boolean(s.topicLabel));
-                      const chatOpen = expandedChats[chat.chatKey] ?? true;
+                    {chats.length === 0 ? (
+                      <div className="rounded-lg border border-dashed border-line px-2.5 py-2 text-xs text-fg-muted">
+                        还没有收到群聊或私聊消息。把机器人拉进群发一句话，那个群就会自动出现在这里！
+                      </div>
+                    ) : (
+                      chats.map((chat) => {
+                        const hasTopics = chat.scopes.some((s) => Boolean(s.topicLabel));
+                        const chatOpen = expandedChats[chat.chatKey] ?? true;
 
-                      if (!hasTopics && chat.scopes.length === 1) {
-                        const scope = chat.scopes[0]!;
+                        if (!hasTopics && chat.scopes.length === 1) {
+                          const scope = chat.scopes[0]!;
+                          return (
+                            <ScopeTreeRow
+                              key={scope.scopeKey}
+                              scope={scope}
+                              latestDelivery={deliveriesByScope.get(scope.scopeKey)?.[0]}
+                              selected={selectedScope?.scopeKey === scope.scopeKey}
+                              onSelect={() => setSelectedScopeKey(scope.scopeKey)}
+                            />
+                          );
+                        }
+
                         return (
-                          <ScopeTreeRow
-                            key={scope.scopeKey}
-                            scope={scope}
-                            latestDelivery={deliveriesByScope.get(scope.scopeKey)?.[0]}
-                            selected={selectedScope?.scopeKey === scope.scopeKey}
-                            onSelect={() => setSelectedScopeKey(scope.scopeKey)}
-                          />
-                        );
-                      }
-
-                      return (
-                        <div
-                          key={chat.chatKey}
-                          className="rounded-lg border border-line/70 bg-surface/60"
-                        >
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedChats((p) => ({ ...p, [chat.chatKey]: !chatOpen }))
-                            }
-                            className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs hover:bg-surface-subtle/60"
+                          <div
+                            key={chat.chatKey}
+                            className="rounded-lg border border-line/70 bg-surface/60"
                           >
-                            <span className="flex min-w-0 items-center gap-1.5 font-medium text-fg">
-                              <span className="text-fg-muted">{chatOpen ? "▾" : "▸"}</span>
-                              <span>{chat.chatKind === "private" ? "私聊" : "群/频道"}</span>
-                              <span className="truncate">{chat.chatLabel}</span>
-                            </span>
-                            <Badge tone="neutral" size="sm">
-                              {chat.scopes.length} 个话题
-                            </Badge>
-                          </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedChats((p) => ({ ...p, [chat.chatKey]: !chatOpen }))
+                              }
+                              className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs hover:bg-surface-subtle/60"
+                            >
+                              <span className="flex min-w-0 items-center gap-1.5 font-medium text-fg">
+                                <span className="text-fg-muted">{chatOpen ? "▾" : "▸"}</span>
+                                <span>{chat.chatKind === "private" ? "私聊" : "群/频道"}</span>
+                                <span className="truncate">{chat.chatLabel}</span>
+                              </span>
+                              <Badge tone="neutral" size="sm">
+                                {chat.scopes.length} 个话题
+                              </Badge>
+                            </button>
 
-                          {chatOpen && (
-                            <div className="space-y-1 border-t border-line/60 px-2 py-1.5">
+                            {chatOpen && (
+                              <div className="space-y-1 border-t border-line/60 px-2 py-1.5">
                                 {chat.scopes.map((scope) => (
                                   <ScopeTreeRow
                                     key={scope.scopeKey}
@@ -298,22 +451,51 @@ export function WorldTreeView({
                                     onSelect={() => setSelectedScopeKey(scope.scopeKey)}
                                   />
                                 ))}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })
-                  )}
-                </div>
-              )}
-            </div>
-          );
-        })}
-      </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
 
-      {/* Selected Scope Inspector */}
+      {/* Fallback bot inspector when bots exist but no group/DM scope has arrived yet */}
+      {!selectedScope && activeBot && (
+        <div className="space-y-2.5 rounded-xl border border-line bg-surface p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <Badge tone="info" size="sm">
+                {activeBot.platformLabel}
+              </Badge>
+              <span className="text-sm font-medium text-fg">{activeBot.label}</span>
+            </div>
+            <Badge tone={BOT_TONE[activeBot.state]} size="sm">
+              {activeBot.statusLabel}
+            </Badge>
+          </div>
+          <Notice tone="info">
+            把机器人拉进任意群聊发一句话，那个群就会自动出现在上方列表里，不用手填复杂的群 ID。
+          </Notice>
+          <WorldDiagnosticCard
+            botLabel={activeBot.label}
+            botStatusLabel={activeBot.statusLabel}
+            diagnostic={activeDiagnostic}
+            testing={testingBotKey === activeBotKey}
+            onRunTest={() => void handleTestBot(activeBot)}
+          />
+        </div>
+      )}
+
+      {/* Selected Scope 4-Tab Inspector */}
       {selectedScope && (
-        <div className="space-y-3 rounded-xl border border-line bg-surface p-3">
+        <div className="space-y-2.5 rounded-xl border border-line bg-surface p-3">
+          {/* Compact Inspector Title Header */}
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-1.5">
@@ -324,158 +506,347 @@ export function WorldTreeView({
                   {selectedScope.chatLabel}
                   {selectedScope.topicLabel ? ` / ${selectedScope.topicLabel}` : ""}
                 </span>
+                {selectedScope.discovered && (
+                  <Badge tone="attention" variant="solid" size="sm">
+                    刚发现 · 待绑定
+                  </Badge>
+                )}
               </div>
-              <div className="mt-1 text-[11px] text-fg-muted">{selectedScope.hint}</div>
+              <div className="mt-0.5 text-[11px] text-fg-muted">{selectedScope.hint}</div>
             </div>
             <Badge
-              tone={selectedScope.boundSessionIds.length > 0 ? "success" : "neutral"}
+              tone={selectedScope.boundSessionIds.length > 0 ? "success" : "attention"}
               size="sm"
             >
-              已关联 {selectedScope.boundSessionIds.length} 个会话
+              {selectedScope.boundSessionIds.length > 0
+                ? `已绑定 ${selectedScope.boundSessionIds.length} 个对话`
+                : "暂未绑定对话"}
             </Badge>
           </div>
 
-          {/* Compatibility Advisory (if degraded or incompatible) */}
-          {selectedScope.compatibility && selectedScope.compatibility.status !== "compatible" && (
-            <Notice
-              tone={selectedScope.compatibility.status === "incompatible" ? "danger" : "attention"}
-            >
-              <div className="space-y-0.5 text-xs">
-                <div className="font-medium">
-                  {COMPATIBILITY_BADGE_META[selectedScope.compatibility.status].label}：
-                  {selectedScope.compatibility.reason}
-                </div>
-                {selectedScope.compatibility.warnings.length > 1 && (
-                  <div className="text-[11px] opacity-90">
-                    {selectedScope.compatibility.warnings.slice(1).join("；")}
-                  </div>
+          {/* Highlighted Auto-Discovered Unbound Group Action Card */}
+          {selectedScope.discovered && (
+            <div className="space-y-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <span className="font-semibold text-fg">发现新的真实群聊，等你分配 AI 对话</span>
+                {selectedScope.lastSeenAt && (
+                  <span className="text-[11px] text-fg-muted">
+                    最近发言：{new Date(selectedScope.lastSeenAt).toLocaleTimeString()}
+                  </span>
                 )}
               </div>
-            </Notice>
-          )}
-
-          {/* Recent Delivery State Machine & Pre-Send Check Status */}
-          {selectedDeliveries.length > 0 && (
-            <div className="space-y-1.5 rounded-lg border border-line/70 bg-surface-subtle/40 p-2.5">
-              <div className="text-xs font-medium text-fg">最近投递状态与发送前复核</div>
-              <div className="space-y-1.5">
-                {selectedDeliveries.slice(0, 5).map((d) => {
-                  const meta = DELIVERY_BADGE_META[d.state];
-                  return (
-                    <div
-                      key={d.id}
-                      className="rounded-md border border-line/60 bg-surface px-2 py-1.5 text-xs"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-1.5">
-                        <Badge tone={meta.tone} size="sm">
-                          {meta.label}
-                        </Badge>
-                        <span className="text-[11px] text-fg-muted">
-                          {new Date(d.updatedAt).toLocaleTimeString()}
-                        </span>
-                      </div>
-                      <div className="mt-1 text-[11px] leading-relaxed text-fg-subtle">
-                        {d.reason}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-
-          {/* Session Mount Actions */}
-          <div className="space-y-2 rounded-lg border border-line/70 bg-surface-subtle/40 p-2.5">
-            <div className="text-xs font-medium text-fg">会话关联</div>
-            <div className="flex flex-wrap items-center gap-2">
-              <select
-                value={targetSessionId}
-                onChange={(e) => setTargetSessionId(e.target.value)}
-                className="h-8 min-w-[10rem] flex-1 rounded-control border border-line bg-surface px-2 text-xs text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
-              >
-                <option value={currentSessionId}>当前打开的会话</option>
-                {availableSessions
-                  .filter((s) => s.sessionId !== currentSessionId)
-                  .map((s) => (
-                    <option key={s.sessionId} value={s.sessionId}>
-                      {s.title || s.sessionId}
-                    </option>
-                  ))}
-              </select>
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={busy}
-                onClick={() => void handleAttachExisting(selectedScope)}
-              >
-                关联已有会话
-              </Button>
-              <Button
-                variant="primary"
-                size="sm"
-                disabled={busy}
-                onClick={() => void onCreateSessionAndBind(selectedScope)}
-              >
-                新建会话并关联
-              </Button>
-            </div>
-          </div>
-
-          {/* Local History Section */}
-          <div className="space-y-2 rounded-lg border border-line/70 bg-surface-subtle/40 p-2.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="min-w-0">
-                <div className="text-xs font-medium text-fg">本机消息历史（按空间授权）</div>
-                <div className="text-[11px] text-fg-muted">
-                  仅保存在本机数据库，属于局部记录，并非平台全量历史。
+              {selectedScope.firstMessagePreview && (
+                <div className="rounded-lg border border-line/60 bg-surface px-2.5 py-1.5 text-xs text-fg">
+                  <span className="text-fg-muted">收到的消息：</span>「{selectedScope.firstMessagePreview}」
                 </div>
+              )}
+              <div className="text-[11px] leading-relaxed text-fg-subtle">
+                {selectedScope.whitelistHint ||
+                  "出于安全默认未自动回复，绑定对话后就会开始工作。"}
               </div>
-              <div className="flex items-center gap-2">
-                <Switch
-                  checked={selectedScope.capabilities.localHistoryEnabled}
-                  disabled={historyBusy}
-                  onChange={(next) => void toggleHistory(selectedScope, next)}
-                />
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => void onCreateSessionAndBind(selectedScope)}
+                >
+                  给这个群新建专属对话
+                </Button>
                 <Button
                   variant="secondary"
                   size="sm"
-                  disabled={historyBusy || (historyData?.messages.length ?? 0) === 0}
-                  onClick={() => void handlePurge(selectedScope)}
+                  disabled={busy}
+                  onClick={() => void handleAttachExisting(selectedScope, currentSessionId)}
                 >
-                  清空本地记录
+                  绑定到当前对话
                 </Button>
               </div>
             </div>
+          )}
 
-            {historyLoading ? (
-              <Skeleton className="h-16 w-full" />
-            ) : !selectedScope.capabilities.localHistoryEnabled ? (
-              <Notice tone="info">
-                当前空间的本机历史已关闭，系统不会向磁盘写入任何聊天记录。打开右侧开关后才会记录后续消息。
-              </Notice>
-            ) : !historyData || historyData.messages.length === 0 ? (
-              <div className="rounded-lg border border-dashed border-line bg-surface px-3 py-3 text-center text-xs text-fg-muted">
-                已授权本机记录，暂未收到新消息。
-              </div>
-            ) : (
-              <div className="max-h-48 space-y-1.5 overflow-y-auto rounded-lg border border-line/60 bg-surface p-2">
-                {historyData.messages.map((m) => (
-                  <div
-                    key={m.id}
-                    className="rounded-md bg-surface-subtle/60 px-2 py-1.5 text-xs"
+          {/* 4 Compact Inspector Sub-Tabs */}
+          <Segmented<InspectorTab>
+            cols={4}
+            value={inspectorTab}
+            onChange={setInspectorTab}
+            options={[
+              { value: "overview", label: "概览与连接", shortLabel: "概览" },
+              {
+                value: "sessions",
+                label: `关联对话 (${selectedScope.boundSessionIds.length})`,
+                shortLabel: `对话(${selectedScope.boundSessionIds.length})`,
+              },
+              {
+                value: "history",
+                label: `本机记录 (${historyCount})`,
+                shortLabel: `记录(${historyCount})`,
+              },
+              {
+                value: "deliveries",
+                label: `投递状态 (${selectedDeliveries.length})`,
+                shortLabel: `投递(${selectedDeliveries.length})`,
+              },
+            ]}
+          />
+
+          {/* Tab 1: 概览与连接 */}
+          {inspectorTab === "overview" && (
+            <div className="space-y-2.5">
+              {/* Plain-Chinese capability summary pills */}
+              <div className="flex flex-wrap gap-1.5">
+                <Badge tone={selectedScope.capabilities.observeAll ? "info" : "neutral"} size="sm">
+                  {selectedScope.capabilities.observeAll ? "群里每句都会看" : "仅被 @ 时回复"}
+                </Badge>
+                <Badge
+                  tone={selectedScope.capabilities.proactiveSend ? "success" : "neutral"}
+                  size="sm"
+                >
+                  {selectedScope.capabilities.proactiveSend ? "支持主动发消息" : "支持回复原消息"}
+                </Badge>
+                <Badge
+                  tone={selectedScope.capabilities.localHistoryEnabled ? "info" : "neutral"}
+                  size="sm"
+                >
+                  {selectedScope.capabilities.localHistoryEnabled
+                    ? `本机记录已开（${historyCount} 条）`
+                    : "本机记录未开（保护隐私）"}
+                </Badge>
+                {selectedScope.compatibility && (
+                  <Badge
+                    tone={COMPATIBILITY_BADGE_META[selectedScope.compatibility.status].tone}
+                    size="sm"
                   >
-                    <div className="flex items-center justify-between gap-2 text-[11px] text-fg-muted">
-                      <span className="font-medium text-fg-subtle">
-                        {m.direction === "outbound" ? "机器人回复" : (m.senderLabel || "成员")}
-                      </span>
-                      <span>{new Date(m.createdAtMs).toLocaleTimeString()}</span>
-                    </div>
-                    <div className="mt-0.5 whitespace-pre-wrap break-words text-fg">{m.body}</div>
-                  </div>
-                ))}
+                    {COMPATIBILITY_BADGE_META[selectedScope.compatibility.status].label}
+                  </Badge>
+                )}
               </div>
-            )}
-          </div>
+
+              {/* Compatibility Notice if degraded / incompatible */}
+              {selectedScope.compatibility &&
+                selectedScope.compatibility.status !== "compatible" && (
+                  <Notice
+                    tone={
+                      selectedScope.compatibility.status === "incompatible"
+                        ? "danger"
+                        : "attention"
+                    }
+                  >
+                    <div className="space-y-0.5 text-xs">
+                      <div className="font-medium">
+                        {COMPATIBILITY_BADGE_META[selectedScope.compatibility.status].label}：
+                        {selectedScope.compatibility.reason}
+                      </div>
+                      {selectedScope.compatibility.warnings.length > 1 && (
+                        <div className="text-[11px] opacity-90">
+                          {selectedScope.compatibility.warnings.slice(1).join("；")}
+                        </div>
+                      )}
+                    </div>
+                  </Notice>
+                )}
+
+              {/* Staged Connection Diagnostic Card */}
+              {activeBot && (
+                <WorldDiagnosticCard
+                  botLabel={activeBot.label}
+                  botStatusLabel={activeBot.statusLabel}
+                  diagnostic={activeDiagnostic}
+                  testing={testingBotKey === activeBotKey}
+                  onRunTest={() => void handleTestBot(activeBot)}
+                />
+              )}
+
+              {/* Collapsible Developer Details */}
+              <details className="rounded-lg border border-line/60 bg-surface-subtle/30 px-2.5 py-1.5 text-[11px] text-fg-muted">
+                <summary className="cursor-pointer select-none font-medium text-fg-subtle">
+                  开发者详情
+                </summary>
+                <div className="mt-1.5 space-y-0.5 font-mono">
+                  <div>scopeKey: {selectedScope.scopeKey}</div>
+                  <div>botId: {selectedScope.botId}</div>
+                  <div>platform: {selectedScope.platform}</div>
+                </div>
+              </details>
+            </div>
+          )}
+
+          {/* Tab 2: 关联对话 */}
+          {inspectorTab === "sessions" && (
+            <div className="space-y-2.5">
+              {selectedScope.boundSessionIds.length > 0 ? (
+                <div className="space-y-1.5">
+                  <div className="text-xs font-medium text-fg">已绑定的 AI 对话</div>
+                  <div className="space-y-1.5">
+                    {selectedScope.boundSessionIds.map((sid) => {
+                      const isCurrent = sid === currentSessionId;
+                      const label =
+                        sessionTitleById.get(sid) ??
+                        (isCurrent ? "当前正在查看的对话" : `对话 ${sid.slice(0, 12)}`);
+                      return (
+                        <div
+                          key={sid}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line/70 bg-surface-subtle/40 px-2.5 py-1.5 text-xs"
+                        >
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <span className="truncate font-medium text-fg">{label}</span>
+                            {isCurrent && (
+                              <Badge tone="success" size="sm">
+                                当前对话
+                              </Badge>
+                            )}
+                          </div>
+                          {onOpenSession && (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              onClick={() => onOpenSession(sid)}
+                            >
+                              打开对话 →
+                            </Button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : (
+                <Notice tone="info">
+                  这个群还没有绑定 AI 对话。你可以直接给它新建一个专属对话（互不串话），或者绑定到已有对话。
+                </Notice>
+              )}
+
+              <div className="space-y-2 rounded-lg border border-line/70 bg-surface-subtle/40 p-2.5">
+                <div className="text-xs font-medium text-fg">添加或切换关联对话</div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    aria-label="选择要关联的对话"
+                    value={targetSessionId}
+                    onChange={(e) => setTargetSessionId(e.target.value)}
+                    className="h-8 min-w-[10rem] flex-1 rounded-control border border-line bg-surface px-2 text-xs text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+                  >
+                    <option value={currentSessionId}>当前打开的对话</option>
+                    {availableSessions
+                      .filter((s) => s.sessionId !== currentSessionId)
+                      .map((s) => (
+                        <option key={s.sessionId} value={s.sessionId}>
+                          {s.title || s.sessionId}
+                        </option>
+                      ))}
+                  </select>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={busy}
+                    onClick={() => void handleAttachExisting(selectedScope)}
+                  >
+                    关联已有对话
+                  </Button>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={busy}
+                    onClick={() => void onCreateSessionAndBind(selectedScope)}
+                  >
+                    新建专属对话并关联
+                  </Button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Tab 3: 本机记录 */}
+          {inspectorTab === "history" && (
+            <div className="space-y-2 rounded-lg border border-line/70 bg-surface-subtle/40 p-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-xs font-medium text-fg">保存本机聊天记录</div>
+                  <div className="text-[11px] text-fg-muted">
+                    默认关闭以保护隐私；开启后仅保存在你的电脑本地，方便回看，绝不上传。
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Switch
+                    checked={selectedScope.capabilities.localHistoryEnabled}
+                    disabled={historyBusy}
+                    onChange={(next) => void toggleHistory(selectedScope, next)}
+                  />
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={historyBusy || (historyData?.messages.length ?? 0) === 0}
+                    onClick={() => void handlePurge(selectedScope)}
+                  >
+                    清空记录
+                  </Button>
+                </div>
+              </div>
+
+              {historyLoading ? (
+                <Skeleton className="h-16 w-full" />
+              ) : !selectedScope.capabilities.localHistoryEnabled ? (
+                <Notice tone="info">
+                  当前未保存本机聊天记录。打开上方开关后，之后收到的消息会在这里显示。
+                </Notice>
+              ) : !historyData || historyData.messages.length === 0 ? (
+                <div className="rounded-lg border border-dashed border-line bg-surface px-3 py-3 text-center text-xs text-fg-muted">
+                  已开启本机记录，暂未收到新消息。
+                </div>
+              ) : (
+                <div className="max-h-52 space-y-1.5 overflow-y-auto rounded-lg border border-line/60 bg-surface p-2">
+                  {historyData.messages.map((m) => (
+                    <div
+                      key={m.id}
+                      className="rounded-md bg-surface-subtle/60 px-2 py-1.5 text-xs"
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-fg-muted">
+                        <span className="font-medium text-fg-subtle">
+                          {m.direction === "outbound" ? "机器人回复" : m.senderLabel || "群成员"}
+                        </span>
+                        <span>{new Date(m.createdAtMs).toLocaleTimeString()}</span>
+                      </div>
+                      <div className="mt-0.5 whitespace-pre-wrap break-words text-fg">{m.body}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Tab 4: 投递状态 */}
+          {inspectorTab === "deliveries" && (
+            <div className="space-y-2">
+              {selectedDeliveries.length === 0 ? (
+                <div className="rounded-lg border border-dashed border-line bg-surface-subtle/30 px-3 py-4 text-center text-xs text-fg-muted">
+                  最近还没有发出过回复。机器人回复群消息后，每一条是否送达、有没有被安全拦截都会记在这里。
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  {selectedDeliveries.slice(0, 10).map((d) => {
+                    const meta = DELIVERY_BADGE_META[d.state];
+                    return (
+                      <div
+                        key={d.id}
+                        className="rounded-lg border border-line/70 bg-surface-subtle/40 px-2.5 py-2 text-xs"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <Badge tone={meta.tone} size="sm">
+                            {meta.label}
+                          </Badge>
+                          <span className="text-[11px] text-fg-muted">
+                            {new Date(d.updatedAt).toLocaleTimeString()}
+                          </span>
+                        </div>
+                        <div className="mt-1 text-[11px] leading-relaxed text-fg">
+                          {d.reason || meta.hint}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -505,7 +876,9 @@ function ScopeTreeRow({
       className={`w-full rounded-lg border px-2.5 py-2 text-left transition-colors ${
         selected
           ? "border-accent bg-accent/8"
-          : "border-line/70 bg-surface hover:bg-surface-subtle/80"
+          : scope.discovered
+            ? "border-amber-500/40 bg-amber-500/5 hover:bg-amber-500/10"
+            : "border-line/70 bg-surface hover:bg-surface-subtle/80"
       }`}
     >
       <div className="flex flex-wrap items-center justify-between gap-1.5">
@@ -514,19 +887,27 @@ function ScopeTreeRow({
             ? `# ${scope.topicLabel || "默认话题"}`
             : `${scope.chatKind === "private" ? "私聊" : "群聊"} · ${scope.chatLabel}`}
         </span>
-        <span className="text-[11px] text-fg-muted">{scope.statusLabel}</span>
+        {scope.discovered ? (
+          <Badge tone="attention" variant="solid" size="sm">
+            刚发现 · 待绑定
+          </Badge>
+        ) : (
+          <span className="text-[11px] text-fg-muted">{scope.statusLabel}</span>
+        )}
       </div>
+
+      {scope.discovered && scope.firstMessagePreview && (
+        <div className="mt-1 truncate text-[11px] text-fg-subtle">
+          最新消息：「{scope.firstMessagePreview}」
+        </div>
+      )}
+
       <div className="mt-1.5 flex flex-wrap gap-1">
         <Badge tone={cap.observeAll ? "info" : "neutral"} size="sm">
-          {cap.observeAll ? "全量观察" : "仅 @"}
+          {cap.observeAll ? "每句都看" : "仅被 @"}
         </Badge>
         <Badge tone={cap.proactiveSend ? "success" : "neutral"} size="sm">
-          {cap.proactiveSend ? "可主动发送" : "被动回复"}
-        </Badge>
-        <Badge tone={cap.localHistoryEnabled ? "info" : "neutral"} size="sm">
-          {cap.localHistoryEnabled
-            ? `本地历史已开 (${cap.localHistoryCount})`
-            : "本地历史未开"}
+          {cap.proactiveSend ? "可主动发消息" : "回复原消息"}
         </Badge>
         {compat && compat.status !== "compatible" && (
           <Badge tone={COMPATIBILITY_BADGE_META[compat.status].tone} size="sm">

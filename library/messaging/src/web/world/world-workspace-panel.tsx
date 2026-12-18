@@ -1,11 +1,14 @@
 /**
- * Unified World Workspace Panel ("World 空间与挂载"):
- * Three cohesive product views + local visual approval modal:
- * 1. World 资源树 (Bot -> Chat/Channel/DM -> Topic + local history + one-click session binding)
- * 2. 会话与整号 (Multi-to-many Session Scope routing + Agent whole-account autoSession)
- * 3. 多平台接入向导 (Zero-CLI QQ / Feishu / Telegram / Discord setup + permission checklist)
+ * Unified World Workspace Panel ("聊天机器人"):
+ * Middle-schooler-friendly, compact-dock-ready hub for:
+ * 1. 我的机器人与群 (Compact tree/switcher + auto-discovered unbound groups + 4-tab inspector + connection test)
+ * 2. 回复规则 (Everyday-Chinese wakeup/delivery rules + whole-account auto-session rules)
+ * 3. 模拟试跑 (Side-effect-free simulation with plain-Chinese verdicts)
+ * 4. 添加机器人 (Unified 3-step setup wizard with inline connection diagnostic)
+ * + Local visual approval modal with post-approval jump to the newly created session.
  */
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useInRouterContext, useNavigate } from "react-router";
 import {
   Badge,
   Button,
@@ -31,7 +34,11 @@ import {
   type CreateWorldBindingPayload,
   type PatchWorldBindingPayload,
 } from "./world-api";
-import { WorldApprovalModal, type ApprovalResolveMeta } from "./world-approval-modal";
+import {
+  WorldApprovalModal,
+  type ApprovalResolveMeta,
+  type ApprovedResultNotice,
+} from "./world-approval-modal";
 import { WorldBindingsView } from "./world-bindings-view";
 import { WorldExplainPanel } from "./world-explain-panel";
 import { WorldSetupWizard } from "./world-setup-wizard";
@@ -39,27 +46,94 @@ import { WorldTreeView } from "./world-tree-view";
 
 type WorldSubView = "tree" | "bindings" | "explain" | "wizard";
 
+const GUIDE_STORAGE_KEY = "penguin.world.guide.dismissed";
+
+function readGuideDismissed(): boolean {
+  try {
+    return typeof window !== "undefined" && window.localStorage?.getItem(GUIDE_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeGuideDismissed(dismissed: boolean): void {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return;
+    if (dismissed) {
+      window.localStorage.setItem(GUIDE_STORAGE_KEY, "1");
+    } else {
+      window.localStorage.removeItem(GUIDE_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors in restricted environments.
+  }
+}
+
+/**
+ * Mounted ONLY when inside a React Router tree so `useNavigate()` is always called
+ * unconditionally inside a valid Router context and unit tests outside `<MemoryRouter>`
+ * never throw.
+ */
+function RouterNavigateBridge({
+  navigateRef,
+}: {
+  navigateRef: React.MutableRefObject<((to: string) => void) | null>;
+}) {
+  const navigate = useNavigate();
+  navigateRef.current = (to: string) => {
+    void navigate(to);
+  };
+  return null;
+}
+
 export function WorldWorkspacePanel({
   sessionId,
   active,
   onPendingApprovalsChange,
+  onSwitchToLegacyChannels,
 }: {
   sessionId: string;
   active: boolean;
   onPendingApprovalsChange?: (count: number) => void;
+  onSwitchToLegacyChannels?: () => void;
 }) {
   const { currentProject, agents, currentAgent } = useProject();
+  const inRouter = useInRouterContext();
+  const navigateRef = useRef<((to: string) => void) | null>(null);
+
   const [subView, setSubView] = useState<WorldSubView>("tree");
   const [overview, setOverview] = useState<WorldOverviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [showTechDetails, setShowTechDetails] = useState(false);
+  const [guideDismissed, setGuideDismissed] = useState<boolean>(() => readGuideDismissed());
   const [approvalOpen, setApprovalOpen] = useState(false);
   const [approvalConflict, setApprovalConflict] = useState<string | null>(null);
   const [resolvingApprovalId, setResolvingApprovalId] = useState<string | null>(null);
+  const [lastApprovedResult, setLastApprovedResult] = useState<ApprovedResultNotice | null>(null);
   const [availableSessions, setAvailableSessions] = useState<
     { sessionId: string; title?: string | null }[]
   >([]);
+
+  const openSession = useCallback((targetSessionId: string) => {
+    if (!targetSessionId) return;
+    const targetUrl = `/chat/${encodeURIComponent(targetSessionId)}`;
+    if (navigateRef.current) {
+      navigateRef.current(targetUrl);
+    }
+  }, []);
+
+  const dismissGuide = () => {
+    setGuideDismissed(true);
+    writeGuideDismissed(true);
+  };
+
+  const toggleGuide = () => {
+    const nextDismissed = !guideDismissed;
+    setGuideDismissed(nextDismissed);
+    writeGuideDismissed(nextDismissed);
+  };
 
   const refresh = useCallback(async () => {
     try {
@@ -69,7 +143,7 @@ export function WorldWorkspacePanel({
       const pending = data.approvals.filter((a) => a.status === "pending").length;
       onPendingApprovalsChange?.(pending);
     } catch (err) {
-      setLoadError(friendlyWorldError(err, "暂时无法读取 World 空间状态，请稍后重试。"));
+      setLoadError(friendlyWorldError(err, "暂时无法读取机器人状态，请稍后重试。"));
     } finally {
       setLoading(false);
     }
@@ -98,7 +172,6 @@ export function WorldWorkspacePanel({
     return () => window.clearInterval(timer);
   }, [active, refresh]);
 
-  // Load recent sessions in the current project/agent for the "关联已有会话" selector.
   useEffect(() => {
     void refreshSessions();
   }, [refreshSessions]);
@@ -108,13 +181,13 @@ export function WorldWorkspacePanel({
     try {
       const res = await createWorldBinding(payload);
       if (res.compatibility?.status === "degraded") {
-        toastSuccess(`已关联到目标会话（提醒：${res.compatibility.reason}）`);
+        toastSuccess(`已绑定到对话（提醒：${res.compatibility.reason}）`);
       } else {
-        toastSuccess("已关联到目标会话");
+        toastSuccess("已绑定到目标对话");
       }
       await refresh();
     } catch (err) {
-      toastError(friendlyWorldError(err, "关联会话失败，请检查配置后重试。"));
+      toastError(friendlyWorldError(err, "绑定对话失败，请检查配置后重试。"));
     } finally {
       setBusy(false);
     }
@@ -126,7 +199,7 @@ export function WorldWorkspacePanel({
       await patchWorldBinding(name, patch);
       await refresh();
     } catch (err) {
-      toastError(friendlyWorldError(err, "更新挂载规则失败，请稍后重试。"));
+      toastError(friendlyWorldError(err, "更新回复规则失败，请稍后重试。"));
     } finally {
       setBusy(false);
     }
@@ -136,10 +209,10 @@ export function WorldWorkspacePanel({
     setBusy(true);
     try {
       await deleteWorldBinding(name);
-      toastSuccess("已移除该空间挂载");
+      toastSuccess("已取消该群的对话绑定");
       await refresh();
     } catch (err) {
-      toastError(friendlyWorldError(err, "移除挂载失败，请稍后重试。"));
+      toastError(friendlyWorldError(err, "取消绑定失败，请稍后重试。"));
     } finally {
       setBusy(false);
     }
@@ -149,10 +222,10 @@ export function WorldWorkspacePanel({
     setBusy(true);
     try {
       await createWorldAccount(payload);
-      toastSuccess("已保存机器人整号规则");
+      toastSuccess("已保存机器人配置");
       await refresh();
     } catch (err) {
-      toastError(friendlyWorldError(err, "保存机器人规则失败，请稍后重试。"));
+      toastError(friendlyWorldError(err, "保存机器人失败，请稍后重试。"));
     } finally {
       setBusy(false);
     }
@@ -162,10 +235,10 @@ export function WorldWorkspacePanel({
     setBusy(true);
     try {
       await deleteWorldAccount(name);
-      toastSuccess("已移除机器人整号规则");
+      toastSuccess("已移除机器人配置");
       await refresh();
     } catch (err) {
-      toastError(friendlyWorldError(err, "移除机器人规则失败，请稍后重试。"));
+      toastError(friendlyWorldError(err, "移除机器人失败，请稍后重试。"));
     } finally {
       setBusy(false);
     }
@@ -175,7 +248,7 @@ export function WorldWorkspacePanel({
     const projectId = currentProject?.projectId;
     const agentId = currentAgent?.agentId ?? agents[0]?.agentId;
     if (!projectId || !agentId) {
-      toastError("请先选择一个项目与智能体，再新建会话。");
+      toastError("请先选择一个项目与智能体，再新建专属对话。");
       return;
     }
     setBusy(true);
@@ -208,14 +281,14 @@ export function WorldWorkspacePanel({
         { sessionId: created.session.sessionId, title },
         ...prev.filter((s) => s.sessionId !== created.session.sessionId),
       ]);
-      toastSuccess("已新建专属会话并完成关联");
+      toastSuccess("已为该群新建专属对话并完成绑定");
       await refresh();
     } catch (err) {
       const raw = err instanceof Error ? err.message : "";
       if (/default model|modelId|provider/i.test(raw)) {
-        toastError("当前项目尚未配置默认模型，请先在项目设置或会话中选择模型后再新建会话。");
+        toastError("当前项目尚未配置默认模型，请先在项目设置或对话中选择模型后再新建。");
       } else {
-        toastError(friendlyWorldError(err, "新建会话并关联失败，请稍后重试。"));
+        toastError(friendlyWorldError(err, "新建专属对话失败，请稍后重试。"));
       }
     } finally {
       setBusy(false);
@@ -229,26 +302,28 @@ export function WorldWorkspacePanel({
   ) => {
     setResolvingApprovalId(id);
     setApprovalConflict(null);
+    const matchingApproval = overview?.approvals.find((a) => a.id === id);
     try {
-      const { effect, duplicate } = await resolveWorldApproval(id, decision, {
+      const { approval, effect, duplicate } = await resolveWorldApproval(id, decision, {
         ...(meta?.note ? { note: meta.note } : {}),
         ...(meta?.viewVersion !== undefined ? { viewVersion: meta.viewVersion } : {}),
         ...(meta?.interactionId ? { interactionId: meta.interactionId } : {}),
       });
       if (duplicate) {
-        toastSuccess("该交互已幂等处理完成，无需重复执行");
+        toastSuccess("该操作已经处理过，无需重复执行");
       } else if (decision === "approve") {
-        if (effect?.newSessionId) {
-          toastSuccess(
-            effect.kind === "cross_group_share"
-              ? "已批准并自动切换至新共享会话"
-              : "已批准并自动切换至新会话",
-          );
-        } else if (effect?.summary) {
-          toastSuccess(effect.summary);
-        } else {
-          toastSuccess("已批准该操作");
-        }
+        const title = approval?.title ?? matchingApproval?.title ?? "本机审批操作";
+        const summary =
+          effect?.summary ||
+          (effect?.newSessionId
+            ? "已为该群切换至全新对话，原聊天记录已安全保留。"
+            : "已按你的确认执行完成。");
+        setLastApprovedResult({
+          title,
+          summary,
+          ...(effect?.newSessionId ? { newSessionId: effect.newSessionId } : {}),
+        });
+        toastSuccess(effect?.newSessionId ? "已批准并生成新对话" : summary);
       } else {
         toastSuccess("已拒绝该操作");
       }
@@ -273,35 +348,95 @@ export function WorldWorkspacePanel({
   };
 
   const pendingApprovals =
-    overview?.approvals.filter((a) => a.status === "pending") ?? [];
+    (overview?.approvals ?? []).filter((a) => a.status === "pending");
   const runtime = overview?.runtime;
+  const botCount = overview?.bots?.length ?? runtime?.activeReceivers?.length ?? 0;
+  const serviceOnline = runtime ? runtime.online : overview !== null;
 
   return (
-    <div className="space-y-3">
-      {/* Live World Runtime Status Strip */}
-      {runtime && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line/80 bg-surface-subtle/50 px-2.5 py-1.5 text-xs">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <Badge tone={runtime.online ? "success" : "neutral"} size="sm">
-              {runtime.online
-                ? runtime.worldProtocolMajor !== null
-                  ? `World 运行时在线 · 协议 v${runtime.worldProtocolMajor}`
-                  : "World 运行时在线"
-                : "World 运行时未就绪"}
-            </Badge>
-            <Badge tone="info" size="sm">
-              {runtime.activeReceivers.length} 个机器人通道
-            </Badge>
+    <div className="space-y-2.5">
+      {inRouter && <RouterNavigateBridge navigateRef={navigateRef} />}
+
+      {/* Compact single-row status bar */}
+      <div className="rounded-lg border border-line/80 bg-surface-subtle/50 px-2.5 py-1.5 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1.5 font-medium text-fg">
+              <span
+                className={`inline-block h-2 w-2 rounded-full ${
+                  serviceOnline ? "bg-emerald-500" : "bg-fg-muted/50"
+                }`}
+                aria-hidden="true"
+              />
+              {serviceOnline ? "机器人服务运行中" : "机器人服务未就绪"}
+            </span>
+            <span className="text-[11px] text-fg-muted">
+              {botCount} 个机器人
+              {runtime ? ` · 收 ${runtime.inboundCount} / 发 ${runtime.outboundCount}` : ""}
+            </span>
           </div>
-          <div className="flex items-center gap-1.5 text-[11px] text-fg-muted">
-            <span>收 {runtime.inboundCount}</span>
-            <span>·</span>
-            <span>发 {runtime.outboundCount}</span>
+
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={toggleGuide}
+              className="rounded-md px-1.5 py-0.5 text-[11px] text-fg-subtle hover:bg-surface hover:text-fg"
+            >
+              ? 新手引导
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowTechDetails((v) => !v)}
+              className="rounded-md px-1.5 py-0.5 text-[11px] text-fg-muted hover:bg-surface hover:text-fg"
+            >
+              {showTechDetails ? "收起技术详情" : "技术详情"}
+            </button>
           </div>
+        </div>
+
+        {showTechDetails && (
+          <div className="mt-1.5 flex flex-wrap items-center gap-2 border-t border-line/60 pt-1.5 text-[11px] text-fg-muted">
+            <span>
+              World 协议 v{runtime?.worldProtocolMajor ?? 1} ·{" "}
+              {runtime?.worldFeatures.length ?? 0} 项能力
+            </span>
+            {runtime && (
+              <span>· 活跃通道 {runtime.activeReceivers.length}</span>
+            )}
+            {runtime && (
+              <span>· 规则 {runtime.bindingCount} 条</span>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Dismissible 3-step beginner onboarding card */}
+      {!guideDismissed && (
+        <div className="space-y-2 rounded-xl border border-accent/30 bg-accent/5 p-2.5 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-semibold text-fg">3 步看懂怎么用</span>
+            <Button variant="secondary" size="sm" onClick={dismissGuide}>
+              我知道了，先收起
+            </Button>
+          </div>
+          <ol className="space-y-1 text-[11px] leading-relaxed text-fg-subtle">
+            <li>
+              <strong className="text-fg">① 添加机器人：</strong>
+              选 QQ / 飞书 / Telegram / Discord，填好密钥并点「测试连接」
+            </li>
+            <li>
+              <strong className="text-fg">② 群里发句话：</strong>
+              把机器人拉进群发一条消息，群聊就会自动出现在下面（默认不会乱插嘴）
+            </li>
+            <li>
+              <strong className="text-fg">③ 给群配对话：</strong>
+              每个群可以配一个独立 AI 对话互不串话，也可以多个群共用一个
+            </li>
+          </ol>
         </div>
       )}
 
-      {/* Header action strip + Pending Approval indicator */}
+      {/* 4 plain-Chinese sub-tabs + Pending Approval button */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="min-w-0 flex-1">
           <Segmented<WorldSubView>
@@ -309,10 +444,10 @@ export function WorldWorkspacePanel({
             value={subView}
             onChange={setSubView}
             options={[
-              { value: "tree", label: "World 资源树", shortLabel: "资源树" },
-              { value: "bindings", label: "会话与账号", shortLabel: "绑定" },
-              { value: "explain", label: "路由预演", shortLabel: "预演" },
-              { value: "wizard", label: "多平台向导", shortLabel: "向导" },
+              { value: "tree", label: "我的机器人与群", shortLabel: "机器人与群" },
+              { value: "bindings", label: "回复规则", shortLabel: "规则" },
+              { value: "explain", label: "模拟试跑", shortLabel: "试跑" },
+              { value: "wizard", label: "添加机器人", shortLabel: "添加" },
             ]}
           />
         </div>
@@ -335,7 +470,7 @@ export function WorldWorkspacePanel({
         <Notice tone="attention">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span>
-              有 {pendingApprovals.length} 项敏感操作（跨群共享 / 重开授权 / 文件发送）正等待你的本机确认。
+              有 {pendingApprovals.length} 项敏感操作（跨群共享 / 重开对话 / 发送文件）正等待你点确认。
             </span>
             <Button variant="primary" size="sm" onClick={() => setApprovalOpen(true)}>
               立即审核
@@ -361,6 +496,7 @@ export function WorldWorkspacePanel({
               busy={busy}
               onBindSession={handleCreateBinding}
               onCreateSessionAndBind={handleCreateSessionAndBind}
+              onOpenSession={openSession}
               onRefresh={refresh}
               onOpenWizard={() => setSubView("wizard")}
             />
@@ -370,6 +506,7 @@ export function WorldWorkspacePanel({
             <WorldBindingsView
               overview={overview}
               sessionId={sessionId}
+              availableSessions={availableSessions}
               agents={agents}
               defaultAgentId={currentAgent?.agentId ?? agents[0]?.agentId ?? "default_agent"}
               busy={busy}
@@ -378,6 +515,7 @@ export function WorldWorkspacePanel({
               onDeleteBinding={handleDeleteBinding}
               onCreateAccount={handleCreateAccount}
               onDeleteAccount={handleDeleteAccount}
+              onOpenSession={openSession}
             />
           )}
 
@@ -385,12 +523,14 @@ export function WorldWorkspacePanel({
 
           {subView === "wizard" && (
             <WorldSetupWizard
+              overview={overview}
               sessionId={sessionId}
               agents={agents}
               defaultAgentId={currentAgent?.agentId ?? agents[0]?.agentId ?? "default_agent"}
               busy={busy}
               onCreateAccount={handleCreateAccount}
               onCreateInitialBinding={handleCreateBinding}
+              onSwitchToLegacyChannels={onSwitchToLegacyChannels}
               onDone={() => setSubView("tree")}
             />
           )}
@@ -402,11 +542,15 @@ export function WorldWorkspacePanel({
         approvals={overview?.approvals ?? []}
         busyId={resolvingApprovalId}
         conflictBanner={approvalConflict}
+        lastApprovedResult={lastApprovedResult}
+        onDismissApprovedResult={() => setLastApprovedResult(null)}
+        onOpenSession={openSession}
         onClearConflict={() => setApprovalConflict(null)}
         onRefresh={refresh}
         onClose={() => {
           setApprovalOpen(false);
           setApprovalConflict(null);
+          setLastApprovedResult(null);
         }}
         onResolve={handleResolveApproval}
       />

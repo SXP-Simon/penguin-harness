@@ -1,11 +1,11 @@
 /**
- * Session & Agent Binding View:
- * - Multi-to-many Scope <-> Session routing controls for the open Session:
- *   收消息策略（仅观察 / 被 @ 唤醒 / 全量）、回复投递（不自动发 / 回复原处 / 独立输出）、
- *   输出节奏（只发最终回复 / 逐条发送）、每行一条、渲染 Markdown、本机历史开关。
- * - Agent-to-Bot whole-account auto-session configuration cards (Agent 绑定整号，自动按群建会话).
+ * Plain-Chinese Reply Rules View ("回复规则"):
+ * - Everyday explanations & examples for every wakeup / delivery / cadence option.
+ * - One-click "打开对话 →" jump button on each binding card.
+ * - Raw `scopeKey` tucked cleanly inside a collapsed "技术详情" disclosure.
+ * - Whole-account auto-session rule cards for assigning an entire bot to an Agent.
  */
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import {
   Badge,
   Button,
@@ -22,7 +22,6 @@ import type {
   WorldBindingRecord,
   WorldChatKind,
   WorldEmitMode,
-  WorldOnMode,
   WorldOverviewResponse,
   WorldPlatform,
 } from "../../world-vocabulary";
@@ -44,6 +43,23 @@ const PLATFORM_LABELS: Readonly<Record<WorldPlatform, string>> = {
   wechat: "微信",
 };
 
+const TRIGGER_HELP: Readonly<Record<InboundTriggerChoice, string>> = {
+  observe: "只看不插嘴，适合让 AI 默默记住群聊背景，等你手动来问。",
+  mention: "推荐：有人在群里 @ 机器人才会说话，平时完全不打扰大家。",
+  all: "群里每一句话 AI 都会接话，适合 1 对 1 私聊或专属小群。",
+};
+
+const BACK_HELP: Readonly<Record<WorldBackMode, string>> = {
+  off: "只在你的电脑对话里生成答案，不自动发回群里。",
+  reply: "引用对方的那条消息直接回复，大家一眼知道在回谁。",
+  send: "作为一条新的独立消息直接发到群里。",
+};
+
+const EMIT_HELP: Readonly<Record<WorldEmitMode, string>> = {
+  final: "等 AI 彻底想好、写完完整回答再一次发出去（最省心）。",
+  each: "AI 每思考出一段就立刻发一条，适合长任务实时播报。",
+};
+
 function triggerChoiceOf(b: WorldBindingRecord): InboundTriggerChoice {
   if (b.observe && b.on === "off") return "observe";
   if (b.on === "all") return "all";
@@ -53,6 +69,7 @@ function triggerChoiceOf(b: WorldBindingRecord): InboundTriggerChoice {
 export function WorldBindingsView({
   overview,
   sessionId,
+  availableSessions = [],
   agents,
   defaultAgentId,
   busy,
@@ -61,9 +78,11 @@ export function WorldBindingsView({
   onDeleteBinding,
   onCreateAccount,
   onDeleteAccount,
+  onOpenSession,
 }: {
   overview: WorldOverviewResponse;
   sessionId: string;
+  availableSessions?: ReadonlyArray<{ sessionId: string; title?: string | null }>;
   agents: ReadonlyArray<{ agentId: string; name?: string | null }>;
   defaultAgentId: string;
   busy: boolean;
@@ -72,9 +91,20 @@ export function WorldBindingsView({
   onDeleteBinding: (name: string) => Promise<void>;
   onCreateAccount: (payload: CreateWorldAccountPayload) => Promise<void>;
   onDeleteAccount: (name: string) => Promise<void>;
+  onOpenSession?: (sessionId: string) => void;
 }) {
+  const [showAllSessions, setShowAllSessions] = useState(false);
   const sessionBindings = overview.bindings.filter((b) => b.sessionId === sessionId);
   const otherBindingsCount = overview.bindings.length - sessionBindings.length;
+  const visibleBindings = showAllSessions ? overview.bindings : sessionBindings;
+
+  const sessionTitleById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const s of availableSessions) {
+      if (s.title) map.set(s.sessionId, s.title);
+    }
+    return map;
+  }, [availableSessions]);
 
   // Quick-add Scope binding form
   const [addingScope, setAddingScope] = useState(false);
@@ -155,30 +185,42 @@ export function WorldBindingsView({
 
   return (
     <div className="space-y-4">
-      {/* Section 1: Current Session Multi-to-Many Scope Bindings */}
+      {/* Section 1: Per-group reply rules */}
       <div className="space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <div className="text-xs font-medium text-fg">当前会话已挂载的外部空间</div>
+            <div className="text-xs font-semibold text-fg">群聊与私聊的回复规则</div>
             <div className="text-[11px] text-fg-muted">
-              支持同一会话同时挂载多个群、私聊或话题，分别设置收发规则
-              {otherBindingsCount > 0 ? `（其他会话另有 ${otherBindingsCount} 条挂载）` : ""}。
+              决定机器人在每个群里「什么时候说话」「回复发到哪」「怎么发」。
             </div>
           </div>
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={() => setAddingScope((v) => !v)}
-          >
-            {addingScope ? "收起表单" : "挂载新空间"}
-          </Button>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {otherBindingsCount > 0 && (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => setShowAllSessions((v) => !v)}
+              >
+                {showAllSessions
+                  ? "只看当前对话"
+                  : `查看全部规则（含其他对话 ${otherBindingsCount} 条）`}
+              </Button>
+            )}
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => setAddingScope((v) => !v)}
+            >
+              {addingScope ? "收起表单" : "+ 手动加一条规则"}
+            </Button>
+          </div>
         </div>
 
         {addingScope && (
           <div className="space-y-2.5 rounded-xl border border-line bg-surface-subtle/50 p-3">
             <div className="grid grid-cols-2 gap-2">
               <div className="space-y-1">
-                <FieldLabel>平台</FieldLabel>
+                <FieldLabel>聊天软件</FieldLabel>
                 <select
                   value={newPlatform}
                   onChange={(e) => setNewPlatform(e.target.value as WorldPlatform)}
@@ -191,7 +233,7 @@ export function WorldBindingsView({
                 </select>
               </div>
               <div className="space-y-1">
-                <FieldLabel>空间类型</FieldLabel>
+                <FieldLabel>聊天类型</FieldLabel>
                 <select
                   value={newChatKind}
                   onChange={(e) => setNewChatKind(e.target.value as WorldChatKind)}
@@ -204,7 +246,7 @@ export function WorldBindingsView({
             </div>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               <div className="space-y-1">
-                <FieldLabel>机器人账号标识</FieldLabel>
+                <FieldLabel>机器人 ID</FieldLabel>
                 <Input
                   value={newBotId}
                   onChange={(e) => setNewBotId(e.target.value)}
@@ -212,11 +254,11 @@ export function WorldBindingsView({
                 />
               </div>
               <div className="space-y-1">
-                <FieldLabel required>群 / 频道 / 联系人名称</FieldLabel>
+                <FieldLabel required>群名 / 频道名 / 联系人</FieldLabel>
                 <Input
                   value={newChatLabel}
                   onChange={(e) => setNewChatLabel(e.target.value)}
-                  placeholder="例如：4 人群、#general"
+                  placeholder="例如：4 人测试群、#general"
                 />
               </div>
             </div>
@@ -238,20 +280,21 @@ export function WorldBindingsView({
                 disabled={busy || newChatLabel.trim() === ""}
                 onClick={() => void handleAddBinding()}
               >
-                确认挂载
+                保存规则
               </Button>
             </div>
           </div>
         )}
 
-        {sessionBindings.length === 0 ? (
+        {visibleBindings.length === 0 ? (
           <EmptyState
-            title="当前会话尚未挂载外部空间"
-            description="你可以从「World 资源树」一键关联，或点击右上角「挂载新空间」把群聊、频道接入此会话。"
+            title="当前对话还没有绑定任何群聊"
+            description="去「我的机器人与群」里点一下群聊即可一键绑定，或者点右上角手动加一条规则。"
           />
         ) : (
           <div className="space-y-2.5">
-            {sessionBindings.map((b) => {
+            {visibleBindings.map((b) => {
+              const triggerChoice = triggerChoiceOf(b);
               const latestDelivery = (overview.deliveries ?? []).find(
                 (d) => d.bindingName === b.name || d.scopeKey === b.scopeKey,
               );
@@ -259,147 +302,174 @@ export function WorldBindingsView({
                 ? DELIVERY_BADGE_META[latestDelivery.state]
                 : null;
               const compat = b.compatibility;
+              const boundTitle =
+                sessionTitleById.get(b.sessionId) ??
+                (b.sessionId === sessionId ? "当前对话" : `对话 ${b.sessionId.slice(0, 12)}`);
+
               return (
-              <div
-                key={b.name}
-                className="space-y-2.5 rounded-xl border border-line bg-surface p-3"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                    <Badge tone="info" size="sm">
-                      {PLATFORM_LABELS[b.platform]}
-                    </Badge>
-                    <span className="truncate text-xs font-medium text-fg">
-                      {b.chatLabel}
-                      {b.topicLabel ? ` / ${b.topicLabel}` : ""}
-                    </span>
-                    <Badge tone="neutral" size="sm">
-                      {b.chatKind === "private" ? "私聊" : "群聊"}
-                    </Badge>
-                    {compat && (
-                      <Badge tone={COMPATIBILITY_BADGE_META[compat.status].tone} size="sm">
-                        {COMPATIBILITY_BADGE_META[compat.status].label}
+                <div
+                  key={b.name}
+                  className="space-y-2.5 rounded-xl border border-line bg-surface p-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                      <Badge tone="info" size="sm">
+                        {PLATFORM_LABELS[b.platform]}
                       </Badge>
-                    )}
-                    {deliveryMeta && (
-                      <Badge tone={deliveryMeta.tone} size="sm">
-                        {deliveryMeta.label}
+                      <span className="truncate text-xs font-semibold text-fg">
+                        {b.chatLabel}
+                        {b.topicLabel ? ` / ${b.topicLabel}` : ""}
+                      </span>
+                      <Badge tone="neutral" size="sm">
+                        {b.chatKind === "private" ? "私聊" : "群聊"}
                       </Badge>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <Switch
-                      checked={b.enabled}
-                      disabled={busy}
-                      onChange={(enabled) => void onPatchBinding(b.name, { enabled })}
-                    />
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={busy}
-                      onClick={() => void onDeleteBinding(b.name)}
-                    >
-                      移除
-                    </Button>
-                  </div>
-                </div>
-
-                {compat && compat.status !== "compatible" && (
-                  <Notice tone={compat.status === "incompatible" ? "danger" : "attention"}>
-                    <span className="text-xs">{compat.reason}</span>
-                  </Notice>
-                )}
-
-                {latestDelivery && deliveryMeta && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line/60 bg-surface-subtle/40 px-2.5 py-1.5 text-[11px]">
-                    <div className="flex flex-wrap items-center gap-1.5 text-fg-subtle">
-                      <Badge tone={deliveryMeta.tone} size="sm">
-                        {deliveryMeta.label}
-                      </Badge>
-                      <span>{latestDelivery.reason}</span>
+                      {compat && (
+                        <Badge tone={COMPATIBILITY_BADGE_META[compat.status].tone} size="sm">
+                          {COMPATIBILITY_BADGE_META[compat.status].label}
+                        </Badge>
+                      )}
+                      {deliveryMeta && (
+                        <Badge tone={deliveryMeta.tone} size="sm">
+                          {deliveryMeta.label}
+                        </Badge>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {onOpenSession && (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => onOpenSession(b.sessionId)}
+                        >
+                          打开对话 →
+                        </Button>
+                      )}
+                      <Switch
+                        checked={b.enabled}
+                        disabled={busy}
+                        onChange={(enabled) => void onPatchBinding(b.name, { enabled })}
+                      />
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => void onDeleteBinding(b.name)}
+                      >
+                        移除
+                      </Button>
                     </div>
                   </div>
-                )}
 
-                {/* Trigger / Receive Mode */}
-                <div className="space-y-1">
-                  <div className="text-[11px] font-medium text-fg-subtle">收消息与唤醒方式</div>
-                  <Segmented<InboundTriggerChoice>
-                    cols={3}
-                    value={triggerChoiceOf(b)}
-                    onChange={(v) => handleTriggerChange(b, v)}
-                    options={[
-                      { value: "observe", label: "仅观察" },
-                      { value: "mention", label: "被 @ 唤醒" },
-                      { value: "all", label: "全量接收" },
-                    ]}
-                  />
-                </div>
+                  <div className="text-[11px] text-fg-muted">
+                    绑定对话：<span className="font-medium text-fg-subtle">{boundTitle}</span>
+                  </div>
 
-                {/* Outbound Routing Mode */}
-                <div className="space-y-1">
-                  <div className="text-[11px] font-medium text-fg-subtle">回复投递方式</div>
-                  <Segmented<WorldBackMode>
-                    cols={3}
-                    value={b.back}
-                    onChange={(back) => void onPatchBinding(b.name, { back })}
-                    options={[
-                      { value: "off", label: "不自动发" },
-                      { value: "reply", label: "回复原处" },
-                      { value: "send", label: "独立输出" },
-                    ]}
-                  />
-                </div>
+                  {compat && compat.status !== "compatible" && (
+                    <Notice tone={compat.status === "incompatible" ? "danger" : "attention"}>
+                      <span className="text-xs">{compat.reason}</span>
+                    </Notice>
+                  )}
 
-                {/* Emit Mode */}
-                <div className="space-y-1">
-                  <div className="text-[11px] font-medium text-fg-subtle">消息发送节奏</div>
-                  <Segmented<WorldEmitMode>
-                    cols={2}
-                    value={b.emit}
-                    onChange={(emit) => void onPatchBinding(b.name, { emit })}
-                    options={[
-                      { value: "final", label: "只发最终回复" },
-                      { value: "each", label: "逐条发送" },
-                    ]}
-                  />
-                </div>
+                  {latestDelivery && deliveryMeta && (
+                    <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-line/60 bg-surface-subtle/40 px-2.5 py-1.5 text-[11px] text-fg-subtle">
+                      <Badge tone={deliveryMeta.tone} size="sm">
+                        {deliveryMeta.label}
+                      </Badge>
+                      <span>{latestDelivery.reason || deliveryMeta.hint}</span>
+                    </div>
+                  )}
 
-                {/* Delivery switches */}
-                <div className="grid grid-cols-1 gap-1.5 pt-0.5 sm:grid-cols-3">
-                  <MiniSwitchRow
-                    label="每行一条"
-                    checked={b.split}
-                    disabled={busy}
-                    onChange={(split) => void onPatchBinding(b.name, { split })}
-                  />
-                  <MiniSwitchRow
-                    label="渲染 Markdown"
-                    checked={b.markdown}
-                    disabled={busy}
-                    onChange={(markdown) => void onPatchBinding(b.name, { markdown })}
-                  />
-                  <MiniSwitchRow
-                    label="保留本机历史"
-                    checked={b.retainHistory}
-                    disabled={busy}
-                    onChange={(retainHistory) => void onPatchBinding(b.name, { retainHistory })}
-                  />
+                  {/* Wakeup mode */}
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-medium text-fg">什么时候唤醒 AI</div>
+                    <Segmented<InboundTriggerChoice>
+                      cols={3}
+                      value={triggerChoice}
+                      onChange={(v) => handleTriggerChange(b, v)}
+                      options={[
+                        { value: "observe", label: "仅旁听" },
+                        { value: "mention", label: "被 @ 才回复" },
+                        { value: "all", label: "每句都回复" },
+                      ]}
+                    />
+                    <div className="text-[11px] text-fg-muted">{TRIGGER_HELP[triggerChoice]}</div>
+                  </div>
+
+                  {/* Outbound destination */}
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-medium text-fg">回复发到哪</div>
+                    <Segmented<WorldBackMode>
+                      cols={3}
+                      value={b.back}
+                      onChange={(back) => void onPatchBinding(b.name, { back })}
+                      options={[
+                        { value: "off", label: "不自动发" },
+                        { value: "reply", label: "回复原消息" },
+                        { value: "send", label: "直接发群里" },
+                      ]}
+                    />
+                    <div className="text-[11px] text-fg-muted">{BACK_HELP[b.back]}</div>
+                  </div>
+
+                  {/* Cadence */}
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-medium text-fg">发送节奏</div>
+                    <Segmented<WorldEmitMode>
+                      cols={2}
+                      value={b.emit}
+                      onChange={(emit) => void onPatchBinding(b.name, { emit })}
+                      options={[
+                        { value: "final", label: "想好再一次发" },
+                        { value: "each", label: "边想边发" },
+                      ]}
+                    />
+                    <div className="text-[11px] text-fg-muted">{EMIT_HELP[b.emit]}</div>
+                  </div>
+
+                  {/* Extra toggles */}
+                  <div className="grid grid-cols-1 gap-1.5 pt-0.5 sm:grid-cols-3">
+                    <MiniSwitchRow
+                      label="每行拆成一条"
+                      checked={b.split}
+                      disabled={busy}
+                      onChange={(split) => void onPatchBinding(b.name, { split })}
+                    />
+                    <MiniSwitchRow
+                      label="漂亮排版 (Markdown)"
+                      checked={b.markdown}
+                      disabled={busy}
+                      onChange={(markdown) => void onPatchBinding(b.name, { markdown })}
+                    />
+                    <MiniSwitchRow
+                      label="保存本机记录"
+                      checked={b.retainHistory}
+                      disabled={busy}
+                      onChange={(retainHistory) => void onPatchBinding(b.name, { retainHistory })}
+                    />
+                  </div>
+
+                  <details className="rounded-lg border border-line/50 bg-surface-subtle/30 px-2.5 py-1 text-[11px] text-fg-muted">
+                    <summary className="cursor-pointer select-none">技术详情</summary>
+                    <div className="mt-1 space-y-0.5 font-mono">
+                      <div>binding: {b.name}</div>
+                      <div>scopeKey: {b.scopeKey}</div>
+                      <div>sessionId: {b.sessionId}</div>
+                    </div>
+                  </details>
                 </div>
-              </div>
               );
             })}
           </div>
         )}
       </div>
 
-      {/* Section 2: Agent Whole-Account Binding (autoSession) */}
+      {/* Section 2: Whole-account auto-session rules */}
       <div className="space-y-2.5 border-t border-line pt-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <div className="text-xs font-medium text-fg">Agent 绑定整号（自动按群建会话）</div>
+            <div className="text-xs font-semibold text-fg">机器人整号规则（新群自动分配）</div>
             <div className="text-[11px] text-fg-muted">
-              把整个机器人账号交给指定 Agent：每加入一个新群或私聊，自动开辟独立会话并隔离上下文。
+              把整个机器人交给某位 AI 助手：开启自动开对话后，机器人每加一个新群就会自动分配独立对话，互不串话。
             </div>
           </div>
           <Button
@@ -407,7 +477,7 @@ export function WorldBindingsView({
             size="sm"
             onClick={() => setAddingAccount((v) => !v)}
           >
-            {addingAccount ? "收起" : "新增整号绑定"}
+            {addingAccount ? "收起" : "+ 新增整号规则"}
           </Button>
         </div>
 
@@ -415,7 +485,7 @@ export function WorldBindingsView({
           <div className="space-y-2.5 rounded-xl border border-line bg-surface-subtle/50 p-3">
             <div className="grid grid-cols-2 gap-2">
               <div className="space-y-1">
-                <FieldLabel>平台</FieldLabel>
+                <FieldLabel>聊天软件</FieldLabel>
                 <select
                   value={accPlatform}
                   onChange={(e) => setAccPlatform(e.target.value as WorldPlatform)}
@@ -428,7 +498,7 @@ export function WorldBindingsView({
                 </select>
               </div>
               <div className="space-y-1">
-                <FieldLabel required>目标 Agent</FieldLabel>
+                <FieldLabel required>负责的 AI 助手（Agent）</FieldLabel>
                 {agents.length > 0 ? (
                   <select
                     value={accAgentId}
@@ -452,7 +522,7 @@ export function WorldBindingsView({
             </div>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               <div className="space-y-1">
-                <FieldLabel required>机器人账号 ID</FieldLabel>
+                <FieldLabel required>机器人 ID</FieldLabel>
                 <Input
                   value={accBotId}
                   onChange={(e) => setAccBotId(e.target.value)}
@@ -460,7 +530,7 @@ export function WorldBindingsView({
                 />
               </div>
               <div className="space-y-1">
-                <FieldLabel>显示名称</FieldLabel>
+                <FieldLabel>机器人名称</FieldLabel>
                 <Input
                   value={accBotLabel}
                   onChange={(e) => setAccBotLabel(e.target.value)}
@@ -469,7 +539,7 @@ export function WorldBindingsView({
               </div>
             </div>
             <div className="flex items-center justify-between gap-2 rounded-lg border border-line/70 bg-surface px-2.5 py-2">
-              <span className="text-xs text-fg">新群/私聊到来时自动新建独立会话</span>
+              <span className="text-xs text-fg">新群发来消息时自动新建独立对话</span>
               <Switch checked={accAutoSession} onChange={setAccAutoSession} />
             </div>
             <div className="flex justify-end gap-2">
@@ -490,7 +560,7 @@ export function WorldBindingsView({
 
         {overview.accounts.length === 0 ? (
           <div className="rounded-xl border border-dashed border-line px-3 py-3 text-center text-xs text-fg-muted">
-            暂无整号自动建会话规则；如需按群自动分配给指定 Agent，可点击上方「新增整号绑定」或通过接入向导配置。
+            还没有整号规则；在「添加机器人」里添加机器人后会自动出现在这里。
           </div>
         ) : (
           <div className="space-y-2">
@@ -562,13 +632,13 @@ function AccountRuleCard({
           </Badge>
           <span className="truncate text-xs font-medium text-fg">{account.botLabel}</span>
           <Badge tone="neutral" size="sm">
-            Agent：{account.agentId}
+            AI 助手：{account.agentId}
           </Badge>
         </div>
         <div className="text-[11px] text-fg-muted">
           {account.autoSession
-            ? "已启用自动按群建会话：新群消息会自动分配独立会话。"
-            : "已暂停自动建会话：仅路由到已手动挂载的会话。"}
+            ? "已开启新群自动开对话：拉进新群后会自动分配专属对话。"
+            : "安全白名单模式：新群会先出现在列表里，等你手动绑定才会回复。"}
         </div>
       </div>
       <div className="flex items-center gap-2">

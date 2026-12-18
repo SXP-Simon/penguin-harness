@@ -5,6 +5,7 @@
  */
 import type {
   WorldAccountRecord,
+  WorldAccountTestRequest,
   WorldBackMode,
   WorldBindingRecord,
   WorldChatKind,
@@ -12,6 +13,7 @@ import type {
   WorldCompatibilityStatus,
   WorldDeliveryRecord,
   WorldDeliveryState,
+  WorldDiagnosticResult,
   WorldEmitMode,
   WorldExplainRequest,
   WorldExplainResponse,
@@ -26,26 +28,80 @@ import type {
 import { apiFetch } from "@prismshadow/penguin-web/internal";
 
 export const DELIVERY_BADGE_META: Readonly<
-  Record<WorldDeliveryState, { label: string; tone: "success" | "info" | "neutral" | "attention" | "danger" }>
+  Record<
+    WorldDeliveryState,
+    { label: string; hint: string; tone: "success" | "info" | "neutral" | "attention" | "danger" }
+  >
 > = {
-  waiting: { label: "等待投递", tone: "neutral" },
-  running_deferred: { label: "后台运行·延迟投递", tone: "info" },
-  delivered: { label: "已送达", tone: "success" },
-  reply_expired: { label: "回复已过期", tone: "attention" },
-  blocked_target_changed: { label: "目标变更已拦截", tone: "danger" },
-  uncertain: { label: "结果待确认", tone: "attention" },
+  waiting: {
+    label: "等待发送",
+    hint: "消息正在排队，马上就会发出。",
+    tone: "neutral",
+  },
+  running_deferred: {
+    label: "后台处理中",
+    hint: "AI 正在后台继续思考，完成后会再次核对目标再发回群里。",
+    tone: "info",
+  },
+  delivered: {
+    label: "已送达",
+    hint: "回复已经成功发送到聊天窗口。",
+    tone: "success",
+  },
+  reply_expired: {
+    label: "回复已过期",
+    hint: "超过了平台允许回复原消息的时间，已自动停止发送，避免误发。",
+    tone: "attention",
+  },
+  blocked_target_changed: {
+    label: "目标变更已拦截",
+    hint: "目标群聊或绑定对话发生了变化，为防发错群已自动拦截。",
+    tone: "danger",
+  },
+  uncertain: {
+    label: "结果不明",
+    hint: "网络波动导致无法确认对方是否收到，请到群里看一眼。",
+    tone: "attention",
+  },
 };
 
 export const COMPATIBILITY_BADGE_META: Readonly<
-  Record<WorldCompatibilityStatus, { label: string; tone: "success" | "attention" | "danger" }>
+  Record<
+    WorldCompatibilityStatus,
+    { label: string; hint: string; tone: "success" | "attention" | "danger" }
+  >
 > = {
-  compatible: { label: "契约兼容", tone: "success" },
-  degraded: { label: "降级兼容", tone: "attention" },
-  incompatible: { label: "不兼容", tone: "danger" },
+  compatible: {
+    label: "完全支持",
+    hint: "当前平台和回复规则完全匹配，可以放心使用。",
+    tone: "success",
+  },
+  degraded: {
+    label: "部分受限",
+    hint: "可以正常聊天，但有少量平台限制需要注意。",
+    tone: "attention",
+  },
+  incompatible: {
+    label: "暂不支持",
+    hint: "该类型暂不支持自动聊天，已自动拦下。",
+    tone: "danger",
+  },
 };
 
-export function getWorldOverview(): Promise<WorldOverviewResponse> {
-  return apiFetch<WorldOverviewResponse>("/api/world/overview", { server: null });
+export async function getWorldOverview(): Promise<WorldOverviewResponse> {
+  const raw = await apiFetch<Partial<WorldOverviewResponse> | null>("/api/world/overview", {
+    server: null,
+  });
+  return {
+    ...(raw ?? {}),
+    bots: Array.isArray(raw?.bots) ? raw.bots : [],
+    scopes: Array.isArray(raw?.scopes) ? raw.scopes : [],
+    bindings: Array.isArray(raw?.bindings) ? raw.bindings : [],
+    accounts: Array.isArray(raw?.accounts) ? raw.accounts : [],
+    approvals: Array.isArray(raw?.approvals) ? raw.approvals : [],
+    ...(Array.isArray(raw?.deliveries) ? { deliveries: raw.deliveries } : {}),
+    ...(Array.isArray(raw?.discoveredScopes) ? { discoveredScopes: raw.discoveredScopes } : {}),
+  };
 }
 
 export function getWorldRuntimeStatus(): Promise<WorldRuntimeStatus> {
@@ -56,6 +112,16 @@ export function explainWorldRouting(body: WorldExplainRequest): Promise<WorldExp
   return apiFetch<WorldExplainResponse>("/api/world/runtime/explain", {
     method: "POST",
     body,
+    server: null,
+  });
+}
+
+export function testWorldAccountConnection(
+  payload: WorldAccountTestRequest,
+): Promise<WorldDiagnosticResult> {
+  return apiFetch<WorldDiagnosticResult>("/api/world/accounts/test", {
+    method: "POST",
+    body: payload,
     server: null,
   });
 }
@@ -175,6 +241,13 @@ export function deleteWorldBinding(
   });
 }
 
+export interface WorldAccountCredentialsInput {
+  appId?: string;
+  appSecret?: string;
+  token?: string;
+  botToken?: string;
+}
+
 export interface CreateWorldAccountPayload {
   name?: string;
   platform: WorldPlatform;
@@ -187,6 +260,8 @@ export interface CreateWorldAccountPayload {
   retainHistory?: boolean;
   enabled?: boolean;
   config?: Record<string, unknown>;
+  credentials?: WorldAccountCredentialsInput;
+  sessionId?: string;
 }
 
 export function createWorldAccount(
@@ -230,7 +305,6 @@ export function resolveWorldApproval(
 /** Human-friendly Chinese fallback error message (never exposes raw technical codes). */
 export function friendlyWorldError(err: unknown, fallback: string): string {
   if (err instanceof Error && err.message) {
-    // Strip raw machine error code prefixes if any; keep readable Chinese explanation.
     if (/[\u4e00-\u9fff]/.test(err.message)) return err.message;
   }
   return fallback;

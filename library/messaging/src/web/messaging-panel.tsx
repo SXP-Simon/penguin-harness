@@ -1,31 +1,16 @@
 /**
- * Messaging panel — the current conversation's messaging bindings as a dock tab, sitting
- * in the panel rail beside the subagents and Trace panels. It renders the SAME shared
- * channel-aware binding editor as the session-row dialog (hook + body, not a fork): the
- * channel selector switching between the two channels' forms (each independently
- * savable), then the connection controls — the enable/disable toggle (one enabled channel
- * per conversation) with the live status line, both probes, and the hint naming what gates
- * the switch — then the per-channel credential fields with the credential-source link at
- * the field corner and the models-style stored-secret row, and the collapsed FAQ folds
- * below the Save area. There is no unbind action — removing a credential is the secret
- * field's clear checkbox.
+ * Messaging panel — unified dock tab hosting:
+ * 1. "聊天机器人" (primary World multi-bot / multi-group workspace — default tab)
+ * 2. "旧版单会话通道" (legacy single-session channel binding & QQ/WeChat QR scan)
  *
- * Status polling is gated on `active` (the dock keeps hidden tabs mounted): a hidden tab
- * neither polls nor loses the form state it accumulated.
- *
- * For a conversation on a machine the panel opens on where its bot connects from; while that
- * machine is out of reach it shows the machine's last answer read-only under a notice — or the
- * notice alone when nothing was ever read here — rather than a skeleton that never resolves.
- *
- * Unsaved edits are registered with the shared guard under this conversation's own scope (apart
- * from the session-row dialog's), so every way of throwing them away asks first: the tab's ×,
- * the one gesture that unmounts this body, and a route change such as opening another
- * conversation. Hiding the dock takes nothing away and asks nothing.
+ * Uses a pinned header + independently scrolling content region so it stays comfortable
+ * inside compact bottom split-pane docks.
  */
 import { useEffect, useState } from "react";
 import {
   Badge,
   Button,
+  Notice,
   Segmented,
   Skeleton,
   guardLeave,
@@ -40,10 +25,10 @@ import {
 } from "./messaging-binding-editor";
 import { WorldWorkspacePanel } from "./world/world-workspace-panel";
 
-type MessagingPanelTab = "channels" | "world";
+type MessagingPanelTab = "world" | "channels";
 
 export function MessagingPanel({ sessionId, active }: { sessionId: string; active: boolean }) {
-  const [panelTab, setPanelTab] = useState<MessagingPanelTab>("channels");
+  const [panelTab, setPanelTab] = useState<MessagingPanelTab>("world");
   const [pendingApprovals, setPendingApprovals] = useState(0);
   const b = useMessagingBinding(sessionId, { poll: active && panelTab === "channels" });
   const scope = `messaging-panel:${sessionId}`;
@@ -57,17 +42,16 @@ export function MessagingPanel({ sessionId, active }: { sessionId: string; activ
   }, [dirty, scope]);
 
   return (
-    <div className="h-full overflow-y-auto p-3">
-      <div className="mb-3">
+    <div className="flex h-full min-h-0 flex-col">
+      <div className="shrink-0 border-b border-line/60 px-3 py-2">
         <Segmented<MessagingPanelTab>
           cols={2}
           value={panelTab}
           onChange={setPanelTab}
           options={[
-            { value: "channels", label: "通道配置" },
             {
               value: "world",
-              label: "World 空间与挂载",
+              label: "聊天机器人",
               ...(pendingApprovals > 0
                 ? {
                     badge: {
@@ -81,44 +65,59 @@ export function MessagingPanel({ sessionId, active }: { sessionId: string; activ
                   }
                 : {}),
             },
+            { value: "channels", label: "旧版单会话通道" },
           ]}
         />
       </div>
 
-      {panelTab === "world" ? (
-        <WorldWorkspacePanel
-          sessionId={sessionId}
-          active={active}
-          onPendingApprovalsChange={setPendingApprovals}
-        />
-      ) : b.form === null ? (
-        b.access.reason !== null ? (
-          <MessagingBindingBody b={b} />
+      <div className="min-h-0 flex-1 overflow-y-auto p-3">
+        {panelTab === "world" ? (
+          <WorldWorkspacePanel
+            sessionId={sessionId}
+            active={active}
+            onPendingApprovalsChange={setPendingApprovals}
+            onSwitchToLegacyChannels={() => setPanelTab("channels")}
+          />
         ) : (
-          <div className="space-y-2">
-            <Skeleton className="h-5 w-40" />
-            <Skeleton className="h-24 w-full" />
+          <div className="space-y-3">
+            <Notice tone="info">
+              推荐使用左侧「聊天机器人」一站式填密钥并管理多个群聊；如需使用 QQ / 微信扫码接入当前单个对话，仍可在此操作。
+            </Notice>
+
+            {b.form === null ? (
+              b.access.reason !== null ? (
+                <MessagingBindingBody b={b} />
+              ) : (
+                <div className="space-y-2">
+                  <Skeleton className="h-5 w-40" />
+                  <Skeleton className="h-24 w-full" />
+                </div>
+              )
+            ) : (
+              <div className="space-y-3">
+                <MessagingBindingBody b={b} />
+                {/* The dialog places Save in its footer; the panel keeps it under the form. */}
+                <div className="flex items-center justify-end gap-2">
+                  <Button
+                    id={b.saveButtonId}
+                    variant="primary"
+                    size="sm"
+                    disabled={b.busy || !b.dirty || !b.valid || !b.access.live}
+                    onClick={() => void b.save()}
+                  >
+                    {b.busy ? S.common.saving : S.common.save}
+                  </Button>
+                </div>
+                {/* Below the save area: the collapsed setup/what/troubleshooting folds. */}
+                <MessagingBindingHelp
+                  channel={b.form.channel}
+                  machineAlias={b.location?.alias ?? null}
+                />
+              </div>
+            )}
           </div>
-        )
-      ) : (
-        <div className="space-y-3">
-          <MessagingBindingBody b={b} />
-          {/* The dialog places Save in its footer; the panel keeps it under the form. */}
-          <div className="flex items-center justify-end gap-2">
-            <Button
-              id={b.saveButtonId}
-              variant="primary"
-              size="sm"
-              disabled={b.busy || !b.dirty || !b.valid || !b.access.live}
-              onClick={() => void b.save()}
-            >
-              {b.busy ? S.common.saving : S.common.save}
-            </Button>
-          </div>
-          {/* Below the save area: the collapsed setup/what/troubleshooting folds. */}
-          <MessagingBindingHelp channel={b.form.channel} machineAlias={b.location?.alias ?? null} />
-        </div>
-      )}
+        )}
+      </div>
     </div>
   );
 }

@@ -113,8 +113,11 @@ const screenText = () => document.body.textContent ?? "";
 /** The row the connection switch sits on: the switch, then the connection state's label and word. */
 const statusRow = () => connectionSwitch().closest("label")?.parentElement?.textContent ?? "";
 
-/** The notice over the editor, read as a status by assistive technology. */
-const noticeText = () => document.querySelector('[role="status"]')?.textContent ?? "";
+/** The notices over the editor, read as status by assistive technology. */
+const noticeText = () =>
+  [...document.querySelectorAll('[role="status"]')]
+    .map((el) => el.textContent ?? "")
+    .join(" ");
 
 const toasts = () => toastStore.getState().items;
 
@@ -159,6 +162,7 @@ async function openPanel(
   });
   if (onMachine) await waitFor(() => machineForSession(sessionId) === MACHINE, 40);
   await run(() => router.navigate(`/chat/${sessionId}`));
+  await click(button("旧版单会话通道"));
   return server;
 }
 
