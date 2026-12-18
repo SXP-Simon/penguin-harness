@@ -554,6 +554,10 @@ export function WorldWorkspacePanel({
                   {copiedCliKey === "all" ? "已复制" : "复制命令"}
                 </Button>
               </div>
+              <div className="text-[11px] text-fg-muted">
+                既可直接运行独立 <code className="font-mono text-fg">world</code> 命令，也可通过{" "}
+                <code className="font-mono text-fg">penguin world &lt;命令&gt;</code> 统一调用。
+              </div>
               <div className="space-y-1">
                 {cliCommands.map((item) => (
                   <div

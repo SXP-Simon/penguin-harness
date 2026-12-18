@@ -502,7 +502,7 @@ export function WorldBindingsView({
                   </div>
 
                   {/* Extra toggles */}
-                  <div className="grid grid-cols-1 gap-1.5 pt-0.5 sm:grid-cols-3">
+                  <div className="flex flex-wrap gap-2 pt-0.5">
                     <MiniSwitchRow
                       label="每行拆成一条"
                       checked={b.split}
@@ -681,9 +681,11 @@ function MiniSwitchRow({
   onChange: (next: boolean) => void;
 }) {
   return (
-    <div className="flex items-center justify-between gap-2 rounded-lg border border-line/60 bg-surface-subtle/40 px-2.5 py-1.5">
-      <span className="whitespace-nowrap text-[11px] text-fg">{label}</span>
-      <Switch checked={checked} disabled={disabled} onChange={onChange} />
+    <div className="flex min-w-[180px] flex-1 items-center justify-between gap-3 rounded-lg border border-line/60 bg-surface-subtle/40 px-3 py-2">
+      <span className="min-w-0 text-[11px] leading-snug text-fg">{label}</span>
+      <div className="shrink-0">
+        <Switch checked={checked} disabled={disabled} onChange={onChange} />
+      </div>
     </div>
   );
 }

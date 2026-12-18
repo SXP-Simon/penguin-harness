@@ -40,6 +40,7 @@ const KEYS = [
   "session",
   "update",
   "version",
+  "world",
 ];
 
 let stdout: string[];
@@ -143,6 +144,11 @@ describe("help lists the collected commands", () => {
     for (const command of await bootBuiltinCommands()) {
       const { code, out } = await run([...command.key.split("."), "--help"]);
       expect(code).toBe(0);
+      if (command.key === "world") {
+        // `penguin world` forwards `--help` directly to the standalone `world-im` CLI.
+        expect(out).toContain("World");
+        continue;
+      }
       expect(out).toContain(`Usage: penguin ${command.key.split(".").join(" ")}`);
       expect(flat(out)).toContain(flat(command.summary.en));
     }
