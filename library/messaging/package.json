@@ -38,6 +38,14 @@
       "types": "./dist/repos/messaging-conversations.d.ts",
       "import": "./dist/repos/messaging-conversations.js"
     },
+    "./repos/messaging-history": {
+      "types": "./dist/repos/messaging-history.d.ts",
+      "import": "./dist/repos/messaging-history.js"
+    },
+    "./repos/world-state": {
+      "types": "./dist/repos/world-state.d.ts",
+      "import": "./dist/repos/world-state.js"
+    },
     "./repos": {
       "types": "./dist/repos/index.d.ts",
       "import": "./dist/repos/index.js"
@@ -185,6 +193,14 @@
     "./wechat-scan": {
       "types": "./dist/wechat-scan.d.ts",
       "import": "./dist/wechat-scan.js"
+    },
+    "./world-routes": {
+      "types": "./dist/world-routes.d.ts",
+      "import": "./dist/world-routes.js"
+    },
+    "./world-vocabulary": {
+      "types": "./dist/world-vocabulary.d.ts",
+      "import": "./dist/world-vocabulary.js"
     },
     "./web": "./src/web/index.ts",
     "./web/channels/channel-ids": "./src/web/channels/channel-ids.ts",

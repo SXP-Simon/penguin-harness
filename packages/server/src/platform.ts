@@ -37,6 +37,7 @@ import {
   DefaultMessagingTuning,
   MessagingAccountsModule,
   MessagingModule,
+  WorldMessagingModule,
 } from "./runtime/messaging/module.js";
 import { FeishuSdkProvider } from "@prismshadow/penguin-library-messaging/feishu-connector";
 import { TelegramTransportProvider } from "@prismshadow/penguin-library-messaging/telegram-connector";
@@ -95,6 +96,8 @@ import { SchedulesRepo } from "@prismshadow/penguin-library-session/repos/schedu
 import { TraceIndexRepo } from "@prismshadow/penguin-library-trace/repos/trace-index";
 import { MessagingBindingsRepo } from "@prismshadow/penguin-library-messaging/repos/messaging-bindings";
 import { MessagingConversationsRepo } from "@prismshadow/penguin-library-messaging/repos/messaging-conversations";
+import { MessagingHistoryRepo } from "@prismshadow/penguin-library-messaging/repos/messaging-history";
+import { WorldStateRepo } from "@prismshadow/penguin-library-messaging/repos/world-state";
 import { OrgCacheRepo } from "@prismshadow/penguin-library-organization/organizations";
 import { ErrorsRepo } from "@prismshadow/penguin-library-observability/repos/errors";
 import { AgentStateStore } from "@prismshadow/penguin-library-session/runtime/agent-state";
@@ -607,8 +610,11 @@ export class WorkspaceModule {}
     DefaultMessagingTuning,
     MessagingBindingsRepo,
     MessagingConversationsRepo,
+    MessagingHistoryRepo,
+    WorldStateRepo,
     MessagingModule,
     MessagingAccountsModule,
+    WorldMessagingModule,
   ],
   exports: [Messaging, MessagingBindings],
 })
