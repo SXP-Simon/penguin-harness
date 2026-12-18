@@ -24,6 +24,7 @@ import type {
   WorldEmitMode,
   WorldOverviewResponse,
   WorldPlatform,
+  WorldScopeIsolationInfo,
 } from "../../world-vocabulary";
 import {
   COMPATIBILITY_BADGE_META,
@@ -66,6 +67,42 @@ function triggerChoiceOf(b: WorldBindingRecord): InboundTriggerChoice {
   return "mention";
 }
 
+function resolveBindingIsolation(
+  b: WorldBindingRecord,
+  allBindings: readonly WorldBindingRecord[],
+): WorldScopeIsolationInfo {
+  if (b.isolation) return b.isolation;
+  const peers = allBindings.filter(
+    (other) => other.scopeKey !== b.scopeKey && other.sessionId === b.sessionId,
+  );
+  if (peers.length > 0) {
+    const seen = new Set<string>();
+    const sharedWith: WorldScopeIsolationInfo["sharedWith"] = [];
+    for (const p of peers) {
+      if (seen.has(p.scopeKey)) continue;
+      seen.add(p.scopeKey);
+      sharedWith.push({
+        scopeKey: p.scopeKey,
+        chatLabel: p.chatLabel,
+        ...(p.topicLabel ? { topicLabel: p.topicLabel } : {}),
+        platformLabel: PLATFORM_LABELS[p.platform] ?? p.platform,
+      });
+    }
+    return {
+      mode: "shared",
+      label: `与 ${sharedWith.length} 个群共享上下文`,
+      summary: "共享后两边互相能看到聊过的内容，如需分开记忆可一键拆成独立对话。",
+      sharedWith,
+    };
+  }
+  return {
+    mode: "independent",
+    label: "独立对话（不串群）",
+    summary: "这个群拥有独立 AI 记忆，不与其他群串台。",
+    sharedWith: [],
+  };
+}
+
 export function WorldBindingsView({
   overview,
   sessionId,
@@ -78,6 +115,7 @@ export function WorldBindingsView({
   onDeleteBinding,
   onCreateAccount,
   onDeleteAccount,
+  onSplitIndependent,
   onOpenSession,
 }: {
   overview: WorldOverviewResponse;
@@ -91,6 +129,7 @@ export function WorldBindingsView({
   onDeleteBinding: (name: string) => Promise<void>;
   onCreateAccount: (payload: CreateWorldAccountPayload) => Promise<void>;
   onDeleteAccount: (name: string) => Promise<void>;
+  onSplitIndependent?: (scopeKey: string) => Promise<unknown>;
   onOpenSession?: (sessionId: string) => void;
 }) {
   const [showAllSessions, setShowAllSessions] = useState(false);
@@ -230,6 +269,7 @@ export function WorldBindingsView({
                   <option value="feishu">飞书</option>
                   <option value="telegram">Telegram</option>
                   <option value="discord">Discord</option>
+                  <option value="wechat">微信</option>
                 </select>
               </div>
               <div className="space-y-1">
@@ -302,6 +342,15 @@ export function WorldBindingsView({
                 ? DELIVERY_BADGE_META[latestDelivery.state]
                 : null;
               const compat = b.compatibility;
+              const isolation = resolveBindingIsolation(b, overview.bindings);
+              const sharedNames = isolation.sharedWith
+                .slice(0, 2)
+                .map((p) => p.chatLabel)
+                .join("、");
+              const sharedBadgeText =
+                isolation.sharedWith.length > 0
+                  ? `🔗 与「${sharedNames}${isolation.sharedWith.length > 2 ? ` 等 ${isolation.sharedWith.length} 个群` : ""}」共享上下文`
+                  : "🔗 共享上下文";
               const boundTitle =
                 sessionTitleById.get(b.sessionId) ??
                 (b.sessionId === sessionId ? "当前对话" : `对话 ${b.sessionId.slice(0, 12)}`);
@@ -322,6 +371,14 @@ export function WorldBindingsView({
                       </span>
                       <Badge tone="neutral" size="sm">
                         {b.chatKind === "private" ? "私聊" : "群聊"}
+                      </Badge>
+                      <Badge
+                        tone={isolation.mode === "shared" ? "attention" : "success"}
+                        size="sm"
+                      >
+                        {isolation.mode === "shared"
+                          ? sharedBadgeText
+                          : "🔒 独立对话（不串群）"}
                       </Badge>
                       {compat && (
                         <Badge tone={COMPATIBILITY_BADGE_META[compat.status].tone} size="sm">
@@ -360,9 +417,27 @@ export function WorldBindingsView({
                     </div>
                   </div>
 
-                  <div className="text-[11px] text-fg-muted">
-                    绑定对话：<span className="font-medium text-fg-subtle">{boundTitle}</span>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-fg-muted">
+                    <span>
+                      绑定对话：<span className="font-medium text-fg-subtle">{boundTitle}</span>
+                    </span>
+                    {isolation.mode === "shared" && onSplitIndependent && (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => void onSplitIndependent(b.scopeKey)}
+                      >
+                        拆成独立对话
+                      </Button>
+                    )}
                   </div>
+
+                  {isolation.mode === "shared" && (
+                    <div className="rounded-lg border border-amber-500/30 bg-amber-500/8 px-2.5 py-1.5 text-[11px] leading-relaxed text-fg-subtle">
+                      {isolation.summary || "共享后这些群互相能看到聊过的内容，如需分开记忆可一键拆成独立对话。"}
+                    </div>
+                  )}
 
                   {compat && compat.status !== "compatible" && (
                     <Notice tone={compat.status === "incompatible" ? "danger" : "attention"}>
@@ -495,6 +570,7 @@ export function WorldBindingsView({
                   <option value="feishu">飞书</option>
                   <option value="telegram">Telegram</option>
                   <option value="discord">Discord</option>
+                  <option value="wechat">微信</option>
                 </select>
               </div>
               <div className="space-y-1">

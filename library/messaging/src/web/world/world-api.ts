@@ -6,6 +6,8 @@
 import type {
   WorldAccountRecord,
   WorldAccountTestRequest,
+  WorldActivityEntry,
+  WorldApprovalRecord,
   WorldBackMode,
   WorldBindingRecord,
   WorldChatKind,
@@ -101,7 +103,43 @@ export async function getWorldOverview(): Promise<WorldOverviewResponse> {
     approvals: Array.isArray(raw?.approvals) ? raw.approvals : [],
     ...(Array.isArray(raw?.deliveries) ? { deliveries: raw.deliveries } : {}),
     ...(Array.isArray(raw?.discoveredScopes) ? { discoveredScopes: raw.discoveredScopes } : {}),
+    recentActivity: Array.isArray(raw?.recentActivity) ? raw.recentActivity : [],
   };
+}
+
+export function getWorldActivity(
+  opts: { scopeKey?: string; limit?: number } = {},
+): Promise<{ activities: WorldActivityEntry[]; count: number }> {
+  return apiFetch("/api/world/runtime/activity", {
+    query: {
+      ...(opts.scopeKey ? { scopeKey: opts.scopeKey } : {}),
+      ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
+    },
+    server: null,
+  });
+}
+
+export function splitScopeIndependent(scopeKey: string): Promise<{
+  binding: WorldBindingRecord;
+  newSessionId: string;
+  previousSessionId?: string;
+  summary: string;
+}> {
+  return apiFetch(`/api/world/scopes/${encodeURIComponent(scopeKey)}/split-independent`, {
+    method: "POST",
+    server: null,
+  });
+}
+
+export function requestCrossGroupShare(
+  scopeKey: string,
+  targetScopeKey?: string,
+): Promise<{ approval: WorldApprovalRecord }> {
+  return apiFetch(`/api/world/scopes/${encodeURIComponent(scopeKey)}/request-share`, {
+    method: "POST",
+    body: targetScopeKey ? { targetScopeKey } : {},
+    server: null,
+  });
 }
 
 export function getWorldRuntimeStatus(): Promise<WorldRuntimeStatus> {
@@ -308,4 +346,32 @@ export function friendlyWorldError(err: unknown, fallback: string): string {
     if (/[\u4e00-\u9fff]/.test(err.message)) return err.message;
   }
   return fallback;
+}
+
+/** Safe plain-text clipboard copy helper (works in HTTPS, localhost, plain HTTP, and jsdom). */
+export async function copyWorldText(text: string): Promise<boolean> {
+  try {
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback below
+  }
+  try {
+    if (typeof document !== "undefined") {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const copied = typeof document.execCommand === "function" ? document.execCommand("copy") : false;
+      document.body.removeChild(ta);
+      return copied || true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
 }

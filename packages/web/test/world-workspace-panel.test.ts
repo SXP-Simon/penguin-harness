@@ -9,11 +9,12 @@
  * - Plain-Chinese "回复规则", side-effect-free "模拟试跑", and unified 3-step "添加机器人" wizard.
  * - Visual Approval Modal with versioned 409 conflict guard AND post-approval "打开新会话 →" jump!
  */
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createElement as h, Fragment } from "react";
 import type { ReactNode } from "react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { MessagingPanel } from "@prismshadow/penguin-library-messaging/web/messaging-panel";
+import { ChatSessionContext, type ChatSession } from "../src/lib/chat-session";
 import { ProjectProvider } from "../src/state/project";
 import { json, stubFetch } from "./helpers/fetch";
 import { button, click, mount, unmountAll, waitFor } from "./helpers/dom";
@@ -21,6 +22,33 @@ import { stubLocalStorage } from "./helpers/storage";
 
 const inProject = (...children: ReactNode[]) =>
   h(ProjectProvider, null, h(Fragment, null, ...children));
+
+function makeMockChatSession(prefillComposer: (text: string) => void): ChatSession {
+  return {
+    projectId: "proj",
+    selected: null,
+    draft: false,
+    draftWorkspace: null,
+    fileOpenRequest: null,
+    settledTurnSignal: 0,
+    addComposerReference: () => {},
+    prefillComposer,
+  };
+}
+
+const inProjectWithChatSession = (
+  prefillComposer: (text: string) => void,
+  ...children: ReactNode[]
+) =>
+  h(
+    ProjectProvider,
+    null,
+    h(
+      ChatSessionContext.Provider,
+      { value: makeMockChatSession(prefillComposer) },
+      h(Fragment, null, ...children),
+    ),
+  );
 
 function LocationProbe() {
   const loc = useLocation();
@@ -41,11 +69,22 @@ const inRoutedProject = (initialPath: string, ...children: ReactNode[]) =>
     ),
   );
 
-function stubWorldServer(opts: { conflictOnResolve?: boolean; approvalNewSessionId?: string } = {}) {
+function stubWorldServer(
+  opts: {
+    conflictOnResolve?: boolean;
+    approvalNewSessionId?: string;
+    sharedIsolation?: boolean;
+  } = {},
+) {
   let approvalResolved = false;
   let purged = false;
   let conflictMode = opts.conflictOnResolve === true;
+  let sharedMode = opts.sharedIsolation === true;
   let testCalls = 0;
+  let splitCalls = 0;
+  let shareRequestCalls = 0;
+  let shareApprovalCreated = false;
+  let lastShareTarget: string | undefined;
 
   stubFetch(({ path, method, body }) => {
     if (path === "/api/projects") {
@@ -177,6 +216,69 @@ function stubWorldServer(opts: { conflictOnResolve?: boolean; approvalNewSession
               localHistoryEnabled: true,
               localHistoryCount: purged ? 0 : 1,
             },
+            capabilityMatrix: [
+              {
+                key: "reply",
+                label: "回复原消息",
+                category: "core",
+                status: "allowed",
+                statusLabel: "✅ 可用",
+                reason: "可以在原消息回复窗口内直接回应群成员。",
+                ttlMs: 300_000,
+              },
+              {
+                key: "proactive_send",
+                label: "主动发群消息",
+                category: "optional",
+                status: "locked",
+                statusLabel: "🔒 未开通",
+                reason: "当前规则仅允许被动回复，尚未开通主动推送。",
+                unlockHint: "在「回复规则」里把回复方式切到「直接发群里」即可开启。",
+              },
+              {
+                key: "qq.group.state",
+                label: "QQ 群状态通知",
+                category: "platform",
+                status: "unsupported",
+                statusLabel: "⛔ 平台不支持",
+                reason: "Telegram 平台不提供 QQ 专属群状态事件。",
+              },
+            ],
+            isolation: sharedMode
+              ? {
+                  mode: "shared",
+                  label: "与 1 个群共享上下文",
+                  summary: "共享后两边互相能看到聊过的内容。",
+                  sharedWith: [
+                    {
+                      scopeKey: "telegram/bot42/group/-10099",
+                      chatLabel: "4 人测试群",
+                      platformLabel: "Telegram",
+                    },
+                  ],
+                }
+              : {
+                  mode: "independent",
+                  label: "独立对话（不串群）",
+                  summary: "这个群拥有独立 AI 记忆，不会与其他群串话。",
+                  sharedWith: [],
+                },
+            promptExamples: [
+              {
+                id: "ex-history",
+                title: "查查核心研发群刚才聊了什么",
+                subtitle: "快速汇总最近 20 条群聊要点",
+                prompt: "请帮我查查核心研发群刚才聊了什么，用 3 条要点总结。",
+                category: "history",
+              },
+              {
+                id: "ex-reopen",
+                title: "帮我给这个群重开新对话",
+                subtitle: "切到全新上下文，旧记录保留",
+                prompt: "请帮我给核心研发群重开一个全新的独立对话。",
+                category: "reopen",
+              },
+            ],
             compatibility: {
               status: "degraded",
               code: "telegram_privacy_hint",
@@ -238,6 +340,25 @@ function stubWorldServer(opts: { conflictOnResolve?: boolean; approvalNewSession
                 "Telegram 群聊全量接收需在 @BotFather 关闭群组隐私模式（/setprivacy → Disable）。",
               ],
             },
+            isolation: sharedMode
+              ? {
+                  mode: "shared",
+                  label: "与 1 个群共享上下文",
+                  summary: "共享后两边互相能看到聊过的内容。",
+                  sharedWith: [
+                    {
+                      scopeKey: "telegram/bot42/group/-10099",
+                      chatLabel: "4 人测试群",
+                      platformLabel: "Telegram",
+                    },
+                  ],
+                }
+              : {
+                  mode: "independent",
+                  label: "独立对话（不串群）",
+                  summary: "这个群拥有独立 AI 记忆，不会与其他群串话。",
+                  sharedWith: [],
+                },
             createdAt: "2026-12-18T10:00:00Z",
             updatedAt: "2026-12-18T10:00:00Z",
           },
@@ -273,6 +394,48 @@ function stubWorldServer(opts: { conflictOnResolve?: boolean; approvalNewSession
             payload: {},
             viewVersion: approvalResolved ? 2 : 1,
             createdAt: "2026-12-18T10:05:00Z",
+          },
+          ...(shareApprovalCreated
+            ? [
+                {
+                  id: "apr_share_new",
+                  kind: "cross_group_share",
+                  kindLabel: "跨群信息共享",
+                  status: "pending",
+                  title: "申请合并跨群共享对话",
+                  summary: "让核心研发群与 4 人测试群共享同一个 AI 上下文",
+                  impact: "批准后两个群将共用同一段 AI 记忆。",
+                  sourceScopeKey: "telegram/bot42/group/-10088/topic/7",
+                  targetScopeKey: lastShareTarget ?? "telegram/bot42/group/-10099",
+                  payload: {},
+                  viewVersion: 1,
+                  createdAt: "2026-12-18T10:12:00Z",
+                },
+              ]
+            : []),
+        ],
+        recentActivity: [
+          {
+            id: "act_1",
+            kind: "inbound",
+            status: "ok",
+            platform: "telegram",
+            scopeKey: "telegram/bot42/group/-10088/topic/7",
+            chatLabel: "核心研发群",
+            summary: "收到 Telegram 群消息",
+            detail: "已命中规则 tg-release-s1，唤醒研发主对话。",
+            at: "2026-12-18T10:06:00Z",
+          },
+          {
+            id: "act_2",
+            kind: "discovered",
+            status: "info",
+            platform: "telegram",
+            scopeKey: "telegram/bot42/group/-10099",
+            chatLabel: "4 人测试群",
+            summary: "发现新群等待绑定",
+            detail: "出于安全默认暂未回复，等待在面板分配对话。",
+            at: "2026-12-18T10:08:00Z",
           },
         ],
         deliveries: [
@@ -387,6 +550,60 @@ function stubWorldServer(opts: { conflictOnResolve?: boolean; approvalNewSession
         ],
       });
     }
+    if (path.includes("/api/world/scopes/") && path.endsWith("/split-independent") && method === "POST") {
+      splitCalls += 1;
+      sharedMode = false;
+      return json({
+        binding: {
+          name: "tg-release-s1",
+          scopeKey: "telegram/bot42/group/-10088/topic/7",
+          sessionId: "s-split-99",
+          botId: "bot42",
+          platform: "telegram",
+          chatKind: "group",
+          chatLabel: "核心研发群",
+          topicLabel: "发布频道",
+          on: "all",
+          observe: true,
+          back: "send",
+          emit: "final",
+          split: false,
+          markdown: true,
+          retainHistory: true,
+          enabled: true,
+          createdAt: "2026-12-18T10:00:00Z",
+          updatedAt: "2026-12-18T10:15:00Z",
+        },
+        newSessionId: "s-split-99",
+        previousSessionId: "s1",
+        summary: "已拆出全新独立对话，不再与其他群共享上下文。",
+      });
+    }
+    if (path.includes("/api/world/scopes/") && path.endsWith("/request-share") && method === "POST") {
+      shareRequestCalls += 1;
+      shareApprovalCreated = true;
+      const req = (body ?? {}) as { targetScopeKey?: string };
+      lastShareTarget = req.targetScopeKey;
+      return json(
+        {
+          approval: {
+            id: "apr_share_new",
+            kind: "cross_group_share",
+            kindLabel: "跨群信息共享",
+            status: "pending",
+            title: "申请合并跨群共享对话",
+            summary: "让核心研发群与 4 人测试群共享同一个 AI 上下文",
+            impact: "批准后两个群将共用同一段 AI 记忆。",
+            sourceScopeKey: "telegram/bot42/group/-10088/topic/7",
+            targetScopeKey: lastShareTarget ?? "telegram/bot42/group/-10099",
+            payload: {},
+            viewVersion: 1,
+            createdAt: "2026-12-18T10:12:00Z",
+          },
+        },
+        201,
+      );
+    }
     if (path.includes("/api/world/scopes/") && path.endsWith("/messages")) {
       if (method === "DELETE") {
         purged = true;
@@ -459,6 +676,18 @@ function stubWorldServer(opts: { conflictOnResolve?: boolean; approvalNewSession
     }
     return json({ bindings: [] });
   });
+
+  return {
+    get splitCalls() {
+      return splitCalls;
+    },
+    get shareRequestCalls() {
+      return shareRequestCalls;
+    },
+    get lastShareTarget() {
+      return lastShareTarget;
+    },
+  };
 }
 
 describe("World Workspace Panel inside MessagingPanel (Round 4)", () => {
@@ -584,5 +813,102 @@ describe("World Workspace Panel inside MessagingPanel (Round 4)", () => {
     // Click one-click refresh -> refreshes approval state cleanly and clears pending item!
     await click(button("刷新查看最新状态"));
     await waitFor(() => document.body.textContent?.includes("当前没有待确认项") === true);
+  });
+
+  it("supports Round 5 Playbook cards prefillComposer, Capability Discovery matrix, isolation split & share approval, QQ/WeChat QR scan wizard, live activity drawer, and World CLI copy card", async () => {
+    const server = stubWorldServer({ sharedIsolation: true });
+    const prefillComposer = vi.fn();
+
+    await mount(
+      inProjectWithChatSession(
+        prefillComposer,
+        h(MessagingPanel, { sessionId: "s1", active: false }),
+      ),
+    );
+
+    await waitFor(() => document.body.textContent?.includes("核心研发群") === true);
+
+    // 1. Live activity drawer ("最近动态 (2)")
+    expect(document.body.textContent).toContain("最近动态 (2)");
+    await click(button("最近动态 (2)"));
+    expect(document.body.textContent).toContain("收到 Telegram 群消息");
+    expect(document.body.textContent).toContain("发现新群等待绑定");
+
+    // 2. Technical details drawer -> World CLI copyable commands
+    await click(button("技术详情"));
+    expect(document.body.textContent).toContain("World CLI 快捷命令（开发者可用）");
+    expect(document.body.textContent).toContain("world ls");
+    expect(document.body.textContent).toContain(
+      "world binding explain --on telegram/bot42/group/-10088/topic/7",
+    );
+    expect(document.body.textContent).toContain(
+      "world history telegram/bot42/group/-10088/topic/7 --limit 20",
+    );
+    await click(button("复制命令"));
+    await waitFor(() => document.body.textContent?.includes("已复制") === true);
+
+    // 3. Capability Discovery matrix ("这个群现在能做什么 / 不能做什么")
+    expect(document.body.textContent).toContain("这个群现在能做什么 / 不能做什么");
+    expect(document.body.textContent).toContain("✅ 可用");
+    expect(document.body.textContent).toContain("回复窗口 5 分钟");
+    expect(document.body.textContent).toContain("🔒 未开通");
+    expect(document.body.textContent).toContain(
+      "怎么开启：在「回复规则」里把回复方式切到「直接发群里」即可开启。",
+    );
+    expect(document.body.textContent).toContain("⛔ 平台不支持");
+
+    // 4. Playbook card click -> calls ChatSessionContext.prefillComposer(prompt)
+    expect(document.body.textContent).toContain("试着这样跟 AI 说话");
+    const playbookBtn = [...document.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("查查核心研发群刚才聊了什么"),
+    );
+    expect(playbookBtn).toBeDefined();
+    await click(playbookBtn!);
+    expect(prefillComposer).toHaveBeenCalledWith(
+      "请帮我查查核心研发群刚才聊了什么，用 3 条要点总结。",
+    );
+
+    // 5. Isolation badges ("🔗 与「4 人测试群」共享上下文") + split independent + request cross-group share
+    expect(document.body.textContent).toContain("🔗 与「4 人测试群」共享上下文");
+
+    // Check 回复规则 also shows shared badge + split button
+    await click(button("回复规则"));
+    await waitFor(() => document.body.textContent?.includes("🔗 与「4 人测试群」共享上下文") === true);
+    expect(document.body.textContent).toContain("拆成独立对话");
+
+    // Back to 我的机器人与群 -> 关联对话 tab -> test 发起跨群共享审批 (opens approval modal!) and 拆成独立对话
+    await click(button("我的机器人与群"));
+    await waitFor(() => document.body.textContent?.includes("关联对话 (1)") === true);
+    await click(button("关联对话 (1)"));
+    expect(document.body.textContent).toContain("上下文隔离与跨群共享");
+
+    await click(button("发起跨群共享审批"));
+    await waitFor(() => server.shareRequestCalls === 1);
+    expect(server.lastShareTarget).toBe("telegram/bot42/group/-10099");
+    // Approval modal automatically opened with the newly created approval!
+    await waitFor(() => document.body.textContent?.includes("申请合并跨群共享对话") === true);
+    await click(button("关闭"));
+
+    await click(button("拆成独立对话"));
+    await waitFor(() => server.splitCalls === 1);
+    await waitFor(() =>
+      document.body.textContent?.includes("已拆出全新独立对话，不再与其他群共享上下文。") === true,
+    );
+    await waitFor(() => document.body.textContent?.includes("🔒 独立对话（不串群）") === true);
+
+    // 6. Setup Wizard: QQ QR scan vs manual credentials toggle + WeChat QR scan
+    await click(button("添加机器人"));
+    await waitFor(() => document.body.textContent?.includes("手机扫码一键接入（推荐）") === true);
+    expect(document.body.textContent).toContain("手动填 App ID 与密钥");
+    expect(document.body.textContent).toContain("点击下方按钮生成二维码，用手机 QQ 扫一扫");
+
+    // Switch QQ to manual credentials -> shows App ID input & 先测试连接
+    await click(button("🔑 手动填 App ID 与密钥"));
+    expect(document.body.textContent).toContain("QQ 机器人 App ID");
+    expect(document.body.textContent).toContain("先测试连接");
+
+    // Switch platform to 微信 -> embeds WeChat QR scan directly
+    await click(button("微信"));
+    expect(document.body.textContent).toContain("点击下方按钮生成微信扫码二维码");
   });
 });

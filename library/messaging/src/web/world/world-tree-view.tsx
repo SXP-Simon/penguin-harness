@@ -20,10 +20,13 @@ import {
   toastSuccess,
 } from "@prismshadow/penguin-ui";
 import type {
+  WorldBindingRecord,
   WorldBotInfo,
   WorldDeliveryRecord,
   WorldDiagnosticResult,
   WorldOverviewResponse,
+  WorldScopeCapabilityItem,
+  WorldScopeIsolationInfo,
   WorldScopeMessagesResponse,
   WorldScopeNode,
 } from "../../world-vocabulary";
@@ -38,6 +41,7 @@ import {
   type CreateWorldBindingPayload,
 } from "./world-api";
 import { WorldDiagnosticCard } from "./world-diagnostic-card";
+import { WorldPlaybookCards } from "./world-playbook-cards";
 
 interface ChatGroup {
   chatKey: string;
@@ -55,6 +59,99 @@ const BOT_TONE = {
   attention: "attention",
 } as const;
 
+function resolveScopeIsolation(
+  scope: WorldScopeNode,
+  allBindings: readonly WorldBindingRecord[],
+  allScopes: readonly WorldScopeNode[],
+): WorldScopeIsolationInfo {
+  if (scope.isolation) return scope.isolation;
+  if (scope.boundSessionIds.length === 0) {
+    return {
+      mode: "unbound",
+      label: "未绑定对话",
+      summary: "暂未绑定 AI 对话，不会与其他群共享上下文。",
+      sharedWith: [],
+    };
+  }
+  const sessionSet = new Set(scope.boundSessionIds);
+  const scopeMap = new Map(allScopes.map((s) => [s.scopeKey, s]));
+  const seenPeers = new Set<string>();
+  const sharedWith: WorldScopeIsolationInfo["sharedWith"] = [];
+  for (const b of allBindings) {
+    if (b.scopeKey === scope.scopeKey || !sessionSet.has(b.sessionId)) continue;
+    if (seenPeers.has(b.scopeKey)) continue;
+    seenPeers.add(b.scopeKey);
+    const peerScope = scopeMap.get(b.scopeKey);
+    sharedWith.push({
+      scopeKey: b.scopeKey,
+      chatLabel: peerScope?.chatLabel ?? b.chatLabel,
+      ...(peerScope?.topicLabel ?? b.topicLabel
+        ? { topicLabel: peerScope?.topicLabel ?? b.topicLabel }
+        : {}),
+      platformLabel: peerScope?.platformLabel ?? b.platform,
+    });
+  }
+  if (sharedWith.length > 0) {
+    return {
+      mode: "shared",
+      label: `与 ${sharedWith.length} 个群共享上下文`,
+      summary: "共享后两边互相能看到聊过的内容。",
+      sharedWith,
+    };
+  }
+  return {
+    mode: "independent",
+    label: "独立对话（不串群）",
+    summary: "这个群拥有独立 AI 记忆，不会与其他群互相串话。",
+    sharedWith: [],
+  };
+}
+
+function formatIsolationBadge(
+  iso: WorldScopeIsolationInfo,
+): { text: string; tone: "success" | "attention" } | null {
+  if (iso.mode === "independent") {
+    return { text: "🔒 独立对话（不串群）", tone: "success" };
+  }
+  if (iso.mode === "shared") {
+    if (iso.sharedWith.length > 0) {
+      const names = iso.sharedWith
+        .slice(0, 2)
+        .map((p) => p.chatLabel)
+        .join("、");
+      const suffix = iso.sharedWith.length > 2 ? ` 等 ${iso.sharedWith.length} 个群` : "";
+      return { text: `🔗 与「${names}${suffix}」共享上下文`, tone: "attention" };
+    }
+    return { text: "🔗 共享上下文", tone: "attention" };
+  }
+  return null;
+}
+
+function formatCapabilityTtl(ttlMs?: number): string | null {
+  if (!ttlMs || ttlMs <= 0) return null;
+  if (ttlMs >= 3_600_000) {
+    const hours = Math.round((ttlMs / 3_600_000) * 10) / 10;
+    return `回复窗口 ${hours} 小时`;
+  }
+  if (ttlMs >= 60_000) {
+    const mins = Math.round(ttlMs / 60_000);
+    return `回复窗口 ${mins} 分钟`;
+  }
+  const secs = Math.max(1, Math.round(ttlMs / 1000));
+  return `回复窗口 ${secs} 秒`;
+}
+
+const CAPABILITY_STATUS_META: Readonly<
+  Record<
+    WorldScopeCapabilityItem["status"],
+    { badge: string; tone: "success" | "attention" | "neutral" }
+  >
+> = {
+  allowed: { badge: "✅ 可用", tone: "success" },
+  locked: { badge: "🔒 未开通", tone: "attention" },
+  unsupported: { badge: "⛔ 平台不支持", tone: "neutral" },
+};
+
 export function WorldTreeView({
   overview,
   currentSessionId,
@@ -62,6 +159,8 @@ export function WorldTreeView({
   busy,
   onBindSession,
   onCreateSessionAndBind,
+  onSplitIndependent,
+  onRequestCrossGroupShare,
   onOpenSession,
   onRefresh,
   onOpenWizard,
@@ -72,6 +171,10 @@ export function WorldTreeView({
   busy: boolean;
   onBindSession: (payload: CreateWorldBindingPayload) => Promise<void>;
   onCreateSessionAndBind: (scope: WorldScopeNode) => Promise<void>;
+  onSplitIndependent?: (
+    scope: WorldScopeNode,
+  ) => Promise<{ newSessionId?: string; summary?: string } | void>;
+  onRequestCrossGroupShare?: (scope: WorldScopeNode, targetScopeKey?: string) => Promise<void>;
   onOpenSession?: (sessionId: string) => void;
   onRefresh: () => Promise<void>;
   onOpenWizard: () => void;
@@ -92,6 +195,12 @@ export function WorldTreeView({
   const [historyBusy, setHistoryBusy] = useState(false);
   const [testingBotKey, setTestingBotKey] = useState<string | null>(null);
   const [localDiagnostics, setLocalDiagnostics] = useState<Record<string, WorldDiagnosticResult>>({});
+  const [shareTargetKey, setShareTargetKey] = useState<string>("");
+  const [splitFeedback, setSplitFeedback] = useState<{
+    scopeKey: string;
+    newSessionId?: string;
+    summary: string;
+  } | null>(null);
 
   const selectedScope = useMemo(
     () => overview.scopes.find((s) => s.scopeKey === selectedScopeKey) ?? overview.scopes[0] ?? null,
@@ -145,6 +254,32 @@ export function WorldTreeView({
   const selectedDeliveries = selectedScope
     ? (deliveriesByScope.get(selectedScope.scopeKey) ?? [])
     : [];
+
+  const peerScopes = useMemo(
+    () =>
+      selectedScope
+        ? overview.scopes.filter((s) => s.scopeKey !== selectedScope.scopeKey)
+        : [],
+    [overview.scopes, selectedScope],
+  );
+
+  const selectedIsolation = useMemo(
+    () =>
+      selectedScope
+        ? resolveScopeIsolation(selectedScope, overview.bindings, overview.scopes)
+        : null,
+    [overview.bindings, overview.scopes, selectedScope],
+  );
+
+  useEffect(() => {
+    if (peerScopes.length === 0) {
+      setShareTargetKey("");
+      return;
+    }
+    if (!peerScopes.some((p) => p.scopeKey === shareTargetKey)) {
+      setShareTargetKey(peerScopes[0]!.scopeKey);
+    }
+  }, [peerScopes, shareTargetKey]);
 
   useEffect(() => {
     setTargetSessionId(currentSessionId);
@@ -266,18 +401,31 @@ export function WorldTreeView({
     });
   };
 
+  const handleSplitSelected = async (scope: WorldScopeNode) => {
+    if (!onSplitIndependent) return;
+    const res = await onSplitIndependent(scope);
+    if (res && (res.newSessionId || res.summary)) {
+      setSplitFeedback({
+        scopeKey: scope.scopeKey,
+        ...(res.newSessionId ? { newSessionId: res.newSessionId } : {}),
+        summary: res.summary || "已为该群拆出独立对话，不再与其他群共享上下文。",
+      });
+    }
+  };
+
   if (overview.bots.length === 0) {
     return (
       <div className="space-y-3">
         <EmptyState
           title="还没有添加任何聊天机器人"
-          description="点下方按钮，按 3 步引导接入 QQ、飞书、Telegram 或 Discord，完全不用敲命令。"
+          description="点下方按钮，按 3 步引导接入 QQ、微信、飞书、Telegram 或 Discord，完全不用敲命令。"
           action={
             <Button variant="primary" size="sm" onClick={onOpenWizard}>
               + 添加第一个机器人
             </Button>
           }
         />
+        <WorldPlaybookCards />
       </div>
     );
   }
@@ -410,6 +558,7 @@ export function WorldTreeView({
                             <ScopeTreeRow
                               key={scope.scopeKey}
                               scope={scope}
+                              isolation={resolveScopeIsolation(scope, overview.bindings, overview.scopes)}
                               latestDelivery={deliveriesByScope.get(scope.scopeKey)?.[0]}
                               selected={selectedScope?.scopeKey === scope.scopeKey}
                               onSelect={() => setSelectedScopeKey(scope.scopeKey)}
@@ -445,6 +594,7 @@ export function WorldTreeView({
                                   <ScopeTreeRow
                                     key={scope.scopeKey}
                                     scope={scope}
+                                    isolation={resolveScopeIsolation(scope, overview.bindings, overview.scopes)}
                                     latestDelivery={deliveriesByScope.get(scope.scopeKey)?.[0]}
                                     nestedTopic
                                     selected={selectedScope?.scopeKey === scope.scopeKey}
@@ -511,6 +661,15 @@ export function WorldTreeView({
                     刚发现 · 待绑定
                   </Badge>
                 )}
+                {selectedIsolation &&
+                  (() => {
+                    const isoBadge = formatIsolationBadge(selectedIsolation);
+                    return isoBadge ? (
+                      <Badge tone={isoBadge.tone} size="sm">
+                        {isoBadge.text}
+                      </Badge>
+                    ) : null;
+                  })()}
               </div>
               <div className="mt-0.5 text-[11px] text-fg-muted">{selectedScope.hint}</div>
             </div>
@@ -648,6 +807,70 @@ export function WorldTreeView({
                   </Notice>
                 )}
 
+              {/* Capability Discovery Matrix: 这个群现在能做什么 / 不能做什么 */}
+              {selectedScope.capabilityMatrix && selectedScope.capabilityMatrix.length > 0 && (
+                <div className="space-y-2 rounded-xl border border-line/80 bg-surface-subtle/40 p-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <span className="text-xs font-semibold text-fg">
+                      这个群现在能做什么 / 不能做什么
+                    </span>
+                    <span className="text-[11px] text-fg-muted">
+                      {
+                        selectedScope.capabilityMatrix.filter((c) => c.status === "allowed")
+                          .length
+                      }{" "}
+                      项可用 ·{" "}
+                      {
+                        selectedScope.capabilityMatrix.filter((c) => c.status === "locked")
+                          .length
+                      }{" "}
+                      项未开通
+                    </span>
+                  </div>
+                  <div className="space-y-1.5">
+                    {selectedScope.capabilityMatrix.map((item) => {
+                      const meta = CAPABILITY_STATUS_META[item.status];
+                      const ttlLabel = formatCapabilityTtl(item.ttlMs);
+                      return (
+                        <div
+                          key={item.key}
+                          className="rounded-lg border border-line/60 bg-surface px-2.5 py-2 text-xs"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                              <span className="font-medium text-fg">{item.label}</span>
+                              {item.category === "platform" && (
+                                <Badge tone="info" size="sm">
+                                  平台专属
+                                </Badge>
+                              )}
+                              {ttlLabel && (
+                                <Badge tone="neutral" size="sm">
+                                  {ttlLabel}
+                                </Badge>
+                              )}
+                            </div>
+                            <Badge tone={meta.tone} size="sm">
+                              {meta.badge}
+                            </Badge>
+                          </div>
+                          {item.reason && (
+                            <div className="mt-1 text-[11px] leading-relaxed text-fg-muted">
+                              {item.reason}
+                            </div>
+                          )}
+                          {item.status === "locked" && item.unlockHint && (
+                            <div className="mt-1 text-[11px] leading-relaxed text-accent">
+                              怎么开启：{item.unlockHint}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               {/* Staged Connection Diagnostic Card */}
               {activeBot && (
                 <WorldDiagnosticCard
@@ -716,6 +939,95 @@ export function WorldTreeView({
                 <Notice tone="info">
                   这个群还没有绑定 AI 对话。你可以直接给它新建一个专属对话（互不串话），或者绑定到已有对话。
                 </Notice>
+              )}
+
+              {/* Context Isolation & Cross-Group Sharing Card */}
+              {selectedIsolation && (
+                <div className="space-y-2 rounded-xl border border-line/80 bg-surface-subtle/40 p-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <span className="text-xs font-semibold text-fg">上下文隔离与跨群共享</span>
+                    {(() => {
+                      const isoBadge = formatIsolationBadge(selectedIsolation);
+                      return isoBadge ? (
+                        <Badge tone={isoBadge.tone} size="sm">
+                          {isoBadge.text}
+                        </Badge>
+                      ) : (
+                        <Badge tone="neutral" size="sm">
+                          未绑定对话
+                        </Badge>
+                      );
+                    })()}
+                  </div>
+                  <div className="text-[11px] leading-relaxed text-fg-subtle">
+                    {selectedIsolation.mode === "shared"
+                      ? `🔗 ${formatIsolationBadge(selectedIsolation)?.text.replace(/^🔗\s*/, "") ?? "共享上下文"}：共享后两边互相能看到聊过的内容。如果希望分开记忆，可以一键拆成独立对话。`
+                      : selectedIsolation.mode === "independent"
+                        ? "🔒 独立对话（不串群）：这个群拥有独立 AI 记忆，不会和其他群的内容混在一起。"
+                        : "这个群还没有绑定对话，先绑定对话后即可按需拆分或发起跨群共享。"}
+                  </div>
+
+                  {splitFeedback && splitFeedback.scopeKey === selectedScope.scopeKey && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1.5 text-xs">
+                      <span className="text-fg">{splitFeedback.summary}</span>
+                      {splitFeedback.newSessionId && onOpenSession && (
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          onClick={() => onOpenSession(splitFeedback.newSessionId!)}
+                        >
+                          打开对话 →
+                        </Button>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {onSplitIndependent && selectedScope.boundSessionIds.length > 0 && (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => void handleSplitSelected(selectedScope)}
+                      >
+                        拆成独立对话
+                      </Button>
+                    )}
+
+                    {onRequestCrossGroupShare && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {peerScopes.length > 0 && (
+                          <select
+                            aria-label="选择要共享上下文的目标群"
+                            value={shareTargetKey}
+                            onChange={(e) => setShareTargetKey(e.target.value)}
+                            className="h-8 max-w-[14rem] rounded-control border border-line bg-surface px-2 text-xs text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+                          >
+                            {peerScopes.map((peer) => (
+                              <option key={peer.scopeKey} value={peer.scopeKey}>
+                                [{peer.platformLabel}] {peer.chatLabel}
+                                {peer.topicLabel ? ` / ${peer.topicLabel}` : ""}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={busy}
+                          onClick={() =>
+                            void onRequestCrossGroupShare(
+                              selectedScope,
+                              shareTargetKey || undefined,
+                            )
+                          }
+                        >
+                          发起跨群共享审批
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                </div>
               )}
 
               <div className="space-y-2 rounded-lg border border-line/70 bg-surface-subtle/40 p-2.5">
@@ -851,18 +1163,26 @@ export function WorldTreeView({
           )}
         </div>
       )}
+
+      {/* Hands-on Conversational Playbook Cards */}
+      <WorldPlaybookCards
+        scope={selectedScope}
+        platform={selectedScope?.platform ?? activeBot?.platform}
+      />
     </div>
   );
 }
 
 function ScopeTreeRow({
   scope,
+  isolation,
   latestDelivery,
   selected,
   nestedTopic = false,
   onSelect,
 }: {
   scope: WorldScopeNode;
+  isolation: WorldScopeIsolationInfo;
   latestDelivery?: WorldDeliveryRecord;
   selected: boolean;
   nestedTopic?: boolean;
@@ -871,6 +1191,7 @@ function ScopeTreeRow({
   const cap = scope.capabilities;
   const deliveryMeta = latestDelivery ? DELIVERY_BADGE_META[latestDelivery.state] : null;
   const compat = scope.compatibility;
+  const isoBadge = formatIsolationBadge(isolation);
   return (
     <button
       type="button"
@@ -905,6 +1226,11 @@ function ScopeTreeRow({
       )}
 
       <div className="mt-1.5 flex flex-wrap gap-1">
+        {isoBadge && (
+          <Badge tone={isoBadge.tone} size="sm">
+            {isoBadge.text}
+          </Badge>
+        )}
         <Badge tone={cap.observeAll ? "info" : "neutral"} size="sm">
           {cap.observeAll ? "每句都看" : "仅被 @"}
         </Badge>

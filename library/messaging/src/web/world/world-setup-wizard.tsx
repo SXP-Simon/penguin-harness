@@ -6,6 +6,7 @@
  * Step 3: 群聊自动出现说明（免手填群 ID）+ 简单开关 + 可折叠高级离线测试群 + 常见排查
  */
 import { useState } from "react";
+import type { MessagingBindingInfo } from "@prismshadow/penguin-library-messaging/vocabulary";
 import {
   Badge,
   Button,
@@ -21,8 +22,11 @@ import {
 import type {
   WorldDiagnosticResult,
   WorldOverviewResponse,
+  WorldPlatform,
   WorldPlatformSetupGuide,
 } from "../../world-vocabulary";
+import { QQScanConnect } from "../qq-scan-connect";
+import { WeChatScanConnect } from "../wechat-scan-connect";
 import {
   friendlyWorldError,
   testWorldAccountConnection,
@@ -32,7 +36,8 @@ import {
 } from "./world-api";
 import { WorldDiagnosticCard } from "./world-diagnostic-card";
 
-type WizardPlatform = "qq" | "feishu" | "telegram" | "discord";
+type WizardPlatform = WorldPlatform;
+type QQAuthMode = "qr" | "manual";
 
 const FALLBACK_GUIDES: Readonly<Record<WizardPlatform, WorldPlatformSetupGuide>> = {
   qq: {
@@ -245,7 +250,55 @@ const FALLBACK_GUIDES: Readonly<Record<WizardPlatform, WorldPlatformSetupGuide>>
     friendlyHint: "一定要记得勾选 Message Content Intent，否则 Discord 不会把群消息文字发给机器人。",
     capabilitiesSummary: ["支持频道与子线程", "可主动发消息", "支持全员阅读"],
   },
+  wechat: {
+    displayName: "微信",
+    tagline: "手机微信扫码一键接入，免去申请开发者密钥的繁琐步骤",
+    supportsQrScan: true,
+    quickstartSteps: [
+      "在下方选好负责回复的 AI 助手，点击「扫码连接」生成二维码",
+      "打开手机微信扫一扫并按提示确认（如弹出配对数字，在界面输入即可）",
+      "扫码成功后系统会自动保存机器人配置，发消息就能直接开始聊天",
+    ],
+    fields: [],
+    checklist: [
+      {
+        id: "wx-phone",
+        title: "手机微信在身边，可以随时扫一扫确认",
+        detail: "扫码授权凭证仅保存在你的本机电脑中。",
+      },
+      {
+        id: "wx-agent",
+        title: "已确认下方负责回复的 AI 助手（Agent）",
+        detail: "扫码完成后会自动把该微信账号交给所选 AI 助手托管。",
+      },
+    ],
+    troubleshooting: [
+      {
+        symptom: "二维码过期了或扫码没反应",
+        cause: "二维码超过有效时间，或网络暂时波动。",
+        fix: "点一下取消后重新生成二维码，再用手机微信扫一扫即可。",
+      },
+      {
+        symptom: "扫码后提示输入配对验证码",
+        cause: "微信安全校验需要核对本机设备。",
+        fix: "把手机屏幕上显示的短数字直接填进二维码旁边的输入框提交即可。",
+      },
+    ],
+    friendlyHint: "微信机器人直接通过手机扫码完成授权，不需要自己申请任何 App ID 或密钥。",
+    capabilitiesSummary: ["手机扫码一键接入", "凭据仅存本机", "免填密钥"],
+  },
 };
+
+function extractScannedBotId(platform: "qq" | "wechat", binding: MessagingBindingInfo): string {
+  const rec = binding as unknown as Record<string, unknown>;
+  if (platform === "qq" && typeof rec.appId === "string" && rec.appId.trim()) {
+    return rec.appId.trim();
+  }
+  if (typeof rec.botId === "string" && rec.botId.trim()) {
+    return rec.botId.trim();
+  }
+  return platform === "qq" ? "qq-qr" : "wechat-qr";
+}
 
 function extractBotId(
   platform: WizardPlatform,
@@ -290,7 +343,7 @@ export function WorldSetupWizard({
   busy,
   onCreateAccount,
   onCreateInitialBinding,
-  onSwitchToLegacyChannels,
+  onSwitchToLegacyChannels: _onSwitchToLegacyChannels,
   onDone,
 }: {
   overview?: WorldOverviewResponse;
@@ -304,6 +357,7 @@ export function WorldSetupWizard({
   onDone: () => void;
 }) {
   const [platform, setPlatform] = useState<WizardPlatform>("qq");
+  const [qqAuthMode, setQqAuthMode] = useState<QQAuthMode>("qr");
   const [fieldValues, setFieldValues] = useState<Record<string, string>>({});
   const [botLabel, setBotLabel] = useState("");
   const [agentId, setAgentId] = useState(defaultAgentId || agents[0]?.agentId || "default_agent");
@@ -345,11 +399,38 @@ export function WorldSetupWizard({
   const resolvedBotId = extractBotId(platform, fieldValues);
   const checkedCount = guide.checklist.filter((item) => checked[item.id]).length;
   const allChecked = checkedCount === guide.checklist.length;
-  const canSubmit = resolvedBotId !== "" && agentId.trim() !== "" && !busy;
+  const isQrOnlyStep = platform === "wechat" || (platform === "qq" && qqAuthMode === "qr");
+  const hasWechatAccount = (overview?.accounts ?? []).some((a) => a.platform === "wechat");
+  const canSubmit = !isQrOnlyStep && resolvedBotId !== "" && agentId.trim() !== "" && !busy;
 
   const handlePlatformChange = (next: WizardPlatform) => {
     setPlatform(next);
     setDiagnostic(null);
+  };
+
+  const handleQrBound = async (boundPlatform: "qq" | "wechat", binding: MessagingBindingInfo) => {
+    const cleanBotId = extractScannedBotId(boundPlatform, binding);
+    const displayName = boundPlatform === "qq" ? "QQ" : "微信";
+    const cleanLabel = botLabel.trim() || `${displayName} 扫码机器人 (${cleanBotId})`;
+    await onCreateAccount({
+      platform: boundPlatform,
+      botId: cleanBotId,
+      botLabel: cleanLabel,
+      agentId: agentId.trim() || defaultAgentId || "default_agent",
+      autoSession,
+      defaultOn: "mention",
+      defaultBack: boundPlatform === "qq" ? "reply" : "send",
+      retainHistory,
+      enabled: true,
+      sessionId,
+      config: {
+        checklistCompleted: allChecked,
+        viaQrScan: true,
+      },
+    });
+    toastSuccess(`${displayName} 扫码接入完成，已自动注册到「我的机器人与群」`);
+    setBotLabel("");
+    onDone();
   };
 
   const handleTestConnection = async () => {
@@ -439,17 +520,20 @@ export function WorldSetupWizard({
       {/* Step 1: Choose platform */}
       <div className="space-y-2 rounded-xl border border-line bg-surface p-3">
         <div className="text-xs font-semibold text-fg">第 1 步：选聊天软件</div>
-        <Segmented<WizardPlatform>
-          cols={4}
-          value={platform}
-          onChange={handlePlatformChange}
-          options={[
-            { value: "qq", label: "QQ" },
-            { value: "feishu", label: "飞书" },
-            { value: "telegram", label: "Telegram" },
-            { value: "discord", label: "Discord" },
-          ]}
-        />
+        <div className="min-w-0 overflow-x-auto">
+          <Segmented<WizardPlatform>
+            cols={5}
+            value={platform}
+            onChange={handlePlatformChange}
+            options={[
+              { value: "qq", label: "QQ" },
+              { value: "feishu", label: "飞书" },
+              { value: "telegram", label: "Telegram", shortLabel: "TG" },
+              { value: "discord", label: "Discord", shortLabel: "DC" },
+              { value: "wechat", label: "微信" },
+            ]}
+          />
+        </div>
 
         <div className="space-y-2 rounded-lg border border-line/70 bg-surface-subtle/50 p-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -479,19 +563,6 @@ export function WorldSetupWizard({
           </div>
 
           <Notice tone="info">{guide.friendlyHint}</Notice>
-
-          {guide.supportsQrScan && onSwitchToLegacyChannels && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line/60 bg-surface px-2.5 py-1.5 text-[11px]">
-              <span className="text-fg-muted">想免填密钥直接扫码？</span>
-              <button
-                type="button"
-                onClick={onSwitchToLegacyChannels}
-                className="font-medium text-accent hover:underline"
-              >
-                切到「旧版单会话通道」扫码 →
-              </button>
-            </div>
-          )}
 
           {/* Compact collapsible permission checklist */}
           <details className="rounded-lg border border-line/60 bg-surface px-2.5 py-1.5 text-xs">
@@ -524,27 +595,34 @@ export function WorldSetupWizard({
         </div>
       </div>
 
-      {/* Step 2: Fill credentials & test connection */}
+      {/* Step 2: Unified QR Scan or Credentials & Diagnostic */}
       <div className="space-y-2.5 rounded-xl border border-line bg-surface p-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="text-xs font-semibold text-fg">第 2 步：填机器人信息并测一测</div>
-          <span className="text-[11px] text-fg-muted">密钥只保存在本机电脑，安全不外泄</span>
+          <div className="text-xs font-semibold text-fg">
+            {isQrOnlyStep
+              ? `第 2 步：扫码连接 ${guide.displayName} 机器人`
+              : "第 2 步：填机器人信息并测一测"}
+          </div>
+          <span className="text-[11px] text-fg-muted">凭据只保存在本机电脑，安全不外泄</span>
         </div>
 
-        {guide.fields.map((field) => (
-          <div key={field.key} className="space-y-1">
-            <FieldLabel required={field.required}>{field.label}</FieldLabel>
-            <Input
-              type={field.secret ? "password" : "text"}
-              value={fieldValues[field.key] ?? ""}
-              onChange={(e) =>
-                setFieldValues((prev) => ({ ...prev, [field.key]: e.target.value }))
-              }
-              placeholder={field.placeholder}
+        {/* QQ 2-tab switch: QR Scan vs Manual Credentials */}
+        {platform === "qq" && (
+          <div className="min-w-0 overflow-x-auto">
+            <Segmented<QQAuthMode>
+              cols={2}
+              value={qqAuthMode}
+              onChange={(mode) => {
+                setQqAuthMode(mode);
+                setDiagnostic(null);
+              }}
+              options={[
+                { value: "qr", label: "📱 手机扫码一键接入（推荐）", shortLabel: "📱 手机扫码接入" },
+                { value: "manual", label: "🔑 手动填 App ID 与密钥", shortLabel: "🔑 手动填密钥" },
+              ]}
             />
-            {field.hint && <div className="text-[11px] text-fg-muted">{field.hint}</div>}
           </div>
-        ))}
+        )}
 
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
           <div className="space-y-1">
@@ -580,14 +658,56 @@ export function WorldSetupWizard({
           </div>
         </div>
 
-        {/* Inline Staged Diagnostic Test */}
-        <WorldDiagnosticCard
-          botLabel={botLabel.trim() || `${guide.displayName} 新机器人`}
-          diagnostic={diagnostic}
-          testing={testing}
-          testButtonLabel="先测试连接"
-          onRunTest={() => void handleTestConnection()}
-        />
+        {platform === "qq" && qqAuthMode === "qr" ? (
+          <div className="space-y-2 rounded-lg border border-line/70 bg-surface-subtle/40 p-2.5">
+            <div className="text-xs leading-relaxed text-fg-subtle">
+              点击下方按钮生成二维码，用手机 QQ 扫一扫即可完成授权，无需手抄 App ID 与 App Secret。扫码成功后会自动注册到「我的机器人与群」。
+            </div>
+            <QQScanConnect
+              sessionId={sessionId}
+              enabled={false}
+              onBound={(binding) => void handleQrBound("qq", binding)}
+            />
+          </div>
+        ) : platform === "wechat" ? (
+          <div className="space-y-2 rounded-lg border border-line/70 bg-surface-subtle/40 p-2.5">
+            <div className="text-xs leading-relaxed text-fg-subtle">
+              点击下方按钮生成微信扫码二维码，用手机微信扫一扫确认授权即可自动接入，无需切换旧版通道。
+            </div>
+            <WeChatScanConnect
+              sessionId={sessionId}
+              enabled={false}
+              bound={hasWechatAccount}
+              onBound={(binding) => void handleQrBound("wechat", binding)}
+            />
+          </div>
+        ) : (
+          <>
+            {guide.fields.map((field) => (
+              <div key={field.key} className="space-y-1">
+                <FieldLabel required={field.required}>{field.label}</FieldLabel>
+                <Input
+                  type={field.secret ? "password" : "text"}
+                  value={fieldValues[field.key] ?? ""}
+                  onChange={(e) =>
+                    setFieldValues((prev) => ({ ...prev, [field.key]: e.target.value }))
+                  }
+                  placeholder={field.placeholder}
+                />
+                {field.hint && <div className="text-[11px] text-fg-muted">{field.hint}</div>}
+              </div>
+            ))}
+
+            {/* Inline Staged Diagnostic Test */}
+            <WorldDiagnosticCard
+              botLabel={botLabel.trim() || `${guide.displayName} 新机器人`}
+              diagnostic={diagnostic}
+              testing={testing}
+              testButtonLabel="先测试连接"
+              onRunTest={() => void handleTestConnection()}
+            />
+          </>
+        )}
       </div>
 
       {/* Step 3: Auto-discover groups + simple switches */}
@@ -619,40 +739,48 @@ export function WorldSetupWizard({
           <Switch checked={retainHistory} onChange={setRetainHistory} />
         </div>
 
-        {/* Collapsible offline test group creation */}
-        <details className="rounded-lg border border-line/60 bg-surface-subtle/30 px-2.5 py-2 text-xs">
-          <summary className="cursor-pointer select-none font-medium text-fg-subtle">
-            高级：先提前建一个测试群（离线体验用）
-          </summary>
-          <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
-            <div className="space-y-1">
-              <FieldLabel>测试群名称（可选）</FieldLabel>
-              <Input
-                value={initialChatLabel}
-                onChange={(e) => setInitialChatLabel(e.target.value)}
-                placeholder="例如：产品讨论群"
-              />
+        {/* Collapsible offline test group creation (manual mode) */}
+        {!isQrOnlyStep && (
+          <details className="rounded-lg border border-line/60 bg-surface-subtle/30 px-2.5 py-2 text-xs">
+            <summary className="cursor-pointer select-none font-medium text-fg-subtle">
+              高级：先提前建一个测试群（离线体验用）
+            </summary>
+            <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <div className="space-y-1">
+                <FieldLabel>测试群名称（可选）</FieldLabel>
+                <Input
+                  value={initialChatLabel}
+                  onChange={(e) => setInitialChatLabel(e.target.value)}
+                  placeholder="例如：产品讨论群"
+                />
+              </div>
+              <div className="space-y-1">
+                <FieldLabel>话题 / 子线程（可选）</FieldLabel>
+                <Input
+                  value={initialTopicLabel}
+                  onChange={(e) => setInitialTopicLabel(e.target.value)}
+                  placeholder="例如：发布讨论"
+                />
+              </div>
             </div>
-            <div className="space-y-1">
-              <FieldLabel>话题 / 子线程（可选）</FieldLabel>
-              <Input
-                value={initialTopicLabel}
-                onChange={(e) => setInitialTopicLabel(e.target.value)}
-                placeholder="例如：发布讨论"
-              />
-            </div>
-          </div>
-        </details>
+          </details>
+        )}
 
         <div className="flex items-center justify-end gap-2 pt-1">
-          <Button
-            variant="primary"
-            size="sm"
-            disabled={!canSubmit}
-            onClick={() => void handleSubmit()}
-          >
-            {busy ? "正在保存…" : "保存并启用机器人"}
-          </Button>
+          {isQrOnlyStep ? (
+            <span className="text-[11px] text-fg-muted">
+              在上方完成扫码确认后，机器人会自动保存并启用，无需再点保存。
+            </span>
+          ) : (
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={!canSubmit}
+              onClick={() => void handleSubmit()}
+            >
+              {busy ? "正在保存…" : "保存并启用机器人"}
+            </Button>
+          )}
         </div>
       </div>
 
