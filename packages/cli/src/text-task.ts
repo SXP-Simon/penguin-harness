@@ -4,7 +4,7 @@ import type { CliCommandContext } from "@prismshadow/penguin-core/cli";
 import { ServerClient, resolveConnection, type Messages } from "@prismshadow/penguin-server/cli";
 import { createServerSession, getSessionInfo } from "./server-session.js";
 import { SessionStream, watchTask } from "./server-task.js";
-import { enrolledCurrentTool, currentAction } from "./im-agent.js";
+import { enrolledCurrentTool, currentApproval } from "./im-agent.js";
 import { PublicTaskStream, visibleText } from "./im-output.js";
 
 type Run = NonNullable<CliCommandContext["runTextTask"]>;
@@ -38,7 +38,8 @@ async function isolatedClient(t: Messages, port: number, projectId: string, agen
         encodeURIComponent(agentId) +
         "/config",
     );
-    if (enrolledCurrentTool(data.config)) return { client, mode: "always-ask" as const };
+    if (enrolledCurrentTool(data.config))
+      return { client, mode: "always-ask" as const, profile: process.env.WORLD_AGENT_PROFILE };
   }
   throw Error("isolated_agent_required");
 }
@@ -115,6 +116,7 @@ export function localTextTask(t: Messages): Run {
     images = [],
     approveCurrentRotation,
     approveCurrentAction,
+    approveDelegatedAction,
     onPublicText,
   }) => {
     if (
@@ -126,7 +128,7 @@ export function localTextTask(t: Messages): Run {
       )
     )
       throw Error("invalid_inline_image");
-    const { client, mode } = await isolatedClient(t, port, projectId, agentId);
+    const { client, mode, profile } = await isolatedClient(t, port, projectId, agentId);
     const session = sessionId
       ? await getSessionInfo(client, sessionId)
       : await createServerSession(client, {
@@ -148,6 +150,7 @@ export function localTextTask(t: Messages): Run {
       throw Error("unsafe_session");
     const id = session.sessionId;
     const stream = new SessionStream(client, id, t);
+    let closed = false;
     try {
       if ((await stream.waitReady()) !== "idle" || stream.queuedAtReady.size)
         throw Error("session_busy");
@@ -166,7 +169,6 @@ export function localTextTask(t: Messages): Run {
       );
       if (task.sessionId !== id || task.queued) throw Error("unexpected_task");
       let opened = false,
-        closed = false,
         matched = false,
         answer = "";
       const result = await watchTask(stream, {
@@ -176,17 +178,11 @@ export function localTextTask(t: Messages): Run {
         deadlineMs: Date.now() + 45000,
         approvalPrompt:
           mode === "always-ask"
-            ? async (tc, meta) => {
-                if (!opened || !matched || closed) return "deny";
-                const action = currentAction(tc, meta);
-                if (!action) return "deny";
-                const allowed =
-                  action.op === "rotate"
-                    ? await approveCurrentRotation?.(action.event)
-                    : process.env.WORLD_AGENT_PROFILE === "conversation" &&
-                      (await approveCurrentAction?.(action));
-                return allowed && !closed ? "allow" : "deny";
-              }
+            ? currentApproval(
+                profile,
+                { approveCurrentRotation, approveCurrentAction, approveDelegatedAction },
+                () => opened && matched && !closed,
+              )
             : undefined,
         onPrimaryRecord: (record) => {
           const p = record.payload as { type?: string; role?: string; text?: string };
@@ -218,6 +214,7 @@ export function localTextTask(t: Messages): Run {
         throw Error("incomplete_task");
       return { sessionId: id, text: answer };
     } finally {
+      closed = true;
       stream.close();
     }
   };
