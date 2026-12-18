@@ -32,7 +32,12 @@ import {
   messagingAccountsRoutes,
   messagingAccountHoldersRoutes,
 } from "@prismshadow/penguin-library-messaging/account-routes";
-import type { MessagingBindings } from "@prismshadow/penguin-library-messaging";
+import { worldRoutes } from "@prismshadow/penguin-library-messaging/world-routes";
+import type {
+  MessagingBindings,
+  MessagingHistory,
+  WorldState,
+} from "@prismshadow/penguin-library-messaging";
 import type { SessionIndex } from "@prismshadow/penguin-library-session";
 import type { WorkspaceFiles } from "@prismshadow/penguin-library-workspace";
 import type { Settings } from "@prismshadow/penguin-library-setting";
@@ -163,5 +168,38 @@ export class MessagingAccountsModule {
     };
     this.accountsRoutes = messagingAccountsRoutes(deps);
     this.accountHoldersRoutes = messagingAccountHoldersRoutes(deps);
+  }
+}
+
+/**
+ * World management HTTP surface (`/api/world/...`): overview tree, opt-in per-scope local
+ * history query & purge, multi-to-many Scope<->Session bindings, Agent-to-Bot account
+ * auto-session rules, and local visual approval resolution.
+ */
+@Module({
+  contributes: {
+    "HttpModule.routes": [
+      {
+        id: "messaging.world",
+        prefix: "/api/world",
+        auth: "user",
+        order: 283,
+      },
+    ],
+  },
+})
+export class WorldMessagingModule {
+  @Use() private readonly worldState!: WorldState;
+  @Use() private readonly messagingHistory!: MessagingHistory;
+  @Use() private readonly messagingRepo!: MessagingBindings;
+  @Use() private readonly messaging!: Messaging;
+  @Bind("messaging.world") worldRoutesGroup!: Hono<AppEnv>;
+  setup() {
+    this.worldRoutesGroup = worldRoutes({
+      worldState: this.worldState,
+      messagingHistory: this.messagingHistory,
+      messagingRepo: this.messagingRepo,
+      messaging: this.messaging,
+    });
   }
 }

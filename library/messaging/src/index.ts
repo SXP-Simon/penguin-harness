@@ -13,4 +13,9 @@
  * - `./ports` - the structural ports the server binds its mechanisms to.
  * - `./vocabulary` - the HTTP wire shapes (the API contract re-exports them).
  */
-export { MessagingBindings, MessagingConversations } from "./messaging.js";
+export {
+  MessagingBindings,
+  MessagingConversations,
+  MessagingHistory,
+  WorldState,
+} from "./messaging.js";
