@@ -28,19 +28,23 @@ import {
 } from "./world-capabilities.js";
 import type {
   WorldApprovalRecord,
+  WorldBackMode,
   WorldBindingRecord,
   WorldChatKind,
   WorldDeliveryRecord,
   WorldDiscoveredScope,
+  WorldEmitMode,
   WorldExplainPreset,
   WorldExplainRequest,
   WorldExplainResponse,
+  WorldOnMode,
   WorldOutboxReceipt,
   WorldPlatform,
   WorldPlatformSetupGuide,
   WorldRuntimeStatus,
   WorldScopeCapabilities,
   WorldScopeCapabilityItem,
+  WorldScopeMessagesResponse,
 } from "./world-vocabulary.js";
 
 export interface WorldProactiveSendResult {
@@ -49,6 +53,53 @@ export interface WorldProactiveSendResult {
   reason: string;
   receipt?: WorldOutboxReceipt;
   delivery?: WorldDeliveryRecord;
+}
+
+export interface WorldAgentManageBindingArgs {
+  operation: "upsert" | "update" | "pause" | "resume" | "remove";
+  scopeKey?: string;
+  bindingName?: string;
+  on?: WorldOnMode;
+  observe?: boolean;
+  back?: WorldBackMode;
+  emit?: WorldEmitMode;
+  split?: boolean;
+  markdown?: boolean;
+  retainHistory?: boolean;
+  sessionId?: string;
+  chatLabel?: string;
+  topicLabel?: string;
+  requestedBy?: string;
+}
+
+export interface WorldAgentManageBindingResult {
+  ok: boolean;
+  operation: WorldAgentManageBindingArgs["operation"];
+  requiresApproval?: boolean;
+  approval?: WorldApprovalRecord;
+  binding?: WorldBindingRecord | null;
+  summary?: string;
+  code?: string;
+  reason?: string;
+}
+
+export interface WorldAgentScopeActionArgs {
+  scopeKey: string;
+  action: string;
+  args?: Record<string, unknown>;
+  eventId?: string;
+}
+
+export interface WorldAgentScopeActionResult {
+  ok: boolean;
+  status: "allowed" | "locked" | "unsupported";
+  action: string;
+  scopeKey: string;
+  viaTransport?: boolean;
+  result?: Record<string, unknown>;
+  reason: string;
+  unlockHint?: string;
+  errorCode?: string;
 }
 
 export interface WorldAgentToolsController {
@@ -76,6 +127,12 @@ export interface WorldAgentToolsController {
     sessionId?: string;
     markdown?: boolean;
   }): Promise<WorldProactiveSendResult>;
+  getScopeHistory?(
+    scopeKey: string,
+    opts?: { limit?: number; sinceMs?: number },
+  ): Promise<WorldScopeMessagesResponse>;
+  manageScopeBinding(args: WorldAgentManageBindingArgs): WorldAgentManageBindingResult;
+  callScopeAction(args: WorldAgentScopeActionArgs): Promise<WorldAgentScopeActionResult>;
 }
 
 export interface WorldAgentToolsDeps {
@@ -354,7 +411,7 @@ function* emitJsonResult(
 }
 
 /**
- * Creates the 6 controlled World Agent tools bound to the current Session's `HostToolContext`.
+ * Creates the 8 controlled World Agent tools bound to the current Session's `HostToolContext`.
  */
 export function createWorldAgentTools(
   deps: WorldAgentToolsDeps,
@@ -691,6 +748,55 @@ export function createWorldAgentTools(
           : 20;
 
       const { target } = resolved;
+      if (controller.getScopeHistory) {
+        const queried = await controller.getScopeHistory(target.scopeKey, { limit });
+        if (queried.source === "remote") {
+          return yield* emitJsonResult(execCtx, {
+            ok: true,
+            source: "remote",
+            sourceLabel: queried.sourceLabel ?? "平台远端历史",
+            coverage: queried.coverage,
+            complete: queried.complete,
+            scopeKey: target.scopeKey,
+            chatLabel: target.chatLabel,
+            retained: true,
+            count: queried.count,
+            returned: queried.messages.length,
+            messages: queried.messages,
+            ...(queried.notice ? { notice: queried.notice } : {}),
+          });
+        }
+        if (!queried.retained) {
+          return yield* emitJsonResult(execCtx, {
+            ok: true,
+            source: "local_db",
+            sourceLabel: queried.sourceLabel ?? "未开启记录",
+            coverage: "partial",
+            complete: false,
+            scopeKey: target.scopeKey,
+            chatLabel: target.chatLabel,
+            retained: false,
+            count: 0,
+            messages: [],
+            message: UNRETAINED_HISTORY_NOTICE,
+            note: UNRETAINED_HISTORY_NOTICE,
+          });
+        }
+        return yield* emitJsonResult(execCtx, {
+          ok: true,
+          source: "local_db",
+          sourceLabel: queried.sourceLabel ?? "本机局部记录",
+          coverage: "partial",
+          complete: false,
+          scopeKey: target.scopeKey,
+          chatLabel: target.chatLabel,
+          retained: true,
+          count: queried.count,
+          returned: queried.messages.length,
+          messages: queried.messages,
+        });
+      }
+
       const queried = messagingHistory.query(target.scopeKey, { limit });
       if (!queried.retained) {
         return yield* emitJsonResult(execCtx, {
@@ -1075,6 +1181,321 @@ export function createWorldAgentTools(
     },
   };
 
+  // 7. world_manage_binding (permission: "rw")
+  const manageBindingTool: BuiltinTool = {
+    name: "world_manage_binding",
+    definition: {
+      name: "world_manage_binding",
+      permission: "rw",
+      description:
+        "以受控方式调整单个聊天空间的回复/唤醒/本机历史规则（upsert/update/pause/resume/remove，如修改 on、observe、back、emit、split、markdown、retainHistory）。严禁绕过跨群隔离边界：若尝试把不同群绑到已绑定的会话，会自动触发真实本机审批（viewVersion: 1）而不是直接生效。绝不返回任何密钥。\n" +
+        "Manage single-scope World binding settings (upsert, update, pause, resume, remove). Enforces cross-group isolation boundary by automatically raising a real v1 cross_group_share approval instead of sharing a session directly. Never exposes raw secrets.",
+      parameters: {
+        type: "object",
+        required: ["operation"],
+        properties: {
+          operation: {
+            type: "string",
+            enum: ["upsert", "update", "pause", "resume", "remove"],
+            description: "Binding management operation / 操作类型",
+          },
+          scopeKey: {
+            type: "string",
+            description: "Target scopeKey (optional; auto-resolves from current session if omitted)",
+          },
+          chatLabel: {
+            type: "string",
+            description: "Target chat/group name to resolve or set (optional)",
+          },
+          bindingName: {
+            type: "string",
+            description: "Existing binding name (optional)",
+          },
+          on: {
+            type: "string",
+            enum: ["off", "mention", "all"],
+            description: "Inbound wakeup mode / 触发方式",
+          },
+          observe: {
+            type: "boolean",
+            description: "Observe-only mode / 是否仅观察",
+          },
+          back: {
+            type: "string",
+            enum: ["off", "reply", "send"],
+            description: "Outbound mode / 发回方式",
+          },
+          emit: {
+            type: "string",
+            enum: ["final", "each"],
+            description: "Emit cadence / 发送时机",
+          },
+          split: {
+            type: "boolean",
+            description: "Split reply by line / 是否按行拆分回复",
+          },
+          markdown: {
+            type: "boolean",
+            description: "Render Markdown / 是否启用 Markdown",
+          },
+          retainHistory: {
+            type: "boolean",
+            description: "Opt-in local history retention / 是否开启本机记录",
+          },
+          sessionId: {
+            type: "string",
+            description: "Target sessionId (optional; defaults to current session for upsert)",
+          },
+        },
+        additionalProperties: false,
+      },
+    },
+    async *execute(args, execCtx) {
+      const op = asNonEmptyString(args["operation"]);
+      if (
+        op !== "upsert" &&
+        op !== "update" &&
+        op !== "pause" &&
+        op !== "resume" &&
+        op !== "remove"
+      ) {
+        return yield* emitJsonResult(
+          execCtx,
+          {
+            ok: false,
+            code: "invalid_operation",
+            reason: '参数 operation 必须为 "upsert"、"update"、"pause"、"resume" 或 "remove" 之一。',
+          },
+          "fatal",
+        );
+      }
+
+      const bindingName = asNonEmptyString(args["bindingName"]);
+      let scopeKey = asNonEmptyString(args["scopeKey"]);
+      const chatLabel = asNonEmptyString(args["chatLabel"]);
+
+      if (!scopeKey && !bindingName) {
+        const resolved = resolveScopeTarget(
+          { ...(chatLabel ? { chatLabel } : {}) },
+          worldState,
+          ctx.sessionId,
+        );
+        if (!resolved.ok) {
+          return yield* emitJsonResult(execCtx, {
+            ok: false,
+            code: resolved.code,
+            reason: resolved.reason,
+            availableScopes: resolved.availableScopes,
+          });
+        }
+        scopeKey = resolved.target.scopeKey;
+      }
+
+      const rawOn = asNonEmptyString(args["on"]);
+      const on: WorldOnMode | undefined =
+        rawOn === "off" || rawOn === "mention" || rawOn === "all" ? rawOn : undefined;
+      const rawBack = asNonEmptyString(args["back"]);
+      const back: WorldBackMode | undefined =
+        rawBack === "off" || rawBack === "reply" || rawBack === "send" ? rawBack : undefined;
+      const rawEmit = asNonEmptyString(args["emit"]);
+      const emit: WorldEmitMode | undefined =
+        rawEmit === "final" || rawEmit === "each" ? rawEmit : undefined;
+      const observe = typeof args["observe"] === "boolean" ? args["observe"] : undefined;
+      const split = typeof args["split"] === "boolean" ? args["split"] : undefined;
+      const markdown = typeof args["markdown"] === "boolean" ? args["markdown"] : undefined;
+      const retainHistory =
+        typeof args["retainHistory"] === "boolean" ? args["retainHistory"] : undefined;
+      const explicitSessionId = asNonEmptyString(args["sessionId"]);
+      const effectiveSessionId =
+        explicitSessionId ?? (op === "upsert" ? ctx.sessionId : undefined);
+      const requestedBy = ctx.agentId
+        ? `agent:${ctx.agentId}`
+        : ctx.sessionId
+          ? `session:${ctx.sessionId}`
+          : "agent";
+
+      try {
+        const res = controller.manageScopeBinding({
+          operation: op,
+          ...(scopeKey ? { scopeKey } : {}),
+          ...(bindingName ? { bindingName } : {}),
+          ...(on !== undefined ? { on } : {}),
+          ...(observe !== undefined ? { observe } : {}),
+          ...(back !== undefined ? { back } : {}),
+          ...(emit !== undefined ? { emit } : {}),
+          ...(split !== undefined ? { split } : {}),
+          ...(markdown !== undefined ? { markdown } : {}),
+          ...(retainHistory !== undefined ? { retainHistory } : {}),
+          ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
+          ...(chatLabel ? { chatLabel } : {}),
+          requestedBy,
+        });
+
+        const safeBinding = res.binding
+          ? {
+              name: res.binding.name,
+              scopeKey: res.binding.scopeKey,
+              sessionId: res.binding.sessionId,
+              platform: res.binding.platform,
+              botId: res.binding.botId,
+              chatKind: res.binding.chatKind,
+              chatLabel: res.binding.chatLabel,
+              ...(res.binding.topicLabel ? { topicLabel: res.binding.topicLabel } : {}),
+              enabled: res.binding.enabled,
+              on: res.binding.on,
+              observe: res.binding.observe,
+              back: res.binding.back,
+              emit: res.binding.emit,
+              split: res.binding.split,
+              markdown: res.binding.markdown,
+              retainHistory: res.binding.retainHistory,
+            }
+          : null;
+
+        const safeApproval = res.approval
+          ? {
+              approvalId: res.approval.id,
+              kind: res.approval.kind,
+              kindLabel: res.approval.kindLabel,
+              status: res.approval.status,
+              viewVersion: res.approval.viewVersion ?? 1,
+              title: res.approval.title,
+              summary: res.approval.summary,
+              ...(res.approval.sourceScopeKey ? { sourceScopeKey: res.approval.sourceScopeKey } : {}),
+              ...(res.approval.targetScopeKey ? { targetScopeKey: res.approval.targetScopeKey } : {}),
+            }
+          : undefined;
+
+        return yield* emitJsonResult(execCtx, {
+          ok: res.ok,
+          operation: res.operation,
+          ...(res.requiresApproval ? { requiresApproval: true } : {}),
+          ...(safeApproval ? { approval: safeApproval } : {}),
+          ...(safeBinding ? { binding: safeBinding } : {}),
+          ...(res.summary ? { summary: res.summary } : {}),
+          ...(res.code ? { code: res.code } : {}),
+          ...(res.reason ? { reason: res.reason } : {}),
+        });
+      } catch (err) {
+        const info = extractErrorInfo(err);
+        return yield* emitJsonResult(execCtx, {
+          ok: false,
+          operation: op,
+          code: info.code,
+          reason: info.reason,
+        });
+      }
+    },
+  };
+
+  // 8. world_call_action (permission: "rw")
+  const callActionTool: BuiltinTool = {
+    name: "world_call_action",
+    definition: {
+      name: "world_call_action",
+      permission: "rw",
+      description:
+        "动态调用目标平台在能力清单中声明的专有动作（如 qq.group.state、reaction.add、feishu.card.update、telegram.topic.create）。执行前会先核验实时能力矩阵，若能力为 locked 或 unsupported，直接返回结构化拒绝原因与 unlockHint。\n" +
+        "Invoke a manifest-declared platform action (e.g. qq.group.state, reaction.add, feishu.card.update, telegram.topic.create) after checking the scope capability matrix. Returns structured refusal with unlockHint if locked or unsupported.",
+      parameters: {
+        type: "object",
+        required: ["action"],
+        properties: {
+          scopeKey: {
+            type: "string",
+            description: "Target scopeKey (optional; auto-resolves from current session if omitted)",
+          },
+          chatLabel: {
+            type: "string",
+            description: "Target chat/group name to match (optional)",
+          },
+          action: {
+            type: "string",
+            description: "Manifest-declared action name (e.g. qq.group.state, reaction.add, feishu.card.update, telegram.topic.create)",
+          },
+          args: {
+            type: "object",
+            description: "Optional action-specific arguments object / 动作参数",
+          },
+          eventId: {
+            type: "string",
+            description: "Optional source message/event id for message-scoped actions like reaction.add",
+          },
+        },
+        additionalProperties: false,
+      },
+    },
+    async *execute(args, execCtx) {
+      const action = asNonEmptyString(args["action"]);
+      if (!action) {
+        return yield* emitJsonResult(
+          execCtx,
+          {
+            ok: false,
+            code: "invalid_action",
+            reason: "参数 action 必须为非空字符串。",
+          },
+          "fatal",
+        );
+      }
+
+      const resolved = resolveScopeTarget(
+        {
+          scopeKey: asNonEmptyString(args["scopeKey"]),
+          chatLabel: asNonEmptyString(args["chatLabel"]),
+        },
+        worldState,
+        ctx.sessionId,
+      );
+      if (!resolved.ok) {
+        return yield* emitJsonResult(execCtx, {
+          ok: false,
+          code: resolved.code,
+          reason: resolved.reason,
+          availableScopes: resolved.availableScopes,
+        });
+      }
+
+      const rawActionArgs = args["args"];
+      const actionArgs =
+        rawActionArgs !== null && typeof rawActionArgs === "object" && !Array.isArray(rawActionArgs)
+          ? (rawActionArgs as Record<string, unknown>)
+          : undefined;
+      const eventId = asNonEmptyString(args["eventId"]);
+
+      try {
+        const res = await controller.callScopeAction({
+          scopeKey: resolved.target.scopeKey,
+          action,
+          ...(actionArgs ? { args: actionArgs } : {}),
+          ...(eventId ? { eventId } : {}),
+        });
+        return yield* emitJsonResult(execCtx, {
+          ok: res.ok,
+          status: res.status,
+          action: res.action,
+          scopeKey: res.scopeKey,
+          chatLabel: resolved.target.chatLabel,
+          ...(res.viaTransport !== undefined ? { viaTransport: res.viaTransport } : {}),
+          ...(res.result ? { result: res.result } : {}),
+          ...(res.errorCode ? { errorCode: res.errorCode } : {}),
+          reason: res.reason,
+          ...(res.unlockHint ? { unlockHint: res.unlockHint } : {}),
+        });
+      } catch (err) {
+        const info = extractErrorInfo(err);
+        return yield* emitJsonResult(execCtx, {
+          ok: false,
+          status: "unsupported",
+          action,
+          scopeKey: resolved.target.scopeKey,
+          code: info.code,
+          reason: info.reason,
+        });
+      }
+    },
+  };
+
   return [
     listScopesTool,
     inspectCapabilitiesTool,
@@ -1082,5 +1503,7 @@ export function createWorldAgentTools(
     explainRoutingTool,
     requestActionTool,
     sendMessageTool,
+    manageBindingTool,
+    callActionTool,
   ];
 }
