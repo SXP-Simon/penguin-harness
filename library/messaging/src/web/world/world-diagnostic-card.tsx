@@ -97,9 +97,17 @@ export function WorldDiagnosticCard({
                 {diagnostic?.title ?? (botLabel ? `${botLabel} · 连接体检` : "机器人连接体检")}
               </span>
               {diagnostic ? (
-                <Badge tone={health!.tone} size="sm">
-                  {diagnostic.statusLabel}
-                </Badge>
+                <>
+                  <Badge tone={health!.tone} size="sm">
+                    {diagnostic.statusLabel}
+                  </Badge>
+                  <Badge
+                    tone={diagnostic.probeMode === "live" ? "info" : "neutral"}
+                    size="sm"
+                  >
+                    {diagnostic.probeMode === "live" ? "真网探活" : "本地检查"}
+                  </Badge>
+                </>
               ) : botStatusLabel ? (
                 <Badge tone="neutral" size="sm">
                   {botStatusLabel}
@@ -107,9 +115,16 @@ export function WorldDiagnosticCard({
               ) : null}
             </div>
             {diagnostic && (
-              <div className="text-[11px] text-fg-muted">
-                最近检测：{new Date(diagnostic.checkedAt).toLocaleTimeString()} · 编号{" "}
-                {diagnostic.referenceId}
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-fg-muted">
+                <span>
+                  最近检测：{new Date(diagnostic.checkedAt).toLocaleTimeString()} · 编号{" "}
+                  {diagnostic.referenceId}
+                </span>
+                {diagnostic.identityLabel && (
+                  <span className="truncate font-medium text-fg-subtle">
+                    已识别机器人：{diagnostic.identityLabel}
+                  </span>
+                )}
               </div>
             )}
           </div>

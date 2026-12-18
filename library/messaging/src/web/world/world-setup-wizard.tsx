@@ -363,6 +363,9 @@ export function WorldSetupWizard({
   const [agentId, setAgentId] = useState(defaultAgentId || agents[0]?.agentId || "default_agent");
   const [autoSession, setAutoSession] = useState(false);
   const [retainHistory, setRetainHistory] = useState(false);
+  const [liveTransport, setLiveTransport] = useState(true);
+  const [apiBaseUrl, setApiBaseUrl] = useState("");
+  const [gatewayUrl, setGatewayUrl] = useState("");
   const [initialChatLabel, setInitialChatLabel] = useState("");
   const [initialTopicLabel, setInitialTopicLabel] = useState("");
   const [checked, setChecked] = useState<Record<string, boolean>>({});
@@ -441,12 +444,16 @@ export function WorldSetupWizard({
     setTesting(true);
     try {
       const credentials = buildCredentials(platform, fieldValues);
+      const cleanApiBaseUrl = apiBaseUrl.trim();
+      const cleanGatewayUrl = gatewayUrl.trim();
       const res = await testWorldAccountConnection({
         platform,
         botId: resolvedBotId,
         botLabel: botLabel.trim() || `${guide.displayName} 机器人`,
         agentId: agentId.trim(),
-        ...(credentials ? { credentials } : {}),
+        ...(credentials ? { credentials, liveProbe: true } : {}),
+        ...(cleanApiBaseUrl ? { apiBaseUrl: cleanApiBaseUrl } : {}),
+        ...(cleanGatewayUrl ? { gatewayUrl: cleanGatewayUrl } : {}),
       });
       setDiagnostic(res);
       if (res.ok) {
@@ -465,6 +472,8 @@ export function WorldSetupWizard({
     const cleanBotId = resolvedBotId;
     const cleanLabel = botLabel.trim() || `${guide.displayName} 机器人 (${cleanBotId})`;
     const credentials = buildCredentials(platform, fieldValues);
+    const cleanApiBaseUrl = apiBaseUrl.trim();
+    const cleanGatewayUrl = gatewayUrl.trim();
 
     await onCreateAccount({
       platform,
@@ -480,6 +489,9 @@ export function WorldSetupWizard({
       ...(credentials ? { credentials } : {}),
       config: {
         checklistCompleted: allChecked,
+        liveTransport,
+        ...(cleanApiBaseUrl ? { apiBaseUrl: cleanApiBaseUrl } : {}),
+        ...(cleanGatewayUrl ? { gatewayUrl: cleanGatewayUrl } : {}),
       },
     });
 
@@ -509,6 +521,8 @@ export function WorldSetupWizard({
 
     setFieldValues({});
     setBotLabel("");
+    setApiBaseUrl("");
+    setGatewayUrl("");
     setInitialChatLabel("");
     setInitialTopicLabel("");
     setDiagnostic(null);
@@ -697,6 +711,44 @@ export function WorldSetupWizard({
                 {field.hint && <div className="text-[11px] text-fg-muted">{field.hint}</div>}
               </div>
             ))}
+
+            {/* Collapsed by default so beginners never see endpoint jargon */}
+            <details className="rounded-lg border border-line/60 bg-surface-subtle/30 px-2.5 py-2 text-xs">
+              <summary className="cursor-pointer select-none font-medium text-fg-subtle">
+                高级：实时连接与自定义接口地址（选填）
+              </summary>
+              <div className="mt-2 space-y-2">
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-line/60 bg-surface px-2.5 py-1.5">
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium text-fg">保存后自动建立长连接</div>
+                    <div className="text-[11px] text-fg-muted">
+                      开启后保存凭据即自动在线收发消息；关闭则仅作本地演示。
+                    </div>
+                  </div>
+                  <Switch checked={liveTransport} onChange={setLiveTransport} />
+                </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <div className="min-w-0 space-y-1">
+                    <FieldLabel>自定义 API 地址（选填）</FieldLabel>
+                    <Input
+                      aria-label="自定义 API 地址"
+                      value={apiBaseUrl}
+                      onChange={(e) => setApiBaseUrl(e.target.value)}
+                      placeholder="留空使用官方默认接口"
+                    />
+                  </div>
+                  <div className="min-w-0 space-y-1">
+                    <FieldLabel>自定义网关地址（选填）</FieldLabel>
+                    <Input
+                      aria-label="自定义网关地址"
+                      value={gatewayUrl}
+                      onChange={(e) => setGatewayUrl(e.target.value)}
+                      placeholder="留空使用官方默认网关"
+                    />
+                  </div>
+                </div>
+              </div>
+            </details>
 
             {/* Inline Staged Diagnostic Test */}
             <WorldDiagnosticCard

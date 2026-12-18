@@ -32,6 +32,7 @@ import {
   deleteWorldAccount,
   deleteWorldBinding,
   friendlyWorldError,
+  getTransportBadgeMeta,
   getWorldOverview,
   patchWorldBinding,
   requestCrossGroupShare,
@@ -412,6 +413,17 @@ export function WorldWorkspacePanel({
   const runtime = overview?.runtime;
   const botCount = overview?.bots?.length ?? runtime?.activeReceivers?.length ?? 0;
   const serviceOnline = runtime ? runtime.online : overview !== null;
+  const summaryTransportBot =
+    overview?.bots.find((b) => b.transportState === "error") ??
+    overview?.bots.find(
+      (b) => b.transportState === "reconnecting" || b.transportState === "connecting",
+    ) ??
+    overview?.bots.find((b) => b.transportState === "connected") ??
+    overview?.bots[0] ??
+    null;
+  const summaryTransportBadge = summaryTransportBot
+    ? getTransportBadgeMeta(summaryTransportBot)
+    : null;
   const sampleScopeKey = overview?.scopes?.[0]?.scopeKey || "qq/10088001/group/demo";
   const cliCommands = [
     { id: "ls", label: "查看所有群与机器人", cmd: "world ls" },
@@ -449,6 +461,11 @@ export function WorldWorkspacePanel({
               {botCount} 个机器人
               {runtime ? ` · 收 ${runtime.inboundCount} / 发 ${runtime.outboundCount}` : ""}
             </span>
+            {summaryTransportBadge && (
+              <Badge tone={summaryTransportBadge.tone} size="sm">
+                {summaryTransportBadge.label}
+              </Badge>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">

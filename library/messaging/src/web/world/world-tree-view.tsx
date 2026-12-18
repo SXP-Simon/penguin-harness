@@ -24,6 +24,7 @@ import type {
   WorldBotInfo,
   WorldDeliveryRecord,
   WorldDiagnosticResult,
+  WorldHistoryAttachment,
   WorldOverviewResponse,
   WorldScopeCapabilityItem,
   WorldScopeIsolationInfo,
@@ -35,6 +36,8 @@ import {
   DELIVERY_BADGE_META,
   friendlyWorldError,
   getScopeMessages,
+  getTransportBadgeMeta,
+  HISTORY_SOURCE_BADGE_META,
   purgeScopeMessages,
   setScopeHistoryPolicy,
   testWorldAccountConnection,
@@ -151,6 +154,19 @@ const CAPABILITY_STATUS_META: Readonly<
   locked: { badge: "🔒 未开通", tone: "attention" },
   unsupported: { badge: "⛔ 平台不支持", tone: "neutral" },
 };
+
+function formatAttachmentPill(att: WorldHistoryAttachment): string {
+  if (att.kind === "image") {
+    return att.fileName ? `🖼️ 图片 · ${att.fileName}` : "🖼️ 图片";
+  }
+  if (att.kind === "file") {
+    return att.fileName ? `📎 文件 · ${att.fileName}` : "📎 文件";
+  }
+  if (att.kind === "voice") {
+    return att.text ? `🎤 语音 · ${att.text}` : "🎤 语音";
+  }
+  return `📎 ${att.label || att.fileName || "附件"}`;
+}
 
 export function WorldTreeView({
   overview,
@@ -336,6 +352,7 @@ export function WorldTreeView({
         botId: bot.botId,
         botLabel: bot.label,
         ...(bot.agentId ? { agentId: bot.agentId } : {}),
+        ...(bot.hasCredentials ? { liveProbe: true } : {}),
       });
       setLocalDiagnostics((prev) => ({ ...prev, [key]: res }));
       if (res.ok) {
@@ -498,6 +515,7 @@ export function WorldTreeView({
             const botOpen = expandedBots[bKey] ?? true;
             const botDiag =
               localDiagnostics[bKey] ?? overview.diagnosticsByBot?.[bKey] ?? bot.lastDiagnostic;
+            const transportBadge = getTransportBadgeMeta(bot);
             return (
               <div key={bKey} className="rounded-xl border border-line bg-surface-subtle/40">
                 <button
@@ -506,14 +524,19 @@ export function WorldTreeView({
                     setSelectedBotKey(bKey);
                     setExpandedBots((p) => ({ ...p, [bKey]: !botOpen }));
                   }}
-                  className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-surface-subtle/80"
+                  className="flex w-full flex-wrap items-center justify-between gap-1.5 px-3 py-2 text-left hover:bg-surface-subtle/80"
                 >
-                  <div className="flex min-w-0 items-center gap-2">
-                    <span className="text-xs text-fg-muted">{botOpen ? "▾" : "▸"}</span>
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                    <span className="shrink-0 text-xs text-fg-muted">{botOpen ? "▾" : "▸"}</span>
                     <Badge tone="info" size="sm">
                       {bot.platformLabel}
                     </Badge>
                     <span className="truncate text-xs font-medium text-fg">{bot.label}</span>
+                    {bot.transportState === "connected" && bot.identityLabel && (
+                      <span className="truncate text-[11px] text-fg-muted">
+                        {bot.identityLabel}
+                      </span>
+                    )}
                     {bot.autoSession && (
                       <Badge tone="neutral" size="sm">
                         新群自动开对话
@@ -534,14 +557,24 @@ export function WorldTreeView({
                       </Badge>
                     )}
                   </div>
-                  <Badge tone={BOT_TONE[bot.state]} size="sm">
-                    {bot.statusLabel}
-                  </Badge>
+                  <div className="flex shrink-0 flex-wrap items-center gap-1">
+                    <Badge tone={transportBadge.tone} size="sm">
+                      {transportBadge.label}
+                    </Badge>
+                    <Badge tone={BOT_TONE[bot.state]} size="sm">
+                      {bot.statusLabel}
+                    </Badge>
+                  </div>
                 </button>
 
                 {botOpen && (
                   <div className="space-y-1.5 border-t border-line/70 px-2.5 py-2">
                     <div className="px-1 text-[11px] leading-relaxed text-fg-muted">{bot.hint}</div>
+                    {bot.transportState === "error" && bot.lastTransportError && (
+                      <div className="rounded-lg border border-red-500/30 bg-red-500/8 px-2 py-1 text-[11px] leading-relaxed text-red-700 break-words dark:text-red-300">
+                        连接异常：{bot.lastTransportError}
+                      </div>
+                    )}
 
                     {chats.length === 0 ? (
                       <div className="rounded-lg border border-dashed border-line px-2.5 py-2 text-xs text-fg-muted">
@@ -616,31 +649,45 @@ export function WorldTreeView({
       )}
 
       {/* Fallback bot inspector when bots exist but no group/DM scope has arrived yet */}
-      {!selectedScope && activeBot && (
-        <div className="space-y-2.5 rounded-xl border border-line bg-surface p-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5">
-              <Badge tone="info" size="sm">
-                {activeBot.platformLabel}
-              </Badge>
-              <span className="text-sm font-medium text-fg">{activeBot.label}</span>
+      {!selectedScope && activeBot && (() => {
+        const activeTransport = getTransportBadgeMeta(activeBot);
+        return (
+          <div className="space-y-2.5 rounded-xl border border-line bg-surface p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                <Badge tone="info" size="sm">
+                  {activeBot.platformLabel}
+                </Badge>
+                <span className="truncate text-sm font-medium text-fg">{activeBot.label}</span>
+                {activeBot.transportState === "connected" && activeBot.identityLabel && (
+                  <span className="truncate text-xs text-fg-muted">{activeBot.identityLabel}</span>
+                )}
+              </div>
+              <div className="flex shrink-0 flex-wrap items-center gap-1">
+                <Badge tone={activeTransport.tone} size="sm">
+                  {activeTransport.label}
+                </Badge>
+                <Badge tone={BOT_TONE[activeBot.state]} size="sm">
+                  {activeBot.statusLabel}
+                </Badge>
+              </div>
             </div>
-            <Badge tone={BOT_TONE[activeBot.state]} size="sm">
-              {activeBot.statusLabel}
-            </Badge>
+            {activeBot.transportState === "error" && activeBot.lastTransportError && (
+              <Notice tone="danger">{activeBot.lastTransportError}</Notice>
+            )}
+            <Notice tone="info">
+              把机器人拉进任意群聊发一句话，那个群就会自动出现在上方列表里，不用手填复杂的群 ID。
+            </Notice>
+            <WorldDiagnosticCard
+              botLabel={activeBot.label}
+              botStatusLabel={activeBot.statusLabel}
+              diagnostic={activeDiagnostic}
+              testing={testingBotKey === activeBotKey}
+              onRunTest={() => void handleTestBot(activeBot)}
+            />
           </div>
-          <Notice tone="info">
-            把机器人拉进任意群聊发一句话，那个群就会自动出现在上方列表里，不用手填复杂的群 ID。
-          </Notice>
-          <WorldDiagnosticCard
-            botLabel={activeBot.label}
-            botStatusLabel={activeBot.statusLabel}
-            diagnostic={activeDiagnostic}
-            testing={testingBotKey === activeBotKey}
-            onRunTest={() => void handleTestBot(activeBot)}
-          />
-        </div>
-      )}
+        );
+      })()}
 
       {/* Selected Scope 4-Tab Inspector */}
       {selectedScope && (
@@ -754,6 +801,36 @@ export function WorldTreeView({
           {/* Tab 1: 概览与连接 */}
           {inspectorTab === "overview" && (
             <div className="space-y-2.5">
+              {/* Real transport supervision status strip */}
+              {activeBot && (() => {
+                const activeTransport = getTransportBadgeMeta(activeBot);
+                return (
+                  <div className="space-y-1 rounded-lg border border-line/70 bg-surface-subtle/40 px-2.5 py-2 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                        <span className="shrink-0 font-medium text-fg-subtle">连接通道</span>
+                        <Badge tone={activeTransport.tone} size="sm">
+                          {activeTransport.label}
+                        </Badge>
+                        {activeBot.transportState === "connected" && activeBot.identityLabel && (
+                          <span className="truncate text-[11px] font-medium text-fg">
+                            {activeBot.identityLabel}
+                          </span>
+                        )}
+                      </div>
+                      <span className="shrink-0 text-[11px] text-fg-muted">
+                        {activeBot.label}
+                      </span>
+                    </div>
+                    {activeBot.transportState === "error" && activeBot.lastTransportError && (
+                      <div className="break-words text-[11px] leading-relaxed text-red-700 dark:text-red-300">
+                        {activeBot.lastTransportError}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
               {/* Plain-Chinese capability summary pills */}
               <div className="flex flex-wrap gap-1.5">
                 <Badge tone={selectedScope.capabilities.observeAll ? "info" : "neutral"} size="sm">
@@ -1070,62 +1147,107 @@ export function WorldTreeView({
           )}
 
           {/* Tab 3: 本机记录 */}
-          {inspectorTab === "history" && (
-            <div className="space-y-2 rounded-lg border border-line/70 bg-surface-subtle/40 p-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="text-xs font-medium text-fg">保存本机聊天记录</div>
-                  <div className="text-[11px] text-fg-muted">
-                    默认关闭以保护隐私；开启后仅保存在你的电脑本地，方便回看，绝不上传。
+          {inspectorTab === "history" && (() => {
+            const effectiveSource =
+              historyData?.source ??
+              (selectedScope.capabilities.localHistoryEnabled ? "local_db" : "none");
+            const sourceMeta = HISTORY_SOURCE_BADGE_META[effectiveSource];
+            const hasMessages = Boolean(historyData && historyData.messages.length > 0);
+            const isDisabledLocalOnly =
+              !hasMessages &&
+              (effectiveSource === "none" ||
+                (!selectedScope.capabilities.localHistoryEnabled && effectiveSource !== "remote"));
+            return (
+              <div className="space-y-2 rounded-lg border border-line/70 bg-surface-subtle/40 p-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-xs font-medium text-fg">保存本机聊天记录</span>
+                      <Badge tone={sourceMeta.tone} size="sm">
+                        {sourceMeta.label}
+                      </Badge>
+                    </div>
+                    <div className="text-[11px] text-fg-muted">
+                      默认关闭以保护隐私；开启后仅保存在你的电脑本地，方便回看，绝不上传。
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Switch
+                      checked={selectedScope.capabilities.localHistoryEnabled}
+                      disabled={historyBusy}
+                      onChange={(next) => void toggleHistory(selectedScope, next)}
+                    />
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={
+                        historyBusy ||
+                        (historyData?.messages.length ?? 0) === 0 ||
+                        (effectiveSource === "remote" && !selectedScope.capabilities.localHistoryEnabled)
+                      }
+                      onClick={() => void handlePurge(selectedScope)}
+                    >
+                      清空记录
+                    </Button>
                   </div>
                 </div>
-                <div className="flex items-center gap-2">
-                  <Switch
-                    checked={selectedScope.capabilities.localHistoryEnabled}
-                    disabled={historyBusy}
-                    onChange={(next) => void toggleHistory(selectedScope, next)}
-                  />
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    disabled={historyBusy || (historyData?.messages.length ?? 0) === 0}
-                    onClick={() => void handlePurge(selectedScope)}
-                  >
-                    清空记录
-                  </Button>
-                </div>
-              </div>
 
-              {historyLoading ? (
-                <Skeleton className="h-16 w-full" />
-              ) : !selectedScope.capabilities.localHistoryEnabled ? (
-                <Notice tone="info">
-                  当前未保存本机聊天记录。打开上方开关后，之后收到的消息会在这里显示。
-                </Notice>
-              ) : !historyData || historyData.messages.length === 0 ? (
-                <div className="rounded-lg border border-dashed border-line bg-surface px-3 py-3 text-center text-xs text-fg-muted">
-                  已开启本机记录，暂未收到新消息。
-                </div>
-              ) : (
-                <div className="max-h-52 space-y-1.5 overflow-y-auto rounded-lg border border-line/60 bg-surface p-2">
-                  {historyData.messages.map((m) => (
-                    <div
-                      key={m.id}
-                      className="rounded-md bg-surface-subtle/60 px-2 py-1.5 text-xs"
-                    >
-                      <div className="flex items-center justify-between gap-2 text-[11px] text-fg-muted">
-                        <span className="font-medium text-fg-subtle">
-                          {m.direction === "outbound" ? "机器人回复" : m.senderLabel || "群成员"}
-                        </span>
-                        <span>{new Date(m.createdAtMs).toLocaleTimeString()}</span>
+                {historyData?.notice && (
+                  <div className="rounded-lg border border-line/60 bg-surface px-2.5 py-1.5 text-[11px] leading-relaxed text-fg-subtle break-words">
+                    {historyData.notice}
+                  </div>
+                )}
+
+                {historyLoading ? (
+                  <Skeleton className="h-16 w-full" />
+                ) : hasMessages ? (
+                  <div className="max-h-52 space-y-1.5 overflow-y-auto rounded-lg border border-line/60 bg-surface p-2">
+                    {historyData!.messages.map((m) => (
+                      <div
+                        key={m.id}
+                        className="rounded-md bg-surface-subtle/60 px-2 py-1.5 text-xs"
+                      >
+                        <div className="flex items-center justify-between gap-2 text-[11px] text-fg-muted">
+                          <span className="font-medium text-fg-subtle">
+                            {m.direction === "outbound" ? "机器人回复" : m.senderLabel || "群成员"}
+                          </span>
+                          <span>{new Date(m.createdAtMs).toLocaleTimeString()}</span>
+                        </div>
+                        {m.body && (
+                          <div className="mt-0.5 whitespace-pre-wrap break-words text-fg">
+                            {m.body}
+                          </div>
+                        )}
+                        {m.attachments && m.attachments.length > 0 && (
+                          <div className="mt-1 flex flex-wrap gap-1">
+                            {m.attachments.map((att, idx) => (
+                              <Badge
+                                key={`${m.id}-att-${idx}`}
+                                tone="neutral"
+                                size="sm"
+                              >
+                                {formatAttachmentPill(att)}
+                              </Badge>
+                            ))}
+                          </div>
+                        )}
                       </div>
-                      <div className="mt-0.5 whitespace-pre-wrap break-words text-fg">{m.body}</div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
+                    ))}
+                  </div>
+                ) : isDisabledLocalOnly ? (
+                  <Notice tone="info">
+                    当前未保存本机聊天记录。打开上方开关后，之后收到的消息会在这里显示。
+                  </Notice>
+                ) : (
+                  <div className="rounded-lg border border-dashed border-line bg-surface px-3 py-3 text-center text-xs text-fg-muted">
+                    {effectiveSource === "remote"
+                      ? "平台远端暂无最近消息。"
+                      : "已开启本机记录，暂未收到新消息。"}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {/* Tab 4: 投递状态 */}
           {inspectorTab === "deliveries" && (

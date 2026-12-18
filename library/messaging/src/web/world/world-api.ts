@@ -10,6 +10,7 @@ import type {
   WorldApprovalRecord,
   WorldBackMode,
   WorldBindingRecord,
+  WorldBotInfo,
   WorldChatKind,
   WorldCompatibilityResult,
   WorldCompatibilityStatus,
@@ -20,6 +21,7 @@ import type {
   WorldExplainRequest,
   WorldExplainResponse,
   WorldHistoryPolicy,
+  WorldHistorySource,
   WorldOnMode,
   WorldOverviewResponse,
   WorldPlatform,
@@ -90,6 +92,55 @@ export const COMPATIBILITY_BADGE_META: Readonly<
   },
 };
 
+export interface TransportBadgeMeta {
+  label: string;
+  tone: "success" | "attention" | "danger" | "neutral";
+  detail?: string;
+}
+
+export function getTransportBadgeMeta(
+  bot: Pick<
+    WorldBotInfo,
+    "transportMode" | "transportState" | "reconnectAttempts" | "identityLabel" | "lastTransportError"
+  >,
+): TransportBadgeMeta {
+  const state = bot.transportState;
+  if (state === "connected") {
+    return {
+      label: "在线长连接",
+      tone: "success",
+      ...(bot.identityLabel ? { detail: bot.identityLabel } : {}),
+    };
+  }
+  if (state === "reconnecting" || state === "connecting") {
+    const attempts = bot.reconnectAttempts ?? 0;
+    return {
+      label: attempts > 0 ? `断线重连中 · 第 ${attempts} 次` : "断线重连中",
+      tone: "attention",
+      ...(bot.lastTransportError ? { detail: bot.lastTransportError } : {}),
+    };
+  }
+  if (state === "error") {
+    return {
+      label: "连接异常",
+      tone: "danger",
+      ...(bot.lastTransportError ? { detail: bot.lastTransportError } : {}),
+    };
+  }
+  return {
+    label: "本地演示",
+    tone: "neutral",
+  };
+}
+
+export const HISTORY_SOURCE_BADGE_META: Readonly<
+  Record<WorldHistorySource, { label: string; tone: "info" | "neutral" | "attention" }>
+> = {
+  remote: { label: "平台远端历史", tone: "info" },
+  local_db: { label: "本机局部记录", tone: "neutral" },
+  none: { label: "未开启记录", tone: "attention" },
+};
+
 export async function getWorldOverview(): Promise<WorldOverviewResponse> {
   const raw = await apiFetch<Partial<WorldOverviewResponse> | null>("/api/world/overview", {
     server: null,
@@ -154,12 +205,23 @@ export function explainWorldRouting(body: WorldExplainRequest): Promise<WorldExp
   });
 }
 
+export interface TestWorldAccountPayload extends WorldAccountTestRequest {
+  liveProbe?: boolean;
+  apiBaseUrl?: string;
+  gatewayUrl?: string;
+}
+
 export function testWorldAccountConnection(
-  payload: WorldAccountTestRequest,
+  payload: TestWorldAccountPayload,
 ): Promise<WorldDiagnosticResult> {
   return apiFetch<WorldDiagnosticResult>("/api/world/accounts/test", {
     method: "POST",
-    body: payload,
+    body: {
+      ...payload,
+      ...(payload.liveProbe !== undefined ? { liveProbe: payload.liveProbe } : {}),
+      ...(payload.apiBaseUrl ? { apiBaseUrl: payload.apiBaseUrl } : {}),
+      ...(payload.gatewayUrl ? { gatewayUrl: payload.gatewayUrl } : {}),
+    },
     server: null,
   });
 }
@@ -286,6 +348,12 @@ export interface WorldAccountCredentialsInput {
   botToken?: string;
 }
 
+export interface WorldAccountTransportConfig {
+  liveTransport?: boolean;
+  apiBaseUrl?: string;
+  gatewayUrl?: string;
+}
+
 export interface CreateWorldAccountPayload {
   name?: string;
   platform: WorldPlatform;
@@ -297,7 +365,7 @@ export interface CreateWorldAccountPayload {
   defaultBack?: WorldBackMode;
   retainHistory?: boolean;
   enabled?: boolean;
-  config?: Record<string, unknown>;
+  config?: (WorldAccountTransportConfig & Record<string, unknown>) | Record<string, unknown>;
   credentials?: WorldAccountCredentialsInput;
   sessionId?: string;
 }

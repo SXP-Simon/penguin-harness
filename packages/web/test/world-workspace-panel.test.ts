@@ -17,7 +17,7 @@ import { MessagingPanel } from "@prismshadow/penguin-library-messaging/web/messa
 import { ChatSessionContext, type ChatSession } from "../src/lib/chat-session";
 import { ProjectProvider } from "../src/state/project";
 import { json, stubFetch } from "./helpers/fetch";
-import { button, click, mount, unmountAll, waitFor } from "./helpers/dom";
+import { button, click, mount, type, unmountAll, waitFor } from "./helpers/dom";
 import { stubLocalStorage } from "./helpers/storage";
 
 const inProject = (...children: ReactNode[]) =>
@@ -74,6 +74,12 @@ function stubWorldServer(
     conflictOnResolve?: boolean;
     approvalNewSessionId?: string;
     sharedIsolation?: boolean;
+    botsOverride?: Array<Record<string, unknown>>;
+    historySource?: "remote" | "local_db" | "none";
+    historyNotice?: string;
+    historyAttachments?: Array<Record<string, unknown>>;
+    liveProbeMode?: "live" | "local";
+    liveProbeIdentity?: string;
   } = {},
 ) {
   let approvalResolved = false;
@@ -81,6 +87,8 @@ function stubWorldServer(
   let conflictMode = opts.conflictOnResolve === true;
   let sharedMode = opts.sharedIsolation === true;
   let testCalls = 0;
+  let lastTestRequest: Record<string, unknown> | null = null;
+  let lastCreateAccountRequest: Record<string, unknown> | null = null;
   let splitCalls = 0;
   let shareRequestCalls = 0;
   let shareApprovalCreated = false;
@@ -110,7 +118,8 @@ function stubWorldServer(
     }
     if (path === "/api/world/accounts/test" && method === "POST") {
       testCalls += 1;
-      const req = (body ?? {}) as { platform?: string; botId?: string };
+      const req = (body ?? {}) as { platform?: string; botId?: string; liveProbe?: boolean };
+      lastTestRequest = req as Record<string, unknown>;
       return json({
         ok: true,
         platform: req.platform ?? "telegram",
@@ -123,6 +132,8 @@ function stubWorldServer(
         summary: "密钥、权限和平台连接全部正常，可以放心使用。",
         checkedAt: "2026-12-18T10:10:00Z",
         referenceId: `diag_${testCalls}`,
+        probeMode: opts.liveProbeMode ?? (req.liveProbe ? "live" : "local"),
+        ...(opts.liveProbeIdentity ? { identityLabel: opts.liveProbeIdentity } : {}),
         steps: [
           {
             stage: "credential.verify",
@@ -158,6 +169,17 @@ function stubWorldServer(
         copyText: `platform=${req.platform ?? "telegram"} botId=${req.botId ?? "bot42"} status=healthy`,
       });
     }
+    if (path === "/api/world/accounts" && method === "POST") {
+      lastCreateAccountRequest = (body ?? {}) as Record<string, unknown>;
+      return json({
+        account: {
+          name: "new-account",
+          ...(lastCreateAccountRequest ?? {}),
+          createdAt: "2026-12-18T10:12:00Z",
+          updatedAt: "2026-12-18T10:12:00Z",
+        },
+      });
+    }
     if (path === "/api/world/overview") {
       return json({
         runtime: {
@@ -183,7 +205,7 @@ function stubWorldServer(
           outboundCount: 8,
           lastEventAt: "2026-12-18T10:06:00Z",
         },
-        bots: [
+        bots: opts.botsOverride ?? [
           {
             botId: "bot42",
             platform: "telegram",
@@ -609,28 +631,32 @@ function stubWorldServer(
         purged = true;
         return json({ ok: true, scopeKey: "telegram/bot42/group/-10088/topic/7", deleted: 1 });
       }
+      const histSource = opts.historySource ?? "local_db";
       return json({
-        source: "local_db",
-        coverage: "partial",
+        source: histSource,
+        coverage: histSource === "remote" ? "remote_recent" : histSource === "none" ? "none" : "partial",
         complete: false,
         scopeKey: "telegram/bot42/group/-10088/topic/7",
-        retained: true,
-        count: purged ? 0 : 1,
-        messages: purged
-          ? []
-          : [
-              {
-                id: 1,
-                scopeKey: "telegram/bot42/group/-10088/topic/7",
-                eventId: "ev-1",
-                platform: "telegram",
-                senderId: "u1",
-                senderLabel: "成员 1",
-                direction: "inbound",
-                body: "请问今晚发布窗口几点？",
-                createdAtMs: Date.parse("2026-12-18T10:01:00Z"),
-              },
-            ],
+        retained: histSource !== "none",
+        ...(opts.historyNotice ? { notice: opts.historyNotice } : {}),
+        count: purged || histSource === "none" ? 0 : 1,
+        messages:
+          purged || histSource === "none"
+            ? []
+            : [
+                {
+                  id: 1,
+                  scopeKey: "telegram/bot42/group/-10088/topic/7",
+                  eventId: "ev-1",
+                  platform: "telegram",
+                  senderId: "u1",
+                  senderLabel: "成员 1",
+                  direction: "inbound",
+                  body: "请问今晚发布窗口几点？",
+                  ...(opts.historyAttachments ? { attachments: opts.historyAttachments } : {}),
+                  createdAtMs: Date.parse("2026-12-18T10:01:00Z"),
+                },
+              ],
       });
     }
     if (path === "/api/world/approvals/apr_001/resolve" && method === "POST") {
@@ -686,6 +712,12 @@ function stubWorldServer(
     },
     get lastShareTarget() {
       return lastShareTarget;
+    },
+    get lastTestRequest() {
+      return lastTestRequest;
+    },
+    get lastCreateAccountRequest() {
+      return lastCreateAccountRequest;
     },
   };
 }
@@ -910,5 +942,184 @@ describe("World Workspace Panel inside MessagingPanel (Round 4)", () => {
     // Switch platform to 微信 -> embeds WeChat QR scan directly
     await click(button("微信"));
     expect(document.body.textContent).toContain("点击下方按钮生成微信扫码二维码");
+  });
+
+  it("renders Round 7 transport supervision badges (在线长连接 / 断线重连中 / 连接异常 / 本地演示) and live probe diagnostics", async () => {
+    stubWorldServer({
+      liveProbeMode: "live",
+      liveProbeIdentity: "@release_ops_bot",
+      botsOverride: [
+        {
+          botId: "bot42",
+          platform: "telegram",
+          platformLabel: "Telegram",
+          label: "研发通知机器人",
+          state: "connected",
+          statusLabel: "已就绪",
+          hint: "已开启自动按群建会话",
+          autoSession: true,
+          agentId: "agent-ops",
+          scopeCount: 2,
+          hasCredentials: true,
+          transportMode: "live",
+          transportState: "connected",
+          identityLabel: "@release_ops_bot",
+        },
+        {
+          botId: "bot-reconn",
+          platform: "feishu",
+          platformLabel: "飞书",
+          label: "飞书重连助手",
+          state: "attention",
+          statusLabel: "重连中",
+          hint: "正在尝试恢复长连接",
+          autoSession: false,
+          scopeCount: 0,
+          transportMode: "live",
+          transportState: "reconnecting",
+          reconnectAttempts: 2,
+        },
+        {
+          botId: "bot-err",
+          platform: "discord",
+          platformLabel: "Discord",
+          label: "Discord 异常助手",
+          state: "attention",
+          statusLabel: "需检查",
+          hint: "鉴权失败",
+          autoSession: false,
+          scopeCount: 0,
+          transportMode: "live",
+          transportState: "error",
+          lastTransportError: "Bot Token 无效或已被重置",
+        },
+        {
+          botId: "bot-demo",
+          platform: "qq",
+          platformLabel: "QQ",
+          label: "QQ 演示助手",
+          state: "configured",
+          statusLabel: "待连网",
+          hint: "本地演示模式",
+          autoSession: false,
+          scopeCount: 0,
+          transportMode: "demo",
+          transportState: "demo",
+        },
+      ],
+    });
+
+    await mount(inProject(h(MessagingPanel, { sessionId: "s1", active: false })));
+    await waitFor(() => document.body.textContent?.includes("研发通知机器人") === true);
+
+    expect(document.body.textContent).toContain("在线长连接");
+    expect(document.body.textContent).toContain("@release_ops_bot");
+    expect(document.body.textContent).toContain("断线重连中 · 第 2 次");
+    expect(document.body.textContent).toContain("连接异常");
+    expect(document.body.textContent).toContain("Bot Token 无效或已被重置");
+    expect(document.body.textContent).toContain("本地演示");
+
+    // Live probe diagnostic card badge + recognized bot identity
+    await click(button("一键检测连接"));
+    await waitFor(() => document.body.textContent?.includes("真网探活") === true);
+    expect(document.body.textContent).toContain("已识别机器人：@release_ops_bot");
+  });
+
+  it("displays honest history source badges (平台远端历史 vs 本机局部记录), notice, and attachment pills", async () => {
+    // Case A: Remote platform history with notice + image/file/voice attachments
+    stubWorldServer({
+      historySource: "remote",
+      historyNotice: "已从平台远端拉取最近消息（不占用本机存储）。",
+      historyAttachments: [
+        { kind: "image", label: "截图", fileName: "release.png" },
+        { kind: "file", label: "文档", fileName: "plan.pdf" },
+        { kind: "voice", label: "语音", text: "今晚八点发布" },
+      ],
+    });
+    await mount(inProject(h(MessagingPanel, { sessionId: "s1", active: false })));
+    await waitFor(() => document.body.textContent?.includes("本机记录 (1)") === true);
+    await click(button("本机记录 (1)"));
+    await waitFor(() => document.body.textContent?.includes("平台远端历史") === true);
+    expect(document.body.textContent).toContain("已从平台远端拉取最近消息（不占用本机存储）。");
+    expect(document.body.textContent).toContain("🖼️ 图片 · release.png");
+    expect(document.body.textContent).toContain("📎 文件 · plan.pdf");
+    expect(document.body.textContent).toContain("🎤 语音 · 今晚八点发布");
+
+    await unmountAll();
+
+    // Case B: Local DB history source badge
+    stubWorldServer({ historySource: "local_db" });
+    await mount(inProject(h(MessagingPanel, { sessionId: "s1", active: false })));
+    await waitFor(() => document.body.textContent?.includes("本机记录 (1)") === true);
+    await click(button("本机记录 (1)"));
+    await waitFor(() => document.body.textContent?.includes("本机局部记录") === true);
+  });
+
+  it("populates composer with Round 7 playbook cards (调整回复方式 & 执行平台动作) and sends liveProbe from setup wizard", async () => {
+    const server = stubWorldServer({
+      liveProbeMode: "live",
+      liveProbeIdentity: "@my_discord_bot",
+    });
+    const prefillComposer = vi.fn();
+
+    await mount(
+      inProjectWithChatSession(
+        prefillComposer,
+        h(MessagingPanel, { sessionId: "s1", active: false }),
+      ),
+    );
+    await waitFor(() => document.body.textContent?.includes("调整回复方式") === true);
+
+    const bindingCard = [...document.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("调整回复方式"),
+    );
+    expect(bindingCard).toBeDefined();
+    await click(bindingCard!);
+    expect(prefillComposer).toHaveBeenCalledWith(
+      "请帮我把「核心研发群 / 发布频道」改成只在有人 @ 我时才回复，并保存本机记录。",
+    );
+
+    const actionCard = [...document.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("执行平台动作"),
+    );
+    expect(actionCard).toBeDefined();
+    await click(actionCard!);
+    expect(prefillComposer).toHaveBeenCalledWith(
+      "帮我查看「核心研发群 / 发布频道」当前支持哪些平台专属动作，如果有状态查询就帮我查一下。",
+    );
+
+    // Setup wizard: advanced live transport & custom endpoints foldout + liveProbe: true
+    await click(button("添加机器人"));
+    await waitFor(() => document.body.textContent?.includes("第 1 步：选聊天软件") === true);
+    await click(button("Discord"));
+    expect(document.body.textContent).toContain("高级：实时连接与自定义接口地址（选填）");
+    expect(document.body.textContent).toContain("保存后自动建立长连接");
+
+    const appIdInput = document.querySelector<HTMLInputElement>(
+      'input[placeholder*="123456789012345678"]',
+    );
+    const tokenInput = document.querySelector<HTMLInputElement>(
+      'input[placeholder*="粘贴 Bot Token"]',
+    );
+    const apiBaseInput = document.querySelector<HTMLInputElement>(
+      'input[aria-label="自定义 API 地址"]',
+    );
+    const gatewayInput = document.querySelector<HTMLInputElement>(
+      'input[aria-label="自定义网关地址"]',
+    );
+    expect(appIdInput).not.toBeNull();
+    expect(tokenInput).not.toBeNull();
+    await type(appIdInput!, "123456789012345678");
+    await type(tokenInput!, "discord-test-token");
+    if (apiBaseInput) await type(apiBaseInput, "http://127.0.0.1:9999");
+    if (gatewayInput) await type(gatewayInput, "ws://127.0.0.1:9999/gw");
+
+    await click(button("先测试连接"));
+    await waitFor(() => server.lastTestRequest !== null);
+    expect(server.lastTestRequest?.liveProbe).toBe(true);
+    expect(server.lastTestRequest?.apiBaseUrl).toBe("http://127.0.0.1:9999");
+    expect(server.lastTestRequest?.gatewayUrl).toBe("ws://127.0.0.1:9999/gw");
+    await waitFor(() => document.body.textContent?.includes("真网探活") === true);
+    expect(document.body.textContent).toContain("已识别机器人：@my_discord_bot");
   });
 });

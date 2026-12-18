@@ -22,6 +22,8 @@ const CATEGORY_META: Readonly<
   share: { icon: "🔗", label: "跨群共享" },
   capabilities: { icon: "🧩", label: "看能力" },
   send: { icon: "✉️", label: "发消息" },
+  binding: { icon: "🎛️", label: "调规则" },
+  action: { icon: "⚡", label: "平台动作" },
 };
 
 const PLATFORM_NAMES: Readonly<Record<WorldPlatform, string>> = {
@@ -32,15 +34,40 @@ const PLATFORM_NAMES: Readonly<Record<WorldPlatform, string>> = {
   wechat: "微信",
 };
 
+function resolveChatLabel(
+  scope?: WorldScopeNode | null,
+  platform?: WorldPlatform,
+): string {
+  if (scope) {
+    return `${scope.chatLabel}${scope.topicLabel ? ` / ${scope.topicLabel}` : ""}`;
+  }
+  return platform ? `这个 ${PLATFORM_NAMES[platform]} 群` : "这个群";
+}
+
+function buildRound7ToolExamples(chatLabel: string): WorldPromptExample[] {
+  return [
+    {
+      id: "default-binding",
+      title: "调整回复方式",
+      subtitle: "改成只在有人 @ 时回复，并开启本机聊天记录",
+      prompt: `请帮我把「${chatLabel}」改成只在有人 @ 我时才回复，并保存本机记录。`,
+      category: "binding",
+    },
+    {
+      id: "default-action",
+      title: "执行平台动作",
+      subtitle: "查看当前支持的平台专属动作并直接查询状态",
+      prompt: `帮我查看「${chatLabel}」当前支持哪些平台专属动作，如果有状态查询就帮我查一下。`,
+      category: "action",
+    },
+  ];
+}
+
 function buildDefaultExamples(
   scope?: WorldScopeNode | null,
   platform?: WorldPlatform,
 ): WorldPromptExample[] {
-  const targetLabel = scope
-    ? `${scope.chatLabel}${scope.topicLabel ? ` / ${scope.topicLabel}` : ""}`
-    : platform
-      ? `这个 ${PLATFORM_NAMES[platform]} 群`
-      : "这个群";
+  const targetLabel = resolveChatLabel(scope, platform);
 
   return [
     {
@@ -71,6 +98,7 @@ function buildDefaultExamples(
       prompt: `我想让「${targetLabel}」和另一个群共享同一个 AI 对话记忆，请帮我发起跨群共享审批。`,
       category: "share",
     },
+    ...buildRound7ToolExamples(targetLabel),
   ];
 }
 
@@ -91,9 +119,14 @@ export function WorldPlaybookCards({
   const [activeCardId, setActiveCardId] = useState<string | null>(null);
 
   const items = useMemo<readonly WorldPromptExample[]>(() => {
-    if (examples && examples.length > 0) return examples.slice(0, 5);
+    if (examples && examples.length > 0) return examples.slice(0, 6);
     if (scope?.promptExamples && scope.promptExamples.length > 0) {
-      return scope.promptExamples.slice(0, 5);
+      const existing = scope.promptExamples.slice(0, 4);
+      const chatLabel = resolveChatLabel(scope, platform ?? scope.platform);
+      const round7Cards = buildRound7ToolExamples(chatLabel).filter(
+        (card) => !existing.some((item) => item.category === card.category),
+      );
+      return [...existing, ...round7Cards].slice(0, 6);
     }
     return buildDefaultExamples(scope, platform ?? scope?.platform);
   }, [examples, platform, scope]);
@@ -142,22 +175,26 @@ export function WorldPlaybookCards({
                 key={item.id}
                 type="button"
                 onClick={() => void handleCardClick(item)}
-                className="group flex flex-col items-start gap-1 rounded-lg border border-line/70 bg-surface p-2 text-left transition-colors hover:border-accent/60 hover:bg-accent/5 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+                className="group flex min-w-0 w-full flex-col items-start gap-1 overflow-hidden rounded-lg border border-line/70 bg-surface p-2 text-left transition-colors hover:border-accent/60 hover:bg-accent/5 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
               >
-                <div className="flex w-full items-center justify-between gap-1.5">
+                <div className="flex w-full min-w-0 items-center justify-between gap-1.5">
                   <span className="flex min-w-0 items-center gap-1 text-xs font-medium text-fg">
-                    <span aria-hidden="true">{meta.icon}</span>
+                    <span className="shrink-0" aria-hidden="true">
+                      {meta.icon}
+                    </span>
                     <span className="truncate">{item.title}</span>
                   </span>
-                  <Badge tone={justClicked ? "success" : "neutral"} size="sm">
-                    {justClicked
-                      ? chatSession?.prefillComposer
-                        ? "已填入"
-                        : "已复制"
-                      : meta.label}
-                  </Badge>
+                  <span className="shrink-0">
+                    <Badge tone={justClicked ? "success" : "neutral"} size="sm">
+                      {justClicked
+                        ? chatSession?.prefillComposer
+                          ? "已填入"
+                          : "已复制"
+                        : meta.label}
+                    </Badge>
+                  </span>
                 </div>
-                <div className="line-clamp-2 text-[11px] leading-relaxed text-fg-muted">
+                <div className="line-clamp-2 w-full break-words text-[11px] leading-relaxed text-fg-muted">
                   {item.subtitle}
                 </div>
               </button>
