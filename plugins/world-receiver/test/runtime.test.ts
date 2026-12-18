@@ -22,21 +22,31 @@ test("a broken installed runtime cannot silently use a development copy or paren
     await mkdir(dev, { recursive: true });
     await writeFile(join(dev, "runtime.mjs"), code);
     expect((await loadRuntime(["qq.receiver"], root)).negotiate).toBeTypeOf("function");
-    const install = async (path: string) => {
-      const m = join(path, "node_modules", "world-im");
+    const install = async (path: string, slot: string, name: string) => {
+      const m = join(path, "node_modules", slot);
       await mkdir(m, { recursive: true });
       await writeFile(
         join(m, "package.json"),
-        JSON.stringify({ name: "world-im", exports: { "./runtime": "./api.mjs" } }),
+        JSON.stringify({ name, exports: { "./runtime": "./api.mjs" } }),
       );
-      await writeFile(join(m, "api.mjs"), code + ";export const installed=true");
+      await writeFile(join(m, "api.mjs"), code + ";export const installed=" + JSON.stringify(name));
     };
-    await install(d);
-    await mkdir(join(d, "plugin", "runtime"));
+    await install(d, "world", "parent");
+    const runtime = join(d, "plugin", "runtime");
+    const declare = (slot: string) =>
+      writeFile(
+        join(runtime, "package.json"),
+        JSON.stringify({ dependencies: { [slot]: "file:package.tgz" } }),
+      );
+    await install(runtime, "world-im", "world-im");
+    await declare("world");
     await expect(loadRuntime(["qq.receiver"], root)).rejects.toThrow("untrusted_world_runtime");
-    const dir = join(d, "fresh");
-    await install(join(dir, "runtime"));
-    expect((await loadRuntime(["qq.receiver"], pathToFileURL(dir + "/"))).installed).toBe(true);
+    await declare("world-im");
+    expect((await loadRuntime(["qq.receiver"], root)).installed).toBe("world-im");
+    await install(runtime, "world", "@example/renamed");
+    await expect(loadRuntime(["qq.receiver"], root)).rejects.toThrow("untrusted_world_runtime");
+    await declare("world");
+    expect((await loadRuntime(["qq.receiver"], root)).installed).toBe("@example/renamed");
   } finally {
     await rm(d, { recursive: true, force: true });
   }

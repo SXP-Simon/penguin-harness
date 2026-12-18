@@ -1,7 +1,7 @@
-import { existsSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { relative, isAbsolute, sep } from "node:path";
+import { relative, isAbsolute, join, sep } from "node:path";
 
 type Surface = {
   negotiate?: (request: { major: number; required: string[] }) => {
@@ -20,15 +20,35 @@ export function validateRuntime(api: Surface, required: string[]) {
     throw Error("incompatible_world_protocol");
 }
 
+// R77 declared the old dependency key. A damaged new install must never
+// select a leftover legacy package, even when both directories are present.
+export function installedWorld(parent: string) {
+  const { dependencies } = JSON.parse(readFileSync(join(parent, "package.json"), "utf8"));
+  if (!dependencies) throw Error("untrusted_world_runtime");
+  if (Object.hasOwn(dependencies, "world")) return "world";
+  if (
+    Object.hasOwn(dependencies, "world-im") &&
+    !lstatSync(join(parent, "node_modules/world"), { throwIfNoEntry: false })
+  )
+    return "world-im";
+  throw Error("untrusted_world_runtime");
+}
+
 // Accept only the operator-installed sibling package. Never fall back to a
 // package found in the project, user home or a higher node_modules directory.
 export async function loadRuntime(required: string[], root = new URL("../", import.meta.url)) {
-  const parent = new URL("runtime/", root);
+  const parent = fileURLToPath(new URL("runtime", root));
   let url = new URL("local-world/runtime.mjs", root);
-  if (existsSync(parent)) {
-    const local = createRequire(new URL("package.json", parent));
-    const file = local.resolve("world-im/runtime");
-    const part = relative(fileURLToPath(new URL("node_modules/world-im/", parent)), file);
+  const stat = lstatSync(parent, { throwIfNoEntry: false });
+  if (stat) {
+    if (!stat.isDirectory()) throw Error("untrusted_world_runtime");
+    const slot = installedWorld(parent);
+    const pkg = join(parent, "node_modules", slot);
+    if (!lstatSync(join(pkg, "package.json"), { throwIfNoEntry: false })?.isFile())
+      throw Error("untrusted_world_runtime");
+    const local = createRequire(join(parent, "package.json"));
+    const file = local.resolve(slot + "/runtime");
+    const part = relative(pkg, file);
     if (isAbsolute(part) || part === ".." || part.startsWith(".." + sep))
       throw Error("untrusted_world_runtime");
     url = pathToFileURL(file);
