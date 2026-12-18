@@ -1,12 +1,10 @@
 import type { ClassCtx } from "@prismshadow/penguin-core/plugin";
 import { once } from "node:events";
 import type { Server } from "node:http";
+import { loadRuntime } from "./runtime.js";
 
-// Local development only. The operator places the trusted World runtime next
-// to this plugin. It is not fetched from a Project, a URL or a chat event.
 async function load() {
-  const entry = new URL("../local-world/server.mjs", import.meta.url);
-  return (await import(entry.href)).server as (token: string) => Server;
+  return (await loadRuntime(["scopes"])).server as (token: string) => Server;
 }
 
 const key = "world-receiver:operator:v2";

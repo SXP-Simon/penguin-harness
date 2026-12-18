@@ -3,6 +3,7 @@ import type { Server } from "node:http";
 import type { ClassCtx } from "@prismshadow/penguin-core/plugin";
 import { ownGateway, type Receiver, type Runtime } from "./qq.js";
 import { ownFeishu, type FeishuReceiver, type FeishuRuntime } from "./feishu.js";
+import type { Channel } from "./qq-access.js";
 import { acquire } from "./receiver.js";
 
 export const disabled = {
@@ -26,12 +27,7 @@ function config(raw: string | undefined, app: RegExp) {
   return c;
 }
 
-// Only known modules from the local installation. Neither an Agent nor an
-// incoming event supplies a filename or the platform binding credentials.
-async function load(file: "qq-receiver" | "feishu-receiver" | "hub") {
-  const url = new URL("../local-world/" + file + ".mjs", import.meta.url);
-  return import(url.href);
-}
+import { loadRuntime } from "./runtime.js";
 
 export async function enablePlatforms(ctx: ClassCtx, env: NodeJS.ProcessEnv) {
   const qq = config(env.PENGUIN_WORLD_QQ, /^\d{1,32}$/);
@@ -48,9 +44,16 @@ export async function enablePlatforms(ctx: ClassCtx, env: NodeJS.ProcessEnv) {
     ctx.resources,
     env,
     async () => {
-      const qqFactory = qq && (await load("qq-receiver")).qqReceiver;
-      const fsFactory = fs && (await load("feishu-receiver")).feishuReceiver;
-      const hub = qq && fs && (await load("hub")).hub;
+      const required = ["scopes", "inbox.lease", "origin.reply"];
+      if (qq) {
+        required.push("qq.receiver");
+        if (qq.channels.some((c: Channel) => c.permissions || c.send))
+          required.push("qq.permissions");
+        if (qq.channels.some((c: Channel) => c.sendMedia)) required.push("qq.media");
+      }
+      if (fs) required.push("feishu.receiver");
+      if (qq && fs) required.push("hub");
+      const { qqReceiver: qqFactory, feishuReceiver: fsFactory, hub } = await loadRuntime(required);
       return (token: string) => {
         const q: Runtime | undefined = qq ? qqFactory(token, qq) : undefined;
         const f: FeishuRuntime | undefined = fs ? fsFactory(token, fs) : undefined;

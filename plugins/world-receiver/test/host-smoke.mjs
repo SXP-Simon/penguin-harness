@@ -27,9 +27,10 @@ try {
     await writeFile(
       join(root, "stub.mjs"),
       `import { createServer } from 'node:http'
+      export function negotiate(q) { return {major:q.major,features:q.required} }
       export function server() { return createServer((_, r) => r.end("demo")) }`,
     );
-    await cp(join(root, "stub.mjs"), join(root, "local-world/server.mjs"));
+    await cp(join(root, "stub.mjs"), join(root, "local-world/runtime.mjs"));
   }
   const portProbe = createServer();
   portProbe.listen(0, "127.0.0.1");
