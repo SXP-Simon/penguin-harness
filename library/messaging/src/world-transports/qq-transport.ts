@@ -89,6 +89,7 @@ export class QQWorldTransport implements WorldPlatformTransport {
   private awaitingHeartbeatAck = false;
 
   private readonly replySeqByMsgId = new Map<string, number>();
+  private markdownRejectedByPlatform = false;
 
   private status: WorldTransportStatusInfo;
 
@@ -647,20 +648,29 @@ export class QQWorldTransport implements WorldPlatformTransport {
       }
 
       if (req.text.trim() !== "") {
-        const useMarkdown = req.markdown === true;
-        const payload: Record<string, unknown> = {
-          content: useMarkdown ? "" : req.text,
-          msg_type: useMarkdown ? 2 : 0,
-          ...(useMarkdown ? { markdown: { content: req.text } } : {}),
+        const useMarkdown = req.markdown === true && !this.markdownRejectedByPlatform;
+        const buildTextPayload = (asMarkdown: boolean): Record<string, unknown> => ({
+          content: asMarkdown ? "" : req.text,
+          msg_type: asMarkdown ? 2 : 0,
+          ...(asMarkdown ? { markdown: { content: req.text } } : {}),
           ...(req.mode === "reply" && req.replyToMessageId
             ? { msg_id: req.replyToMessageId, msg_seq: this.nextReplySeq(req.replyToMessageId) }
             : {}),
-        };
-        const res = await this.apiRequest<{ id?: string; message?: string }>(
+        });
+        let res = await this.apiRequest<{ id?: string; message?: string }>(
           "POST",
           `${scenePrefix}/messages`,
-          payload,
+          buildTextPayload(useMarkdown),
         );
+        // Most QQ bots lack native msg_type:2 Markdown whitelist permission; automatically fall back to msg_type:0 plain text.
+        if (useMarkdown && !res.ok && res.status >= 400 && res.status < 500) {
+          this.markdownRejectedByPlatform = true;
+          res = await this.apiRequest<{ id?: string; message?: string }>(
+            "POST",
+            `${scenePrefix}/messages`,
+            buildTextPayload(false),
+          );
+        }
         if (!res.ok) {
           return {
             ok: false,
