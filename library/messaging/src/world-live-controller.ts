@@ -834,15 +834,27 @@ function normalizePlatformFrame(
       : (asNonEmptyString(d.group_openid) ?? asNonEmptyString(d.group_id) ?? "qq_group");
     const eventId = asNonEmptyString(d.id) ?? `qq_${nowMs}_${randomUUID().slice(0, 8)}`;
     const rawContent = typeof d.content === "string" ? d.content : "";
+    const qqMentions = Array.isArray(d.mentions) ? d.mentions : [];
+    const selfMentionObj = qqMentions.find(
+      (m) =>
+        isRecord(m) &&
+        (m.is_you === true ||
+          (knownBotSelf?.selfId && String(m.id ?? "").trim() === knownBotSelf.selfId)),
+    ) as Record<string, unknown> | undefined;
     const mentioned =
       t === "GROUP_AT_MESSAGE_CREATE"
         ? true
         : t === "GROUP_MESSAGE_CREATE"
-          ? d.mentioned === true
+          ? d.mentioned === true || Boolean(selfMentionObj)
           : false;
-    const cleanText = mentioned
-      ? stripLeadingMention(rawContent.trim(), /^<@![^>]+>\s*/)
-      : rawContent.trim();
+    let cleanText = rawContent.trim();
+    if (mentioned) {
+      if (selfMentionObj && typeof selfMentionObj.id === "string" && selfMentionObj.id.trim() !== "") {
+        const escapedId = selfMentionObj.id.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        cleanText = stripLeadingMention(cleanText, new RegExp(`^<@!?${escapedId}>\\s*`));
+      }
+      cleanText = stripLeadingMention(cleanText, /^<@!?[^>]+>\s*/);
+    }
     const att = normalizeAttachments(d.attachments);
     const parts = normalizeMessageParts(d.parts ?? frame.parts);
     return {
@@ -1281,6 +1293,10 @@ export class WorldLiveController {
   private readonly activeInboundSessions = new Map<string, number>();
   private readonly botCredentialPresence = new Map<string, boolean>();
   private readonly botDiagnostics = new Map<string, WorldDiagnosticResult>();
+  private readonly scopePlatformPermissions = new Map<
+    string,
+    { observeAll?: boolean; proactiveSend?: boolean; receiveScope?: string }
+  >();
   private readonly lastTransportStatusSig = new Map<string, string>();
   private readonly liveTransportSeenBots = new Set<string>();
   private readonly wechatContextTokens = new Map<string, string>();
@@ -1545,7 +1561,21 @@ export class WorldLiveController {
   buildScopeCapabilityMatrix(
     input: Omit<BuildScopeCapabilityMatrixInput, "worldMod">,
   ): WorldScopeCapabilityItem[] {
-    return buildScopeCapabilityMatrix({ ...input, worldMod: this.worldMod });
+    const scopeKey = input.binding?.scopeKey;
+    const livePerms = scopeKey ? this.scopePlatformPermissions.get(scopeKey) : undefined;
+    return buildScopeCapabilityMatrix({
+      ...input,
+      ...(input.platformPermissions ?? livePerms
+        ? { platformPermissions: { ...livePerms, ...input.platformPermissions } }
+        : {}),
+      worldMod: this.worldMod,
+    });
+  }
+
+  getScopePlatformPermissions(
+    scopeKey: string,
+  ): { observeAll?: boolean; proactiveSend?: boolean; receiveScope?: string } | undefined {
+    return this.scopePlatformPermissions.get(scopeKey);
   }
 
   /** Returns natural-language prompt examples for a scope, preferring loaded `world-im` manifests. */
@@ -2058,6 +2088,13 @@ export class WorldLiveController {
     if (payload.contextToken && payload.scopeKey) {
       this.wechatContextTokens.set(payload.scopeKey, payload.contextToken);
     }
+    if (payload.platformPermissions && payload.scopeKey) {
+      const prev = this.scopePlatformPermissions.get(payload.scopeKey) ?? {};
+      this.scopePlatformPermissions.set(payload.scopeKey, {
+        ...prev,
+        ...payload.platformPermissions,
+      });
+    }
     let resolvedScopeKey = payload.scopeKey;
     try {
       const result = await this.ingestFrame({
@@ -2074,6 +2111,13 @@ export class WorldLiveController {
       resolvedScopeKey = result.scopeKey || resolvedScopeKey;
       if (payload.contextToken && resolvedScopeKey) {
         this.wechatContextTokens.set(resolvedScopeKey, payload.contextToken);
+      }
+      if (payload.platformPermissions && resolvedScopeKey) {
+        const prev = this.scopePlatformPermissions.get(resolvedScopeKey) ?? {};
+        this.scopePlatformPermissions.set(resolvedScopeKey, {
+          ...prev,
+          ...payload.platformPermissions,
+        });
       }
     } finally {
       const scopeToCheck = resolvedScopeKey ?? payload.scopeKey;
@@ -3308,6 +3352,10 @@ export class WorldLiveController {
       req.scopeKey,
       normalized,
     );
+    if (req.platform === "qq" && asNonEmptyString(req.frame.t) === "GROUP_MESSAGE_CREATE") {
+      const prev = this.scopePlatformPermissions.get(scopeKey) ?? {};
+      this.scopePlatformPermissions.set(scopeKey, { ...prev, observeAll: true });
+    }
 
     // 1. Deduplication by (scopeKey, eventId) — checked in-memory and in persisted history.
     if (this.isDuplicateEvent(scopeKey, normalized.eventId)) {

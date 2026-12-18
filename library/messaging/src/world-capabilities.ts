@@ -2406,6 +2406,12 @@ export interface BuildScopeCapabilityMatrixInput {
   topicLabel?: string;
   capabilities: WorldScopeCapabilities;
   binding?: WorldBindingRecord;
+  /** Optional live platform-reported permissions (e.g. QQ `bot_state` or `GROUP_MESSAGE_CREATE` full-message proof). */
+  platformPermissions?: {
+    observeAll?: boolean;
+    proactiveSend?: boolean;
+    receiveScope?: string;
+  };
   worldMod?: WorldImCapabilitiesHooks | null;
 }
 
@@ -2425,7 +2431,7 @@ function makeCapabilityItem(
 export function buildScopeCapabilityMatrix(
   input: BuildScopeCapabilityMatrixInput,
 ): WorldScopeCapabilityItem[] {
-  const { platform, chatKind, topicLabel, capabilities, binding, worldMod } = input;
+  const { platform, chatKind, topicLabel, capabilities, binding, platformPermissions, worldMod } = input;
   const manifest = getPlatformManifest(platform, worldMod);
   const isBound = Boolean(binding && binding.enabled);
   const isGroup = chatKind === "group";
@@ -2547,6 +2553,7 @@ export function buildScopeCapabilityMatrix(
     );
   } else if (platform === "qq") {
     const qqProactiveOn = binding ? binding.enabled && binding.back === "send" : capabilities.proactiveSend;
+    const qqPlatformProactiveConfirmed = platformPermissions?.proactiveSend === true;
     if (qqProactiveOn) {
       items.push(
         makeCapabilityItem({
@@ -2554,7 +2561,9 @@ export function buildScopeCapabilityMatrix(
           label: "主动发消息",
           category: "optional",
           status: "allowed",
-          reason: "已开启 QQ 主动发送模式（投递前仍会核验平台主动消息权限与目标指纹）。",
+          reason: qqPlatformProactiveConfirmed
+            ? "QQ 平台已开通主动消息权限，且本地规则已开启主动发送模式。"
+            : "已开启 QQ 主动发送模式（投递前仍会核验平台主动消息权限与目标指纹）。",
         }),
       );
     } else {
@@ -2564,8 +2573,12 @@ export function buildScopeCapabilityMatrix(
           label: "主动发消息",
           category: "optional",
           status: "locked",
-          reason: "QQ 群聊受平台主动推送额度与权限限制，默认关闭主动发送以防打扰群成员。",
-          unlockHint: "确认 QQ 开放平台已开通主动消息权限后，在「回复规则」切换为「独立主动发送」。",
+          reason: qqPlatformProactiveConfirmed
+            ? "QQ 平台已确认开通主动消息权限；当前本地规则暂设为「回复原处」以防误发。"
+            : "QQ 群聊受平台主动推送额度与权限限制，默认关闭主动发送以防打扰群成员。",
+          unlockHint: qqPlatformProactiveConfirmed
+            ? "在「回复规则」中将发回方式切换为「直接发群里（主动发送）」即可立即启用。"
+            : "确认 QQ 开放平台已开通主动消息权限后，在「回复规则」切换为「独立主动发送」。",
         }),
       );
     }
@@ -2615,20 +2628,25 @@ export function buildScopeCapabilityMatrix(
         }),
       );
     } else {
+      const qqPlatformObserveConfirmed = platform === "qq" && platformPermissions?.observeAll === true;
       items.push(
         makeCapabilityItem({
           key: "observe_all",
           label: "全量看群消息",
           category: "optional",
           status: "locked",
-          reason: "当前默认仅在被 @ 时响应，不会读取群里与机器人无关的普通闲聊。",
+          reason: qqPlatformObserveConfirmed
+            ? "QQ 平台已确认开通全量群消息权限；当前本地规则暂为「仅被 @ 时唤醒」。"
+            : "当前默认仅在被 @ 时响应，不会读取群里与机器人无关的普通闲聊。",
           unlockHint:
             platform === "telegram"
               ? "先给 @BotFather 发送 /setprivacy 设为 Disable，再在「回复规则」开启「全部消息」或「仅观察」。"
               : platform === "discord"
                 ? "在 Discord 开发者后台开启 Message Content Intent，再在「回复规则」开启「全部消息」或「仅观察」。"
                 : platform === "qq"
-                  ? "确认 QQ 开放平台已开通全量群消息权限后，在「回复规则」切换为「全部消息」或「仅观察」。"
+                  ? qqPlatformObserveConfirmed
+                    ? "平台权限已就绪，直接在「回复规则」切换为「每句都看」或「仅旁听」（并开启本机记录）即可。"
+                    : "确认 QQ 开放平台已开通全量群消息权限后，在「回复规则」切换为「全部消息」或「仅观察」。"
                   : "在「回复规则」中将触发方式切换为「全部消息」或勾选「仅观察不回复」。",
         }),
       );

@@ -93,6 +93,10 @@ export class QQWorldTransport implements WorldPlatformTransport {
 
   private readonly replySeqByMsgId = new Map<string, number>();
   private readonly groupNameCache = new Map<string, { name: string | null; expiresAtMs: number }>();
+  private readonly groupBotStateCache = new Map<
+    string,
+    { observeAll?: boolean; proactiveSend?: boolean; receiveScope?: string; expiresAtMs: number }
+  >();
   private markdownRejectedByPlatform = false;
 
   private status: WorldTransportStatusInfo;
@@ -493,6 +497,11 @@ export class QQWorldTransport implements WorldPlatformTransport {
         });
         return;
       }
+      if (t === "GROUP_BOT_RECV_SCOPE_CHANGE" || t === "GROUP_BOT_PROACTIVE_MSG_CHANGE") {
+        const gid = typeof d.group_openid === "string" ? d.group_openid.trim() : "";
+        if (gid) this.groupBotStateCache.delete(gid);
+        return;
+      }
       if (INBOUND_DISPATCH_TYPES.has(t)) {
         const isPrivate = t === "C2C_MESSAGE_CREATE";
         const author = isRecord(d.author) ? d.author : {};
@@ -533,12 +542,29 @@ export class QQWorldTransport implements WorldPlatformTransport {
           existingGroupName ?? (!isPrivate ? (await this.fetchGroupName(chatId)) ?? undefined : undefined);
         const enrichedD =
           resolvedGroupName && !existingGroupName ? { ...d, group_name: resolvedGroupName } : d;
+        const botState = !isPrivate ? await this.fetchGroupBotState(chatId) : null;
+        const platformPermissions = !isPrivate
+          ? {
+              ...(t === "GROUP_MESSAGE_CREATE" || botState?.observeAll
+                ? { observeAll: true }
+                : botState?.observeAll === false
+                  ? { observeAll: false }
+                  : {}),
+              ...(botState?.proactiveSend !== undefined
+                ? { proactiveSend: botState.proactiveSend }
+                : {}),
+              ...(botState?.receiveScope ? { receiveScope: botState.receiveScope } : {}),
+            }
+          : undefined;
 
         await this.opts.callbacks.onInbound({
           platform: "qq",
           botId: this.botId,
           scopeKey,
           ...(resolvedGroupName ? { chatLabel: resolvedGroupName } : {}),
+          ...(platformPermissions && Object.keys(platformPermissions).length > 0
+            ? { platformPermissions }
+            : {}),
           frame: { t, d: enrichedD, ...(payload.s !== undefined ? { s: payload.s } : {}) },
           ...(downloaded.length > 0 ? { attachments: downloaded } : {}),
         });
@@ -587,6 +613,81 @@ export class QQWorldTransport implements WorldPlatformTransport {
         name: null,
         expiresAtMs: now + GROUP_INFO_NEGATIVE_TTL_MS,
       });
+      return null;
+    }
+  }
+
+  /**
+   * Queries `GET /v2/groups/{group_openid}/bot_state` with a 10-minute TTL cache
+   * to discover real QQ platform permissions (full-message receive scope & proactive push).
+   */
+  async fetchGroupBotState(
+    groupOpenid: string,
+  ): Promise<{ observeAll?: boolean; proactiveSend?: boolean; receiveScope?: string } | null> {
+    const key = groupOpenid.trim();
+    if (!key) return null;
+    const now = Date.now();
+    const cached = this.groupBotStateCache.get(key);
+    if (cached && now < cached.expiresAtMs) {
+      return {
+        ...(cached.observeAll !== undefined ? { observeAll: cached.observeAll } : {}),
+        ...(cached.proactiveSend !== undefined ? { proactiveSend: cached.proactiveSend } : {}),
+        ...(cached.receiveScope ? { receiveScope: cached.receiveScope } : {}),
+      };
+    }
+    try {
+      const res = await this.apiRequest<Record<string, unknown>>(
+        "GET",
+        `/v2/groups/${encodeURIComponent(key)}/bot_state`,
+      );
+      if (!res.ok || !res.data) {
+        this.groupBotStateCache.set(key, { expiresAtMs: now + GROUP_INFO_NEGATIVE_TTL_MS });
+        return null;
+      }
+      const d = res.data;
+      const receiveScope =
+        typeof d.receive_mode === "string"
+          ? d.receive_mode
+          : typeof d.recv_scope === "string"
+            ? d.recv_scope
+            : typeof d.receive_scope === "string"
+              ? d.receive_scope
+              : undefined;
+      const observeAll =
+        receiveScope === "all" ||
+        receiveScope === "mention_and_context" ||
+        d.receive_all === true ||
+        d.all_messages === true
+          ? true
+          : receiveScope === "only_mention" || receiveScope === "mention"
+            ? false
+            : undefined;
+      const proactiveSend =
+        d.push_enabled === true ||
+        d.proactive_msg === true ||
+        d.proactive_enabled === true ||
+        d.active_msg_enabled === true
+          ? true
+          : d.push_enabled === false || d.proactive_msg === false
+            ? false
+            : undefined;
+      this.groupBotStateCache.set(key, {
+        ...(observeAll !== undefined ? { observeAll } : {}),
+        ...(proactiveSend !== undefined ? { proactiveSend } : {}),
+        ...(receiveScope ? { receiveScope } : {}),
+        expiresAtMs: now + GROUP_INFO_NEGATIVE_TTL_MS,
+      });
+      if (this.groupBotStateCache.size > 500) {
+        const oldest = this.groupBotStateCache.keys().next().value;
+        if (oldest !== undefined) this.groupBotStateCache.delete(oldest);
+      }
+      return {
+        ...(observeAll !== undefined ? { observeAll } : {}),
+        ...(proactiveSend !== undefined ? { proactiveSend } : {}),
+        ...(receiveScope ? { receiveScope } : {}),
+      };
+    } catch {
+      this.groupBotStateCache.set(key, { expiresAtMs: now + GROUP_INFO_NEGATIVE_TTL_MS });
       return null;
     }
   }
