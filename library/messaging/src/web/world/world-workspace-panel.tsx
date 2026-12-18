@@ -438,7 +438,7 @@ export function WorldWorkspacePanel({
 
       {/* 4 plain-Chinese sub-tabs + Pending Approval button */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="min-w-0 flex-1">
+        <div className="min-w-[260px] flex-1 overflow-x-auto">
           <Segmented<WorldSubView>
             cols={4}
             value={subView}

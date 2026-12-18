@@ -566,29 +566,31 @@ export function WorldTreeView({
           )}
 
           {/* 4 Compact Inspector Sub-Tabs */}
-          <Segmented<InspectorTab>
-            cols={4}
-            value={inspectorTab}
-            onChange={setInspectorTab}
-            options={[
-              { value: "overview", label: "概览与连接", shortLabel: "概览" },
-              {
-                value: "sessions",
-                label: `关联对话 (${selectedScope.boundSessionIds.length})`,
-                shortLabel: `对话(${selectedScope.boundSessionIds.length})`,
-              },
-              {
-                value: "history",
-                label: `本机记录 (${historyCount})`,
-                shortLabel: `记录(${historyCount})`,
-              },
-              {
-                value: "deliveries",
-                label: `投递状态 (${selectedDeliveries.length})`,
-                shortLabel: `投递(${selectedDeliveries.length})`,
-              },
-            ]}
-          />
+          <div className="min-w-0 overflow-x-auto">
+            <Segmented<InspectorTab>
+              cols={4}
+              value={inspectorTab}
+              onChange={setInspectorTab}
+              options={[
+                { value: "overview", label: "概览与连接", shortLabel: "概览" },
+                {
+                  value: "sessions",
+                  label: `关联对话 (${selectedScope.boundSessionIds.length})`,
+                  shortLabel: `对话(${selectedScope.boundSessionIds.length})`,
+                },
+                {
+                  value: "history",
+                  label: `本机记录 (${historyCount})`,
+                  shortLabel: `记录(${historyCount})`,
+                },
+                {
+                  value: "deliveries",
+                  label: `投递状态 (${selectedDeliveries.length})`,
+                  shortLabel: `投递(${selectedDeliveries.length})`,
+                },
+              ]}
+            />
+          </div>
 
           {/* Tab 1: 概览与连接 */}
           {inspectorTab === "overview" && (
