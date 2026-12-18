@@ -61,6 +61,19 @@ const EMIT_HELP: Readonly<Record<WorldEmitMode, string>> = {
   each: "AI 每思考出一段就立刻发一条，适合长任务实时播报。",
 };
 
+const PLATFORM_CHAT_ID_PLACEHOLDERS: Readonly<Record<WorldPlatform, string>> = {
+  qq: "例如：3E5D8A1F...（group_openid / user_openid，留空仅限本地模拟）",
+  feishu: "例如：oc_a1b2c3d4...（飞书群 chat_id，留空仅限本地模拟）",
+  telegram: "例如：-1001234567890（Telegram chat_id，留空仅限本地模拟）",
+  discord: "例如：123456789012345678（频道 ID，留空仅限本地模拟）",
+  wechat: "例如：微信号/对端标识（留空仅限本地模拟）",
+};
+
+function extractChatIdFromScopeKey(scopeKey: string): string {
+  const parts = scopeKey.split("/");
+  return parts[3] ?? "";
+}
+
 function triggerChoiceOf(b: WorldBindingRecord): InboundTriggerChoice {
   if (b.observe && b.on === "off") return "observe";
   if (b.on === "all") return "all";
@@ -147,11 +160,69 @@ export function WorldBindingsView({
 
   // Quick-add Scope binding form
   const [addingScope, setAddingScope] = useState(false);
+  const [selectedDiscoveredKey, setSelectedDiscoveredKey] = useState("");
   const [newPlatform, setNewPlatform] = useState<WorldPlatform>("qq");
   const [newBotId, setNewBotId] = useState(overview.bots[0]?.botId ?? "");
   const [newChatKind, setNewChatKind] = useState<WorldChatKind>("group");
   const [newChatLabel, setNewChatLabel] = useState("");
+  const [newChatId, setNewChatId] = useState("");
   const [newTopicLabel, setNewTopicLabel] = useState("");
+
+  // Inline friendly display-name rename (never mutates underlying platform scopeKey / openid)
+  const [renamingName, setRenamingName] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+
+  const pickableScopes = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        scopeKey: string;
+        platform: WorldPlatform;
+        botId: string;
+        chatKind: WorldChatKind;
+        chatLabel: string;
+        topicLabel?: string;
+        discovered: boolean;
+      }
+    >();
+    for (const d of overview.discoveredScopes ?? []) {
+      map.set(d.scopeKey, {
+        scopeKey: d.scopeKey,
+        platform: d.platform,
+        botId: d.botId,
+        chatKind: d.chatKind,
+        chatLabel: d.chatLabel,
+        ...(d.topicLabel ? { topicLabel: d.topicLabel } : {}),
+        discovered: true,
+      });
+    }
+    for (const s of overview.scopes) {
+      if (!map.has(s.scopeKey)) {
+        map.set(s.scopeKey, {
+          scopeKey: s.scopeKey,
+          platform: s.platform,
+          botId: s.botId,
+          chatKind: s.chatKind,
+          chatLabel: s.chatLabel,
+          ...(s.topicLabel ? { topicLabel: s.topicLabel } : {}),
+          discovered: Boolean(s.discovered),
+        });
+      }
+    }
+    return [...map.values()];
+  }, [overview.discoveredScopes, overview.scopes]);
+
+  const handleSelectPickableScope = (scopeKey: string) => {
+    setSelectedDiscoveredKey(scopeKey);
+    const chosen = pickableScopes.find((s) => s.scopeKey === scopeKey);
+    if (!chosen) return;
+    setNewPlatform(chosen.platform);
+    setNewBotId(chosen.botId);
+    setNewChatKind(chosen.chatKind);
+    setNewChatLabel(chosen.chatLabel);
+    setNewChatId(extractChatIdFromScopeKey(chosen.scopeKey));
+    setNewTopicLabel(chosen.topicLabel ?? "");
+  };
 
   // Quick-add Agent account auto-session form
   const [addingAccount, setAddingAccount] = useState(false);
@@ -166,10 +237,20 @@ export function WorldBindingsView({
     const botId = newBotId.trim() || "default";
     if (!label) return;
     const topic = newTopicLabel.trim();
-    const slug = label.replace(/\s+/g, "-");
-    const scopeKey = topic
-      ? `${newPlatform}/${botId}/${newChatKind}/${slug}/topic/${topic.replace(/\s+/g, "-")}`
-      : `${newPlatform}/${botId}/${newChatKind}/${slug}`;
+    const explicitChatId = newChatId.trim();
+    const chatSegment = explicitChatId || label.replace(/\s+/g, "-");
+    const chosenExisting = pickableScopes.find((s) => s.scopeKey === selectedDiscoveredKey);
+    const scopeKey =
+      chosenExisting &&
+      chosenExisting.platform === newPlatform &&
+      chosenExisting.botId === botId &&
+      chosenExisting.chatKind === newChatKind &&
+      (explicitChatId === "" || explicitChatId === extractChatIdFromScopeKey(chosenExisting.scopeKey)) &&
+      topic === (chosenExisting.topicLabel ?? "")
+        ? chosenExisting.scopeKey
+        : topic
+          ? `${newPlatform}/${botId}/${newChatKind}/${chatSegment}/topic/${topic.replace(/\s+/g, "-")}`
+          : `${newPlatform}/${botId}/${newChatKind}/${chatSegment}`;
 
     await onCreateBinding({
       scopeKey,
@@ -187,9 +268,22 @@ export function WorldBindingsView({
       markdown: true,
       retainHistory: false,
     });
+    setSelectedDiscoveredKey("");
     setNewChatLabel("");
+    setNewChatId("");
     setNewTopicLabel("");
     setAddingScope(false);
+  };
+
+  const handleSaveRename = async (bindingName: string) => {
+    const nextLabel = renameDraft.trim();
+    if (!nextLabel) {
+      setRenamingName(null);
+      return;
+    }
+    await onPatchBinding(bindingName, { chatLabel: nextLabel });
+    setRenamingName(null);
+    setRenameDraft("");
   };
 
   const handleAddAccount = async () => {
@@ -257,12 +351,45 @@ export function WorldBindingsView({
 
         {addingScope && (
           <div className="space-y-2.5 rounded-xl border border-line bg-surface-subtle/50 p-3">
+            <Notice tone="info">
+              <span className="font-medium">不用手动查群 ID / openid：</span>
+              先在手机里私聊机器人或在群里 @ 它发一句话，这个群就会自动出现在下方列表里供你点选（QQ 机器人还会自动尝试读取真实群名）。
+            </Notice>
+
+            {pickableScopes.length > 0 && (
+              <div className="space-y-1">
+                <FieldLabel>从已发现的群 / 私聊一键选择（推荐）</FieldLabel>
+                <select
+                  aria-label="从已发现的群或私聊一键选择"
+                  value={selectedDiscoveredKey}
+                  onChange={(e) => handleSelectPickableScope(e.target.value)}
+                  className="h-8 w-full rounded-control border border-line bg-surface px-2 text-xs text-fg"
+                >
+                  <option value="">-- 选择一个已有或刚发现的聊天（自动填好真实 ID）--</option>
+                  {pickableScopes.map((s) => {
+                    const shortId = extractChatIdFromScopeKey(s.scopeKey);
+                    return (
+                      <option key={s.scopeKey} value={s.scopeKey}>
+                        {s.discovered ? "✨ 新发现 · " : ""}
+                        [{PLATFORM_LABELS[s.platform]}] {s.chatLabel}
+                        {s.topicLabel ? ` / ${s.topicLabel}` : ""}
+                        {shortId ? ` (${shortId.length > 14 ? `${shortId.slice(0, 6)}…${shortId.slice(-4)}` : shortId})` : ""}
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+            )}
+
             <div className="grid grid-cols-2 gap-2">
               <div className="space-y-1">
                 <FieldLabel>聊天软件</FieldLabel>
                 <select
                   value={newPlatform}
-                  onChange={(e) => setNewPlatform(e.target.value as WorldPlatform)}
+                  onChange={(e) => {
+                    setNewPlatform(e.target.value as WorldPlatform);
+                    setSelectedDiscoveredKey("");
+                  }}
                   className="h-8 w-full rounded-control border border-line bg-surface px-2 text-xs text-fg"
                 >
                   <option value="qq">QQ</option>
@@ -276,7 +403,10 @@ export function WorldBindingsView({
                 <FieldLabel>聊天类型</FieldLabel>
                 <select
                   value={newChatKind}
-                  onChange={(e) => setNewChatKind(e.target.value as WorldChatKind)}
+                  onChange={(e) => {
+                    setNewChatKind(e.target.value as WorldChatKind);
+                    setSelectedDiscoveredKey("");
+                  }}
                   className="h-8 w-full rounded-control border border-line bg-surface px-2 text-xs text-fg"
                 >
                   <option value="group">群聊 / 频道</option>
@@ -289,17 +419,34 @@ export function WorldBindingsView({
                 <FieldLabel>机器人 ID</FieldLabel>
                 <Input
                   value={newBotId}
-                  onChange={(e) => setNewBotId(e.target.value)}
-                  placeholder="例如：bot1 或 App ID"
+                  onChange={(e) => {
+                    setNewBotId(e.target.value);
+                    setSelectedDiscoveredKey("");
+                  }}
+                  placeholder="例如：1906706705（App ID）"
                 />
               </div>
               <div className="space-y-1">
-                <FieldLabel required>群名 / 频道名 / 联系人</FieldLabel>
+                <FieldLabel required>显示名称（备注名，方便自己认）</FieldLabel>
                 <Input
                   value={newChatLabel}
                   onChange={(e) => setNewChatLabel(e.target.value)}
-                  placeholder="例如：4 人测试群、#general"
+                  placeholder="例如：4 人测试群、工作沟通群"
                 />
+              </div>
+            </div>
+            <div className="space-y-1">
+              <FieldLabel>平台真实群 ID / openid（选填；留空仅用于本地模拟）</FieldLabel>
+              <Input
+                value={newChatId}
+                onChange={(e) => {
+                  setNewChatId(e.target.value);
+                  setSelectedDiscoveredKey("");
+                }}
+                placeholder={PLATFORM_CHAT_ID_PLACEHOLDERS[newPlatform]}
+              />
+              <div className="text-[11px] text-fg-muted">
+                填真实群聊请优先用上方自动发现选择；只有在离线模拟或已拿到真实群 ID（如 QQ group_openid）时才需要手动填。
               </div>
             </div>
             <div className="space-y-1">
@@ -365,10 +512,52 @@ export function WorldBindingsView({
                       <Badge tone="info" size="sm">
                         {PLATFORM_LABELS[b.platform]}
                       </Badge>
-                      <span className="truncate text-xs font-semibold text-fg">
-                        {b.chatLabel}
-                        {b.topicLabel ? ` / ${b.topicLabel}` : ""}
-                      </span>
+                      {renamingName === b.name ? (
+                        <div className="flex items-center gap-1">
+                          <Input
+                            aria-label="修改显示备注名"
+                            value={renameDraft}
+                            onChange={(e) => setRenameDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") void handleSaveRename(b.name);
+                              if (e.key === "Escape") setRenamingName(null);
+                            }}
+                            className="h-6 w-32 text-xs"
+                          />
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            disabled={busy || renameDraft.trim() === ""}
+                            onClick={() => void handleSaveRename(b.name)}
+                          >
+                            保存
+                          </Button>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => setRenamingName(null)}
+                          >
+                            取消
+                          </Button>
+                        </div>
+                      ) : (
+                        <>
+                          <span className="truncate text-xs font-semibold text-fg">
+                            {b.chatLabel}
+                            {b.topicLabel ? ` / ${b.topicLabel}` : ""}
+                          </span>
+                          <button
+                            type="button"
+                            className="text-[11px] text-fg-muted underline-offset-2 hover:text-fg hover:underline"
+                            onClick={() => {
+                              setRenamingName(b.name);
+                              setRenameDraft(b.chatLabel);
+                            }}
+                          >
+                            改备注
+                          </button>
+                        </>
+                      )}
                       <Badge tone="neutral" size="sm">
                         {b.chatKind === "private" ? "私聊" : "群聊"}
                       </Badge>

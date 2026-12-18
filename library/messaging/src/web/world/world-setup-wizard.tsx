@@ -429,6 +429,7 @@ export function WorldSetupWizard({
       config: {
         checklistCompleted: allChecked,
         viaQrScan: true,
+        liveTransport: true,
       },
     });
     toastSuccess(`${displayName} 扫码接入完成，已自动注册到「我的机器人与群」`);

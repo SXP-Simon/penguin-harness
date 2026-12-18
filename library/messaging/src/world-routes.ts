@@ -1371,11 +1371,24 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
       rawConfig !== null && typeof rawConfig === "object" && !Array.isArray(rawConfig)
         ? (rawConfig as Record<string, unknown>)
         : {};
+    const existingAccount = deps.worldState
+      .listAccounts()
+      .find((a) => a.name === name || (a.platform === rawPlatform && a.botId === botId));
+    const existingSafeConfig: Record<string, unknown> = existingAccount
+      ? Object.fromEntries(
+          Object.entries(existingAccount.config ?? {}).filter(([k]) => !/secret|token|password|key/i.test(k)),
+        )
+      : {};
     // Never persist raw secret fields via the World account metadata route.
-    // Non-secret transport endpoints (`liveTransport`, `apiBaseUrl`, `gatewayUrl`) are preserved safely.
-    const safeConfig: Record<string, unknown> = Object.fromEntries(
+    // Non-secret transport endpoints (`liveTransport`, `apiBaseUrl`, `gatewayUrl`) are preserved safely
+    // and merged with existing config so toggling autoSession/enabled never wipes transport settings.
+    const incomingSafeConfig: Record<string, unknown> = Object.fromEntries(
       Object.entries(config).filter(([k]) => !/secret|token|password|key/i.test(k)),
     );
+    const safeConfig: Record<string, unknown> = {
+      ...existingSafeConfig,
+      ...incomingSafeConfig,
+    };
     if (topLiveTransport !== undefined) safeConfig.liveTransport = topLiveTransport;
     if (topApiBaseUrl) safeConfig.apiBaseUrl = topApiBaseUrl;
     if (topGatewayUrl) safeConfig.gatewayUrl = topGatewayUrl;
