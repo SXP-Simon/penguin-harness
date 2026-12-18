@@ -73,37 +73,33 @@ export function WorldWorkspacePanel({
     }
   }, [onPendingApprovalsChange]);
 
+  const refreshSessions = useCallback(async () => {
+    const projectId = currentProject?.projectId;
+    const agentId = currentAgent?.agentId ?? agents[0]?.agentId;
+    if (!projectId || !agentId) return;
+    try {
+      const res = await api.listSessions(projectId, agentId, { limit: 20, excludeOrg: true }, null);
+      setAvailableSessions(
+        res.sessions.map((s) => ({ sessionId: s.sessionId, title: s.title })),
+      );
+    } catch {
+      // Non-blocking: the current session option always remains available.
+    }
+  }, [currentProject?.projectId, currentAgent?.agentId, agents]);
+
   useEffect(() => {
     void refresh();
     if (!active) return;
     const timer = window.setInterval(() => {
       void refresh();
-    }, 8_000);
+    }, 3_000);
     return () => window.clearInterval(timer);
   }, [active, refresh]);
 
   // Load recent sessions in the current project/agent for the "关联已有会话" selector.
   useEffect(() => {
-    const projectId = currentProject?.projectId;
-    const agentId = currentAgent?.agentId ?? agents[0]?.agentId;
-    if (!projectId || !agentId) return;
-    let cancelled = false;
-    void api
-      .listSessions(projectId, agentId, { limit: 20, excludeOrg: true }, null)
-      .then((res) => {
-        if (!cancelled) {
-          setAvailableSessions(
-            res.sessions.map((s) => ({ sessionId: s.sessionId, title: s.title })),
-          );
-        }
-      })
-      .catch(() => {
-        // Non-blocking: the current session option always remains available.
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [currentProject?.projectId, currentAgent?.agentId, agents]);
+    void refreshSessions();
+  }, [refreshSessions]);
 
   const handleCreateBinding = async (payload: CreateWorldBindingPayload) => {
     setBusy(true);
@@ -227,9 +223,23 @@ export function WorldWorkspacePanel({
   ) => {
     setResolvingApprovalId(id);
     try {
-      await resolveWorldApproval(id, decision, note);
-      toastSuccess(decision === "approve" ? "已批准该操作" : "已拒绝该操作");
-      await refresh();
+      const { effect } = await resolveWorldApproval(id, decision, note);
+      if (decision === "approve") {
+        if (effect?.newSessionId) {
+          toastSuccess(
+            effect.kind === "cross_group_share"
+              ? "已批准并自动切换至新共享会话"
+              : "已批准并自动切换至新会话",
+          );
+        } else if (effect?.summary) {
+          toastSuccess(effect.summary);
+        } else {
+          toastSuccess("已批准该操作");
+        }
+      } else {
+        toastSuccess("已拒绝该操作");
+      }
+      await Promise.all([refresh(), refreshSessions()]);
     } catch (err) {
       toastError(friendlyWorldError(err, "处理审批失败，请稍后重试。"));
     } finally {
@@ -239,9 +249,33 @@ export function WorldWorkspacePanel({
 
   const pendingApprovals =
     overview?.approvals.filter((a) => a.status === "pending") ?? [];
+  const runtime = overview?.runtime;
 
   return (
     <div className="space-y-3">
+      {/* Live World Runtime Status Strip */}
+      {runtime && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line/80 bg-surface-subtle/50 px-2.5 py-1.5 text-xs">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Badge tone={runtime.online ? "success" : "neutral"} size="sm">
+              {runtime.online
+                ? runtime.worldProtocolMajor !== null
+                  ? `World 运行时在线 · 协议 v${runtime.worldProtocolMajor}`
+                  : "World 运行时在线"
+                : "World 运行时未就绪"}
+            </Badge>
+            <Badge tone="info" size="sm">
+              {runtime.activeReceivers.length} 个机器人通道
+            </Badge>
+          </div>
+          <div className="flex items-center gap-1.5 text-[11px] text-fg-muted">
+            <span>收 {runtime.inboundCount}</span>
+            <span>·</span>
+            <span>发 {runtime.outboundCount}</span>
+          </div>
+        </div>
+      )}
+
       {/* Header action strip + Pending Approval indicator */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="min-w-0 flex-1">

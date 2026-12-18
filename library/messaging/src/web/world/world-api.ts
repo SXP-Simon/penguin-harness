@@ -5,6 +5,7 @@
  */
 import type {
   WorldAccountRecord,
+  WorldApprovalEffect,
   WorldApprovalRecord,
   WorldBackMode,
   WorldBindingRecord,
@@ -14,12 +15,17 @@ import type {
   WorldOnMode,
   WorldOverviewResponse,
   WorldPlatform,
+  WorldRuntimeStatus,
   WorldScopeMessagesResponse,
 } from "../../world-vocabulary";
 import { apiFetch } from "@prismshadow/penguin-web/internal";
 
 export function getWorldOverview(): Promise<WorldOverviewResponse> {
   return apiFetch<WorldOverviewResponse>("/api/world/overview", { server: null });
+}
+
+export function getWorldRuntimeStatus(): Promise<WorldRuntimeStatus> {
+  return apiFetch<WorldRuntimeStatus>("/api/world/runtime/status", { server: null });
 }
 
 export function getScopeMessages(
@@ -150,7 +156,7 @@ export function resolveWorldApproval(
   id: string,
   decision: "approve" | "reject",
   note?: string,
-): Promise<{ approval: WorldApprovalRecord }> {
+): Promise<{ approval: WorldApprovalRecord; effect?: WorldApprovalEffect }> {
   return apiFetch(`/api/world/approvals/${encodeURIComponent(id)}/resolve`, {
     method: "POST",
     body: { decision, ...(note ? { note } : {}) },

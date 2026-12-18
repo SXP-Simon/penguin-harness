@@ -33,16 +33,23 @@ import {
   messagingAccountHoldersRoutes,
 } from "@prismshadow/penguin-library-messaging/account-routes";
 import { worldRoutes } from "@prismshadow/penguin-library-messaging/world-routes";
+import { WorldLiveController } from "@prismshadow/penguin-library-messaging/world-live-controller";
 import type {
   MessagingBindings,
   MessagingHistory,
   WorldState,
 } from "@prismshadow/penguin-library-messaging";
 import type { SessionIndex } from "@prismshadow/penguin-library-session";
+import type { SessionServiceIface } from "@prismshadow/penguin-library-platform/session-manager";
 import type { WorkspaceFiles } from "@prismshadow/penguin-library-workspace";
 import type { Settings } from "@prismshadow/penguin-library-setting";
 import type { Errors } from "@prismshadow/penguin-library-observability";
-import type { Access } from "@prismshadow/penguin-library-project";
+import type {
+  Access,
+  AgentIndex,
+  ProjectConfigStore,
+  Projects,
+} from "@prismshadow/penguin-library-project";
 import { toAttachmentLimits } from "@prismshadow/penguin-library-setting/attachment-limits";
 
 export type { Messaging, MessagingSlots };
@@ -193,13 +200,117 @@ export class WorldMessagingModule {
   @Use() private readonly messagingHistory!: MessagingHistory;
   @Use() private readonly messagingRepo!: MessagingBindings;
   @Use() private readonly messaging!: Messaging;
+  @Use() private readonly runner!: MessagingTaskRunner;
+  @Use() private readonly channels!: Channels;
+  @Use() private readonly sessionsRepo!: SessionIndex;
+  @Use() private readonly sessionService!: SessionServiceIface;
+  @Use() private readonly projects!: Projects;
+  @Use() private readonly agents!: AgentIndex;
+  @Use() private readonly projectConfig!: ProjectConfigStore;
+  @Use() private readonly log!: Log;
   @Bind("messaging.world") worldRoutesGroup!: Hono<AppEnv>;
-  setup() {
+
+  async setup({ effect }: ClassCtx) {
+    const controller = new WorldLiveController({
+      worldState: this.worldState,
+      messagingHistory: this.messagingHistory,
+      runner: this.runner,
+      channels: this.channels,
+      sessions: {
+        findById: (sessionId) => this.sessionsRepo.findById(sessionId),
+        listByProject: (projectId) => this.sessionsRepo.listByProject(projectId),
+        updateTitle: (sessionId, title) => this.sessionsRepo.updateTitle(sessionId, title),
+      },
+      createSession: async (args) => {
+        let provider = args.provider;
+        let modelId = args.modelId;
+        if (!provider || !modelId) {
+          const def = await this.projectConfig.getDefaultModelRef(args.projectId).catch(() => undefined);
+          if (def) {
+            provider = def.provider;
+            modelId = def.model_id;
+          } else {
+            const existing = this.sessionsRepo.listByProject(args.projectId);
+            const fallback =
+              existing.find((s) => s.agentId === args.agentId && s.provider && s.modelId) ??
+              existing.find((s) => s.provider && s.modelId);
+            if (fallback) {
+              provider = fallback.provider;
+              modelId = fallback.modelId;
+            }
+          }
+        }
+        const created = await this.sessionService.createSession({
+          projectId: args.projectId,
+          agentId: args.agentId,
+          ...(provider && modelId ? { provider, modelId } : {}),
+          ...(args.workspace ? { workspace: args.workspace } : {}),
+          approvalMode: "allow-all",
+          isAdmin: true,
+        });
+        if (args.title) {
+          this.sessionsRepo.updateTitle(created.sessionId, args.title);
+        }
+        return {
+          sessionId: created.sessionId,
+          projectId: created.projectId,
+          agentId: created.agentId,
+          provider: created.provider,
+          modelId: created.modelId,
+          workspace: created.workspace,
+          title: args.title ?? created.title ?? null,
+        };
+      },
+      resolveDefaultProjectAgent: async (preferredAgentId) => {
+        const allProjects = this.projects.listAll();
+        let chosenProjectId = allProjects[0]?.projectId;
+        let chosenAgentId = preferredAgentId;
+
+        if (preferredAgentId) {
+          for (const p of allProjects) {
+            if (this.agents.exists(p.projectId, preferredAgentId)) {
+              chosenProjectId = p.projectId;
+              chosenAgentId = preferredAgentId;
+              break;
+            }
+          }
+        }
+        if (!chosenProjectId) return null;
+        if (!chosenAgentId || !this.agents.exists(chosenProjectId, chosenAgentId)) {
+          const agentList = this.agents.list(chosenProjectId);
+          chosenAgentId = agentList[0]?.agentId ?? preferredAgentId ?? "default_agent";
+        }
+        const def = await this.projectConfig.getDefaultModelRef(chosenProjectId).catch(() => undefined);
+        let provider = def?.provider;
+        let modelId = def?.model_id;
+        if (!provider || !modelId) {
+          const existing = this.sessionsRepo.listByProject(chosenProjectId);
+          const fallback =
+            existing.find((s) => s.agentId === chosenAgentId && s.provider && s.modelId) ??
+            existing.find((s) => s.provider && s.modelId);
+          if (fallback) {
+            provider = fallback.provider;
+            modelId = fallback.modelId;
+          }
+        }
+        return {
+          projectId: chosenProjectId,
+          agentId: chosenAgentId,
+          ...(provider && modelId ? { provider, modelId } : {}),
+        };
+      },
+      log: (line) => this.log.line(line),
+    });
+
+    await controller.start();
+    effect(() => controller.stop());
+
     this.worldRoutesGroup = worldRoutes({
       worldState: this.worldState,
       messagingHistory: this.messagingHistory,
       messagingRepo: this.messagingRepo,
       messaging: this.messaging,
+      controller,
     });
   }
 }
