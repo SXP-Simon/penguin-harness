@@ -8,6 +8,7 @@ type Surface = {
     major: number;
     features: string[];
   };
+  [key: string]: unknown;
 };
 export function validateRuntime(api: Surface, required: string[]) {
   if (typeof api.negotiate !== "function") throw Error("missing_world_protocol");
@@ -18,6 +19,26 @@ export function validateRuntime(api: Surface, required: string[]) {
     !required.every((f) => answer.features.includes(f))
   )
     throw Error("incompatible_world_protocol");
+}
+
+export type RuntimeFactoryName =
+  | "qqReceiver"
+  | "feishuReceiver"
+  | "telegramReceiver"
+  | "discordReceiver"
+  | "hub";
+
+/**
+ * Gracefully guards optional platform receiver exports when a runtime advertises
+ * protocol v1 but omits a newer platform factory.
+ */
+export function runtimeFactory<T extends (...args: any[]) => any>(
+  api: Surface,
+  name: RuntimeFactoryName,
+): T {
+  const fn = api[name];
+  if (typeof fn !== "function") throw Error("missing_world_feature");
+  return fn as T;
 }
 
 // R77 declared the old dependency key. A damaged new install must never

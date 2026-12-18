@@ -5,6 +5,7 @@ import { readPluginTable } from "@prismshadow/penguin-core";
 import { HotResources } from "../../../packages/hmr/src/resources.ts";
 import { FeishuSdkProvider } from "../../../library/messaging/dist/feishu-connector.js";
 import { QQTransportProvider } from "../../../library/messaging/dist/qq-connector.js";
+import { TelegramTransportProvider } from "../../../library/messaging/dist/telegram-connector.js";
 import { randomBytes } from "node:crypto";
 import { pluginFixture } from "./plugin-fixture.mjs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -62,12 +63,20 @@ export async function host(world, config, run, feishuConfig) {
           requires: {},
           provides: {},
           contributes: {},
-          children: ["QQTransportProvider", "FeishuSdkProvider", "WorldReceiver"],
+          children: [
+            "QQTransportProvider",
+            "FeishuSdkProvider",
+            "TelegramTransportProvider",
+            "WorldReceiver",
+          ],
         },
         create: () => ({ api: {} }),
-        children: [QQTransportProvider, FeishuSdkProvider, plugin.modules[0]].map((c) =>
-          moduleDefOf(c, { manifests }),
-        ),
+        children: [
+          QQTransportProvider,
+          FeishuSdkProvider,
+          TelegramTransportProvider,
+          plugin.modules[0],
+        ].map((c) => moduleDefOf(c, { manifests })),
       },
       { resources, ifaces, published },
     );

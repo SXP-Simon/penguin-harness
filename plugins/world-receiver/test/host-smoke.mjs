@@ -69,6 +69,12 @@ try {
       FeishuSdkProvider: {
         feishuSdk: { methods: {}, slots: { receivers: { data: { version: "1" }, code: {} } } },
       },
+      TelegramTransportProvider: {
+        telegramTransport: {
+          methods: {},
+          slots: { receivers: { data: { version: "1" }, code: {} } },
+        },
+      },
     },
     values: {},
   };

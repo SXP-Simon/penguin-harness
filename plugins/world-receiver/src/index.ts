@@ -1,6 +1,8 @@
 import { Bind, Component, type ClassCtx, type Plugin } from "@prismshadow/penguin-core/plugin";
 import type { Receiver } from "./qq.js";
 import type { FeishuReceiver } from "./feishu.js";
+import type { TelegramReceiver } from "./telegram.js";
+import type { DiscordReceiver } from "./discord.js";
 import { disabled, enablePlatforms } from "./platforms.js";
 import { acquireHooks } from "./hook-host.js";
 
@@ -10,15 +12,17 @@ import { acquireHooks } from "./hook-host.js";
   contributes: {
     "QQTransportProvider.receivers": [{ id: "world-receiver.qq", version: 1 }],
     "FeishuSdkProvider.receivers": [{ id: "world-receiver.feishu", version: 1 }],
+    "TelegramTransportProvider.receivers": [{ id: "world-receiver.telegram", version: 1 }],
     "PluginLibraryModule.cards": [
       {
         id: "world-receiver.card",
         title: "World Receiver",
         titleZh: "World 接收端",
         descriptionZh:
-          "由 Penguin Server 托管 World 和挂载服务。管理员按会话配置 QQ、飞书话题和发送权限。接管的入站消息只交给一个处理器。",
-        shortDescription: "Host local World receivers for QQ and Feishu with scoped delivery.",
-        shortDescriptionZh: "按范围接收 QQ、飞书消息并管理会话挂载。",
+          "由 Penguin Server 托管 World 和挂载服务。管理员按会话配置 QQ、飞书、Telegram、Discord 范围和发送权限。接管的入站消息只交给一个处理器。",
+        shortDescription:
+          "Host local World receivers for QQ, Feishu, Telegram, and Discord with scoped delivery.",
+        shortDescriptionZh: "按范围接收 QQ、飞书、Telegram、Discord 消息并管理会话挂载。",
         category: "office-productivity",
         preinstall: false,
         preinstallExistingProjects: false,
@@ -29,9 +33,13 @@ import { acquireHooks } from "./hook-host.js";
 export class WorldReceiver {
   @Bind("world-receiver.qq") receiver!: Receiver;
   @Bind("world-receiver.feishu") feishu!: FeishuReceiver;
+  @Bind("world-receiver.telegram") telegram!: TelegramReceiver;
+  discord!: DiscordReceiver;
   async setup(ctx: ClassCtx) {
     this.receiver = disabled;
     this.feishu = disabled;
+    this.telegram = disabled;
+    this.discord = disabled;
     let active: Awaited<ReturnType<typeof enablePlatforms>>;
     try {
       active = await enablePlatforms(ctx, process.env);
@@ -42,6 +50,8 @@ export class WorldReceiver {
       if (active) {
         this.receiver = active.worldQQ;
         this.feishu = active.worldFeishu;
+        this.telegram = active.worldTelegram;
+        this.discord = active.worldDiscord;
       }
     } catch (err) {
       active?.release();
