@@ -5,6 +5,7 @@
  * @prismshadow/penguin-library-messaging — this file only binds ports and declares the
  * HTTP route contributions.
  */
+import path from "node:path";
 import { Bind, Component, Module, Provide, Use } from "@prismshadow/penguin-core/kernel";
 import type { Slot, ClassCtx } from "@prismshadow/penguin-core/kernel";
 import { registerHostToolsProvider } from "@prismshadow/penguin-core";
@@ -39,6 +40,7 @@ import {
   createWorldAgentTools,
   type WorldAgentToolsController,
 } from "@prismshadow/penguin-library-messaging/world-agent-tools";
+import type { WorldTransportCredentials } from "@prismshadow/penguin-library-messaging/world-transports";
 import type {
   MessagingBindings,
   MessagingHistory,
@@ -201,6 +203,7 @@ export class MessagingAccountsModule {
   },
 })
 export class WorldMessagingModule {
+  @Use() private readonly paths!: Paths;
   @Use() private readonly worldState!: WorldState;
   @Use() private readonly messagingHistory!: MessagingHistory;
   @Use() private readonly messagingRepo!: MessagingBindings;
@@ -221,6 +224,38 @@ export class WorldMessagingModule {
       messagingHistory: this.messagingHistory,
       runner: this.runner,
       channels: this.channels,
+      credentialStorePath: path.join(this.paths.root, "world-credentials.json"),
+      mediaStagingDir: path.join(this.paths.root, "world-media"),
+      legacyCredentialsProvider: () => {
+        const credsMap = new Map<string, WorldTransportCredentials>();
+        for (const row of this.messagingRepo.listAll()) {
+          if (
+            row.channel !== "qq" &&
+            row.channel !== "feishu" &&
+            row.channel !== "telegram" &&
+            row.channel !== "discord" &&
+            row.channel !== "wechat"
+          ) {
+            continue;
+          }
+          const cfg = row.config;
+          const creds: WorldTransportCredentials = {};
+          if (typeof cfg.appId === "string" && cfg.appId.trim() !== "") creds.appId = cfg.appId.trim();
+          if (typeof cfg.appSecret === "string" && cfg.appSecret.trim() !== "") {
+            creds.appSecret = cfg.appSecret.trim();
+          }
+          if (typeof cfg.botToken === "string" && cfg.botToken.trim() !== "") {
+            creds.botToken = cfg.botToken.trim();
+          }
+          if (typeof cfg.token === "string" && cfg.token.trim() !== "") {
+            creds.token = cfg.token.trim();
+          }
+          if (creds.appSecret || creds.botToken || creds.token) {
+            credsMap.set(`${row.channel}:${row.accountId}`, creds);
+          }
+        }
+        return credsMap;
+      },
       sessions: {
         findById: (sessionId) => this.sessionsRepo.findById(sessionId),
         listByProject: (projectId) => this.sessionsRepo.listByProject(projectId),

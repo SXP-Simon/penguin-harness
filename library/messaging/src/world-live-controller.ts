@@ -27,18 +27,27 @@ import {
   buildScopeCapabilityMatrix,
   checkBindingCompatibility,
   DELIVERY_STATE_LABELS,
+  DIAGNOSTIC_STAGE_LABELS,
   diagnoseBotSetupFallback,
   evaluateExplain,
   extractKnownSecrets,
   getPlatformManifest,
   getScopePromptExamples,
   getSetupGuides,
+  PLATFORM_SETUP_GUIDES,
   redactDiagnosticSecrets,
   sanitizeDiagnosticResult,
   type BindingCompatibilityInput,
   type BuildScopeCapabilityMatrixInput,
   type WorldImCapabilitiesHooks,
 } from "./world-capabilities.js";
+import {
+  WorldTransportSupervisor,
+  type WorldTransportCredentials,
+  type WorldTransportInboundPayload,
+  type WorldTransportOutboundRequest,
+  type WorldTransportProbeResult,
+} from "./world-transports/index.js";
 import type {
   WorldAccountRecord,
   WorldAccountTestRequest,
@@ -46,17 +55,22 @@ import type {
   WorldActivityKind,
   WorldApprovalEffect,
   WorldApprovalRecord,
+  WorldBackMode,
   WorldBindingRecord,
   WorldChatKind,
   WorldCompatibilityResult,
   WorldDeliveryRecord,
   WorldDeliveryState,
   WorldDiagnosticResult,
+  WorldDiagnosticStage,
+  WorldDiagnosticStep,
   WorldDiscoveredScope,
+  WorldEmitMode,
   WorldExplainRequest,
   WorldExplainResponse,
   WorldHistoryAttachment,
   WorldMessagePart,
+  WorldOnMode,
   WorldOutboxReceipt,
   WorldPlatform,
   WorldPlatformManifest,
@@ -65,6 +79,8 @@ import type {
   WorldRuntimeReceiverInfo,
   WorldRuntimeStatus,
   WorldScopeCapabilityItem,
+  WorldScopeMessagesResponse,
+  WorldTransportStatusInfo,
 } from "./world-vocabulary.js";
 
 const REQUIRED_WORLD_FEATURES = [
@@ -171,6 +187,12 @@ export interface WorldLiveControllerDeps {
   createSession?: (args: WorldCreateSessionArgs) => Promise<WorldSessionRecord>;
   resolveDefaultProjectAgent?: (preferredAgentId?: string) => Promise<WorldDefaultProjectAgent | null>;
   runtimePath?: string;
+  /** Optional 0o600 JSON vault file for persisting bot credentials outside SQLite. */
+  credentialStorePath?: string;
+  /** Optional controlled base directory for staging downloaded inbound media. */
+  mediaStagingDir?: string;
+  /** Optional provider hydrating credentials saved in legacy messaging_bindings rows. */
+  legacyCredentialsProvider?: () => Map<string, WorldTransportCredentials>;
   log?: (line: string) => void;
   now?: () => number;
 }
@@ -192,6 +214,10 @@ export interface WorldIngestRequest {
   simulateUncertainError?: boolean;
   /** Optional artificial delay (ms) before running `sendChecked` delivery. */
   simulateDelayMs?: number;
+  /** Controlled local staged inbound attachments downloaded by a live transport. */
+  stagedAttachments?: WorldHistoryAttachment[];
+  /** WeChat iLink per-peer context token for reply window tracking. */
+  contextToken?: string;
 }
 
 export interface WorldIngestResult {
@@ -269,6 +295,57 @@ export interface WorldRequestFileSendOptions {
   summary?: string;
   reason?: string;
   requestedBy?: string;
+  filePath?: string;
+  fileName?: string;
+  mimeType?: string;
+  fileKind?: "image" | "file" | "voice";
+}
+
+export interface WorldManageBindingArgs {
+  operation: "upsert" | "update" | "pause" | "resume" | "remove";
+  scopeKey?: string;
+  bindingName?: string;
+  on?: WorldOnMode;
+  observe?: boolean;
+  back?: WorldBackMode;
+  emit?: WorldEmitMode;
+  split?: boolean;
+  markdown?: boolean;
+  retainHistory?: boolean;
+  sessionId?: string;
+  chatLabel?: string;
+  topicLabel?: string;
+  requestedBy?: string;
+}
+
+export interface WorldManageBindingResult {
+  ok: boolean;
+  operation: WorldManageBindingArgs["operation"];
+  requiresApproval?: boolean;
+  approval?: WorldApprovalRecord;
+  binding?: WorldBindingRecord | null;
+  summary?: string;
+  code?: string;
+  reason?: string;
+}
+
+export interface WorldScopeActionArgs {
+  scopeKey: string;
+  action: string;
+  args?: Record<string, unknown>;
+  eventId?: string;
+}
+
+export interface WorldScopeActionResult {
+  ok: boolean;
+  status: "allowed" | "locked" | "unsupported";
+  action: string;
+  scopeKey: string;
+  viaTransport?: boolean;
+  result?: Record<string, unknown>;
+  reason: string;
+  unlockHint?: string;
+  errorCode?: string;
 }
 
 export interface WorldApprovalRequestResult {
@@ -1130,10 +1207,58 @@ function detectApprovalIntent(
   return null;
 }
 
+const STEP_STATUS_LABELS: Readonly<Record<WorldDiagnosticStep["status"], string>> = {
+  passed: "通过",
+  warning: "提示",
+  failed: "失败",
+  skipped: "跳过",
+};
+
+function mergeStagedAttachments(
+  normalized: NormalizedFrame,
+  staged: readonly WorldHistoryAttachment[] | undefined,
+): NormalizedFrame {
+  if (!staged || staged.length === 0) return normalized;
+  const bounded = staged.slice(0, 4);
+  const envelope: EnvelopeAttachment[] = bounded.map((att) => {
+    if (att.kind === "voice") {
+      const hasText = Boolean(att.text && att.text.trim() !== "");
+      return {
+        kind: "voice",
+        transcript: hasText ? "platform_asr" : "unavailable",
+        content: hasText
+          ? att.text!.slice(0, 32_000)
+          : att.localPath || UNAVAILABLE_SENTINEL,
+      };
+    }
+    if (att.kind === "image") {
+      return {
+        kind: "image",
+        ...(att.fileName ? { name: att.fileName.slice(0, 120) } : {}),
+        content: (att.localPath || att.mediaId || att.label || UNAVAILABLE_SENTINEL).slice(0, 32_000),
+      };
+    }
+    if (att.kind === "file") {
+      return {
+        kind: "file",
+        ...(att.fileName ? { name: att.fileName.slice(0, 120) } : {}),
+        content: (att.text || att.localPath || att.mediaId || UNAVAILABLE_SENTINEL).slice(0, 32_000),
+      };
+    }
+    return { kind: "unsupported", content: UNAVAILABLE_SENTINEL };
+  });
+  return {
+    ...normalized,
+    attachments: envelope,
+    historyAttachments: bounded.map((a) => ({ ...a })),
+  };
+}
+
 export class WorldLiveController {
   private readonly now: () => number;
   private readonly log: (line: string) => void;
   private readonly receiverToken = randomUUID().replace(/-/g, "");
+  private readonly transportSupervisor: WorldTransportSupervisor;
   private worldMod: WorldImModule | null = null;
   private worldRuntimePath: string | null = null;
   private worldProtocolMajor: number | null = null;
@@ -1156,25 +1281,53 @@ export class WorldLiveController {
   private readonly activeInboundSessions = new Map<string, number>();
   private readonly botCredentialPresence = new Map<string, boolean>();
   private readonly botDiagnostics = new Map<string, WorldDiagnosticResult>();
+  private readonly lastTransportStatusSig = new Map<string, string>();
+  private readonly liveTransportSeenBots = new Set<string>();
+  private readonly wechatContextTokens = new Map<string, string>();
 
   constructor(private readonly deps: WorldLiveControllerDeps) {
     this.now = deps.now ?? (() => Date.now());
     this.log = deps.log ?? (() => {});
+    this.transportSupervisor = new WorldTransportSupervisor({
+      ...(deps.credentialStorePath ? { credentialStorePath: deps.credentialStorePath } : {}),
+      ...(deps.mediaStagingDir ? { mediaStagingDir: deps.mediaStagingDir } : {}),
+      shouldRetainScopeMedia: (scopeKey) => this.shouldRetainScopeMedia(scopeKey),
+      onInbound: async (payload) => {
+        await this.handleTransportInbound(payload);
+      },
+      onStatusChange: (status) => {
+        this.handleTransportStatusChange(status);
+      },
+      log: this.log,
+    });
   }
 
   /**
    * Boots the World Live Controller: loads & negotiates `world-im` runtime v1,
-   * and rehydrates ALL persisted `world_accounts` and `world_bindings` from SQLite.
+   * rehydrates ALL persisted `world_accounts` and `world_bindings` from SQLite,
+   * and activates any enabled live platform transports.
    */
   async start(): Promise<void> {
     await this.loadWorldRuntime();
     this.online = true;
     this.startedAtMs = this.now();
     this.startedAtIso = new Date(this.startedAtMs).toISOString();
-    this.sync();
+    await this.syncAsync();
     this.syncOutputHooks();
     this.log(
       `[world] live controller started (protocol=${this.worldProtocolMajor ?? "fallback"}, receivers=${this.mounted.size}, outputHooks=${this.outputHookUnsubs.size})`,
+    );
+  }
+
+  /**
+   * Re-reads persisted `world_accounts` and `world_bindings` from `WorldState`,
+   * hot-reloads `world-im` receivers, AND reconciles live 5-platform transports.
+   */
+  async syncAsync(): Promise<void> {
+    this.sync();
+    await this.transportSupervisor.syncAccounts(
+      this.deps.worldState.listAccounts(),
+      this.deps.legacyCredentialsProvider?.(),
     );
   }
 
@@ -1258,7 +1411,7 @@ export class WorldLiveController {
     }
   }
 
-  /** Cleanly disposes all session channel watchers, persistent output hooks, and live `world-im` receivers. */
+  /** Cleanly disposes all session channel watchers, persistent output hooks, live `world-im` receivers, and platform transports. */
   stop(): void {
     this.online = false;
     for (const dispose of [...this.activeWatchers]) {
@@ -1286,21 +1439,62 @@ export class WorldLiveController {
       }
     }
     this.mounted.clear();
+    void this.transportSupervisor.stopAll();
     this.log("[world] live controller stopped");
+  }
+
+  /** Async clean teardown awaiting all live platform transport sockets/pollers to close cleanly. */
+  async stopAsync(): Promise<void> {
+    this.online = false;
+    for (const dispose of [...this.activeWatchers]) {
+      try {
+        dispose();
+      } catch {
+        // ignore
+      }
+    }
+    this.activeWatchers.clear();
+    for (const unsub of [...this.outputHookUnsubs.values()]) {
+      try {
+        unsub();
+      } catch {
+        // ignore
+      }
+    }
+    this.outputHookUnsubs.clear();
+    this.activeInboundSessions.clear();
+    for (const entry of this.mounted.values()) {
+      try {
+        entry.receiver?.state("idle");
+      } catch {
+        // ignore
+      }
+    }
+    this.mounted.clear();
+    await this.transportSupervisor.stopAll();
+    this.log("[world] live controller stopped (async)");
   }
 
   /** Returns live runtime health, loaded `world-im` protocol/features, and traffic counters. */
   status(): WorldRuntimeStatus {
     const bindings = this.deps.worldState.listBindings();
     const accounts = this.deps.worldState.listAccounts();
-    const activeReceivers: WorldRuntimeReceiverInfo[] = [...this.mounted.values()].map((m) => ({
-      platform: m.platform,
-      botId: m.botId,
-      mode: m.mode,
-      connection: m.connection,
-      scopeCount: m.scopeCount,
-      viaWorldRuntime: m.viaWorldRuntime,
-    }));
+    const activeReceivers: WorldRuntimeReceiverInfo[] = [...this.mounted.values()].map((m) => {
+      const ts = this.transportSupervisor.getStatus(m.platform, m.botId);
+      return {
+        platform: m.platform,
+        botId: m.botId,
+        mode: m.mode,
+        connection: m.connection,
+        scopeCount: m.scopeCount,
+        viaWorldRuntime: m.viaWorldRuntime,
+        transportMode: ts.mode,
+        transportState: ts.state,
+        reconnectAttempts: ts.reconnectAttempts,
+        ...(ts.identityLabel ? { identityLabel: ts.identityLabel } : {}),
+        ...(ts.lastError ? { lastError: ts.lastError } : {}),
+      };
+    });
     return {
       online: this.online,
       startedAt: this.startedAtIso,
@@ -1642,6 +1836,10 @@ export class WorldLiveController {
             ? { requestText: reasonText }
             : {}),
         ...(reasonText ? { reason: reasonText } : {}),
+        ...(opts.filePath?.trim() ? { filePath: opts.filePath.trim() } : {}),
+        ...(opts.fileName?.trim() ? { fileName: opts.fileName.trim() } : {}),
+        ...(opts.mimeType?.trim() ? { mimeType: opts.mimeType.trim() } : {}),
+        ...(opts.fileKind ? { fileKind: opts.fileKind } : {}),
       },
     });
 
@@ -1808,6 +2006,18 @@ export class WorldLiveController {
       delivery: { ...deliveryRecord },
     };
   }
+  /** Persists bot credentials in the isolated 0o600 vault (never SQLite) and records credential presence. */
+  saveBotCredentials(
+    platform: WorldPlatform,
+    botId: string,
+    credentials: WorldTransportCredentials,
+  ): void {
+    this.transportSupervisor.setCredentials(platform, botId, credentials);
+    if (this.transportSupervisor.hasCredentials(platform, botId)) {
+      this.markBotCredentialsSaved(platform, botId, true);
+    }
+  }
+
   /** Records in-memory credential presence for a bot without ever persisting raw secrets to World SQLite. */
   markBotCredentialsSaved(platform: WorldPlatform, botId: string, hasCredentials: boolean): void {
     const key = `${platform}:${botId}`;
@@ -1818,9 +2028,115 @@ export class WorldLiveController {
     }
   }
 
-  /** Returns whether credentials have been recorded for this bot. */
+  /** Returns whether credentials have been recorded for this bot (in-memory or isolated credential vault). */
   hasBotCredentials(platform: WorldPlatform, botId: string): boolean {
-    return this.botCredentialPresence.get(`${platform}:${botId}`) === true;
+    return (
+      this.botCredentialPresence.get(`${platform}:${botId}`) === true ||
+      this.transportSupervisor.hasCredentials(platform, botId)
+    );
+  }
+
+  /** Returns live transport connection status for a bot (never contains secrets). */
+  getTransportStatus(platform: WorldPlatform, botId: string): WorldTransportStatusInfo {
+    return this.transportSupervisor.getStatus(platform, botId);
+  }
+
+  /** Lists all known transport connection statuses across managed bots. */
+  listTransportStatuses(): WorldTransportStatusInfo[] {
+    return this.transportSupervisor.listStatuses();
+  }
+
+  /** Returns whether inbound media for `scopeKey` should be retained locally (follows opt-in history policy). */
+  shouldRetainScopeMedia(scopeKey: string): boolean {
+    if (this.deps.messagingHistory.getPolicy(scopeKey).retain) return true;
+    return this.deps.worldState
+      .listBindings()
+      .some((b) => b.enabled && b.scopeKey === scopeKey && b.retainHistory);
+  }
+
+  private async handleTransportInbound(payload: WorldTransportInboundPayload): Promise<void> {
+    if (payload.contextToken && payload.scopeKey) {
+      this.wechatContextTokens.set(payload.scopeKey, payload.contextToken);
+    }
+    let resolvedScopeKey = payload.scopeKey;
+    try {
+      const result = await this.ingestFrame({
+        platform: payload.platform,
+        botId: payload.botId,
+        ...(payload.scopeKey ? { scopeKey: payload.scopeKey } : {}),
+        frame: payload.frame,
+        ...(payload.interactionId ? { interactionId: payload.interactionId } : {}),
+        ...(payload.attachments && payload.attachments.length > 0
+          ? { stagedAttachments: payload.attachments }
+          : {}),
+        ...(payload.contextToken ? { contextToken: payload.contextToken } : {}),
+      });
+      resolvedScopeKey = result.scopeKey || resolvedScopeKey;
+      if (payload.contextToken && resolvedScopeKey) {
+        this.wechatContextTokens.set(resolvedScopeKey, payload.contextToken);
+      }
+    } finally {
+      const scopeToCheck = resolvedScopeKey ?? payload.scopeKey;
+      if (scopeToCheck && !this.shouldRetainScopeMedia(scopeToCheck)) {
+        await this.transportSupervisor.cleanupEphemeralMedia(scopeToCheck);
+        if (payload.scopeKey && payload.scopeKey !== scopeToCheck) {
+          await this.transportSupervisor.cleanupEphemeralMedia(payload.scopeKey);
+        }
+      }
+    }
+  }
+
+  private handleTransportStatusChange(status: WorldTransportStatusInfo): void {
+    const key = `${status.platform}:${status.botId}`;
+    if (status.mode === "live") {
+      this.liveTransportSeenBots.add(key);
+    } else if (!this.liveTransportSeenBots.has(key)) {
+      // Avoid noisy initial standby entries for demo/offline accounts
+      return;
+    }
+
+    const sig = `${status.mode}|${status.state}|${status.reconnectAttempts}|${status.lastError ?? ""}`;
+    if (this.lastTransportStatusSig.get(key) === sig) return;
+    this.lastTransportStatusSig.set(key, sig);
+
+    const botLabel = status.identityLabel || status.botId;
+    const platformLabel = PLATFORM_LABELS[status.platform];
+    let entryStatus: WorldActivityEntry["status"] = "info";
+    let summary: string;
+    switch (status.state) {
+      case "connected":
+        entryStatus = "ok";
+        summary = `${platformLabel} 机器人（${botLabel}）实时连接已就绪`;
+        break;
+      case "connecting":
+        entryStatus = "info";
+        summary = `${platformLabel} 机器人（${botLabel}）正在建立实时连接`;
+        break;
+      case "reconnecting":
+        entryStatus = "warning";
+        summary = `${platformLabel} 机器人（${botLabel}）正在自动重连（第 ${status.reconnectAttempts} 次）`;
+        break;
+      case "error":
+        entryStatus = "error";
+        summary = `${platformLabel} 机器人（${botLabel}）实时连接异常`;
+        break;
+      case "disconnected":
+        entryStatus = "info";
+        summary = `${platformLabel} 机器人（${botLabel}）实时连接已断开`;
+        break;
+      default:
+        entryStatus = "info";
+        summary = `${platformLabel} 机器人（${botLabel}）已切换为演示/离线模式`;
+        break;
+    }
+
+    this.recordActivity({
+      kind: "transport",
+      status: entryStatus,
+      platform: status.platform,
+      summary,
+      ...(status.lastError ? { detail: status.lastError } : {}),
+    });
   }
 
   /** Returns a shallow copy of cached staged diagnostics keyed by `${platform}:${botId}`. */
@@ -1898,6 +2214,904 @@ export class WorldLiveController {
 
     this.botDiagnostics.set(key, result);
     return result;
+  }
+
+  /**
+   * Runs either a real live protocol probe (when `req.liveProbe === true`, saved account has
+   * `config.liveTransport === true`, or custom `apiBaseUrl`/`gatewayUrl` is supplied) OR delegates
+   * to the local offline 5-stage diagnostic (`probeMode: "local"`).
+   * Guaranteed ZERO secret leakage in `summary`, `steps`, `identityLabel`, and `copyText`.
+   */
+  async testAccountConnectionLive(req: WorldAccountTestRequest): Promise<WorldDiagnosticResult> {
+    const key = `${req.platform}:${req.botId}`;
+    const savedAccount = this.deps.worldState
+      .listAccounts()
+      .find((a) => a.platform === req.platform && a.botId === req.botId);
+    const savedCfg = savedAccount?.config ?? {};
+    const apiBaseUrl =
+      req.apiBaseUrl?.trim() ||
+      (typeof savedCfg.apiBaseUrl === "string" && savedCfg.apiBaseUrl.trim() !== ""
+        ? savedCfg.apiBaseUrl.trim()
+        : undefined);
+    const gatewayUrl =
+      req.gatewayUrl?.trim() ||
+      (typeof savedCfg.gatewayUrl === "string" && savedCfg.gatewayUrl.trim() !== ""
+        ? savedCfg.gatewayUrl.trim()
+        : undefined);
+
+    const shouldLiveProbe =
+      req.liveProbe === true ||
+      savedCfg.liveTransport === true ||
+      Boolean(req.apiBaseUrl?.trim() || req.gatewayUrl?.trim());
+
+    if (!shouldLiveProbe) {
+      const localRes: WorldDiagnosticResult = {
+        ...this.testAccountConnection(req),
+        probeMode: "local",
+      };
+      this.botDiagnostics.set(key, localRes);
+      return localRes;
+    }
+
+    const probe: WorldTransportProbeResult = await this.transportSupervisor.probeAccount({
+      ...req,
+      ...(apiBaseUrl ? { apiBaseUrl } : {}),
+      ...(gatewayUrl ? { gatewayUrl } : {}),
+    });
+
+    const knownSecrets = extractKnownSecrets(req.credentials);
+    const nowMs = this.now();
+    const checkedAt = new Date(nowMs).toISOString();
+    const referenceId = `diag_${nowMs.toString(36)}_${randomUUID().slice(0, 6)}`;
+    const hasBindings = this.deps.worldState
+      .listBindings()
+      .some((b) => b.enabled && b.platform === req.platform && b.botId === req.botId);
+    const discoveredCount = this.deps.worldState
+      .listDiscoveredScopes()
+      .filter((d) => d.platform === req.platform && d.botId === req.botId).length;
+    const liveStatus = this.transportSupervisor.getStatus(req.platform, req.botId);
+
+    const permWarnings = probe.permissionWarnings ?? [];
+    let credStep: WorldDiagnosticStep;
+    let permStep: WorldDiagnosticStep;
+    let connStep: WorldDiagnosticStep;
+    let recvStep: WorldDiagnosticStep;
+    let sendStep: WorldDiagnosticStep;
+
+    if (!probe.ok) {
+      if (probe.stage === "credential.verify") {
+        credStep = {
+          stage: "credential.verify",
+          stageLabel: DIAGNOSTIC_STAGE_LABELS["credential.verify"],
+          status: "failed",
+          detail: probe.detail,
+          ...(probe.fixHint ? { fixHint: probe.fixHint } : {}),
+        };
+        permStep = {
+          stage: "permission.check",
+          stageLabel: DIAGNOSTIC_STAGE_LABELS["permission.check"],
+          status: "skipped",
+          detail: "远端密钥校验未通过，已跳过权限检查。",
+        };
+        connStep = {
+          stage: "connection.start",
+          stageLabel: DIAGNOSTIC_STAGE_LABELS["connection.start"],
+          status: "skipped",
+          detail: "等待远端密钥校验通过后再连接平台服务。",
+        };
+        recvStep = {
+          stage: "message.receive",
+          stageLabel: DIAGNOSTIC_STAGE_LABELS["message.receive"],
+          status: "skipped",
+          detail: "等待前序步骤通过后再检查消息接收。",
+        };
+        sendStep = {
+          stage: "message.send",
+          stageLabel: DIAGNOSTIC_STAGE_LABELS["message.send"],
+          status: "skipped",
+          detail: "等待前序步骤通过后再检查消息发送。",
+        };
+      } else if (probe.stage === "permission.check") {
+        credStep = {
+          stage: "credential.verify",
+          stageLabel: DIAGNOSTIC_STAGE_LABELS["credential.verify"],
+          status: "passed",
+          detail: probe.identityLabel
+            ? `远端凭证认证通过（${probe.identityLabel}）。`
+            : "远端凭证认证通过。",
+        };
+        permStep = {
+          stage: "permission.check",
+          stageLabel: DIAGNOSTIC_STAGE_LABELS["permission.check"],
+          status: "failed",
+          detail: probe.detail,
+          ...(probe.fixHint ? { fixHint: probe.fixHint } : {}),
+        };
+        connStep = {
+          stage: "connection.start",
+          stageLabel: DIAGNOSTIC_STAGE_LABELS["connection.start"],
+          status: "skipped",
+          detail: "权限检查未通过，暂未启动实时连接。",
+        };
+        recvStep = {
+          stage: "message.receive",
+          stageLabel: DIAGNOSTIC_STAGE_LABELS["message.receive"],
+          status: "skipped",
+          detail: "等待权限检查通过后再检查消息接收。",
+        };
+        sendStep = {
+          stage: "message.send",
+          stageLabel: DIAGNOSTIC_STAGE_LABELS["message.send"],
+          status: "skipped",
+          detail: "等待权限检查通过后再检查消息发送。",
+        };
+      } else {
+        credStep = {
+          stage: "credential.verify",
+          stageLabel: DIAGNOSTIC_STAGE_LABELS["credential.verify"],
+          status: "passed",
+          detail: probe.identityLabel
+            ? `远端凭证认证通过（${probe.identityLabel}）。`
+            : "远端凭证认证通过。",
+        };
+        permStep = {
+          stage: "permission.check",
+          stageLabel: DIAGNOSTIC_STAGE_LABELS["permission.check"],
+          status: permWarnings.length > 0 ? "warning" : "passed",
+          detail:
+            permWarnings.length > 0
+              ? permWarnings.join(" ")
+              : "基础平台权限探测通过。",
+        };
+        connStep = {
+          stage: "connection.start",
+          stageLabel: DIAGNOSTIC_STAGE_LABELS["connection.start"],
+          status: "failed",
+          detail: probe.detail,
+          ...(probe.fixHint ? { fixHint: probe.fixHint } : {}),
+        };
+        recvStep = {
+          stage: "message.receive",
+          stageLabel: DIAGNOSTIC_STAGE_LABELS["message.receive"],
+          status: "skipped",
+          detail: "等待连接探测通过后再检查消息接收。",
+        };
+        sendStep = {
+          stage: "message.send",
+          stageLabel: DIAGNOSTIC_STAGE_LABELS["message.send"],
+          status: "skipped",
+          detail: "等待连接探测通过后再检查消息发送。",
+        };
+      }
+    } else {
+      credStep = {
+        stage: "credential.verify",
+        stageLabel: DIAGNOSTIC_STAGE_LABELS["credential.verify"],
+        status: "passed",
+        detail: probe.identityLabel
+          ? `远端协议认证通过，机器人身份：${probe.identityLabel}。`
+          : probe.detail,
+      };
+      permStep =
+        permWarnings.length > 0
+          ? {
+              stage: "permission.check",
+              stageLabel: DIAGNOSTIC_STAGE_LABELS["permission.check"],
+              status: "warning",
+              detail: permWarnings.join(" "),
+              ...(probe.fixHint ? { fixHint: probe.fixHint } : {}),
+            }
+          : {
+              stage: "permission.check",
+              stageLabel: DIAGNOSTIC_STAGE_LABELS["permission.check"],
+              status: "passed",
+              detail: "平台权限检查通过。",
+            };
+      connStep = {
+        stage: "connection.start",
+        stageLabel: DIAGNOSTIC_STAGE_LABELS["connection.start"],
+        status: "passed",
+        detail:
+          liveStatus.mode === "live" && liveStatus.state === "connected"
+            ? "实时长连接/轮询通道已在线运行。"
+            : probe.detail,
+      };
+      recvStep = {
+        stage: "message.receive",
+        stageLabel: DIAGNOSTIC_STAGE_LABELS["message.receive"],
+        status: "passed",
+        detail: hasBindings
+          ? "实时入站通道已就绪，已关联的群聊/私聊可正常接收消息。"
+          : discoveredCount > 0
+            ? `实时入站通道已就绪，已自动发现 ${discoveredCount} 个待关联聊天。`
+            : "实时入站探测通过：保存并上线后，去群里发一句话即可自动发现聊天。",
+      };
+      sendStep = {
+        stage: "message.send",
+        stageLabel: DIAGNOSTIC_STAGE_LABELS["message.send"],
+        status: "passed",
+        detail:
+          req.platform === "qq" || req.platform === "wechat"
+            ? "实时回发接口探测就绪（受平台窗口限制，默认原处安全回复）。"
+            : "实时回发接口探测就绪，关联 AI 对话后即可按规则回复或主动发送。",
+      };
+    }
+
+    const steps: WorldDiagnosticStep[] = [credStep, permStep, connStep, recvStep, sendStep];
+    const firstFailed = steps.find((s) => s.status === "failed");
+    const firstWarning = steps.find((s) => s.status === "warning");
+
+    let ok: boolean;
+    let status: WorldDiagnosticResult["status"];
+    let statusLabel: string;
+    let stage: WorldDiagnosticStage;
+    let stageLabel: string;
+    let title: string;
+    let summary: string;
+    let fixHint: string | undefined;
+
+    if (firstFailed) {
+      ok = false;
+      status = "error";
+      statusLabel = "需要处理";
+      stage = firstFailed.stage;
+      stageLabel = firstFailed.stageLabel;
+      title = `${firstFailed.stageLabel}未通过`;
+      summary = firstFailed.detail;
+      fixHint = firstFailed.fixHint;
+    } else if (firstWarning) {
+      ok = true;
+      status = "warning";
+      statusLabel = "配置待完善";
+      stage = firstWarning.stage;
+      stageLabel = firstWarning.stageLabel;
+      title = `${firstWarning.stageLabel}待确认`;
+      summary = firstWarning.detail;
+      fixHint = firstWarning.fixHint;
+    } else {
+      ok = true;
+      status = "healthy";
+      statusLabel = "连接健康";
+      stage = "message.send";
+      stageLabel = DIAGNOSTIC_STAGE_LABELS["message.send"];
+      title = "5 项实网探测全部通过";
+      summary = probe.identityLabel
+        ? `已通过远端协议实测（${probe.identityLabel}），密钥、权限与实时收发通道均就绪。`
+        : "已通过远端协议实测，密钥、权限与实时收发通道均就绪。";
+    }
+
+    const lines = [
+      `[Penguin 机器人实时协议诊断]`,
+      `诊断编号: ${referenceId}`,
+      `探测模式: 实网协议探测 (live)`,
+      `平台: ${PLATFORM_SETUP_GUIDES[req.platform].displayName} (${req.platform})`,
+      `机器人编号: ${req.botId}`,
+      ...(probe.identityLabel ? [`机器人身份: ${probe.identityLabel}`] : []),
+      `结果: ${statusLabel} · ${title}`,
+      `检查时间: ${checkedAt}`,
+      ...steps.map(
+        (s, i) => `${i + 1}. [${STEP_STATUS_LABELS[s.status]}] ${s.stageLabel}：${s.detail}`,
+      ),
+      ...(fixHint ? [`建议处理: ${fixHint}`] : []),
+    ];
+
+    const sanitized = sanitizeDiagnosticResult(
+      {
+        ok,
+        platform: req.platform,
+        botId: req.botId,
+        status,
+        statusLabel,
+        stage,
+        stageLabel,
+        title,
+        summary,
+        ...(fixHint ? { fixHint } : {}),
+        checkedAt,
+        referenceId,
+        steps,
+        copyText: lines.join("\n"),
+        probeMode: "live",
+        ...(probe.identityLabel
+          ? { identityLabel: redactDiagnosticSecrets(probe.identityLabel, knownSecrets) }
+          : {}),
+      },
+      knownSecrets,
+    );
+
+    this.botDiagnostics.set(key, sanitized);
+    return sanitized;
+  }
+
+  /**
+   * Remote-history-first message query for a scope:
+   * - Feishu / Discord with an active live transport pull recent messages directly via platform API
+   *   (`source: "remote"`, `coverage: "remote_recent"`).
+   * - Otherwise falls back to opt-in server local DB (`source: "local_db"`, `coverage: "partial"`).
+   */
+  async getScopeHistory(
+    scopeKey: string,
+    opts: { limit?: number; sinceMs?: number } = {},
+  ): Promise<WorldScopeMessagesResponse> {
+    const trimmedKey = scopeKey.trim();
+    const limit = Math.max(1, Math.min(500, Math.floor(opts.limit ?? 30)));
+    const allBindings = this.deps.worldState.listBindings();
+    const binding =
+      allBindings.find((b) => b.enabled && b.scopeKey === trimmedKey) ??
+      allBindings.find((b) => b.scopeKey === trimmedKey);
+    const discovered = this.deps.worldState
+      .listDiscoveredScopes()
+      .find((d) => d.scopeKey === trimmedKey);
+
+    const parsed = parseScopeKey(
+      trimmedKey,
+      binding?.platform ?? discovered?.platform ?? "qq",
+      binding?.botId ?? discovered?.botId ?? "default",
+      binding?.chatKind ?? discovered?.chatKind ?? "group",
+    );
+    const platform = binding?.platform ?? discovered?.platform ?? parsed.platform;
+    const botId = binding?.botId ?? discovered?.botId ?? parsed.botId;
+    const chatKind = binding?.chatKind ?? discovered?.chatKind ?? parsed.chatKind;
+
+    if (
+      (platform === "feishu" || platform === "discord") &&
+      this.transportSupervisor.getTransport(platform, botId)
+    ) {
+      const remote = await this.transportSupervisor.fetchRemoteHistory(platform, botId, {
+        scopeKey: trimmedKey,
+        chatId: parsed.chatId,
+        chatKind,
+        ...(parsed.threadId ? { threadId: parsed.threadId } : {}),
+        limit,
+      });
+      if (remote.ok && remote.supported && remote.source === "remote") {
+        const filtered =
+          opts.sinceMs !== undefined
+            ? remote.messages.filter((m) => m.createdAtMs >= opts.sinceMs!)
+            : remote.messages;
+        return {
+          source: "remote",
+          sourceLabel: "平台远端历史",
+          coverage: "remote_recent",
+          complete: false,
+          scopeKey: trimmedKey,
+          retained: true,
+          count: filtered.length,
+          messages: filtered,
+          notice: remote.notice ?? "已通过平台远端历史接口获取最近消息。",
+        };
+      }
+    }
+
+    const queried = this.deps.messagingHistory.query(trimmedKey, {
+      limit,
+      ...(opts.sinceMs !== undefined ? { sinceMs: opts.sinceMs } : {}),
+    });
+    return {
+      ...queried,
+      source: "local_db",
+      sourceLabel: queried.retained ? "本机局部记录" : "未开启记录",
+      coverage: "partial",
+      complete: false,
+      ...(queried.retained
+        ? {}
+        : { notice: "当前空间未开启本机聊天记录，无法查看历史消息，请勿编造。" }),
+    };
+  }
+
+  /**
+   * Controlled single-scope binding management (for Agent natural-language rule updates).
+   * Strict isolation guard: NEVER attaches a second distinct scope to an already-bound session;
+   * automatically submits a real `viewVersion: 1` `cross_group_share` local approval instead.
+   */
+  manageScopeBinding(args: WorldManageBindingArgs): WorldManageBindingResult {
+    const op = args.operation;
+    const allBindings = this.deps.worldState.listBindings();
+    const explicitName = args.bindingName?.trim();
+    const explicitScope = args.scopeKey?.trim();
+
+    const existing =
+      (explicitName ? allBindings.find((b) => b.name === explicitName) : undefined) ??
+      (explicitScope
+        ? (args.sessionId
+            ? allBindings.find(
+                (b) => b.scopeKey === explicitScope && b.sessionId === args.sessionId && b.enabled,
+              ) ??
+              allBindings.find(
+                (b) => b.scopeKey === explicitScope && b.sessionId === args.sessionId,
+              )
+            : undefined) ??
+          allBindings.find((b) => b.scopeKey === explicitScope && b.enabled) ??
+          allBindings.find((b) => b.scopeKey === explicitScope)
+        : undefined);
+
+    const checkCrossGroupGuard = (
+      targetScopeKey: string,
+      targetSessionId: string,
+      targetChatKind: WorldChatKind,
+    ): WorldManageBindingResult | null => {
+      const otherBound = allBindings.find(
+        (b) => b.enabled && b.sessionId === targetSessionId && b.scopeKey !== targetScopeKey,
+      );
+      if (!otherBound) return null;
+
+      if (otherBound.chatKind === "private" || targetChatKind === "private") {
+        return {
+          ok: false,
+          operation: op,
+          code: "private_session_isolated",
+          reason: "私聊会话严格隔离，不允许与其他群聊共享同一 AI 会话上下文。",
+        };
+      }
+
+      const targetAlreadyBound = allBindings.some((b) => b.scopeKey === targetScopeKey);
+      let approval: WorldApprovalRecord;
+      if (targetAlreadyBound) {
+        ({ approval } = this.requestCrossGroupShare(otherBound.scopeKey, {
+          targetScopeKey,
+          requestedBy: args.requestedBy?.trim() || "agent",
+        }));
+      } else {
+        const parsedTarget = parseScopeKey(targetScopeKey, otherBound.platform, otherBound.botId, targetChatKind);
+        const targetLabel = args.chatLabel?.trim() || parsedTarget.chatId;
+        approval = this.deps.worldState.createApproval({
+          kind: "cross_group_share",
+          title: `跨群共享会话授权：${otherBound.chatLabel} ↔ ${targetLabel}`,
+          summary: `请求将「${targetLabel}」接入已绑定「${otherBound.chatLabel}」的 AI 会话，涉及跨群共享上下文。`,
+          impact: `批准后将创建独立共享会话并同步相关群挂载，绝不触碰任何私聊会话。`,
+          sourceScopeKey: otherBound.scopeKey,
+          targetScopeKey,
+          sessionId: otherBound.sessionId,
+          requestedBy: args.requestedBy?.trim() || "agent",
+          payload: {
+            sourceBindingName: otherBound.name,
+            platform: parsedTarget.platform,
+            botId: parsedTarget.botId,
+          },
+        });
+        this.recordActivity({
+          kind: "approval",
+          status: "warning",
+          platform: otherBound.platform,
+          scopeKey: otherBound.scopeKey,
+          chatLabel: otherBound.chatLabel,
+          sessionId: otherBound.sessionId,
+          summary: `已自动拦截跨群绑定并发起本机审批：「${otherBound.chatLabel}」↔「${targetLabel}」`,
+          detail: approval.summary,
+        });
+      }
+
+      return {
+        ok: false,
+        operation: op,
+        requiresApproval: true,
+        approval,
+        code: "cross_group_approval_required",
+        reason: "该操作涉及跨群共享上下文，已自动发起本机审批，请在「本机审批」中确认。",
+      };
+    };
+
+    if (op === "pause" || op === "resume" || op === "remove") {
+      if (!existing) {
+        return {
+          ok: false,
+          operation: op,
+          code: "binding_not_found",
+          reason: "未找到对应的空间挂载规则，请先调用 world_list_scopes 确认绑定名称或空间标识。",
+        };
+      }
+
+      if (op === "resume") {
+        const blocked = checkCrossGroupGuard(existing.scopeKey, existing.sessionId, existing.chatKind);
+        if (blocked) return blocked;
+        const updated = this.deps.worldState.patchBinding(existing.name, { enabled: true });
+        this.sync();
+        const summary = `已恢复「${existing.chatLabel}」的挂载规则（${existing.name}）。`;
+        this.recordActivity({
+          kind: "isolation",
+          status: "ok",
+          platform: existing.platform,
+          scopeKey: existing.scopeKey,
+          chatLabel: existing.chatLabel,
+          sessionId: existing.sessionId,
+          summary,
+        });
+        return { ok: true, operation: op, binding: updated, summary };
+      }
+
+      if (op === "pause") {
+        const updated = this.deps.worldState.patchBinding(existing.name, { enabled: false });
+        this.sync();
+        const summary = `已暂停「${existing.chatLabel}」的挂载规则（${existing.name}）。`;
+        this.recordActivity({
+          kind: "isolation",
+          status: "info",
+          platform: existing.platform,
+          scopeKey: existing.scopeKey,
+          chatLabel: existing.chatLabel,
+          sessionId: existing.sessionId,
+          summary,
+        });
+        return { ok: true, operation: op, binding: updated, summary };
+      }
+
+      // remove
+      const deleted = this.deps.worldState.deleteBinding(existing.name);
+      const remaining = this.deps.worldState
+        .listBindings()
+        .filter((b) => b.scopeKey === existing.scopeKey);
+      if (remaining.length === 0 && existing.retainHistory) {
+        this.deps.messagingHistory.setPolicy(existing.scopeKey, { retain: false });
+      }
+      this.sync();
+      const summary = `已移除「${existing.chatLabel}」的挂载规则（${existing.name}）。`;
+      this.recordActivity({
+        kind: "isolation",
+        status: "info",
+        platform: existing.platform,
+        scopeKey: existing.scopeKey,
+        chatLabel: existing.chatLabel,
+        sessionId: existing.sessionId,
+        summary,
+      });
+      return { ok: true, operation: op, binding: deleted, summary };
+    }
+
+    if (op === "update" || (op === "upsert" && existing)) {
+      if (!existing) {
+        return {
+          ok: false,
+          operation: op,
+          code: "binding_not_found",
+          reason: "未找到要更新的挂载规则，请先确认 scopeKey 或 bindingName。",
+        };
+      }
+      const nextSessionId = args.sessionId?.trim() || existing.sessionId;
+      const blocked = checkCrossGroupGuard(existing.scopeKey, nextSessionId, existing.chatKind);
+      if (blocked) return blocked;
+
+      const nextOn = args.on ?? existing.on;
+      const nextObserve = args.observe ?? existing.observe;
+      const nextBack = args.back ?? existing.back;
+      const compat = this.checkCompatibility({
+        platform: existing.platform,
+        scopeKey: existing.scopeKey,
+        chatKind: existing.chatKind,
+        topicLabel: args.topicLabel ?? existing.topicLabel,
+        on: nextOn,
+        observe: nextObserve,
+        back: nextBack,
+      });
+      if (compat.status === "incompatible") {
+        return {
+          ok: false,
+          operation: op,
+          code: compat.code,
+          reason: compat.reason,
+        };
+      }
+
+      const updated = this.deps.worldState.patchBinding(existing.name, {
+        ...(args.sessionId?.trim() ? { sessionId: args.sessionId.trim() } : {}),
+        ...(args.chatLabel?.trim() ? { chatLabel: args.chatLabel.trim() } : {}),
+        ...(args.topicLabel !== undefined ? { topicLabel: args.topicLabel.trim() || null } : {}),
+        ...(args.on !== undefined ? { on: args.on } : {}),
+        ...(args.observe !== undefined ? { observe: args.observe } : {}),
+        ...(args.back !== undefined ? { back: args.back } : {}),
+        ...(args.emit !== undefined ? { emit: args.emit } : {}),
+        ...(args.split !== undefined ? { split: args.split } : {}),
+        ...(args.markdown !== undefined ? { markdown: args.markdown } : {}),
+        ...(args.retainHistory !== undefined ? { retainHistory: args.retainHistory } : {}),
+      });
+      if (args.retainHistory !== undefined) {
+        this.deps.messagingHistory.setPolicy(existing.scopeKey, { retain: args.retainHistory });
+      }
+      this.sync();
+      const summary = `已更新「${updated?.chatLabel ?? existing.chatLabel}」的挂载规则（on=${updated?.on ?? nextOn}, back=${updated?.back ?? nextBack}, retainHistory=${String(updated?.retainHistory ?? existing.retainHistory)}）。`;
+      this.recordActivity({
+        kind: "isolation",
+        status: "ok",
+        platform: existing.platform,
+        scopeKey: existing.scopeKey,
+        chatLabel: updated?.chatLabel ?? existing.chatLabel,
+        sessionId: updated?.sessionId ?? existing.sessionId,
+        summary,
+      });
+      return { ok: true, operation: op, binding: updated, summary };
+    }
+
+    // upsert (create brand-new binding)
+    if (!explicitScope) {
+      return {
+        ok: false,
+        operation: "upsert",
+        code: "missing_scope_key",
+        reason: "新建挂载规则必须提供 scopeKey。",
+      };
+    }
+    const targetSessionId = args.sessionId?.trim();
+    if (!targetSessionId) {
+      return {
+        ok: false,
+        operation: "upsert",
+        code: "missing_session_id",
+        reason: "新建挂载规则必须指定目标 sessionId。",
+      };
+    }
+
+    const discovered = this.deps.worldState
+      .listDiscoveredScopes()
+      .find((d) => d.scopeKey === explicitScope);
+    const parsed = parseScopeKey(
+      explicitScope,
+      discovered?.platform ?? "qq",
+      discovered?.botId ?? "default",
+      discovered?.chatKind ?? "group",
+    );
+    const chatKind = discovered?.chatKind ?? parsed.chatKind;
+
+    const blocked = checkCrossGroupGuard(explicitScope, targetSessionId, chatKind);
+    if (blocked) return blocked;
+
+    const onMode = args.on ?? "mention";
+    const observe = args.observe ?? false;
+    const backMode = args.back ?? "reply";
+    const emitMode = args.emit ?? "final";
+    const split = args.split ?? false;
+    const markdown = args.markdown ?? true;
+    const retainHistory = args.retainHistory ?? false;
+    const chatLabel =
+      args.chatLabel?.trim() ||
+      discovered?.chatLabel ||
+      `${PLATFORM_LABELS[parsed.platform]} ${chatKind === "private" ? "私聊" : "群聊"} ${parsed.chatId}`;
+    const topicLabel = args.topicLabel?.trim() || discovered?.topicLabel;
+
+    const compat = this.checkCompatibility({
+      platform: parsed.platform,
+      scopeKey: explicitScope,
+      chatKind,
+      ...(topicLabel ? { topicLabel } : {}),
+      on: onMode,
+      observe,
+      back: backMode,
+    });
+    if (compat.status === "incompatible") {
+      return {
+        ok: false,
+        operation: "upsert",
+        code: compat.code,
+        reason: compat.reason,
+      };
+    }
+
+    const name = explicitName
+      ? sanitizeSlug(explicitName)
+      : sanitizeSlug(`${parsed.platform}-${parsed.chatId.slice(-8)}-${targetSessionId.slice(-6)}`);
+
+    const created = this.deps.worldState.upsertBinding({
+      name,
+      scopeKey: explicitScope,
+      sessionId: targetSessionId,
+      botId: discovered?.botId ?? parsed.botId,
+      platform: discovered?.platform ?? parsed.platform,
+      chatKind,
+      chatLabel,
+      ...(topicLabel ? { topicLabel } : {}),
+      on: onMode,
+      observe,
+      back: backMode,
+      emit: emitMode,
+      split,
+      markdown,
+      retainHistory,
+      enabled: true,
+    });
+    this.deps.worldState.deleteDiscoveredScope(explicitScope);
+    this.deps.messagingHistory.setPolicy(explicitScope, { retain: retainHistory });
+    this.sync();
+
+    const summary = `已为「${created.chatLabel}」创建独立挂载规则（${created.name}）。`;
+    this.recordActivity({
+      kind: "isolation",
+      status: "ok",
+      platform: created.platform,
+      scopeKey: created.scopeKey,
+      chatLabel: created.chatLabel,
+      sessionId: created.sessionId,
+      summary,
+    });
+    return { ok: true, operation: "upsert", binding: created, summary };
+  }
+
+  /**
+   * Executes a manifest-declared platform action for a scope after checking `buildScopeCapabilityMatrix`
+   * and platform manifest declarations. Uses the live platform transport when active, or performs a
+   * safe manifest-declared simulation in demo/offline mode.
+   */
+  async callScopeAction(args: WorldScopeActionArgs): Promise<WorldScopeActionResult> {
+    const scopeKey = args.scopeKey.trim();
+    const action = args.action.trim();
+    const allBindings = this.deps.worldState.listBindings();
+    const scopeBindings = allBindings.filter((b) => b.scopeKey === scopeKey);
+    const primaryBinding = scopeBindings.find((b) => b.enabled) ?? scopeBindings[0];
+    const discovered = this.deps.worldState
+      .listDiscoveredScopes()
+      .find((d) => d.scopeKey === scopeKey);
+
+    const parsed = parseScopeKey(
+      scopeKey,
+      primaryBinding?.platform ?? discovered?.platform ?? "qq",
+      primaryBinding?.botId ?? discovered?.botId ?? "default",
+      primaryBinding?.chatKind ?? discovered?.chatKind ?? "group",
+    );
+    const platform = primaryBinding?.platform ?? discovered?.platform ?? parsed.platform;
+    const botId = primaryBinding?.botId ?? discovered?.botId ?? parsed.botId;
+    const chatKind = primaryBinding?.chatKind ?? discovered?.chatKind ?? parsed.chatKind;
+    const chatLabel = primaryBinding?.chatLabel ?? discovered?.chatLabel ?? parsed.chatId;
+    const topicLabel = primaryBinding?.topicLabel ?? discovered?.topicLabel;
+
+    const historyPolicy = this.deps.messagingHistory.getPolicy(scopeKey);
+    const localHistoryCount = this.deps.messagingHistory.countScope(scopeKey);
+    const matrix = this.buildScopeCapabilityMatrix({
+      platform,
+      chatKind,
+      ...(topicLabel ? { topicLabel } : {}),
+      capabilities: {
+        mentionOnly: primaryBinding ? primaryBinding.on === "mention" : true,
+        observeAll: primaryBinding ? primaryBinding.on === "all" || primaryBinding.observe : false,
+        proactiveSend: primaryBinding ? primaryBinding.enabled && primaryBinding.back === "send" : false,
+        localHistoryEnabled: historyPolicy.retain || primaryBinding?.retainHistory === true,
+        localHistoryCount,
+      },
+      ...(primaryBinding ? { binding: primaryBinding } : {}),
+    });
+
+    const manifest = this.getManifest(platform);
+    const isBound = Boolean(primaryBinding && primaryBinding.enabled);
+    const matrixItem = matrix.find((item) => item.key === action);
+
+    if (matrixItem) {
+      if (matrixItem.status === "locked" || matrixItem.status === "unsupported") {
+        return {
+          ok: false,
+          status: matrixItem.status,
+          action,
+          scopeKey,
+          reason: matrixItem.reason,
+          ...(matrixItem.unlockHint ? { unlockHint: matrixItem.unlockHint } : {}),
+        };
+      }
+    } else if (action === "telegram.topic.create") {
+      if (platform !== "telegram" || chatKind !== "group") {
+        return {
+          ok: false,
+          status: "unsupported",
+          action,
+          scopeKey,
+          reason:
+            platform !== "telegram"
+              ? `平台「${PLATFORM_LABELS[platform]}」不支持创建 Telegram Forum 话题（telegram.topic.create）。`
+              : "仅 Telegram 超级群聊支持创建 Forum 话题。",
+        };
+      }
+      if (!isBound) {
+        return {
+          ok: false,
+          status: "locked",
+          action,
+          scopeKey,
+          reason: "该 Telegram 群尚未关联启用的 AI 对话，暂无法创建话题。",
+          unlockHint: "请先在「关联对话」中绑定并启用该 Telegram 群。",
+        };
+      }
+    } else {
+      const declared = new Set([
+        ...manifest.requiredActions,
+        ...manifest.optionalActions,
+        ...manifest.platformSpecificActions,
+      ]);
+      if (!declared.has(action)) {
+        return {
+          ok: false,
+          status: "unsupported",
+          action,
+          scopeKey,
+          reason: `平台「${PLATFORM_LABELS[platform]}」未声明支持动作「${action}」。`,
+          unlockHint: "请先调用 world_inspect_capabilities 查看该空间支持的能力列表。",
+        };
+      }
+      if (!isBound) {
+        return {
+          ok: false,
+          status: "locked",
+          action,
+          scopeKey,
+          reason: `当前空间尚未关联启用的 AI 对话，动作「${action}」暂未开通。`,
+          unlockHint: "请先为该聊天关联并启用一个 AI 对话。",
+        };
+      }
+    }
+
+    // Allowed! Dispatch to live transport if active, otherwise perform safe demo simulation.
+    const activeTransport = this.transportSupervisor.getTransport(platform, botId);
+    if (activeTransport) {
+      const res = await this.transportSupervisor.callAction(platform, botId, {
+        scopeKey,
+        chatId: parsed.chatId,
+        chatKind,
+        ...(parsed.threadId ? { threadId: parsed.threadId } : {}),
+        action,
+        ...(args.args ? { args: args.args } : {}),
+        ...(args.eventId ? { eventId: args.eventId } : {}),
+      });
+      this.recordActivity({
+        kind: "action",
+        status: res.ok ? "ok" : "error",
+        platform,
+        scopeKey,
+        chatLabel,
+        ...(primaryBinding ? { sessionId: primaryBinding.sessionId } : {}),
+        summary: res.ok
+          ? `已在 ${PLATFORM_LABELS[platform]}「${chatLabel}」执行平台动作：${action}`
+          : `在 ${PLATFORM_LABELS[platform]}「${chatLabel}」执行动作 ${action} 失败`,
+        ...(res.errorMessage ? { detail: res.errorMessage } : {}),
+      });
+      return {
+        ok: res.ok,
+        status: "allowed",
+        action,
+        scopeKey,
+        viaTransport: true,
+        ...(res.result ? { result: res.result } : {}),
+        ...(res.errorCode ? { errorCode: res.errorCode } : {}),
+        reason: res.ok
+          ? `已通过实时平台通道执行动作「${action}」。`
+          : (res.errorMessage ?? `平台动作「${action}」执行失败。`),
+      };
+    }
+
+    // Demo / offline mode safe simulation
+    let result: Record<string, unknown>;
+    if (action === "qq.group.state") {
+      result = {
+        simulated: true,
+        action,
+        scopeKey,
+        chatId: parsed.chatId,
+        receiveMode: primaryBinding?.on ?? "off",
+        proactiveSend: primaryBinding?.back === "send",
+        observe: primaryBinding?.observe ?? false,
+        enabled: Boolean(primaryBinding?.enabled),
+      };
+    } else {
+      result = {
+        simulated: true,
+        action,
+        scopeKey,
+        ...(args.eventId ? { eventId: args.eventId } : {}),
+        args: args.args ?? {},
+      };
+    }
+
+    this.recordActivity({
+      kind: "action",
+      status: "ok",
+      platform,
+      scopeKey,
+      chatLabel,
+      ...(primaryBinding ? { sessionId: primaryBinding.sessionId } : {}),
+      summary: `已在 ${PLATFORM_LABELS[platform]}「${chatLabel}」执行平台动作：${action}（演示模式）`,
+    });
+
+    return {
+      ok: true,
+      status: "allowed",
+      action,
+      scopeKey,
+      viaTransport: false,
+      result,
+      reason: `已在演示模式下完成平台动作「${action}」。`,
+    };
   }
 
   /** Evaluates Platform & Consumer Manifest compatibility for a binding or event specification. */
@@ -2046,12 +3260,41 @@ export class WorldLiveController {
     }
 
     const preEntry = req.botId ? this.mounted.get(`${req.platform}:${req.botId}`) : undefined;
-    const normalized = normalizePlatformFrame(req, nowMs, {
-      selfOpenId: preEntry?.config.selfOpenId,
-      selfId: preEntry?.config.tgBotId ?? preEntry?.config.applicationId,
-      selfUsername: preEntry?.config.selfUsername,
+    const preAccount = req.botId
+      ? this.deps.worldState
+          .listAccounts()
+          .find((a) => a.platform === req.platform && a.botId === req.botId)
+      : undefined;
+    const liveStatus = req.botId
+      ? this.transportSupervisor.getStatus(req.platform, req.botId)
+      : undefined;
+    const liveIdLabel = liveStatus?.identityLabel ?? "";
+    const liveFeishuOpenId = /\((ou_[A-Za-z0-9_-]+)\)/.exec(liveIdLabel)?.[1];
+    const liveDiscordSelfId = /\((\d{6,22})\)/.exec(liveIdLabel)?.[1];
+    const liveTelegramUsername = /@([A-Za-z0-9_]+)/.exec(liveIdLabel)?.[1];
+    const explicitSelfOpenId = asNonEmptyString(preAccount?.config?.selfOpenId);
+    const explicitSelfUsername = asNonEmptyString(preAccount?.config?.selfUsername);
+    const explicitAppId = asNonEmptyString(preAccount?.config?.applicationId);
+
+    const resolvedSelfOpenId =
+      req.platform === "feishu"
+        ? (liveFeishuOpenId ?? explicitSelfOpenId)
+        : preEntry?.config.selfOpenId;
+    const resolvedSelfId =
+      req.platform === "discord"
+        ? (liveDiscordSelfId ?? explicitAppId ?? preEntry?.config.applicationId)
+        : (preEntry?.config.tgBotId ?? preEntry?.config.applicationId);
+    const resolvedSelfUsername =
+      req.platform === "telegram"
+        ? (liveTelegramUsername ?? explicitSelfUsername ?? preEntry?.config.selfUsername)
+        : preEntry?.config.selfUsername;
+
+    const rawNormalized = normalizePlatformFrame(req, nowMs, {
+      ...(resolvedSelfOpenId ? { selfOpenId: resolvedSelfOpenId } : {}),
+      ...(resolvedSelfId ? { selfId: resolvedSelfId } : {}),
+      ...(resolvedSelfUsername ? { selfUsername: resolvedSelfUsername } : {}),
     });
-    if (!normalized) {
+    if (!rawNormalized) {
       return {
         outcome: "ignored",
         reason: "non_user_or_empty_frame",
@@ -2059,6 +3302,7 @@ export class WorldLiveController {
         eventId: `ignored_${nowMs}`,
       };
     }
+    const normalized = mergeStagedAttachments(rawNormalized, req.stagedAttachments);
 
     const { scopeKey, matchedBindings: initialBindings } = this.resolveScopeAndBindings(
       req.scopeKey,
@@ -2614,40 +3858,75 @@ export class WorldLiveController {
       binding?.botId ?? "default",
       binding?.chatKind ?? "group",
     );
-    const fileNote =
+    const filePath = asNonEmptyString(approval.payload.filePath);
+    const fileName =
       asNonEmptyString(approval.payload.fileName) ??
+      (filePath ? path.basename(filePath) : undefined);
+    const rawKind = asNonEmptyString(approval.payload.fileKind ?? approval.payload.kind);
+    const fileKind: "image" | "file" | "voice" =
+      rawKind === "image" || rawKind === "voice" || rawKind === "file"
+        ? rawKind
+        : /\.(png|jpe?g|gif|webp|bmp)$/i.test(fileName ?? filePath ?? "")
+          ? "image"
+          : /\.(ogg|opus|mp3|wav|amr|m4a)$/i.test(fileName ?? filePath ?? "")
+            ? "voice"
+            : "file";
+    const mimeType = asNonEmptyString(approval.payload.mimeType);
+    const outboundAttachments: WorldTransportOutboundRequest["attachments"] = filePath
+      ? [
+          {
+            kind: fileKind,
+            filePath,
+            ...(fileName ? { fileName } : {}),
+            ...(mimeType ? { mimeType } : {}),
+          },
+        ]
+      : undefined;
+
+    const fileNote =
+      fileName ??
       asNonEmptyString(approval.payload.requestText) ??
       approval.title;
+    const effectiveBinding: WorldBindingRecord = binding ?? {
+      name: "approved-file-send",
+      scopeKey: effectiveScopeKey,
+      sessionId: approval.sessionId ?? "approved",
+      botId: parsed.botId,
+      platform: parsed.platform,
+      chatKind: parsed.chatKind,
+      chatLabel: parsed.chatId,
+      on: "mention",
+      observe: false,
+      back: "send",
+      emit: "final",
+      split: false,
+      markdown: true,
+      retainHistory: this.deps.messagingHistory.getPolicy(effectiveScopeKey).retain,
+      enabled: true,
+      createdAt: new Date(this.now()).toISOString(),
+      updatedAt: new Date(this.now()).toISOString(),
+    };
     const receipt = await this.deliverOutbound({
-      binding: binding ?? {
-        name: "approved-file-send",
-        scopeKey: effectiveScopeKey,
-        sessionId: approval.sessionId ?? "approved",
-        botId: parsed.botId,
-        platform: parsed.platform,
-        chatKind: parsed.chatKind,
-        chatLabel: parsed.chatId,
-        on: "mention",
-        observe: false,
-        back: "send",
-        emit: "final",
-        split: false,
-        markdown: true,
-        retainHistory: this.deps.messagingHistory.getPolicy(effectiveScopeKey).retain,
-        enabled: true,
-        createdAt: new Date(this.now()).toISOString(),
-        updatedAt: new Date(this.now()).toISOString(),
-      },
+      binding: effectiveBinding,
       chatId: parsed.chatId,
       threadId: parsed.threadId,
       text: `主人已批准文件发送请求，已投递：${fileNote}`,
       markdown: binding?.markdown ?? true,
       lease: null,
+      ...(outboundAttachments ? { attachments: outboundAttachments } : {}),
+      ...(outboundAttachments
+        ? {
+            activitySummary: `已批准并上传文件至 ${PLATFORM_LABELS[effectiveBinding.platform]}「${effectiveBinding.chatLabel}」：${fileNote}`,
+          }
+        : {}),
     });
     return {
       applied: true,
       kind: "file_send",
-      summary: "已批准并完成外部群聊文件投递。",
+      summary:
+        receipt.transportDelivered && receipt.attachments && receipt.attachments.length > 0
+          ? `已批准并完成外部群聊文件上传与投递（${fileNote}）。`
+          : "已批准并完成外部群聊文件投递。",
       receiptId: receipt.id,
     };
   }
@@ -4156,6 +5435,7 @@ export class WorldLiveController {
     lease: WorldReplyLease | null;
     throwOnAmbiguousError?: boolean;
     activitySummary?: string;
+    attachments?: WorldTransportOutboundRequest["attachments"];
   }): Promise<WorldOutboxReceipt> {
     const {
       binding,
@@ -4167,12 +5447,59 @@ export class WorldLiveController {
       lease,
       throwOnAmbiguousError,
       activitySummary,
+      attachments,
     } = args;
     const nowMs = this.now();
     const id = `out_${randomUUID().slice(0, 12)}`;
     let viaWorldRuntime = false;
+    let transportDelivered: boolean | undefined;
+    let remoteMessageId: string | undefined;
+    let uploadedAttachments: WorldHistoryAttachment[] | undefined;
 
-    // Attempt real `world-im` delivery via active reply permit or scope send action.
+    // 1. Live 5-platform real protocol outbound delivery when a transport is active for this bot.
+    const activeTransport = this.transportSupervisor.getTransport(binding.platform, binding.botId);
+    if (activeTransport) {
+      const contextToken = this.wechatContextTokens.get(binding.scopeKey);
+      const sendRes = await this.transportSupervisor.sendMessage(binding.platform, binding.botId, {
+        scopeKey: binding.scopeKey,
+        chatKind: binding.chatKind,
+        chatId,
+        ...(threadId ? { threadId } : {}),
+        ...(replyToMessageId ? { replyToMessageId } : {}),
+        text,
+        markdown,
+        mode: replyToMessageId ? "reply" : "send",
+        ...(attachments && attachments.length > 0 ? { attachments } : {}),
+        ...(contextToken ? { contextToken } : {}),
+      });
+      if (sendRes.uncertain) {
+        throw new Error(sendRes.errorMessage || "ETIMEDOUT: uncertain transport outcome");
+      }
+      if (!sendRes.ok) {
+        transportDelivered = false;
+        this.recordActivity({
+          kind: "delivery",
+          status: "error",
+          platform: binding.platform,
+          scopeKey: binding.scopeKey,
+          chatLabel: binding.chatLabel,
+          sessionId: binding.sessionId,
+          summary: `「${binding.chatLabel}」实时通道发送失败（${sendRes.errorCode ?? "send_failed"}）`,
+          ...(sendRes.errorMessage ? { detail: sendRes.errorMessage } : {}),
+        });
+        this.log(
+          `[world] live transport send failed (${binding.platform}:${binding.botId}): ${sendRes.errorCode ?? "unknown"} ${sendRes.errorMessage ?? ""}`,
+        );
+      } else {
+        transportDelivered = true;
+        remoteMessageId = sendRes.remoteMessageId;
+        if (sendRes.attachments && sendRes.attachments.length > 0) {
+          uploadedAttachments = sendRes.attachments;
+        }
+      }
+    }
+
+    // 2. Attempt real `world-im` delivery via active reply permit or scope send action.
     if (lease && !lease.used) {
       try {
         const useIdempotency = binding.platform !== "qq";
@@ -4243,6 +5570,9 @@ export class WorldLiveController {
       markdown,
       deliveredAt: new Date(nowMs).toISOString(),
       viaWorldRuntime,
+      ...(transportDelivered !== undefined ? { transportDelivered } : {}),
+      ...(remoteMessageId ? { remoteMessageId } : {}),
+      ...(uploadedAttachments ? { attachments: uploadedAttachments } : {}),
     };
 
     this.outbox.push(receipt);
@@ -4254,7 +5584,7 @@ export class WorldLiveController {
 
     this.recordActivity({
       kind: "outbound",
-      status: "ok",
+      status: transportDelivered === false ? "error" : "ok",
       platform: binding.platform,
       scopeKey: binding.scopeKey,
       chatLabel: binding.chatLabel,
@@ -4275,6 +5605,7 @@ export class WorldLiveController {
           senderLabel: "机器人回复",
           direction: "outbound",
           body: text,
+          ...(uploadedAttachments ? { attachments: uploadedAttachments } : {}),
           createdAtMs: nowMs,
         },
         nowMs,

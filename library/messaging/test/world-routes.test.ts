@@ -8,6 +8,7 @@ import type { AppEnv } from "@prismshadow/penguin-library-http/app-env";
 import { handleError } from "@prismshadow/penguin-library-http/errors";
 import { MessagingHistoryRepo } from "../src/repos/messaging-history.js";
 import { WorldStateRepo } from "../src/repos/world-state.js";
+import { WorldLiveController } from "../src/world-live-controller.js";
 import { worldRoutes } from "../src/world-routes.js";
 import type {
   WorldAccountRecord,
@@ -20,11 +21,12 @@ import type {
   WorldResolveApprovalResponse,
   WorldScopeMessagesResponse,
 } from "../src/world-vocabulary.js";
+import { DEFAULT_MOCK_CREDENTIALS, MockPlatformGateways } from "./helpers/mock-platform-gateways.js";
 import { makeStores, stubBridge, testClient, TestIdentities } from "./routes-helpers.js";
 
-const closers: (() => void)[] = [];
-afterEach(() => {
-  while (closers.length > 0) closers.pop()!();
+const closers: Array<() => void | Promise<void>> = [];
+afterEach(async () => {
+  while (closers.length > 0) await closers.pop()!();
 });
 
 function createWorldHarness() {
@@ -757,5 +759,187 @@ describe("World Management HTTP API (/api/world/...)", () => {
     const actBody = (await actRes.json()) as { activities: unknown[]; count: number };
     expect(actBody.activities).toEqual([]);
     expect(actBody.count).toBe(0);
+  });
+
+  it("supports liveProbe on POST /accounts/test, remote history on GET /scopes/:scopeKey/messages, POST /runtime/action, and zero secret leakage", async () => {
+    const gateways = new MockPlatformGateways();
+    await gateways.start();
+    closers.push(() => gateways.stop());
+
+    const stores = makeStores();
+    const messagingHistory = wire(MessagingHistoryRepo, { db: stores.db });
+    const worldState = wire(WorldStateRepo, { db: stores.db });
+    const controller = new WorldLiveController({
+      worldState,
+      messagingHistory,
+      runner: {
+        statusOf: () => "idle",
+        startTask: async (sessionId) => ({ sessionId, queued: false }),
+        keepLoaded: () => {},
+        preload: async () => {},
+      },
+      channels: {
+        get: () => ({ subscribe: () => () => {} }),
+      },
+    });
+    await controller.start();
+    closers.push(async () => {
+      await controller.stopAsync();
+      stores.close();
+    });
+
+    const identities = new TestIdentities();
+    const user = identities.add("owner-1", true);
+    const app = new Hono<AppEnv>();
+    app.onError(handleError);
+    app.use("*", identities.middleware());
+    app.route(
+      "/api/world",
+      worldRoutes({
+        worldState,
+        messagingHistory,
+        messagingRepo: stores.messagingRepo,
+        messaging: stubBridge(),
+        controller,
+      }),
+    );
+    const client = testClient(app, user);
+
+    // 1. POST /accounts/test with liveProbe=true (valid & invalid) — ZERO secret leak
+    const liveOk = await client.post("/api/world/accounts/test", {
+      platform: "telegram",
+      botId: "90001",
+      credentials: { botToken: DEFAULT_MOCK_CREDENTIALS.telegram.botToken },
+      liveProbe: true,
+      apiBaseUrl: gateways.apiBaseUrl("telegram"),
+    });
+    expect(liveOk.status).toBe(200);
+    const liveOkRaw = await liveOk.text();
+    expect(liveOkRaw).not.toContain(DEFAULT_MOCK_CREDENTIALS.telegram.botToken);
+    const liveOkDiag = JSON.parse(liveOkRaw) as WorldDiagnosticResult;
+    expect(liveOkDiag.ok).toBe(true);
+    expect(liveOkDiag.probeMode).toBe("live");
+    expect(liveOkDiag.identityLabel).toContain("penguin_tg_bot");
+
+    const badSecret = "90001:WRONG_TG_SECRET_LEAK_CHECK";
+    const liveBad = await client.post("/api/world/accounts/test", {
+      platform: "telegram",
+      botId: "90001",
+      credentials: { botToken: badSecret },
+      liveProbe: true,
+      apiBaseUrl: gateways.apiBaseUrl("telegram"),
+    });
+    expect(liveBad.status).toBe(200);
+    const liveBadRaw = await liveBad.text();
+    expect(liveBadRaw).not.toContain(badSecret);
+    const liveBadDiag = JSON.parse(liveBadRaw) as WorldDiagnosticResult;
+    expect(liveBadDiag.ok).toBe(false);
+    expect(liveBadDiag.probeMode).toBe("live");
+
+    // 2. POST /accounts with liveTransport + credentials -> GET /overview exposes transport status with ZERO secret leak
+    const fsBotId = DEFAULT_MOCK_CREDENTIALS.feishu.appId;
+    const fsChatId = "oc_route_remote_1";
+    const fsScope = `feishu/${fsBotId}/group/${fsChatId}`;
+    gateways.seedFeishuHistory(fsChatId, [
+      {
+        message_id: "om_route_h1",
+        create_time: String(Date.now() - 2_000),
+        sender: { id: "ou_tester", sender_type: "user" },
+        msg_type: "text",
+        body: { content: JSON.stringify({ text: "HTTP 路由远端历史测试消息" }) },
+      },
+    ]);
+
+    const saveRes = await client.post("/api/world/accounts", {
+      name: "fs-route-live",
+      platform: "feishu",
+      botId: fsBotId,
+      botLabel: "飞书路由实网助手",
+      agentId: "agent-main",
+      credentials: {
+        appId: DEFAULT_MOCK_CREDENTIALS.feishu.appId,
+        appSecret: DEFAULT_MOCK_CREDENTIALS.feishu.appSecret,
+      },
+      config: {
+        liveTransport: true,
+        apiBaseUrl: gateways.apiBaseUrl("feishu"),
+        gatewayUrl: gateways.gatewayUrl("feishu"),
+        heartbeatMs: 5_000,
+      },
+      runDiagnostic: true,
+    });
+    expect(saveRes.status).toBe(201);
+    const saveRaw = await saveRes.text();
+    expect(saveRaw).not.toContain(DEFAULT_MOCK_CREDENTIALS.feishu.appSecret);
+
+    // Wait briefly for Feishu WS handshake
+    const deadline = Date.now() + 5_000;
+    while (
+      Date.now() < deadline &&
+      controller.getTransportStatus("feishu", fsBotId).state !== "connected"
+    ) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(controller.getTransportStatus("feishu", fsBotId).state).toBe("connected");
+
+    await client.post("/api/world/bindings", {
+      name: "fs-route-bind",
+      scopeKey: fsScope,
+      sessionId: "sess-route-1",
+      botId: fsBotId,
+      platform: "feishu",
+      chatKind: "group",
+      chatLabel: "飞书路由群",
+      retainHistory: false,
+    });
+
+    const ovRes = await client.get("/api/world/overview");
+    expect(ovRes.status).toBe(200);
+    const ovRaw = await ovRes.text();
+    expect(ovRaw).not.toContain(DEFAULT_MOCK_CREDENTIALS.feishu.appSecret);
+    const ov = JSON.parse(ovRaw) as WorldOverviewResponse;
+    const fsBot = ov.bots.find((b) => b.platform === "feishu" && b.botId === fsBotId);
+    expect(fsBot?.transportMode).toBe("live");
+    expect(fsBot?.transportState).toBe("connected");
+    expect(fsBot?.hasCredentials).toBe(true);
+
+    // 3. GET /scopes/:scopeKey/messages returns remote Feishu history (source: "remote")
+    const histRes = await client.get(`/api/world/scopes/${encodeURIComponent(fsScope)}/messages?limit=10`);
+    expect(histRes.status).toBe(200);
+    const hist = (await histRes.json()) as WorldScopeMessagesResponse;
+    expect(hist.source).toBe("remote");
+    expect(hist.sourceLabel).toBe("平台远端历史");
+    expect(hist.coverage).toBe("remote_recent");
+    expect(hist.messages).toHaveLength(1);
+    expect(hist.messages[0]!.body).toContain("HTTP 路由远端历史测试消息");
+
+    // 4. POST /runtime/action executes allowed live action, refuses unsupported action, and 400s on invalid input
+    const actOk = await client.post("/api/world/runtime/action", {
+      scopeKey: fsScope,
+      action: "feishu.card.update",
+      eventId: "om_route_h1",
+      args: { markdown: "**已更新卡片**" },
+    });
+    expect(actOk.status).toBe(200);
+    const actOkBody = (await actOk.json()) as { ok: boolean; status: string; viaTransport: boolean };
+    expect(actOkBody.ok).toBe(true);
+    expect(actOkBody.status).toBe("allowed");
+    expect(actOkBody.viaTransport).toBe(true);
+
+    const actUnsupported = await client.post("/api/world/runtime/action", {
+      scopeKey: fsScope,
+      action: "qq.group.state",
+    });
+    expect(actUnsupported.status).toBe(200);
+    const actUnsupportedBody = (await actUnsupported.json()) as { ok: boolean; status: string; unlockHint?: string };
+    expect(actUnsupportedBody.ok).toBe(false);
+    expect(actUnsupportedBody.status).toBe("unsupported");
+
+    const actBad = await client.post("/api/world/runtime/action", {
+      scopeKey: fsScope,
+      action: "reaction.add",
+      args: ["not-an-object"],
+    });
+    expect(actBad.status).toBe(400);
   });
 });

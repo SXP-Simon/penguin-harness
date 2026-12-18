@@ -561,6 +561,31 @@ function buildOverview(
     if (diag) {
       bot.lastDiagnostic = diag;
     }
+    if (deps.controller) {
+      const ts = deps.controller.getTransportStatus(bot.platform, bot.botId);
+      bot.transportMode = ts.mode;
+      bot.transportState = ts.state;
+      bot.transportLabel = ts.stateLabel;
+      bot.reconnectAttempts = ts.reconnectAttempts;
+      if (ts.identityLabel) {
+        bot.identityLabel = ts.identityLabel;
+      }
+      if (ts.lastError) {
+        bot.lastTransportError = ts.lastError;
+      }
+      if (ts.mode === "live") {
+        if (ts.state === "connected") {
+          bot.state = "connected";
+          bot.statusLabel = "实时在线";
+        } else if (ts.state === "connecting" || ts.state === "reconnecting") {
+          bot.state = "configured";
+          bot.statusLabel = ts.stateLabel;
+        } else if (ts.state === "error") {
+          bot.state = "attention";
+          bot.statusLabel = ts.stateLabel;
+        }
+      }
+    }
   }
 
   const deliveries = deps.controller?.getDeliveries({ limit: 30 }) ?? [];
@@ -846,9 +871,33 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
     return c.json({ activities, count: activities.length });
   });
 
-  // ---- Local message history per scope ----
+  app.post("/runtime/action", async (c) => {
+    if (!deps.controller) {
+      throw new HttpError(503, "world_runtime_unavailable", "World 实时运行时未启动。");
+    }
+    const body = await readJson(c);
+    const scopeKey = requireString(body, "scopeKey", { minLen: 1, maxLen: 200 }).trim();
+    const action = requireString(body, "action", { minLen: 1, maxLen: 120 }).trim();
+    const rawArgs = (body as { args?: unknown }).args;
+    if (
+      rawArgs !== undefined &&
+      (rawArgs === null || typeof rawArgs !== "object" || Array.isArray(rawArgs))
+    ) {
+      throw badRequest("args 必须为 JSON 对象。");
+    }
+    const eventId = optionalString(body, "eventId", { maxLen: 200 })?.trim();
+    const result = await deps.controller.callScopeAction({
+      scopeKey,
+      action,
+      ...(rawArgs ? { args: rawArgs as Record<string, unknown> } : {}),
+      ...(eventId ? { eventId } : {}),
+    });
+    return c.json(result, 200);
+  });
 
-  app.get("/scopes/:scopeKey/messages", (c) => {
+  // ---- Local / remote message history per scope ----
+
+  app.get("/scopes/:scopeKey/messages", async (c) => {
     const scopeKey = safeDecodeParam(c.req.param("scopeKey")).trim();
     if (scopeKey === "") throw badRequest("scopeKey 不能为空。");
     const limitRaw = c.req.query("limit");
@@ -861,12 +910,14 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
     if (sinceMs !== undefined && !Number.isFinite(sinceMs)) {
       throw badRequest("since 必须为毫秒时间戳。");
     }
-    return c.json(
-      deps.messagingHistory.query(scopeKey, {
-        limit: Math.min(500, Math.floor(limit)),
-        ...(sinceMs !== undefined ? { sinceMs: Math.floor(sinceMs) } : {}),
-      }),
-    );
+    const queryOpts = {
+      limit: Math.min(500, Math.floor(limit)),
+      ...(sinceMs !== undefined ? { sinceMs: Math.floor(sinceMs) } : {}),
+    };
+    if (deps.controller) {
+      return c.json(await deps.controller.getScopeHistory(scopeKey, queryOpts));
+    }
+    return c.json(deps.messagingHistory.query(scopeKey, queryOpts));
   });
 
   app.delete("/scopes/:scopeKey/messages", (c) => {
@@ -1231,6 +1282,9 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
     const botLabel = optionalString(body, "botLabel", { maxLen: 120 })?.trim();
     const agentId = optionalString(body, "agentId", { maxLen: 200 })?.trim();
     const credentials = parseCredentialsInput((body as { credentials?: unknown }).credentials);
+    const liveProbe = optionalBoolean(body, "liveProbe");
+    const apiBaseUrl = optionalString(body, "apiBaseUrl", { maxLen: 500 })?.trim();
+    const gatewayUrl = optionalString(body, "gatewayUrl", { maxLen: 500 })?.trim();
 
     const testReq: WorldAccountTestRequest = {
       platform: rawPlatform,
@@ -1238,6 +1292,9 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
       ...(botLabel ? { botLabel } : {}),
       ...(agentId ? { agentId } : {}),
       ...(credentials ? { credentials } : {}),
+      ...(liveProbe !== undefined ? { liveProbe } : {}),
+      ...(apiBaseUrl ? { apiBaseUrl } : {}),
+      ...(gatewayUrl ? { gatewayUrl } : {}),
     };
 
     const key = `${rawPlatform}:${botId}`;
@@ -1252,7 +1309,7 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
       if (legacyHasCreds && !deps.controller.hasBotCredentials(rawPlatform, botId)) {
         deps.controller.markBotCredentialsSaved(rawPlatform, botId, true);
       }
-      const result = deps.controller.testAccountConnection(testReq);
+      const result = await deps.controller.testAccountConnectionLive(testReq);
       return c.json(result, 200);
     }
 
@@ -1304,6 +1361,10 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
     const enabled = optionalBoolean(body, "enabled") ?? true;
     const sessionId = optionalString(body, "sessionId", { maxLen: 200 })?.trim();
     const runDiagnostic = optionalBoolean(body, "runDiagnostic") ?? false;
+    const liveProbe = optionalBoolean(body, "liveProbe");
+    const topLiveTransport = optionalBoolean(body, "liveTransport");
+    const topApiBaseUrl = optionalString(body, "apiBaseUrl", { maxLen: 500 })?.trim();
+    const topGatewayUrl = optionalString(body, "gatewayUrl", { maxLen: 500 })?.trim();
     const credentials = parseCredentialsInput((body as { credentials?: unknown }).credentials);
     const rawConfig = (body as { config?: unknown }).config;
     const config =
@@ -1311,15 +1372,19 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
         ? (rawConfig as Record<string, unknown>)
         : {};
     // Never persist raw secret fields via the World account metadata route.
-    const safeConfig = Object.fromEntries(
+    // Non-secret transport endpoints (`liveTransport`, `apiBaseUrl`, `gatewayUrl`) are preserved safely.
+    const safeConfig: Record<string, unknown> = Object.fromEntries(
       Object.entries(config).filter(([k]) => !/secret|token|password|key/i.test(k)),
     );
+    if (topLiveTransport !== undefined) safeConfig.liveTransport = topLiveTransport;
+    if (topApiBaseUrl) safeConfig.apiBaseUrl = topApiBaseUrl;
+    if (topGatewayUrl) safeConfig.gatewayUrl = topGatewayUrl;
 
     const key = `${rawPlatform}:${botId}`;
     const suppliedSecret = hasSecretCredential(credentials);
-    if (suppliedSecret) {
+    if (suppliedSecret && credentials) {
       fallbackState.credentialPresence.set(key, true);
-      deps.controller?.markBotCredentialsSaved(rawPlatform, botId, true);
+      deps.controller?.saveBotCredentials(rawPlatform, botId, credentials);
       persistLegacyCredentials(deps, rawPlatform, botId, sessionId, credentials);
     }
 
@@ -1336,7 +1401,9 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
       enabled,
       config: safeConfig,
     });
-    deps.controller?.sync();
+    if (deps.controller) {
+      await deps.controller.syncAsync();
+    }
 
     const legacyHasCreds = (deps.messagingRepo?.listAll() ?? []).some(
       (row) =>
@@ -1350,6 +1417,13 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
         legacyHasCreds,
     );
 
+    const effectiveApiBaseUrl =
+      topApiBaseUrl ||
+      (typeof safeConfig.apiBaseUrl === "string" ? safeConfig.apiBaseUrl : undefined);
+    const effectiveGatewayUrl =
+      topGatewayUrl ||
+      (typeof safeConfig.gatewayUrl === "string" ? safeConfig.gatewayUrl : undefined);
+
     let diagnostic: WorldDiagnosticResult | undefined;
     if (credentials || runDiagnostic) {
       const testReq: WorldAccountTestRequest = {
@@ -1358,9 +1432,12 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
         botLabel,
         agentId,
         ...(credentials ? { credentials } : {}),
+        ...(liveProbe !== undefined ? { liveProbe } : {}),
+        ...(effectiveApiBaseUrl ? { apiBaseUrl: effectiveApiBaseUrl } : {}),
+        ...(effectiveGatewayUrl ? { gatewayUrl: effectiveGatewayUrl } : {}),
       };
       if (deps.controller) {
-        diagnostic = deps.controller.testAccountConnection(testReq);
+        diagnostic = await deps.controller.testAccountConnectionLive(testReq);
       } else {
         diagnostic = diagnoseBotSetupFallback(testReq, {
           hasCredentials,
@@ -1373,13 +1450,15 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
     return c.json({ account, hasCredentials, ...(diagnostic ? { diagnostic } : {}) }, 201);
   });
 
-  app.delete("/accounts/:name", (c) => {
+  app.delete("/accounts/:name", async (c) => {
     const name = safeDecodeParam(c.req.param("name")).trim();
     const removed = deps.worldState.deleteAccount(name);
     if (!removed) {
       throw new HttpError(404, "world_account_not_found", "未找到对应的机器人整号绑定规则。");
     }
-    deps.controller?.sync();
+    if (deps.controller) {
+      await deps.controller.syncAsync();
+    }
     return c.json({ ok: true, name });
   });
 

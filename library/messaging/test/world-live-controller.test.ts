@@ -10,6 +10,9 @@
  * - Stale-binding reply suppression when rotated mid-run
  * - Stop + fresh restart on the same SQLite DB proving restart self-healing
  */
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { Hono } from "hono";
 import type { AmspRecord } from "@prismshadow/penguin-core";
@@ -43,7 +46,9 @@ import type {
   WorldOverviewResponse,
   WorldResolveApprovalResponse,
   WorldRuntimeStatus,
+  WorldScopeMessagesResponse,
 } from "../src/world-vocabulary.js";
+import { DEFAULT_MOCK_CREDENTIALS, MockPlatformGateways } from "./helpers/mock-platform-gateways.js";
 import { makeStores, stubBridge, testClient, TestIdentities } from "./routes-helpers.js";
 
 class FakeChannelHub implements MessagingChannels {
@@ -92,13 +97,30 @@ interface FakeTaskCall {
   input: AmspRecord[];
 }
 
-const closers: Array<() => void> = [];
-afterEach(() => {
-  while (closers.length > 0) closers.pop()!();
+const closers: Array<() => void | Promise<void>> = [];
+afterEach(async () => {
+  while (closers.length > 0) {
+    await closers.pop()!();
+  }
 });
+
+async function waitForCondition(
+  predicate: () => boolean,
+  timeoutMs = 5_000,
+  intervalMs = 20,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  expect(predicate()).toBe(true);
+}
 
 async function createLiveHarness(opts: {
   autoReply?: (call: FakeTaskCall, channels: FakeChannelHub) => void | Promise<void>;
+  credentialStorePath?: string;
+  mediaStagingDir?: string;
 } = {}) {
   const stores = makeStores();
   const messagingHistory = wire(MessagingHistoryRepo, { db: stores.db });
@@ -149,6 +171,8 @@ async function createLiveHarness(opts: {
       messagingHistory,
       runner,
       channels,
+      ...(opts.credentialStorePath ? { credentialStorePath: opts.credentialStorePath } : {}),
+      ...(opts.mediaStagingDir ? { mediaStagingDir: opts.mediaStagingDir } : {}),
       sessions: {
         findById: (id) => sessions.get(id) ?? null,
         listByProject: (projectId) => [...sessions.values()].filter((s) => s.projectId === projectId),
@@ -182,8 +206,8 @@ async function createLiveHarness(opts: {
 
   const controller = buildController();
   await controller.start();
-  closers.push(() => {
-    controller.stop();
+  closers.push(async () => {
+    await controller.stopAsync();
     stores.close();
   });
 
@@ -2192,5 +2216,350 @@ describe("WorldLiveController end-to-end closed loop", () => {
       expect(fileResolved.effect.applied).toBe(true);
       expect(fileResolved.effect.receiptId).toBeTruthy();
     }
+  });
+});
+
+describe("Round 7: WorldLiveController real 5-platform transport integration (MockPlatformGateways)", () => {
+  it("runs live protocol credential probe (valid & invalid) via testAccountConnectionLive with ZERO secret leakage", async () => {
+    const gateways = new MockPlatformGateways();
+    await gateways.start();
+    closers.push(() => gateways.stop());
+
+    const { controller } = await createLiveHarness();
+
+    // 1. Valid Feishu live probe
+    const okDiag = await controller.testAccountConnectionLive({
+      platform: "feishu",
+      botId: DEFAULT_MOCK_CREDENTIALS.feishu.appId,
+      credentials: {
+        appId: DEFAULT_MOCK_CREDENTIALS.feishu.appId,
+        appSecret: DEFAULT_MOCK_CREDENTIALS.feishu.appSecret,
+      },
+      liveProbe: true,
+      apiBaseUrl: gateways.apiBaseUrl("feishu"),
+    });
+    expect(okDiag.ok).toBe(true);
+    expect(okDiag.status).toBe("healthy");
+    expect(okDiag.probeMode).toBe("live");
+    expect(okDiag.identityLabel).toContain("Penguin 飞书助手");
+    expect(okDiag.steps).toHaveLength(5);
+    expect(okDiag.steps.every((s) => s.status === "passed")).toBe(true);
+    expect(JSON.stringify(okDiag)).not.toContain(DEFAULT_MOCK_CREDENTIALS.feishu.appSecret);
+
+    // 2. Invalid Discord live probe — mock echoes raw token in 401 body, MUST be redacted!
+    const badSecret = "DC_WRONG_SECRET_MUST_NEVER_LEAK_777";
+    const badDiag = await controller.testAccountConnectionLive({
+      platform: "discord",
+      botId: "dc_bot_bad",
+      credentials: { botToken: badSecret },
+      liveProbe: true,
+      apiBaseUrl: gateways.apiBaseUrl("discord"),
+    });
+    expect(badDiag.ok).toBe(false);
+    expect(badDiag.status).toBe("error");
+    expect(badDiag.stage).toBe("credential.verify");
+    expect(badDiag.probeMode).toBe("live");
+    expect(badDiag.steps[0]!.status).toBe("failed");
+    expect(badDiag.steps[1]!.status).toBe("skipped");
+    expect(JSON.stringify(badDiag)).not.toContain(badSecret);
+  });
+
+  it("completes real WS inbound -> Penguin task -> real outbound transport reply AND pure-output Hook -> real outbound send", async () => {
+    const gateways = new MockPlatformGateways();
+    await gateways.start();
+    closers.push(() => gateways.stop());
+
+    const { client, controller, channels, taskCalls } = await createLiveHarness();
+    const feishuBotId = DEFAULT_MOCK_CREDENTIALS.feishu.appId;
+    const chatId = "oc_live_ws_chat_1";
+    const scopeKey = `feishu/${feishuBotId}/group/${chatId}`;
+
+    // Save live Feishu account via HTTP (credentials persisted in supervisor vault, NEVER in SQLite)
+    const accRes = await client.post("/api/world/accounts", {
+      name: "fs-live-1",
+      platform: "feishu",
+      botId: feishuBotId,
+      botLabel: "飞书实网助手",
+      agentId: "default_agent",
+      autoSession: false,
+      credentials: {
+        appId: DEFAULT_MOCK_CREDENTIALS.feishu.appId,
+        appSecret: DEFAULT_MOCK_CREDENTIALS.feishu.appSecret,
+      },
+      config: {
+        liveTransport: true,
+        apiBaseUrl: gateways.apiBaseUrl("feishu"),
+        gatewayUrl: gateways.gatewayUrl("feishu"),
+        heartbeatMs: 5_000,
+      },
+    });
+    expect(accRes.status).toBe(201);
+
+    await waitForCondition(
+      () => controller.getTransportStatus("feishu", feishuBotId).state === "connected",
+    );
+
+    // Bind group scope for @mention -> reply
+    await client.post("/api/world/bindings", {
+      name: "fs-live-bind",
+      scopeKey,
+      sessionId: "sess-main",
+      botId: feishuBotId,
+      platform: "feishu",
+      chatKind: "group",
+      chatLabel: "飞书实网研发群",
+      on: "mention",
+      back: "reply",
+      emit: "final",
+    });
+
+    // Push authentic Feishu WS inbound event -> runner executes -> real outbound REST reply sent!
+    gateways.pushFeishuEvent({
+      sender: { sender_type: "user", sender_id: { open_id: "ou_user_42" } },
+      message: {
+        message_id: "om_in_ws_1",
+        chat_id: chatId,
+        chat_type: "group",
+        message_type: "text",
+        content: JSON.stringify({ text: "@_user_1 帮我看下实网链路状态" }),
+        mentions: [{ key: "@_user_1", id: { open_id: "ou_bot_feishu_01" } }],
+      },
+    });
+
+    await waitForCondition(
+      () => gateways.outboundSends.some((s) => s.platform === "feishu" && s.path.includes("om_in_ws_1/reply")),
+    );
+    expect(taskCalls).toHaveLength(1);
+    const replyReceipt = controller.getOutbox({ scopeKey }).find((r) => r.replyToMessageId === "om_in_ws_1");
+    expect(replyReceipt?.transportDelivered).toBe(true);
+    expect(replyReceipt?.remoteMessageId).toMatch(/^om_out_/);
+
+    // Pure-output Hook (on="off", back="send") -> desktop turn automatically triggers real outbound REST send!
+    const hookChatId = "oc_live_hook_broadcast";
+    const hookScope = `feishu/${feishuBotId}/group/${hookChatId}`;
+    await client.post("/api/world/bindings", {
+      name: "fs-pure-hook",
+      scopeKey: hookScope,
+      sessionId: "sess-desktop-hook",
+      botId: feishuBotId,
+      platform: "feishu",
+      chatKind: "group",
+      chatLabel: "飞书播报群",
+      on: "off",
+      back: "send",
+      emit: "final",
+    });
+
+    const beforeCount = gateways.outboundSends.length;
+    channels.emitAssistantTurn("sess-desktop-hook", ["桌面端发布完成，自动同步到飞书！"]);
+    await waitForCondition(() => gateways.outboundSends.length > beforeCount);
+
+    const hookSend = gateways.outboundSends[gateways.outboundSends.length - 1]!;
+    expect(hookSend.platform).toBe("feishu");
+    expect(hookSend.path).toBe("/open-apis/im/v1/messages");
+    expect(hookSend.rawText).toContain("桌面端发布完成");
+    const hookReceipt = controller.getOutbox({ scopeKey: hookScope })[0]!;
+    expect(hookReceipt.transportDelivered).toBe(true);
+    expect(hookReceipt.remoteMessageId).toMatch(/^om_out_/);
+
+    // Transport status activity entry recorded cleanly
+    expect(
+      controller.getRecentActivity({ limit: 30 }).some((a) => a.kind === "transport"),
+    ).toBe(true);
+  });
+
+  it("fetches Feishu & Discord remote history (source='remote'), uploads real files on file_send approval, and persists vault across restart", async () => {
+    const gateways = new MockPlatformGateways();
+    await gateways.start();
+    closers.push(() => gateways.stop());
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "world-r7-ctrl-"));
+    closers.push(() => {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+    const vaultPath = path.join(tmpDir, "world-credentials.json");
+    const mediaDir = path.join(tmpDir, "world-media");
+    const uploadFile = path.join(tmpDir, "release-notes.txt");
+    fs.writeFileSync(uploadFile, "Penguin Round 7 Release Notes\n", "utf8");
+
+    const { client, controller, buildController, db } = await createLiveHarness({
+      credentialStorePath: vaultPath,
+      mediaStagingDir: mediaDir,
+    });
+
+    // 1. Seed Feishu & Discord remote history in MockPlatformGateways
+    const fsBotId = DEFAULT_MOCK_CREDENTIALS.feishu.appId;
+    const fsChatId = "oc_remote_hist_1";
+    const fsScope = `feishu/${fsBotId}/group/${fsChatId}`;
+    gateways.seedFeishuHistory(fsChatId, [
+      {
+        message_id: "om_hist_1",
+        create_time: String(Date.now() - 5_000),
+        sender: { id: "ou_alice", sender_type: "user" },
+        msg_type: "text",
+        body: { content: JSON.stringify({ text: "飞书远端历史消息 A" }) },
+      },
+    ]);
+
+    const dcBotId = "dc_live_bot";
+    const dcChannelId = "112233445566778899";
+    const dcScope = `discord/${dcBotId}/group/${dcChannelId}`;
+    gateways.seedDiscordHistory(dcChannelId, [
+      {
+        id: "9000001",
+        timestamp: new Date(Date.now() - 4_000).toISOString(),
+        author: { id: "u_dc_1", username: "AliceDC", bot: false },
+        content: "Discord 远端历史消息 B",
+      },
+    ]);
+
+    // Save both live accounts -> persists secrets into 0o600 vault file ONLY
+    await client.post("/api/world/accounts", {
+      name: "fs-vault-acc",
+      platform: "feishu",
+      botId: fsBotId,
+      botLabel: "飞书持久化机器人",
+      agentId: "default_agent",
+      credentials: {
+        appId: DEFAULT_MOCK_CREDENTIALS.feishu.appId,
+        appSecret: DEFAULT_MOCK_CREDENTIALS.feishu.appSecret,
+      },
+      config: {
+        liveTransport: true,
+        apiBaseUrl: gateways.apiBaseUrl("feishu"),
+        gatewayUrl: gateways.gatewayUrl("feishu"),
+        heartbeatMs: 5_000,
+      },
+    });
+    await client.post("/api/world/accounts", {
+      name: "dc-vault-acc",
+      platform: "discord",
+      botId: dcBotId,
+      botLabel: "Discord 持久化机器人",
+      agentId: "default_agent",
+      credentials: { botToken: DEFAULT_MOCK_CREDENTIALS.discord.botToken },
+      config: {
+        liveTransport: true,
+        apiBaseUrl: gateways.apiBaseUrl("discord"),
+        gatewayUrl: gateways.gatewayUrl("discord"),
+        heartbeatMs: 5_000,
+      },
+    });
+
+    await waitForCondition(
+      () =>
+        controller.getTransportStatus("feishu", fsBotId).state === "connected" &&
+        controller.getTransportStatus("discord", dcBotId).state === "connected",
+    );
+
+    // Bind both scopes with retainHistory = false to prove remote history works even when local DB is off!
+    await client.post("/api/world/bindings", {
+      name: "fs-remote-bind",
+      scopeKey: fsScope,
+      sessionId: "sess-main",
+      botId: fsBotId,
+      platform: "feishu",
+      chatKind: "group",
+      chatLabel: "飞书远端历史群",
+      retainHistory: false,
+    });
+    await client.post("/api/world/bindings", {
+      name: "dc-remote-bind",
+      scopeKey: dcScope,
+      sessionId: "sess-dc-only",
+      botId: dcBotId,
+      platform: "discord",
+      chatKind: "group",
+      chatLabel: "Discord 远端频道",
+      retainHistory: false,
+    });
+
+    // 2. Remote history returns source: "remote" for both Feishu & Discord
+    const fsHist = await controller.getScopeHistory(fsScope, { limit: 10 });
+    expect(fsHist.source).toBe("remote");
+    expect(fsHist.sourceLabel).toBe("平台远端历史");
+    expect(fsHist.coverage).toBe("remote_recent");
+    expect(fsHist.messages).toHaveLength(1);
+    expect(fsHist.messages[0]!.body).toContain("飞书远端历史消息 A");
+
+    const dcHist = await controller.getScopeHistory(dcScope, { limit: 10 });
+    expect(dcHist.source).toBe("remote");
+    expect(dcHist.messages).toHaveLength(1);
+    expect(dcHist.messages[0]!.body).toContain("Discord 远端历史消息 B");
+
+    // 3. file_send approval uploads real file bytes through live Feishu transport!
+    const { approval: fileApr } = controller.requestFileSendApproval(fsScope, {
+      summary: "发送发布说明文档",
+      filePath: uploadFile,
+      fileName: "release-notes.txt",
+      requestedBy: "owner",
+    });
+    const resolved = await controller.resolveApprovalWithGuard(fileApr.id, {
+      decision: "approved",
+      resolvedBy: "owner",
+      viewVersion: 1,
+    });
+    expect(resolved.status).toBe("accepted");
+    expect(gateways.uploadedMedia.some((u) => u.platform === "feishu" && u.sizeBytes > 0)).toBe(true);
+    const outboxRec = controller.getOutbox({ scopeKey: fsScope }).at(-1)!;
+    expect(outboxRec.transportDelivered).toBe(true);
+    expect(outboxRec.attachments?.length).toBeGreaterThan(0);
+
+    // 4. Live platform action execution via callScopeAction hits MockPlatformGateways!
+    const actionRes = await controller.callScopeAction({
+      scopeKey: fsScope,
+      action: "reaction.add",
+      eventId: "om_hist_1",
+      args: { emojiType: "THUMBSUP" },
+    });
+    expect(actionRes.ok).toBe(true);
+    expect(actionRes.viaTransport).toBe(true);
+    expect(gateways.actions.some((a) => a.platform === "feishu" && a.action === "reaction.add")).toBe(true);
+
+    // 5. Verify SQLite has ZERO secrets, vault file exists, and restart hydrates credentials + reconnects automatically!
+    const dbRows = db.prepare("SELECT config_json FROM world_accounts").all() as Array<{ config_json: string }>;
+    for (const row of dbRows) {
+      expect(row.config_json).not.toContain(DEFAULT_MOCK_CREDENTIALS.feishu.appSecret);
+      expect(row.config_json).not.toContain(DEFAULT_MOCK_CREDENTIALS.discord.botToken);
+    }
+    expect(fs.existsSync(vaultPath)).toBe(true);
+
+    await controller.stopAsync();
+
+    // Fresh controller instance on the SAME SQLite DB + SAME credentialStorePath
+    const restarted = buildController();
+    closers.push(() => restarted.stopAsync());
+    await restarted.start();
+
+    expect(restarted.hasBotCredentials("feishu", fsBotId)).toBe(true);
+    expect(restarted.hasBotCredentials("discord", dcBotId)).toBe(true);
+    await waitForCondition(
+      () =>
+        restarted.getTransportStatus("feishu", fsBotId).state === "connected" &&
+        restarted.getTransportStatus("discord", dcBotId).state === "connected",
+    );
+
+    // Live probe works after restart using persisted vault credentials (no credentials in request!)
+    const postRestartProbe = await restarted.testAccountConnectionLive({
+      platform: "discord",
+      botId: dcBotId,
+      liveProbe: true,
+    });
+    expect(postRestartProbe.ok).toBe(true);
+    expect(postRestartProbe.probeMode).toBe("live");
+    expect(postRestartProbe.identityLabel).toContain("PenguinDiscordBot");
+    expect(JSON.stringify(postRestartProbe)).not.toContain(DEFAULT_MOCK_CREDENTIALS.discord.botToken);
+
+    // Controlled single-scope manageScopeBinding + cross-group approval guard on real controller
+    const blockedShare = restarted.manageScopeBinding({
+      operation: "update",
+      scopeKey: dcScope,
+      sessionId: "sess-main",
+      requestedBy: "agent",
+    });
+    expect(blockedShare.ok).toBe(false);
+    expect(blockedShare.requiresApproval).toBe(true);
+    expect(blockedShare.approval?.kind).toBe("cross_group_share");
+    expect(blockedShare.approval?.viewVersion).toBe(1);
   });
 });
