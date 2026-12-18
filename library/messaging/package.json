@@ -210,6 +210,10 @@
       "types": "./dist/world-routes.d.ts",
       "import": "./dist/world-routes.js"
     },
+    "./world-transports": {
+      "types": "./dist/world-transports/index.d.ts",
+      "import": "./dist/world-transports/index.js"
+    },
     "./world-vocabulary": {
       "types": "./dist/world-vocabulary.d.ts",
       "import": "./dist/world-vocabulary.js"

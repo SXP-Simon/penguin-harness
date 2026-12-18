@@ -56,6 +56,7 @@ export default defineConfig({
     "src/world-capabilities.ts",
     "src/world-live-controller.ts",
     "src/world-routes.ts",
+    "src/world-transports/index.ts",
     "src/world-vocabulary.ts",
   ],
   format: ["esm"],

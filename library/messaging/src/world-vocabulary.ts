@@ -63,7 +63,7 @@ export interface WorldPromptExample {
   title: string;
   subtitle: string;
   prompt: string;
-  category: "history" | "reopen" | "share" | "capabilities" | "send";
+  category: "history" | "reopen" | "share" | "capabilities" | "send" | "binding" | "action";
 }
 
 export interface WorldScopeCapabilityItem {
@@ -98,7 +98,33 @@ export type WorldActivityKind =
   | "approval"
   | "skipped"
   | "delivery"
-  | "isolation";
+  | "isolation"
+  | "transport"
+  | "action";
+
+export type WorldTransportMode = "live" | "demo" | "disabled";
+
+export type WorldTransportState =
+  | "connected"
+  | "connecting"
+  | "reconnecting"
+  | "disconnected"
+  | "demo"
+  | "error";
+
+export interface WorldTransportStatusInfo {
+  platform: WorldPlatform;
+  botId: string;
+  mode: WorldTransportMode;
+  state: WorldTransportState;
+  stateLabel: string;
+  reconnectAttempts: number;
+  lastConnectedAt?: string;
+  lastError?: string;
+  identityLabel?: string;
+  apiBaseUrl?: string;
+  gatewayUrl?: string;
+}
 
 export interface WorldActivityEntry {
   id: string;
@@ -159,6 +185,10 @@ export interface WorldDiagnosticResult {
   referenceId: string;
   steps: WorldDiagnosticStep[];
   copyText: string;
+  /** Whether credential/network checks ran against a live protocol endpoint or local offline check. */
+  probeMode?: "live" | "local";
+  /** Sanitized bot identity discovered during live probe (never contains secrets). */
+  identityLabel?: string;
 }
 
 export interface WorldDiscoveredScope {
@@ -325,6 +355,13 @@ export interface WorldHistoryAttachment {
   kind: "voice" | "image" | "file" | "unsupported";
   label: string;
   text?: string;
+  fileName?: string;
+  mimeType?: string;
+  sizeBytes?: number;
+  /** Controlled local staged path (ephemeral when retainHistory is false). */
+  localPath?: string;
+  /** Sanitized platform media/file reference id (never raw secret tokens). */
+  mediaId?: string;
 }
 
 export interface WorldHistoryMessage {
@@ -340,14 +377,18 @@ export interface WorldHistoryMessage {
   createdAtMs: number;
 }
 
+export type WorldHistorySource = "remote" | "local_db" | "none";
+
 export interface WorldScopeMessagesResponse {
-  source: "local_db";
-  coverage: "partial";
-  complete: false;
+  source: WorldHistorySource;
+  sourceLabel?: string;
+  coverage: "remote_recent" | "partial" | "none";
+  complete: boolean;
   scopeKey: string;
   retained: boolean;
   count: number;
   messages: WorldHistoryMessage[];
+  notice?: string;
 }
 
 export interface WorldScopeCapabilities {
@@ -371,6 +412,12 @@ export interface WorldBotInfo {
   scopeCount: number;
   hasCredentials?: boolean;
   lastDiagnostic?: WorldDiagnosticResult;
+  transportMode?: WorldTransportMode;
+  transportState?: WorldTransportState;
+  transportLabel?: string;
+  reconnectAttempts?: number;
+  identityLabel?: string;
+  lastTransportError?: string;
 }
 
 export interface WorldScopeNode {
@@ -467,6 +514,11 @@ export interface WorldRuntimeReceiverInfo {
   connection: string;
   scopeCount: number;
   viaWorldRuntime: boolean;
+  transportMode?: WorldTransportMode;
+  transportState?: WorldTransportState;
+  reconnectAttempts?: number;
+  identityLabel?: string;
+  lastError?: string;
 }
 
 export interface WorldRuntimeStatus {
@@ -497,6 +549,9 @@ export interface WorldOutboxReceipt {
   markdown: boolean;
   deliveredAt: string;
   viaWorldRuntime: boolean;
+  transportDelivered?: boolean;
+  remoteMessageId?: string;
+  attachments?: WorldHistoryAttachment[];
 }
 
 export interface WorldApprovalEffect {
@@ -526,6 +581,12 @@ export interface WorldAccountTestRequest {
     token?: string;
     botToken?: string;
   };
+  /** When true, performs lightweight real protocol probe against platform API (or configured apiBaseUrl). */
+  liveProbe?: boolean;
+  /** Optional custom REST API base URL (defaults to official platform API; tests point to local mock gateway). */
+  apiBaseUrl?: string;
+  /** Optional custom WebSocket/Gateway URL (defaults to official platform gateway; tests point to local mock gateway). */
+  gatewayUrl?: string;
 }
 
 export interface WorldOverviewResponse {

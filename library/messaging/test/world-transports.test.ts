@@ -1,0 +1,852 @@
+import { createCipheriv, randomBytes } from "node:crypto";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { WorldAccountRecord } from "../src/world-vocabulary.js";
+import {
+  WeChatWorldTransport,
+  WorldTransportSupervisor,
+  type WorldTransportInboundPayload,
+} from "../src/world-transports/index.js";
+import {
+  DEFAULT_MOCK_CREDENTIALS,
+  MockPlatformGateways,
+} from "./helpers/mock-platform-gateways.js";
+
+async function waitFor(
+  predicate: () => boolean,
+  timeoutMs = 5_000,
+  intervalMs = 25,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  throw new Error(`waitFor timed out after ${timeoutMs}ms`);
+}
+
+function makeAccount(
+  platform: WorldAccountRecord["platform"],
+  botId: string,
+  config: Record<string, unknown>,
+  enabled = true,
+): WorldAccountRecord {
+  const now = new Date().toISOString();
+  return {
+    name: `acc-${platform}-${botId}`,
+    platform,
+    botId,
+    botLabel: `${platform} bot`,
+    agentId: "agent-default",
+    autoSession: false,
+    defaultOn: "mention",
+    defaultBack: "reply",
+    retainHistory: false,
+    enabled,
+    config,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+describe("World 5-Platform Live Transports & Supervisor", () => {
+  let mock: MockPlatformGateways;
+  let tmpDir: string;
+  let supervisor: WorldTransportSupervisor;
+  let inboundEvents: WorldTransportInboundPayload[];
+
+  beforeEach(async () => {
+    mock = new MockPlatformGateways();
+    await mock.start();
+    tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "penguin-world-transports-"));
+    inboundEvents = [];
+    supervisor = new WorldTransportSupervisor({
+      credentialStorePath: path.join(tmpDir, "vault.json"),
+      mediaStagingDir: path.join(tmpDir, "media"),
+      onInbound: (payload) => {
+        inboundEvents.push(payload);
+      },
+    });
+  });
+
+  afterEach(async () => {
+    await supervisor.stopAll();
+    await mock.stop();
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it("1. Live credential probe succeeds with sanitized bot identity AND rejects invalid secrets cleanly with ZERO secret leakage across all 5 platforms", async () => {
+    // Valid probes
+    const qqOk = await supervisor.probeAccount({
+      platform: "qq",
+      botId: mock.creds.qq.appId,
+      credentials: { appId: mock.creds.qq.appId, appSecret: mock.creds.qq.appSecret },
+      apiBaseUrl: mock.apiBaseUrl("qq"),
+      liveProbe: true,
+    });
+    expect(qqOk.ok).toBe(true);
+    expect(qqOk.identityLabel).toContain(mock.creds.qq.appId);
+    expect(JSON.stringify(qqOk)).not.toContain(mock.creds.qq.appSecret);
+
+    const fsOk = await supervisor.probeAccount({
+      platform: "feishu",
+      botId: mock.creds.feishu.appId,
+      credentials: { appId: mock.creds.feishu.appId, appSecret: mock.creds.feishu.appSecret },
+      apiBaseUrl: mock.apiBaseUrl("feishu"),
+      liveProbe: true,
+    });
+    expect(fsOk.ok).toBe(true);
+    expect(fsOk.identityLabel).toContain("Penguin 飞书助手");
+    expect(fsOk.identityLabel).toContain("ou_bot_feishu_01");
+    expect(JSON.stringify(fsOk)).not.toContain(mock.creds.feishu.appSecret);
+
+    const tgOk = await supervisor.probeAccount({
+      platform: "telegram",
+      botId: "tg-bot",
+      credentials: { botToken: mock.creds.telegram.botToken },
+      apiBaseUrl: mock.apiBaseUrl("telegram"),
+      liveProbe: true,
+    });
+    expect(tgOk.ok).toBe(true);
+    expect(tgOk.identityLabel).toBe("@penguin_tg_bot");
+    expect(JSON.stringify(tgOk)).not.toContain(mock.creds.telegram.botToken);
+
+    const dcOk = await supervisor.probeAccount({
+      platform: "discord",
+      botId: "dc-bot",
+      credentials: { botToken: mock.creds.discord.botToken },
+      apiBaseUrl: mock.apiBaseUrl("discord"),
+      liveProbe: true,
+    });
+    expect(dcOk.ok).toBe(true);
+    expect(dcOk.identityLabel).toContain("PenguinDiscordBot");
+    expect(JSON.stringify(dcOk)).not.toContain(mock.creds.discord.botToken);
+
+    const wxOk = await supervisor.probeAccount({
+      platform: "wechat",
+      botId: "wx-bot",
+      credentials: { botToken: mock.creds.wechat.botToken },
+      apiBaseUrl: mock.apiBaseUrl("wechat"),
+      liveProbe: true,
+    });
+    expect(wxOk.ok).toBe(true);
+    expect(wxOk.identityLabel).toContain("wx-bot");
+    expect(JSON.stringify(wxOk)).not.toContain(mock.creds.wechat.botToken);
+
+    // Invalid credential probes — mock server deliberately echoes secret in error body to verify strict redaction!
+    const badSecrets = {
+      qq: "BAD_QQ_SECRET_SHOULD_NOT_LEAK_111",
+      feishu: "BAD_FS_SECRET_SHOULD_NOT_LEAK_222",
+      telegram: "99999:BAD_TG_SECRET_SHOULD_NOT_LEAK_333",
+      discord: "BAD_DC_SECRET_SHOULD_NOT_LEAK_444",
+      wechat: "BAD_WX_SECRET_SHOULD_NOT_LEAK_555",
+    };
+
+    const qqBad = await supervisor.probeAccount({
+      platform: "qq",
+      botId: mock.creds.qq.appId,
+      credentials: { appId: mock.creds.qq.appId, appSecret: badSecrets.qq },
+      apiBaseUrl: mock.apiBaseUrl("qq"),
+      liveProbe: true,
+    });
+    expect(qqBad.ok).toBe(false);
+    expect(qqBad.stage).toBe("credential.verify");
+    expect(qqBad.detail).toMatch(/凭证|校验失败/);
+    expect(JSON.stringify(qqBad)).not.toContain(badSecrets.qq);
+
+    const fsBad = await supervisor.probeAccount({
+      platform: "feishu",
+      botId: mock.creds.feishu.appId,
+      credentials: { appId: mock.creds.feishu.appId, appSecret: badSecrets.feishu },
+      apiBaseUrl: mock.apiBaseUrl("feishu"),
+      liveProbe: true,
+    });
+    expect(fsBad.ok).toBe(false);
+    expect(fsBad.stage).toBe("credential.verify");
+    expect(fsBad.detail).toMatch(/飞书|凭证/);
+    expect(JSON.stringify(fsBad)).not.toContain(badSecrets.feishu);
+
+    const tgBad = await supervisor.probeAccount({
+      platform: "telegram",
+      botId: "tg-bot",
+      credentials: { botToken: badSecrets.telegram },
+      apiBaseUrl: mock.apiBaseUrl("telegram"),
+      liveProbe: true,
+    });
+    expect(tgBad.ok).toBe(false);
+    expect(tgBad.stage).toBe("credential.verify");
+    expect(tgBad.detail).toMatch(/Telegram|校验失败/);
+    expect(JSON.stringify(tgBad)).not.toContain(badSecrets.telegram);
+
+    const dcBad = await supervisor.probeAccount({
+      platform: "discord",
+      botId: "dc-bot",
+      credentials: { botToken: badSecrets.discord },
+      apiBaseUrl: mock.apiBaseUrl("discord"),
+      liveProbe: true,
+    });
+    expect(dcBad.ok).toBe(false);
+    expect(dcBad.stage).toBe("credential.verify");
+    expect(dcBad.detail).toMatch(/Discord|校验失败/);
+    expect(JSON.stringify(dcBad)).not.toContain(badSecrets.discord);
+
+    const wxBad = await supervisor.probeAccount({
+      platform: "wechat",
+      botId: "wx-bot",
+      credentials: { botToken: badSecrets.wechat },
+      apiBaseUrl: mock.apiBaseUrl("wechat"),
+      liveProbe: true,
+    });
+    expect(wxBad.ok).toBe(false);
+    expect(wxBad.stage).toBe("credential.verify");
+    expect(wxBad.detail).toMatch(/微信|过期|失败/);
+    expect(JSON.stringify(wxBad)).not.toContain(badSecrets.wechat);
+  });
+
+  it("2. Real WS & Long-Polling inbound reception + automatic reconnect after sudden WS drop (QQ, Feishu, Discord) + offset/context_token preservation (Telegram, WeChat)", async () => {
+    // Start all 5 live transports against real local HTTP+WS mock gateways
+    await supervisor.startTransport("qq", mock.creds.qq.appId, {
+      credentials: mock.creds.qq,
+      endpoints: { apiBaseUrl: mock.apiBaseUrl("qq"), reconnectBaseMs: 40, heartbeatMs: 120 },
+    });
+    await supervisor.startTransport("feishu", mock.creds.feishu.appId, {
+      credentials: mock.creds.feishu,
+      endpoints: { apiBaseUrl: mock.apiBaseUrl("feishu"), reconnectBaseMs: 40, heartbeatMs: 120 },
+    });
+    await supervisor.startTransport("discord", "dc-bot", {
+      credentials: mock.creds.discord,
+      endpoints: { apiBaseUrl: mock.apiBaseUrl("discord"), reconnectBaseMs: 40, heartbeatMs: 120 },
+    });
+    await supervisor.startTransport("telegram", "tg-bot", {
+      credentials: mock.creds.telegram,
+      endpoints: { apiBaseUrl: mock.apiBaseUrl("telegram"), pollIntervalMs: 30 },
+    });
+    await supervisor.startTransport("wechat", "wx-bot", {
+      credentials: mock.creds.wechat,
+      endpoints: { apiBaseUrl: mock.apiBaseUrl("wechat"), pollIntervalMs: 30 },
+    });
+
+    await waitFor(
+      () =>
+        supervisor.getStatus("qq", mock.creds.qq.appId).state === "connected" &&
+        supervisor.getStatus("feishu", mock.creds.feishu.appId).state === "connected" &&
+        supervisor.getStatus("discord", "dc-bot").state === "connected",
+    );
+
+    // Push inbound frames over real WS & long-poll
+    mock.pushQQEvent("GROUP_AT_MESSAGE_CREATE", {
+      id: "qq_in_1",
+      group_openid: "grp_alpha",
+      content: "<@!102030405> 你好 QQ",
+      author: { member_openid: "u_qq_1" },
+    });
+    mock.pushFeishuEvent({
+      sender: { sender_type: "user", sender_id: { open_id: "ou_user_1" } },
+      message: {
+        message_id: "om_in_1",
+        chat_id: "oc_chat_1",
+        chat_type: "group",
+        thread_id: "omt_thread_9",
+        root_id: "om_root_1",
+        message_type: "text",
+        content: JSON.stringify({ text: "@_user_1 飞书话题测试" }),
+        mentions: [{ key: "@_user_1", name: "Penguin", id: { open_id: "ou_bot_feishu_01" } }],
+      },
+    });
+    mock.pushDiscordEvent("MESSAGE_CREATE", {
+      id: "dc_in_1",
+      guild_id: "5001",
+      channel_id: "6001",
+      content: "Hello Discord",
+      author: { id: "7001", username: "Alice" },
+    });
+
+    const tgUpdateId1 = mock.enqueueTelegramUpdate({
+      message_id: 201,
+      chat: { id: -10012345, type: "supergroup", is_forum: true, title: "TG Forum" },
+      message_thread_id: 42,
+      is_topic_message: true,
+      from: { id: 301, first_name: "Bob" },
+      text: "Hello TG Topic",
+    });
+
+    mock.enqueueWeChatMessage({
+      message_id: "wx_in_1",
+      from_user_id: "wx_peer_alice",
+      message_type: 1,
+      context_token: "ctx_tok_alice_v1",
+      item_list: [{ type: 1, text_item: { text: "你好微信" } }],
+    });
+
+    await waitFor(() => inboundEvents.length >= 5);
+
+    expect(inboundEvents.some((e) => e.platform === "qq" && e.scopeKey?.includes("grp_alpha"))).toBe(true);
+    const fsIn = inboundEvents.find((e) => e.platform === "feishu");
+    expect(fsIn?.scopeKey).toContain("omt_thread_9");
+    expect(inboundEvents.some((e) => e.platform === "discord" && e.scopeKey?.includes("6001"))).toBe(true);
+
+    const tgIn = inboundEvents.find((e) => e.platform === "telegram");
+    expect(tgIn?.scopeKey).toContain("topic/42");
+    await waitFor(() => mock.telegramPollOffsets.includes(tgUpdateId1 + 1));
+
+    const wxIn = inboundEvents.find((e) => e.platform === "wechat");
+    expect(wxIn?.contextToken).toBe("ctx_tok_alice_v1");
+    const wxTransport = supervisor.getTransport("wechat", "wx-bot") as WeChatWorldTransport;
+    expect(wxTransport.getContextToken("wx_peer_alice")).toBe("ctx_tok_alice_v1");
+
+    // Deliberately drop all 3 WS connections (abrupt TCP destroy) and verify exponential auto-reconnect!
+    const beforeQQ = mock.wsConnectionCounts.qq;
+    const beforeFS = mock.wsConnectionCounts.feishu;
+    const beforeDC = mock.wsConnectionCounts.discord;
+    mock.dropAllWs("qq", "destroy");
+    mock.dropAllWs("feishu", "destroy");
+    mock.dropAllWs("discord", "destroy");
+
+    await waitFor(
+      () =>
+        mock.wsConnectionCounts.qq > beforeQQ &&
+        mock.wsConnectionCounts.feishu > beforeFS &&
+        mock.wsConnectionCounts.discord > beforeDC &&
+        supervisor.getStatus("qq", mock.creds.qq.appId).state === "connected" &&
+        supervisor.getStatus("feishu", mock.creds.feishu.appId).state === "connected" &&
+        supervisor.getStatus("discord", "dc-bot").state === "connected",
+    );
+
+    // Confirm post-reconnect message delivery still works
+    mock.pushQQEvent("C2C_MESSAGE_CREATE", {
+      id: "qq_in_after_reconnect",
+      content: "重连后消息",
+      author: { user_openid: "u_qq_reconnect" },
+    });
+    await waitFor(() =>
+      inboundEvents.some(
+        (e) =>
+          e.platform === "qq" &&
+          (e.frame.d as { id?: string } | undefined)?.id === "qq_in_after_reconnect",
+      ),
+    );
+  });
+
+  it("3. Discord automatic <3s immediate Interaction ACK (type: 5) verified on mock gateway", async () => {
+    await supervisor.startTransport("discord", "dc-bot", {
+      credentials: mock.creds.discord,
+      endpoints: { apiBaseUrl: mock.apiBaseUrl("discord"), reconnectBaseMs: 50 },
+    });
+    await waitFor(() => supervisor.getStatus("discord", "dc-bot").state === "connected");
+
+    const pushedAt = Date.now();
+    mock.pushDiscordEvent("INTERACTION_CREATE", {
+      id: "9988776655",
+      token: "interaction_ephemeral_tok_abc",
+      type: 3,
+      guild_id: "5001",
+      channel_id: "6001",
+      data: { custom_id: "approve_share" },
+      member: { user: { id: "7001", username: "Alice" } },
+    });
+
+    await waitFor(() => mock.discordInteractionAcks.length === 1);
+    const ack = mock.discordInteractionAcks[0]!;
+    expect(ack.interactionId).toBe("9988776655");
+    expect(ack.token).toBe("interaction_ephemeral_tok_abc");
+    expect(ack.body).toEqual({ type: 5 });
+    expect(ack.receivedAtMs - pushedAt).toBeLessThan(3_000);
+
+    await waitFor(() =>
+      inboundEvents.some((e) => e.platform === "discord" && e.interactionId === "9988776655"),
+    );
+  });
+
+  it("4. Outbound reply/proactive send + binary image/file download & upload across platforms + ephemeral media cleanup when retain=false", async () => {
+    // Configure scope media retention policy: scope ending with "/ephemeral" has retain=false!
+    await supervisor.stopAll();
+    supervisor = new WorldTransportSupervisor({
+      credentialStorePath: path.join(tmpDir, "vault.json"),
+      mediaStagingDir: path.join(tmpDir, "media"),
+      shouldRetainScopeMedia: (scopeKey) => !scopeKey.includes("ephemeral"),
+      onInbound: (payload) => {
+        inboundEvents.push(payload);
+      },
+    });
+
+    // Register binary fixtures on mock gateway
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+    const pdfBytes = Buffer.from("%PDF-1.7 mock report bytes");
+    mock.registerMedia("qq_img_1", pngBytes, "image/png");
+    mock.registerMedia("img_key_fs_1", pngBytes, "image/png");
+    mock.registerMedia("tg_doc_1", pdfBytes, "application/pdf");
+    mock.registerMedia("dc_att_1", pngBytes, "image/png");
+
+    // Encrypt WeChat inbound media with AES-128-ECB to verify real decryption!
+    const wxAesKey = randomBytes(16);
+    const cipher = createCipheriv("aes-128-ecb", wxAesKey, null);
+    const wxEncrypted = Buffer.concat([cipher.update(pngBytes), cipher.final()]);
+    mock.registerMedia("wx_enc_img_1", wxEncrypted, "application/octet-stream");
+
+    // Local test file for outbound uploads
+    const uploadImgPath = path.join(tmpDir, "outbound.png");
+    const uploadDocPath = path.join(tmpDir, "notes.txt");
+    await fsp.writeFile(uploadImgPath, pngBytes);
+    await fsp.writeFile(uploadDocPath, Buffer.from("hello attachment file"));
+
+    // Start all 5 transports
+    await supervisor.startTransport("qq", mock.creds.qq.appId, {
+      credentials: mock.creds.qq,
+      endpoints: { apiBaseUrl: mock.apiBaseUrl("qq") },
+    });
+    await supervisor.startTransport("feishu", mock.creds.feishu.appId, {
+      credentials: mock.creds.feishu,
+      endpoints: { apiBaseUrl: mock.apiBaseUrl("feishu") },
+    });
+    await supervisor.startTransport("telegram", "tg-bot", {
+      credentials: mock.creds.telegram,
+      endpoints: { apiBaseUrl: mock.apiBaseUrl("telegram"), pollIntervalMs: 25 },
+    });
+    await supervisor.startTransport("discord", "dc-bot", {
+      credentials: mock.creds.discord,
+      endpoints: { apiBaseUrl: mock.apiBaseUrl("discord") },
+    });
+    await supervisor.startTransport("wechat", "wx-bot", {
+      credentials: mock.creds.wechat,
+      endpoints: { apiBaseUrl: mock.apiBaseUrl("wechat"), pollIntervalMs: 25 },
+    });
+
+    await waitFor(
+      () =>
+        supervisor.getStatus("qq", mock.creds.qq.appId).state === "connected" &&
+        supervisor.getStatus("feishu", mock.creds.feishu.appId).state === "connected" &&
+        supervisor.getStatus("discord", "dc-bot").state === "connected",
+    );
+
+    // A) Inbound attachment download + ephemeral cleanup when retain=false (QQ ephemeral group)
+    mock.pushQQEvent("GROUP_AT_MESSAGE_CREATE", {
+      id: "qq_media_msg",
+      group_openid: "ephemeral_grp",
+      content: "看图",
+      author: { member_openid: "u1" },
+      attachments: [
+        {
+          url: mock.mediaUrl("qq", "qq_img_1"),
+          filename: "pic.png",
+          content_type: "image/png",
+        },
+      ],
+    });
+    // Feishu inbound image download
+    mock.pushFeishuEvent({
+      sender: { sender_type: "user", sender_id: { open_id: "ou_u1" } },
+      message: {
+        message_id: "om_img_1",
+        chat_id: "oc_fs_1",
+        chat_type: "group",
+        message_type: "image",
+        content: JSON.stringify({ image_key: "img_key_fs_1" }),
+      },
+    });
+    // Telegram inbound document download
+    mock.enqueueTelegramUpdate({
+      message_id: 501,
+      chat: { id: -100999, type: "supergroup" },
+      from: { id: 888, first_name: "Carol" },
+      document: { file_id: "tg_doc_1", file_name: "report.pdf" },
+    });
+    // Discord inbound image download
+    mock.pushDiscordEvent("MESSAGE_CREATE", {
+      id: "dc_img_1",
+      guild_id: "5001",
+      channel_id: "6001",
+      content: "chart",
+      author: { id: "7001", username: "Alice" },
+      attachments: [
+        {
+          id: "dc_att_1",
+          url: mock.mediaUrl("discord", "dc_att_1"),
+          filename: "chart.png",
+          content_type: "image/png",
+        },
+      ],
+    });
+    // WeChat inbound encrypted image download + context_token capture
+    mock.enqueueWeChatMessage({
+      message_id: "wx_img_1",
+      from_user_id: "wx_peer_media",
+      message_type: 1,
+      context_token: "ctx_tok_media_1",
+      item_list: [
+        {
+          type: 2,
+          image_item: {
+            aeskey: wxAesKey.toString("hex"),
+            media: { full_url: mock.mediaUrl("wechat", "wx_enc_img_1") },
+          },
+        },
+      ],
+    });
+
+    await waitFor(() => inboundEvents.length >= 5);
+
+    const qqMediaEvt = inboundEvents.find((e) => e.platform === "qq");
+    expect(qqMediaEvt?.attachments?.[0]?.localPath).toBeTruthy();
+    const ephemeralPath = qqMediaEvt!.attachments![0]!.localPath!;
+    expect(fs.existsSync(ephemeralPath)).toBe(true);
+    expect(await fsp.readFile(ephemeralPath)).toEqual(pngBytes);
+
+    // Ephemeral cleanup deletes the file when retainHistory === false!
+    const deletedCount = await supervisor.cleanupEphemeralMedia(qqMediaEvt!.scopeKey!);
+    expect(deletedCount).toBe(1);
+    expect(fs.existsSync(ephemeralPath)).toBe(false);
+
+    // Verify Feishu, Telegram, Discord, and AES-decrypted WeChat attachments
+    const fsMediaEvt = inboundEvents.find((e) => e.platform === "feishu");
+    expect(await fsp.readFile(fsMediaEvt!.attachments![0]!.localPath!)).toEqual(pngBytes);
+
+    const tgMediaEvt = inboundEvents.find((e) => e.platform === "telegram");
+    expect(await fsp.readFile(tgMediaEvt!.attachments![0]!.localPath!)).toEqual(pdfBytes);
+
+    const dcMediaEvt = inboundEvents.find((e) => e.platform === "discord");
+    expect(await fsp.readFile(dcMediaEvt!.attachments![0]!.localPath!)).toEqual(pngBytes);
+
+    const wxMediaEvt = inboundEvents.find((e) => e.platform === "wechat");
+    expect(await fsp.readFile(wxMediaEvt!.attachments![0]!.localPath!)).toEqual(pngBytes);
+
+    // B) Outbound sends & media uploads across all 5 platforms
+    const qqSend = await supervisor.sendMessage("qq", mock.creds.qq.appId, {
+      scopeKey: "qq/bot/group/grp_1",
+      chatKind: "group",
+      chatId: "grp_1",
+      replyToMessageId: "qq_in_1",
+      text: "QQ 收到",
+      mode: "reply",
+      attachments: [{ kind: "image", filePath: uploadImgPath, fileName: "outbound.png" }],
+    });
+    expect(qqSend.ok).toBe(true);
+    expect(mock.uploadedMedia.some((u) => u.platform === "qq" && u.bytes.equals(pngBytes))).toBe(true);
+
+    const fsSend = await supervisor.sendMessage("feishu", mock.creds.feishu.appId, {
+      scopeKey: "feishu/bot/group/oc_1/thread/omt_1",
+      chatKind: "group",
+      chatId: "oc_1",
+      threadId: "omt_1",
+      replyToMessageId: "om_in_1",
+      text: "**飞书回复**",
+      markdown: true,
+      mode: "reply",
+      attachments: [{ kind: "file", filePath: uploadDocPath, fileName: "notes.txt" }],
+    });
+    expect(fsSend.ok).toBe(true);
+    expect(mock.uploadedMedia.some((u) => u.platform === "feishu" && u.fileName === "notes.txt")).toBe(true);
+
+    const tgSend = await supervisor.sendMessage("telegram", "tg-bot", {
+      scopeKey: "telegram/tg-bot/group/-10012345/topic/42",
+      chatKind: "group",
+      chatId: "-10012345",
+      threadId: "42",
+      replyToMessageId: "201",
+      text: "TG 回复",
+      mode: "reply",
+      attachments: [{ kind: "image", filePath: uploadImgPath, fileName: "outbound.png" }],
+    });
+    expect(tgSend.ok).toBe(true);
+    const tgTextRecord = mock.outboundSends.find(
+      (s) => s.platform === "telegram" && s.path.endsWith("/sendMessage"),
+    );
+    expect(tgTextRecord?.body?.message_thread_id).toBe(42);
+    expect(tgTextRecord?.body?.reply_to_message_id).toBe(201);
+    expect(mock.uploadedMedia.some((u) => u.platform === "telegram" && u.bytes.equals(pngBytes))).toBe(true);
+
+    const dcSend = await supervisor.sendMessage("discord", "dc-bot", {
+      scopeKey: "discord/dc-bot/group/6001",
+      chatKind: "group",
+      chatId: "6001",
+      text: "Discord 主动发送",
+      mode: "send",
+      attachments: [{ kind: "image", filePath: uploadImgPath, fileName: "outbound.png" }],
+    });
+    expect(dcSend.ok).toBe(true);
+    expect(mock.uploadedMedia.some((u) => u.platform === "discord" && u.bytes.equals(pngBytes))).toBe(true);
+
+    // WeChat graceful refusal when context_token is missing for an unknown peer
+    const wxNoCtx = await supervisor.sendMessage("wechat", "wx-bot", {
+      scopeKey: "wechat/wx-bot/private/wx_unknown_peer",
+      chatKind: "private",
+      chatId: "wx_unknown_peer",
+      text: "不应发出",
+      mode: "send",
+    });
+    expect(wxNoCtx.ok).toBe(false);
+    expect(wxNoCtx.errorCode).toBe("wechat_context_token_missing");
+
+    // WeChat send succeeds using automatically tracked context_token + uploads AES-encrypted media!
+    const wxOkSend = await supervisor.sendMessage("wechat", "wx-bot", {
+      scopeKey: "wechat/wx-bot/private/wx_peer_media",
+      chatKind: "private",
+      chatId: "wx_peer_media",
+      text: "微信自动携带 context_token 回复",
+      mode: "reply",
+      attachments: [{ kind: "image", filePath: uploadImgPath, fileName: "outbound.png" }],
+    });
+    expect(wxOkSend.ok).toBe(true);
+    expect(mock.uploadedMedia.some((u) => u.platform === "wechat" && u.sizeBytes >= pngBytes.length)).toBe(true);
+    const wxSentRecord = mock.outboundSends.find((s) => s.platform === "wechat");
+    expect((wxSentRecord?.body?.msg as { context_token?: string } | undefined)?.context_token).toBe(
+      "ctx_tok_media_1",
+    );
+  });
+
+  it("5. Remote history fetch for Feishu & Discord returns source='remote'; QQ/Telegram/WeChat return supported=false", async () => {
+    mock.seedFeishuHistory("oc_hist_chat", [
+      {
+        message_id: "om_h2",
+        create_time: String(Date.now() - 1000),
+        sender: { id: "ou_u2", sender_type: "user" },
+        body: { content: JSON.stringify({ text: "第二条飞书历史" }) },
+      },
+      {
+        message_id: "om_h1",
+        create_time: String(Date.now() - 5000),
+        sender: { id: "ou_u1", sender_type: "user" },
+        body: { content: JSON.stringify({ text: "第一条飞书历史" }) },
+      },
+    ]);
+    mock.seedDiscordHistory("6009", [
+      {
+        id: "dc_h2",
+        channel_id: "6009",
+        content: "Second Discord msg",
+        timestamp: new Date(Date.now() - 1000).toISOString(),
+        author: { id: "7002", username: "Bob" },
+      },
+      {
+        id: "dc_h1",
+        channel_id: "6009",
+        content: "First Discord msg",
+        timestamp: new Date(Date.now() - 5000).toISOString(),
+        author: { id: "7001", username: "Alice" },
+      },
+    ]);
+
+    await supervisor.startTransport("feishu", mock.creds.feishu.appId, {
+      credentials: mock.creds.feishu,
+      endpoints: { apiBaseUrl: mock.apiBaseUrl("feishu") },
+    });
+    await supervisor.startTransport("discord", "dc-bot", {
+      credentials: mock.creds.discord,
+      endpoints: { apiBaseUrl: mock.apiBaseUrl("discord") },
+    });
+    await supervisor.startTransport("qq", mock.creds.qq.appId, {
+      credentials: mock.creds.qq,
+      endpoints: { apiBaseUrl: mock.apiBaseUrl("qq") },
+    });
+    await supervisor.startTransport("telegram", "tg-bot", {
+      credentials: mock.creds.telegram,
+      endpoints: { apiBaseUrl: mock.apiBaseUrl("telegram"), pollIntervalMs: 50 },
+    });
+    await supervisor.startTransport("wechat", "wx-bot", {
+      credentials: mock.creds.wechat,
+      endpoints: { apiBaseUrl: mock.apiBaseUrl("wechat"), pollIntervalMs: 50 },
+    });
+
+    const fsHist = await supervisor.fetchRemoteHistory("feishu", mock.creds.feishu.appId, {
+      scopeKey: "feishu/bot/group/oc_hist_chat",
+      chatId: "oc_hist_chat",
+      chatKind: "group",
+      limit: 10,
+    });
+    expect(fsHist.ok).toBe(true);
+    expect(fsHist.supported).toBe(true);
+    expect(fsHist.source).toBe("remote");
+    expect(fsHist.messages.map((m) => m.body)).toEqual(["第一条飞书历史", "第二条飞书历史"]);
+
+    const dcHist = await supervisor.fetchRemoteHistory("discord", "dc-bot", {
+      scopeKey: "discord/dc-bot/group/6009",
+      chatId: "6009",
+      chatKind: "group",
+      limit: 10,
+    });
+    expect(dcHist.ok).toBe(true);
+    expect(dcHist.supported).toBe(true);
+    expect(dcHist.source).toBe("remote");
+    expect(dcHist.messages.map((m) => m.body)).toEqual(["First Discord msg", "Second Discord msg"]);
+
+    for (const [platform, botId] of [
+      ["qq", mock.creds.qq.appId],
+      ["telegram", "tg-bot"],
+      ["wechat", "wx-bot"],
+    ] as const) {
+      const h = await supervisor.fetchRemoteHistory(platform, botId, {
+        scopeKey: `${platform}/${botId}/group/c1`,
+        chatId: "c1",
+        chatKind: "group",
+        limit: 10,
+      });
+      expect(h.ok).toBe(true);
+      expect(h.supported).toBe(false);
+      expect(h.source).toBe("none");
+    }
+  });
+
+  it("6. Platform-specific callAction executes real endpoints (qq.group.state, feishu.card.update, telegram.topic.create, reaction.add)", async () => {
+    await supervisor.startTransport("qq", mock.creds.qq.appId, {
+      credentials: mock.creds.qq,
+      endpoints: { apiBaseUrl: mock.apiBaseUrl("qq") },
+    });
+    await supervisor.startTransport("feishu", mock.creds.feishu.appId, {
+      credentials: mock.creds.feishu,
+      endpoints: { apiBaseUrl: mock.apiBaseUrl("feishu") },
+    });
+    await supervisor.startTransport("telegram", "tg-bot", {
+      credentials: mock.creds.telegram,
+      endpoints: { apiBaseUrl: mock.apiBaseUrl("telegram"), pollIntervalMs: 50 },
+    });
+    await supervisor.startTransport("discord", "dc-bot", {
+      credentials: mock.creds.discord,
+      endpoints: { apiBaseUrl: mock.apiBaseUrl("discord") },
+    });
+
+    const qqState = await supervisor.callAction("qq", mock.creds.qq.appId, {
+      scopeKey: "qq/bot/group/grp_state_1",
+      chatId: "grp_state_1",
+      chatKind: "group",
+      action: "qq.group.state",
+    });
+    expect(qqState.ok).toBe(true);
+    expect(qqState.result?.push_enabled).toBe(true);
+
+    const fsCard = await supervisor.callAction("feishu", mock.creds.feishu.appId, {
+      scopeKey: "feishu/bot/group/oc_1",
+      chatId: "oc_1",
+      chatKind: "group",
+      action: "feishu.card.update",
+      eventId: "om_card_99",
+      args: { markdown: "## 更新后的卡片" },
+    });
+    expect(fsCard.ok).toBe(true);
+    expect(fsCard.result?.updated).toBe(true);
+
+    const fsReact = await supervisor.callAction("feishu", mock.creds.feishu.appId, {
+      scopeKey: "feishu/bot/group/oc_1",
+      chatId: "oc_1",
+      chatKind: "group",
+      action: "reaction.add",
+      eventId: "om_card_99",
+      args: { emojiType: "DONE" },
+    });
+    expect(fsReact.ok).toBe(true);
+
+    const tgTopic = await supervisor.callAction("telegram", "tg-bot", {
+      scopeKey: "telegram/tg-bot/group/-10012345",
+      chatId: "-10012345",
+      chatKind: "group",
+      action: "telegram.topic.create",
+      args: { name: "发布评审" },
+    });
+    expect(tgTopic.ok).toBe(true);
+    expect(tgTopic.result?.message_thread_id).toBe(777);
+
+    const tgReact = await supervisor.callAction("telegram", "tg-bot", {
+      scopeKey: "telegram/tg-bot/group/-10012345",
+      chatId: "-10012345",
+      chatKind: "group",
+      action: "reaction.add",
+      eventId: "201",
+      args: { emoji: "🔥" },
+    });
+    expect(tgReact.ok).toBe(true);
+
+    const dcReact = await supervisor.callAction("discord", "dc-bot", {
+      scopeKey: "discord/dc-bot/group/6001",
+      chatId: "6001",
+      chatKind: "group",
+      action: "reaction.add",
+      eventId: "dc_msg_42",
+      args: { emoji: "✅" },
+    });
+    expect(dcReact.ok).toBe(true);
+    expect(mock.actions.map((a) => `${a.platform}:${a.action}`)).toEqual(
+      expect.arrayContaining([
+        "qq:qq.group.state",
+        "feishu:feishu.card.update",
+        "feishu:reaction.add",
+        "telegram:telegram.topic.create",
+        "telegram:reaction.add",
+        "discord:reaction.add",
+      ]),
+    );
+  });
+
+  it("7. Supervisor credential vault persists across supervisor restart and NEVER leaks secrets in status or probe", async () => {
+    const vaultPath = path.join(tmpDir, "persisted-vault.json");
+    const sup1 = new WorldTransportSupervisor({ credentialStorePath: vaultPath });
+    sup1.setCredentials("qq", DEFAULT_MOCK_CREDENTIALS.qq.appId, DEFAULT_MOCK_CREDENTIALS.qq);
+    sup1.setCredentials("telegram", "tg-bot", DEFAULT_MOCK_CREDENTIALS.telegram);
+    await sup1.stopAll();
+
+    // New supervisor instance reloads persisted vault from disk
+    const sup2 = new WorldTransportSupervisor({ credentialStorePath: vaultPath });
+    try {
+      expect(sup2.hasCredentials("qq", DEFAULT_MOCK_CREDENTIALS.qq.appId)).toBe(true);
+      expect(sup2.hasCredentials("telegram", "tg-bot")).toBe(true);
+
+      // Sync account with config.liveTransport=true without passing credentials again!
+      await sup2.syncAccounts([
+        makeAccount("qq", DEFAULT_MOCK_CREDENTIALS.qq.appId, {
+          liveTransport: true,
+          apiBaseUrl: mock.apiBaseUrl("qq"),
+        }),
+        makeAccount("telegram", "tg-bot", {
+          liveTransport: true,
+          apiBaseUrl: mock.apiBaseUrl("telegram"),
+          pollIntervalMs: 40,
+        }),
+      ]);
+
+      await waitFor(
+        () => sup2.getStatus("qq", DEFAULT_MOCK_CREDENTIALS.qq.appId).state === "connected",
+      );
+
+      // Probe using vaulted credentials (omitting credentials from request!)
+      const probeRes = await sup2.probeAccount({
+        platform: "telegram",
+        botId: "tg-bot",
+        apiBaseUrl: mock.apiBaseUrl("telegram"),
+        liveProbe: true,
+      });
+      expect(probeRes.ok).toBe(true);
+      expect(probeRes.identityLabel).toBe("@penguin_tg_bot");
+
+      // Inspect every status snapshot — ZERO secrets may appear anywhere!
+      const serialized = JSON.stringify({
+        statuses: sup2.listStatuses(),
+        probeRes,
+      });
+      expect(serialized).not.toContain(DEFAULT_MOCK_CREDENTIALS.qq.appSecret);
+      expect(serialized).not.toContain(DEFAULT_MOCK_CREDENTIALS.telegram.botToken);
+    } finally {
+      await sup2.stopAll();
+    }
+  });
+
+  it("8. Half-open drop detection (missed HEARTBEAT_ACK / pong) automatically closes stalled socket and reconnects", async () => {
+    await supervisor.startTransport("qq", mock.creds.qq.appId, {
+      credentials: mock.creds.qq,
+      endpoints: {
+        apiBaseUrl: mock.apiBaseUrl("qq"),
+        heartbeatMs: 60,
+        reconnectBaseMs: 30,
+      },
+    });
+    await waitFor(() => supervisor.getStatus("qq", mock.creds.qq.appId).state === "connected");
+
+    const beforeCount = mock.wsConnectionCounts.qq;
+    // Silence HEARTBEAT_ACK without closing the TCP socket (half-open drop)
+    mock.setSuppressHeartbeatAck("qq", true);
+    await waitFor(() => mock.wsConnectionCounts.qq > beforeCount, 3_000);
+
+    // Restore HEARTBEAT_ACK and confirm transport stabilizes back to connected
+    mock.setSuppressHeartbeatAck("qq", false);
+    await waitFor(() => supervisor.getStatus("qq", mock.creds.qq.appId).state === "connected", 3_000);
+  });
+});

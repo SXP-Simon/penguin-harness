@@ -1,0 +1,795 @@
+/**
+ * Discord Bot API v10 Live Transport:
+ * - Live probe (`GET /users/@me` with `Authorization: Bot <token>`)
+ * - Gateway v10 WebSocket: OP 10 Hello -> OP 2 Identify (with intents) -> OP 1 Heartbeat -> OP 11 ACK
+ *   + half-open drop detection & exponential backoff auto-reconnect
+ * - OP 0 Dispatch `MESSAGE_CREATE` / `INTERACTION_CREATE`
+ * - Automatic `<3s` Discord Interaction ACK (`POST /interactions/:id/:token/callback` `{ type: 5 }`)
+ * - Remote history (`GET /channels/:id/messages?limit=N` returning `source: "remote"`)
+ * - Outbound send (`POST /channels/:id/messages`, JSON or multipart `payload_json` + `files[i]`) + attachment download
+ * - Platform actions: `reaction.add` (`PUT /channels/:id/messages/:mid/reactions/:emoji/@me`)
+ */
+import fs from "node:fs/promises";
+import path from "node:path";
+import { WebSocket } from "undici";
+import type {
+  WorldChatKind,
+  WorldHistoryAttachment,
+  WorldHistoryMessage,
+  WorldTransportStatusInfo,
+} from "../world-vocabulary.js";
+import {
+  OFFICIAL_API_BASE_URLS,
+  OFFICIAL_DISCORD_GATEWAY_URL,
+  TRANSPORT_STATE_LABELS,
+  collectCredentialSecrets,
+  computeReconnectDelayMs,
+  guessMimeType,
+  isAbortError,
+  isRecord,
+  normalizeBaseUrl,
+  redactSecrets,
+  sanitizeErrorText,
+  sanitizeFileName,
+  type WorldPlatformTransport,
+  type WorldTransportActionResult,
+  type WorldTransportHistoryResult,
+  type WorldTransportOptions,
+  type WorldTransportOutboundRequest,
+  type WorldTransportOutboundResult,
+  type WorldTransportProbeResult,
+} from "./types.js";
+
+const CALL_TIMEOUT_MS = 15_000;
+const INTERACTION_ACK_TIMEOUT_MS = 2_500;
+const TRANSFER_TIMEOUT_MS = 60_000;
+
+// GUILDS (1<<0) | GUILD_MESSAGES (1<<9) | DIRECT_MESSAGES (1<<12) | MESSAGE_CONTENT (1<<15)
+const DEFAULT_DISCORD_INTENTS = (1 << 0) | (1 << 9) | (1 << 12) | (1 << 15);
+
+const OP = {
+  DISPATCH: 0,
+  HEARTBEAT: 1,
+  IDENTIFY: 2,
+  RESUME: 6,
+  RECONNECT: 7,
+  INVALID_SESSION: 9,
+  HELLO: 10,
+  HEARTBEAT_ACK: 11,
+} as const;
+
+export class DiscordWorldTransport implements WorldPlatformTransport {
+  readonly platform = "discord" as const;
+  readonly botId: string;
+
+  private readonly botToken: string;
+  private readonly apiBaseUrl: string;
+  private readonly configuredGatewayUrl?: string;
+  private readonly secrets: string[];
+  private readonly reconnectBaseMs: number;
+  private readonly reconnectMaxMs: number;
+  private readonly heartbeatOverrideMs?: number;
+
+  private resolvedGatewayUrl: string | null = null;
+  private selfId: string | null = null;
+  private sessionId: string | null = null;
+  private seq: number | null = null;
+
+  private ws: WebSocket | null = null;
+  private stopped = true;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private awaitingHeartbeatAck = false;
+
+  private status: WorldTransportStatusInfo;
+
+  constructor(private readonly opts: WorldTransportOptions) {
+    this.botId = opts.botId;
+    this.botToken = (opts.credentials.botToken ?? opts.credentials.token ?? "").trim();
+    this.apiBaseUrl = normalizeBaseUrl(opts.endpoints?.apiBaseUrl, OFFICIAL_API_BASE_URLS.discord);
+    this.configuredGatewayUrl = opts.endpoints?.gatewayUrl?.trim() || undefined;
+    this.secrets = collectCredentialSecrets(opts.credentials);
+    this.reconnectBaseMs = opts.endpoints?.reconnectBaseMs ?? 200;
+    this.reconnectMaxMs = opts.endpoints?.reconnectMaxMs ?? 30_000;
+    this.heartbeatOverrideMs = opts.endpoints?.heartbeatMs;
+
+    this.status = {
+      platform: "discord",
+      botId: this.botId,
+      mode: "live",
+      state: "disconnected",
+      stateLabel: TRANSPORT_STATE_LABELS.disconnected,
+      reconnectAttempts: 0,
+      apiBaseUrl: this.apiBaseUrl,
+      ...(this.configuredGatewayUrl ? { gatewayUrl: this.configuredGatewayUrl } : {}),
+    };
+  }
+
+  getStatus(): WorldTransportStatusInfo {
+    return { ...this.status };
+  }
+
+  private setStatus(patch: Partial<WorldTransportStatusInfo>): void {
+    const nextState = patch.state ?? this.status.state;
+    const nextError =
+      patch.lastError !== undefined
+        ? redactSecrets(patch.lastError, this.secrets)
+        : this.status.lastError;
+    this.status = {
+      ...this.status,
+      ...patch,
+      state: nextState,
+      stateLabel: patch.stateLabel ?? TRANSPORT_STATE_LABELS[nextState],
+      ...(nextError !== undefined ? { lastError: nextError } : {}),
+    };
+    if ("lastError" in patch && patch.lastError === undefined) {
+      delete this.status.lastError;
+    }
+    this.opts.callbacks.onStatusChange?.(this.getStatus());
+  }
+
+  private authHeaders(extra?: Record<string, string>): Record<string, string> {
+    return {
+      authorization: `Bot ${this.botToken}`,
+      ...extra,
+    };
+  }
+
+  private async resolveGatewayUrl(): Promise<string> {
+    if (this.configuredGatewayUrl) return this.configuredGatewayUrl;
+    if (this.resolvedGatewayUrl) return this.resolvedGatewayUrl;
+    try {
+      const res = await fetch(`${this.apiBaseUrl}/gateway/bot`, {
+        method: "GET",
+        headers: this.authHeaders(),
+        signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
+      });
+      const parsed = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+      const base = typeof parsed?.url === "string" ? parsed.url.trim() : "";
+      if (res.ok && base) {
+        const parsedUrl = new URL(base);
+        if (!parsedUrl.searchParams.has("v")) parsedUrl.searchParams.set("v", "10");
+        if (!parsedUrl.searchParams.has("encoding")) parsedUrl.searchParams.set("encoding", "json");
+        const wsUrl = parsedUrl.toString();
+        this.resolvedGatewayUrl = wsUrl;
+        this.setStatus({ gatewayUrl: wsUrl });
+        return wsUrl;
+      }
+    } catch {
+      // fall through to default
+    }
+    this.resolvedGatewayUrl = OFFICIAL_DISCORD_GATEWAY_URL;
+    return OFFICIAL_DISCORD_GATEWAY_URL;
+  }
+
+  async probe(): Promise<WorldTransportProbeResult> {
+    if (!this.botToken) {
+      return {
+        ok: false,
+        stage: "credential.verify",
+        detail: "缺少 Discord Bot Token，请先在配置中填入。",
+        fixHint: "前往 Discord Developer Portal → Bot 页面重置或复制 Bot Token。",
+      };
+    }
+
+    try {
+      const res = await fetch(`${this.apiBaseUrl}/users/@me`, {
+        method: "GET",
+        headers: this.authHeaders(),
+        signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
+      });
+      const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+      if (!res.ok || !body || typeof body.id !== "string") {
+        const msg = typeof body?.message === "string" ? body.message : `HTTP ${res.status}`;
+        return {
+          ok: false,
+          stage: "credential.verify",
+          detail: `Discord Bot Token 校验失败：${redactSecrets(msg, this.secrets)}`,
+          fixHint: "请核对 Bot Token 是否有效且未被重置，并确认已授予必要的机器人权限。",
+          httpStatus: res.status,
+        };
+      }
+      this.selfId = body.id;
+      const username = typeof body.username === "string" ? body.username.trim() : "";
+      const disc = typeof body.discriminator === "string" && body.discriminator !== "0" ? `#${body.discriminator}` : "";
+      const identityLabel = username ? `${username}${disc} (${body.id})` : `Discord Bot (${body.id})`;
+      return {
+        ok: true,
+        stage: "connection.start",
+        identityLabel,
+        detail: `Discord 机器人 ${identityLabel} 凭证校验通过。`,
+        httpStatus: 200,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        stage: "connection.start",
+        detail: `无法连接到 Discord API：${sanitizeErrorText(err, this.secrets)}`,
+        fixHint: "请检查本机网络或代理配置是否可访问 Discord API。",
+      };
+    }
+  }
+
+  async start(): Promise<void> {
+    if (!this.stopped) return;
+    this.stopped = false;
+    this.setStatus({ state: "connecting", lastError: undefined });
+    await this.connectSocket();
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    this.clearTimers();
+    const socket = this.ws;
+    this.ws = null;
+    if (socket) {
+      try {
+        socket.close(1000, "transport_stop");
+      } catch {
+        // ignore
+      }
+    }
+    this.setStatus({ state: "disconnected" });
+  }
+
+  private clearTimers(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private async connectSocket(): Promise<void> {
+    if (this.stopped) return;
+    this.clearTimers();
+    this.awaitingHeartbeatAck = false;
+
+    let wsUrl: string;
+    try {
+      wsUrl = await this.resolveGatewayUrl();
+    } catch (err) {
+      this.handleDisconnect(1006, sanitizeErrorText(err, this.secrets));
+      return;
+    }
+    if (this.stopped) return;
+
+    const socket = new WebSocket(wsUrl);
+    this.ws = socket;
+
+    socket.addEventListener("message", (evt) => {
+      if (this.ws !== socket || this.stopped) return;
+      void this.handleGatewayMessage(socket, evt.data);
+    });
+
+    socket.addEventListener("error", () => {
+      if (this.ws !== socket || this.stopped) return;
+      this.opts.callbacks.log?.(`[world-transport:discord:${this.botId}] websocket error`);
+    });
+
+    socket.addEventListener("close", (evt) => {
+      if (this.ws !== socket) return;
+      this.ws = null;
+      if (this.stopped) return;
+      const code = typeof evt.code === "number" ? evt.code : 1006;
+      if (code === 4004 || code === 4007 || code === 4009) {
+        this.sessionId = null;
+        this.seq = null;
+      }
+      this.handleDisconnect(code, `Discord Gateway 连接断开 (code=${code})`);
+    });
+  }
+
+  private startHeartbeat(socket: WebSocket, intervalMs: number): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    const effectiveMs = Math.max(50, this.heartbeatOverrideMs ?? intervalMs);
+    this.awaitingHeartbeatAck = false;
+    this.heartbeatTimer = setInterval(() => {
+      if (this.ws !== socket || this.stopped) return;
+      if (this.awaitingHeartbeatAck) {
+        try {
+          socket.close(4009, "heartbeat_timeout");
+        } catch {
+          // ignore
+        }
+        if (this.ws === socket) {
+          this.ws = null;
+          this.handleDisconnect(4009, "Discord Gateway 心跳超时，正在自动重连");
+        }
+        return;
+      }
+      this.awaitingHeartbeatAck = true;
+      try {
+        socket.send(JSON.stringify({ op: OP.HEARTBEAT, d: this.seq }));
+      } catch {
+        // close event will handle reconnect
+      }
+    }, effectiveMs);
+  }
+
+  private handleDisconnect(code: number, reason: string): void {
+    this.clearTimers();
+    if (this.stopped) return;
+    const attempts = this.status.reconnectAttempts + 1;
+    this.setStatus({
+      state: "reconnecting",
+      reconnectAttempts: attempts,
+      lastError: redactSecrets(reason, this.secrets),
+    });
+    const delayMs = computeReconnectDelayMs(attempts, this.reconnectBaseMs, this.reconnectMaxMs);
+    this.opts.callbacks.log?.(
+      `[world-transport:discord:${this.botId}] disconnected (code=${code}), reconnecting in ${delayMs}ms (attempt=${attempts})`,
+    );
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      void this.connectSocket();
+    }, delayMs);
+  }
+
+  private async deferInteractionImmediate(interactionId: string, interactionToken: string): Promise<void> {
+    try {
+      await fetch(
+        `${this.apiBaseUrl}/interactions/${encodeURIComponent(interactionId)}/${encodeURIComponent(interactionToken)}/callback`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ type: 5 }), // DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE
+          signal: AbortSignal.timeout(INTERACTION_ACK_TIMEOUT_MS),
+        },
+      );
+    } catch (err) {
+      this.opts.callbacks.log?.(
+        `[world-transport:discord:${this.botId}] interaction ACK failed: ${sanitizeErrorText(err, this.secrets)}`,
+      );
+    }
+  }
+
+  private async handleGatewayMessage(socket: WebSocket, rawData: unknown): Promise<void> {
+    const text =
+      typeof rawData === "string"
+        ? rawData
+        : rawData instanceof ArrayBuffer
+          ? Buffer.from(rawData).toString("utf8")
+          : Buffer.isBuffer(rawData)
+            ? rawData.toString("utf8")
+            : String(rawData);
+
+    let payload: Record<string, unknown>;
+    try {
+      const parsed: unknown = JSON.parse(text);
+      if (!isRecord(parsed)) return;
+      payload = parsed;
+    } catch {
+      return;
+    }
+
+    const op = typeof payload.op === "number" ? payload.op : -1;
+    if (typeof payload.s === "number") {
+      this.seq = payload.s;
+    }
+
+    if (op === OP.HELLO) {
+      const d = isRecord(payload.d) ? payload.d : {};
+      const hbMs = typeof d.heartbeat_interval === "number" && d.heartbeat_interval > 0 ? d.heartbeat_interval : 41_250;
+      this.startHeartbeat(socket, hbMs);
+      if (this.sessionId && this.seq !== null) {
+        socket.send(
+          JSON.stringify({
+            op: OP.RESUME,
+            d: { token: this.botToken, session_id: this.sessionId, seq: this.seq },
+          }),
+        );
+      } else {
+        socket.send(
+          JSON.stringify({
+            op: OP.IDENTIFY,
+            d: {
+              token: this.botToken,
+              intents: DEFAULT_DISCORD_INTENTS,
+              properties: {
+                os: process.platform,
+                browser: "penguin-world",
+                device: "penguin-world",
+              },
+            },
+          }),
+        );
+      }
+      return;
+    }
+
+    if (op === OP.HEARTBEAT_ACK) {
+      this.awaitingHeartbeatAck = false;
+      return;
+    }
+
+    if (op === OP.RECONNECT) {
+      try {
+        socket.close(4009, "server_reconnect");
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
+    if (op === OP.INVALID_SESSION) {
+      this.sessionId = null;
+      this.seq = null;
+      try {
+        socket.close(4007, "invalid_session");
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
+    if (op === OP.DISPATCH) {
+      const t = typeof payload.t === "string" ? payload.t : "";
+      const d = isRecord(payload.d) ? payload.d : {};
+
+      if (t === "READY") {
+        if (typeof d.session_id === "string") this.sessionId = d.session_id;
+        const user = isRecord(d.user) ? d.user : {};
+        if (typeof user.id === "string") this.selfId = user.id;
+        const username = typeof user.username === "string" ? user.username.trim() : "";
+        this.setStatus({
+          state: "connected",
+          reconnectAttempts: 0,
+          lastConnectedAt: new Date().toISOString(),
+          lastError: undefined,
+          identityLabel: username
+            ? `${username}${this.selfId ? ` (${this.selfId})` : ""}`
+            : `Discord Bot (${this.selfId ?? this.botId})`,
+        });
+        return;
+      }
+
+      if (t === "RESUMED") {
+        this.setStatus({
+          state: "connected",
+          reconnectAttempts: 0,
+          lastConnectedAt: new Date().toISOString(),
+          lastError: undefined,
+        });
+        return;
+      }
+
+      if (t === "INTERACTION_CREATE") {
+        const interactionId = d.id !== undefined && d.id !== null ? String(d.id) : "";
+        const interactionToken = typeof d.token === "string" ? d.token : "";
+        // Enforce Discord's hard <3s interaction deadline immediately upon receipt!
+        if (interactionId && interactionToken) {
+          await this.deferInteractionImmediate(interactionId, interactionToken);
+        }
+        const isGroup = d.guild_id !== undefined && d.guild_id !== null;
+        const chatId = d.channel_id !== undefined && d.channel_id !== null ? String(d.channel_id) : "dc_channel";
+        const threadId = d.thread_id !== undefined && d.thread_id !== null ? String(d.thread_id) : undefined;
+        const scopeKey = threadId
+          ? `discord/${this.botId}/${isGroup ? "group" : "private"}/${chatId}/thread/${threadId}`
+          : `discord/${this.botId}/${isGroup ? "group" : "private"}/${chatId}`;
+
+        await this.opts.callbacks.onInbound({
+          platform: "discord",
+          botId: this.botId,
+          scopeKey,
+          ...(interactionId ? { interactionId } : {}),
+          frame: { t: "INTERACTION_CREATE", d, ...(payload.s !== undefined ? { s: payload.s } : {}) },
+        });
+        return;
+      }
+
+      if (t === "MESSAGE_CREATE") {
+        const isGroup = d.guild_id !== undefined && d.guild_id !== null;
+        const chatId = d.channel_id !== undefined && d.channel_id !== null ? String(d.channel_id) : "dc_channel";
+        const threadId = d.thread_id !== undefined && d.thread_id !== null ? String(d.thread_id) : undefined;
+        const scopeKey = threadId
+          ? `discord/${this.botId}/${isGroup ? "group" : "private"}/${chatId}/thread/${threadId}`
+          : `discord/${this.botId}/${isGroup ? "group" : "private"}/${chatId}`;
+
+        const attachments: WorldHistoryAttachment[] = [];
+        const rawAtts = Array.isArray(d.attachments) ? d.attachments : [];
+        const retain = this.opts.mediaStager?.shouldRetainScopeMedia(scopeKey) ?? true;
+        for (const item of rawAtts) {
+          if (!isRecord(item)) continue;
+          const url = typeof item.url === "string" ? item.url.trim() : "";
+          if (!url) continue;
+          const contentType = typeof item.content_type === "string" ? item.content_type : "";
+          const kind: WorldHistoryAttachment["kind"] = contentType.startsWith("image/")
+            ? "image"
+            : contentType.startsWith("audio/")
+              ? "voice"
+              : "file";
+          const staged = await this.downloadAttachment({
+            scopeKey,
+            mediaId: typeof item.id === "string" ? item.id : undefined,
+            url,
+            fileName: typeof item.filename === "string" ? item.filename : undefined,
+            kind,
+            retain,
+          }).catch(() => null);
+          if (staged) attachments.push(staged);
+        }
+
+        await this.opts.callbacks.onInbound({
+          platform: "discord",
+          botId: this.botId,
+          scopeKey,
+          frame: { t: "MESSAGE_CREATE", d, ...(payload.s !== undefined ? { s: payload.s } : {}) },
+          ...(attachments.length > 0 ? { attachments } : {}),
+        });
+      }
+    }
+  }
+
+  async downloadAttachment(req: {
+    scopeKey: string;
+    mediaId?: string;
+    url?: string;
+    fileName?: string;
+    kind: WorldHistoryAttachment["kind"];
+    retain: boolean;
+  }): Promise<WorldHistoryAttachment | null> {
+    if (!req.url) return null;
+    const res = await fetch(req.url, { signal: AbortSignal.timeout(TRANSFER_TIMEOUT_MS) });
+    if (!res.ok) return null;
+    const data = Buffer.from(await res.arrayBuffer());
+    const mimeType =
+      res.headers.get("content-type")?.split(";")[0]?.trim() ||
+      guessMimeType(req.fileName, req.kind);
+    const fileName = sanitizeFileName(
+      req.fileName,
+      req.kind === "image" ? "discord_image.png" : "discord_file.bin",
+    );
+    if (this.opts.mediaStager) {
+      return this.opts.mediaStager.stageInboundMedia({
+        scopeKey: req.scopeKey,
+        kind: req.kind,
+        data,
+        fileName,
+        mimeType,
+        mediaId: req.mediaId,
+        retain: req.retain,
+      });
+    }
+    return {
+      kind: req.kind,
+      label: fileName,
+      fileName,
+      mimeType,
+      sizeBytes: data.length,
+      ...(req.mediaId ? { mediaId: req.mediaId } : {}),
+    };
+  }
+
+  async sendMessage(req: WorldTransportOutboundRequest): Promise<WorldTransportOutboundResult> {
+    const targetChannel = req.threadId ?? req.chatId;
+    const url = `${this.apiBaseUrl}/channels/${encodeURIComponent(targetChannel)}/messages`;
+    const payloadObj: Record<string, unknown> = {
+      ...(req.text.trim() !== "" ? { content: req.text } : {}),
+      ...(req.mode === "reply" && req.replyToMessageId
+        ? {
+            message_reference: {
+              message_id: req.replyToMessageId,
+              fail_if_not_exists: false,
+            },
+          }
+        : {}),
+    };
+
+    try {
+      let res: Response;
+      const sentAttachments: WorldHistoryAttachment[] = [];
+
+      if (req.attachments && req.attachments.length > 0) {
+        const form = new FormData();
+        const attDescriptors: Array<{ id: number; filename: string }> = [];
+        for (let i = 0; i < req.attachments.length; i++) {
+          const att = req.attachments[i]!;
+          const bytes = await fs.readFile(att.filePath);
+          const fileName = sanitizeFileName(att.fileName ?? path.basename(att.filePath), `file_${i}.bin`);
+          const mimeType = att.mimeType ?? guessMimeType(fileName, att.kind);
+          attDescriptors.push({ id: i, filename: fileName });
+          form.append(`files[${i}]`, new Blob([new Uint8Array(bytes)], { type: mimeType }), fileName);
+          sentAttachments.push({
+            kind: att.kind,
+            label: fileName,
+            fileName,
+            mimeType,
+            sizeBytes: bytes.length,
+          });
+        }
+        payloadObj.attachments = attDescriptors;
+        form.append("payload_json", JSON.stringify(payloadObj));
+
+        res = await fetch(url, {
+          method: "POST",
+          headers: this.authHeaders(),
+          body: form,
+          signal: AbortSignal.timeout(TRANSFER_TIMEOUT_MS),
+        });
+      } else {
+        res = await fetch(url, {
+          method: "POST",
+          headers: this.authHeaders({ "content-type": "application/json" }),
+          body: JSON.stringify(payloadObj),
+          signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
+        });
+      }
+
+      const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+      if (!res.ok) {
+        const msg = typeof body?.message === "string" ? body.message : `HTTP ${res.status}`;
+        return {
+          ok: false,
+          errorCode: `discord_send_${res.status}`,
+          errorMessage: redactSecrets(msg, this.secrets),
+        };
+      }
+
+      return {
+        ok: true,
+        ...(body?.id !== undefined ? { remoteMessageId: String(body.id) } : {}),
+        ...(sentAttachments.length > 0 ? { attachments: sentAttachments } : {}),
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        errorCode: isAbortError(err) ? "transport_timeout" : "transport_error",
+        errorMessage: sanitizeErrorText(err, this.secrets),
+        uncertain: isAbortError(err),
+      };
+    }
+  }
+
+  async fetchHistory(req: {
+    scopeKey: string;
+    chatId: string;
+    chatKind: WorldChatKind;
+    threadId?: string;
+    limit: number;
+  }): Promise<WorldTransportHistoryResult> {
+    const targetChannel = req.threadId ?? req.chatId;
+    const limit = Math.max(1, Math.min(100, Math.floor(req.limit || 20)));
+    try {
+      const res = await fetch(
+        `${this.apiBaseUrl}/channels/${encodeURIComponent(targetChannel)}/messages?limit=${limit}`,
+        {
+          method: "GET",
+          headers: this.authHeaders(),
+          signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
+        },
+      );
+      const parsed: unknown = await res.json().catch(() => null);
+      if (!res.ok || !Array.isArray(parsed)) {
+        const errMsg =
+          isRecord(parsed) && typeof parsed.message === "string"
+            ? parsed.message
+            : `拉取 Discord 频道历史失败 (HTTP ${res.status})`;
+        return {
+          ok: false,
+          supported: true,
+          source: "none",
+          messages: [],
+          errorCode: `discord_history_${res.status}`,
+          notice: redactSecrets(errMsg, this.secrets),
+        };
+      }
+
+      const mapped: WorldHistoryMessage[] = [];
+      let seqId = 1;
+      for (const item of parsed) {
+        if (!isRecord(item)) continue;
+        const author = isRecord(item.author) ? item.author : {};
+        const authorId = author.id !== undefined && author.id !== null ? String(author.id) : "dc_user";
+        const authorLabel =
+          typeof author.username === "string"
+            ? author.username
+            : typeof author.global_name === "string"
+              ? author.global_name
+              : undefined;
+        const tsMs =
+          typeof item.timestamp === "string" && !Number.isNaN(Date.parse(item.timestamp))
+            ? Date.parse(item.timestamp)
+            : Date.now();
+        const isBotSelf = author.bot === true || (this.selfId !== null && authorId === this.selfId);
+        mapped.push({
+          id: seqId++,
+          scopeKey: req.scopeKey,
+          eventId: item.id !== undefined ? String(item.id) : `dc_hist_${seqId}`,
+          platform: "discord",
+          senderId: authorId,
+          ...(authorLabel ? { senderLabel: authorLabel } : {}),
+          direction: isBotSelf ? "outbound" : "inbound",
+          body: typeof item.content === "string" ? item.content : "",
+          createdAtMs: tsMs,
+        });
+      }
+      mapped.sort((a, b) => a.createdAtMs - b.createdAtMs);
+
+      return {
+        ok: true,
+        supported: true,
+        source: "remote",
+        messages: mapped,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        supported: true,
+        source: "none",
+        messages: [],
+        errorCode: "transport_error",
+        notice: sanitizeErrorText(err, this.secrets),
+      };
+    }
+  }
+
+  async callAction(req: {
+    scopeKey: string;
+    chatId: string;
+    chatKind: WorldChatKind;
+    threadId?: string;
+    action: string;
+    args?: Record<string, unknown>;
+    eventId?: string;
+  }): Promise<WorldTransportActionResult> {
+    try {
+      if (req.action === "reaction.add") {
+        const targetChannel = req.threadId ?? req.chatId;
+        const messageId = String(req.args?.messageId ?? req.eventId ?? "").trim();
+        const emoji = String(req.args?.emoji ?? "👍").trim();
+        if (!messageId) {
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: "missing_message_id",
+            errorMessage: "缺少目标消息 ID，无法添加 Discord 表情回应。",
+          };
+        }
+        const res = await fetch(
+          `${this.apiBaseUrl}/channels/${encodeURIComponent(targetChannel)}/messages/${encodeURIComponent(messageId)}/reactions/${encodeURIComponent(emoji)}/@me`,
+          {
+            method: "PUT",
+            headers: this.authHeaders(),
+            signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
+          },
+        );
+        if (!res.ok) {
+          const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+          const msg = typeof body?.message === "string" ? body.message : `HTTP ${res.status}`;
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: `discord_reaction_${res.status}`,
+            errorMessage: redactSecrets(msg, this.secrets),
+          };
+        }
+        return {
+          ok: true,
+          action: req.action,
+          result: { channelId: targetChannel, messageId, emoji },
+        };
+      }
+
+      return {
+        ok: false,
+        action: req.action,
+        errorCode: "unsupported_action",
+        errorMessage: `Discord 平台暂不支持动作 ${req.action}`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        action: req.action,
+        errorCode: "transport_error",
+        errorMessage: sanitizeErrorText(err, this.secrets),
+      };
+    }
+  }
+}
