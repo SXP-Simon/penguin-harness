@@ -27,7 +27,8 @@
     "dev:gallery": "node scripts/dev-prebuild.mjs --install-only && pnpm --filter @prismshadow/penguin-ui-gallery dev",
     "build:site": "node scripts/build-site.mjs",
     "build:a2ui-check": "node scripts/build-a2ui-check.mjs",
-    "desktop": "pnpm -r build && node scripts/run-with-env.mjs --unset=PENGUIN_CLI_ENTRY PENGUIN_HOME=~/.penguin/dev-data -- pnpm --dir packages/desktop start"
+    "desktop": "pnpm -r build && node scripts/run-with-env.mjs --unset=PENGUIN_CLI_ENTRY PENGUIN_HOME=~/.penguin/dev-data -- pnpm --dir packages/desktop start",
+    "world:integrated": "node scripts/start-world-integrated.mjs"
   },
   "devDependencies": {
     "@prismshadow/penguin-cli": "workspace:*",
