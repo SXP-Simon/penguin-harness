@@ -13,7 +13,7 @@ import { controls, imPort, request, secret, type Request } from "./control.js";
 
 export function registerIM(
   command: Command,
-  ctx: CliCommandContext,
+  ctx: CliCommandContext & { readonly workerVersion?: string },
   call: (x: Request) => Promise<unknown> = request,
 ) {
   const write = (x: unknown) => ctx.stdout.write(JSON.stringify(x) + "\n");
@@ -112,7 +112,11 @@ export function registerIM(
         port: imPort(o.port),
         workspace: resolve(o.workspace),
       };
-      const protocol = await preflight(process.env.PENGUIN_IM_HANDSHAKE);
+      const delegated =
+        process.env.WORLD_AGENT_PROFILE === "delegated" && process.env.PENGUIN_IM_DELEGATED === "1";
+      const protocol = await preflight(
+        process.env.PENGUIN_IM_HANDSHAKE ?? (delegated ? "live" : undefined),
+      );
       const hooks = new Hooks(resolve(o.db), target.projectId);
       const worker = new Worker(
         new Manager(hooks, target, ctx.imSession, undefined, ctx.createIMSession),
@@ -121,19 +125,22 @@ export function registerIM(
         Date.now,
         resolveCommand,
         ctx.watchIMOutput,
+        delegated,
       );
       let life: ReturnType<typeof lifetime> | undefined;
       let unlock: (() => void) | undefined;
       let server: ReturnType<typeof controls> | undefined;
       try {
         unlock = workerLock(resolve(o.db));
+        hooks.recover();
         life = lifetime();
         server = controls(
           worker,
           admin,
           grants,
           process.env.WORLD_AGENT_TOKEN,
-          process.env.WORLD_AGENT_PROFILE === "conversation",
+          process.env.WORLD_AGENT_PROFILE === "conversation" || delegated,
+          ctx.workerVersion,
         );
         server.listen(port, "127.0.0.1");
         await once(server, "listening");

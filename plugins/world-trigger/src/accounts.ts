@@ -28,6 +28,7 @@ export type Pending = Pick<AccountRule, "name" | "version" | "back"> & {
 type Access = {
   transaction: <T>(fn: () => T) => T;
   list: () => Hook[];
+  erase: (hook: Hook) => void;
   next: (name: string) => number;
   install: (input: HookInput, current: Hook | undefined, owner: string) => Hook;
 };
@@ -81,8 +82,7 @@ export class Accounts {
   }
   remove(rule: AccountRecord, version: number) {
     check(rule.version === version, "stale_hook");
-    const del = this.db.prepare("DELETE FROM hooks WHERE id=?");
-    for (const h of this.access.list()) if (h.managedBy === rule.name) del.run(h.id);
+    for (const h of this.access.list()) if (h.managedBy === rule.name) this.access.erase(h);
     this.db.prepare("DELETE FROM account_rules WHERE name=?").run(rule.name);
   }
   // Network checks and subscriptions happen outside SQLite. Recheck the
@@ -124,8 +124,7 @@ export class Accounts {
         return { scope, key, after, state: "pending" };
       });
       for (const h of managed)
-        if (!entries.some((e) => e.key === h.key && e.state === "managed"))
-          this.db.prepare("DELETE FROM hooks WHERE id=?").run(h.id);
+        if (!entries.some((e) => e.key === h.key && e.state === "managed")) this.access.erase(h);
       const rule: AccountRecord = {
         name,
         account,
@@ -135,7 +134,8 @@ export class Accounts {
         back,
         entries,
       };
-      this.db.exec("PRAGMA user_version=3");
+      if (Number(this.db.prepare("PRAGMA user_version").get()?.user_version) < 3)
+        this.db.exec("PRAGMA user_version=3");
       this.db
         .prepare(
           "INSERT INTO account_rules VALUES (?,?,?,?) ON CONFLICT(name) DO UPDATE SET spec=excluded.spec",
@@ -163,7 +163,7 @@ export class Accounts {
         e.after = after;
       } else {
         check(e.state !== "paused", "already_paused");
-        for (const h of at) this.db.prepare("DELETE FROM hooks WHERE id=?").run(h.id);
+        for (const h of at) this.access.erase(h);
         e.state = "paused";
         delete e.after;
       }

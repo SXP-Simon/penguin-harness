@@ -32,11 +32,14 @@ export function hookPlan(env: NodeJS.ProcessEnv) {
   const world = required(env.WORLD_TOKEN, secret);
   let agentEnv: NodeJS.ProcessEnv = {};
   const profile = env.WORLD_AGENT_PROFILE;
-  if (profile !== undefined && profile !== "conversation") throw Error("invalid_agent_profile");
+  const delegated = profile === "delegated" && env.PENGUIN_IM_DELEGATED === "1";
+  if (profile !== undefined && profile !== "conversation" && !delegated)
+    throw Error("invalid_agent_profile");
   if (profile || env.WORLD_AGENT_ENTRY !== undefined || env.WORLD_AGENT_TOKEN !== undefined) {
     const tool = required(env.WORLD_AGENT_TOKEN, secret);
     if ([token, world, env.PENGUIN_API_TOKEN].includes(tool)) throw Error("agent_token_conflict");
     agentEnv = {
+      ...(delegated ? { PENGUIN_IM_DELEGATED: "1" } : {}),
       WORLD_AGENT_ENTRY: path(env.WORLD_AGENT_ENTRY),
       WORLD_AGENT_TOKEN: tool,
       ...(profile ? { WORLD_AGENT_PROFILE: profile } : {}),
@@ -107,12 +110,23 @@ function supervise(plan: Plan, start: Launch) {
   let stopped = false;
   let failures = 0;
   let online = false;
-  let resolveReady!: () => void;
-  let rejectReady!: (e: Error) => void;
-  const ready = new Promise<void>((resolve, reject) => {
-    resolveReady = resolve;
-    rejectReady = reject;
-  });
+  // 'online' records whether startup ever succeeded. Only the current
+  // child's handshake can satisfy a new or overlapping plugin setup.
+  let acknowledged: ChildProcess | undefined;
+  let terminal: Error | undefined;
+  const waiters = new Set<(error?: Error) => void>();
+  const settle = (error?: Error) => {
+    terminal = error;
+    for (const complete of waiters) complete(error);
+    waiters.clear();
+  };
+  const connected = () => !stopped && !!child && child === acknowledged;
+  const waitReady = () =>
+    new Promise<void>((resolve, reject) => {
+      if (terminal) return reject(terminal);
+      if (connected()) return resolve();
+      waiters.add((error) => (error ? reject(error) : resolve()));
+    });
   const run = () => {
     if (stopped) return;
     let current: ChildProcess;
@@ -123,8 +137,18 @@ function supervise(plan: Plan, start: Launch) {
     }
     child = current;
     let startedAt = 0;
+    let retired = false;
+    const retire = () => {
+      retired = true;
+      if (acknowledged === current) acknowledged = undefined;
+    };
+    current.once("exit", retire);
+    current.once("disconnect", retire);
     const timer = setTimeout(() => {
-      if (child === current && !startedAt) current.kill();
+      if (child !== current || startedAt || stopped) return;
+      retire();
+      if (!online) settle(Error("hook_start_failed"));
+      current.kill();
     }, 20000);
     timer.unref();
     current.on(
@@ -132,25 +156,35 @@ function supervise(plan: Plan, start: Launch) {
       (
         m: { type?: string; port?: number; protocol?: { major?: number; mode?: string } } | null,
       ) => {
-        if (child !== current || stopped || m?.type !== "world-hook-ready" || m.port !== plan.port)
+        if (
+          child !== current ||
+          retired ||
+          stopped ||
+          terminal ||
+          m?.type !== "world-hook-ready" ||
+          m.port !== plan.port
+        )
           return;
         if (startedAt) return;
         if (m.protocol?.major !== 1 || m.protocol.mode !== plan.env.PENGUIN_IM_HANDSHAKE) {
           clearTimeout(timer);
-          if (!online) rejectReady(Error("incompatible_hook_worker"));
+          retire();
+          if (!online) settle(Error("incompatible_hook_worker"));
           current.kill();
           return;
         }
         clearTimeout(timer);
         startedAt = Date.now();
         online = true;
-        resolveReady();
+        acknowledged = current;
+        settle();
       },
     );
     const ended = () => {
       clearTimeout(timer);
       if (child !== current) return;
       child = undefined;
+      acknowledged = undefined;
       if (startedAt && Date.now() - startedAt >= 60000) failures = 0;
       failed();
     };
@@ -161,8 +195,10 @@ function supervise(plan: Plan, start: Launch) {
   };
   const failed = () => {
     if (stopped) return;
-    if (!online) return rejectReady(Error("hook_start_failed"));
+    if (terminal) return;
+    if (!online) return settle(Error("hook_start_failed"));
     if (++failures > 3) {
+      settle(Error("hook_worker_suspended"));
       console.warn("[world-receiver] hook worker suspended after repeated exits");
       return;
     }
@@ -172,15 +208,21 @@ function supervise(plan: Plan, start: Launch) {
   };
   run();
   return {
-    ready,
+    waitReady,
+    connected,
+    suspended: () => terminal?.message === "hook_worker_suspended",
     stop() {
       if (stopped) return;
       stopped = true;
       clearTimeout(retry);
-      rejectReady(Error("hook_stopped"));
+      settle(Error("hook_stopped"));
       const last = child;
       if (last) {
-        if (last.connected) last.send("world-hook-stop", () => {});
+        try {
+          if (last.connected) last.send("world-hook-stop", () => {});
+        } catch {
+          // The IPC channel may close between the connected check and send.
+        }
         const timer = setTimeout(() => {
           if (child === last) last.kill();
         }, 3000);
@@ -192,7 +234,14 @@ function supervise(plan: Plan, start: Launch) {
 }
 
 const key = "world-receiver:hooks:v1";
-type Lease = { fingerprint: string; refs: number; ready: Promise<void>; remove(): void };
+type Lease = {
+  fingerprint: string;
+  refs: number;
+  readonly ready: Promise<void>;
+  connected?(): boolean;
+  suspended?(): boolean;
+  remove(): void;
+};
 
 export async function acquireHooks(
   resources: ClassCtx["resources"],
@@ -203,9 +252,24 @@ export async function acquireHooks(
   const fingerprint = createHash("sha256").update(JSON.stringify(plan)).digest("hex");
   let owned = resources.claim<Lease>(key);
   if (owned && owned.fingerprint !== fingerprint) throw Error("hook_profile_conflict");
+  if (owned?.suspended?.()) {
+    // Retire a failed registration only on an explicit new setup. HotResources
+    // ties removal to registration identity, including late releases.
+    owned.remove();
+    owned = undefined;
+  }
   if (!owned) {
     const service = supervise(plan, start);
-    const lease: Lease = { fingerprint, refs: 0, ready: service.ready, remove: () => {} };
+    const lease: Lease = {
+      fingerprint,
+      refs: 0,
+      get ready() {
+        return service.waitReady();
+      },
+      connected: service.connected,
+      suspended: service.suspended,
+      remove: () => {},
+    };
     lease.remove = resources.register(key, lease, service.stop);
     owned = lease;
   }
@@ -218,7 +282,11 @@ export async function acquireHooks(
     if (--active.refs === 0) active.remove();
   };
   try {
-    await active.ready;
+    // Recheck after awaiting: a child can exit after IPC but before the
+    // setup continuation runs. Older v1 leases only exposed ready.
+    do {
+      await active.ready;
+    } while (active.connected?.() === false);
     return release;
   } catch (error) {
     release();

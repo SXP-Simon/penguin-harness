@@ -1,3 +1,5 @@
+import type { DelegatedAction } from "./delegated-action.js";
+import { Delegation, unapprovedReport } from "./delegation.js";
 import { Activity } from "./activity.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { CurrentGrants, actionOf, type CurrentAction } from "./current-action.js";
@@ -7,24 +9,28 @@ import { Output, type Watch } from "./output.js";
 import { OutputWatches } from "./output-watches.js";
 import { plan } from "./output-policy.js";
 import { taskInput, type Runner } from "./dispatch.js";
-import type { Hook } from "./hooks.js";
+import type { Hook, Mode } from "./hooks.js";
+import { qqHealth } from "./qq-health.js";
 import type { Pending } from "./accounts.js";
 type Source = Hook | Pending;
 import { Manager, incoming, admitted, type Input, type Feed } from "./manager.js";
 
 type Audit = (status: string, hook?: string) => void;
+type QueuedAuthority = { rotation?: string; delegated?: string };
 type Active = {
   input: Input;
   feed: Feed;
   hook: Hook;
   result?: Hook;
   grants: CurrentGrants;
+  generation: string;
   sent?: boolean;
 };
 type Observation = { eventId: string; sender: string; text: string; at: number };
 const receipt = (f: Feed) => ({ consumer: f.consumer, subscription: f.subscription });
 
 export class Worker {
+  readonly delegation?: Delegation;
   readonly activity = new Activity();
   private readonly active = new Map<string, Active>();
   private readonly busy = new Map<string, { deliveryId: string; work: Promise<void> }>();
@@ -42,7 +48,10 @@ export class Worker {
     private readonly now: () => number = Date.now,
     private readonly resolveCommand = commands(),
     watch?: Watch,
+    delegated = false,
   ) {
+    if (delegated)
+      this.delegation = new Delegation(manager, this.now, () => !this.stopped, this.record);
     this.output = new Output(manager, this.record);
     if (watch) this.watches = new OutputWatches(manager, watch, this.output, this.record);
   }
@@ -58,6 +67,17 @@ export class Worker {
     return this.manager.hooks;
   }
 
+  private readonly subscribed = (key: string, on: Mode, origin: boolean) => {
+    const f = this.feeds.get(key + ":" + on);
+    return !!f && f.until > this.now() && (!origin || f.origin) && !this.stopped;
+  };
+  recovery() {
+    return this.hooks.recovery({ exclusive: !this.stopped, subscribed: this.subscribed });
+  }
+  async health() {
+    const qq = await qqHealth(this.manager, this.subscribed);
+    return { ...this.recovery(), qq };
+  }
   private remember(h: Hook, e: Input) {
     const slot = h.id + ":" + h.version;
     const list = this.observed.get(slot) ?? [];
@@ -100,6 +120,9 @@ export class Worker {
         x.cursor.epoch === e.cursor.epoch &&
         x.cursor.seq === e.cursor.seq &&
         x.sender === e.sender &&
+        x.platform === e.platform &&
+        x.control?.op === e.control?.op &&
+        x.control?.proof === e.control?.proof &&
         x.self === e.self &&
         JSON.stringify(x.media) === JSON.stringify(e.media) &&
         x.original === e.original &&
@@ -111,11 +134,11 @@ export class Worker {
   private async live(f: Feed, e: Input) {
     return !!(await this.refresh(f, e));
   }
-  private rotate({ input, feed, hook }: Active) {
+  private rotate({ input, feed, hook, generation }: Active) {
     const prior = this.rotating.get(input.eventId);
     if (prior) return prior;
     const work = this.manager
-      .rotateCurrent(input, hook, () => this.live(feed, input))
+      .rotateCurrent(input, hook, () => this.live(feed, input), generation)
       .finally(() => this.rotating.delete(input.eventId));
     this.rotating.set(input.eventId, work);
     return work;
@@ -153,6 +176,11 @@ export class Worker {
     );
   }
   async agentAction(value: unknown) {
+    const op = (value as { op?: string })?.op;
+    if (op && ["bindings", "propose", "send", "report"].includes(op)) {
+      check(this.delegation, "denied");
+      return this.delegation.consume(value);
+    }
     const action = actionOf(value);
     const a = this.active.get(action.event);
     check(a && !this.stopped, "denied");
@@ -208,7 +236,8 @@ export class Worker {
     check(
       this.active.get(input.eventId) === a &&
         this.hooks.matches(hook) &&
-        this.manager.candidate(input).id === hook.id,
+        this.manager.candidate(input).id === hook.id &&
+        a.generation === this.manager.rotationGrant(input, hook),
       "no_current_input",
     );
     return {
@@ -242,9 +271,24 @@ export class Worker {
   }
   private async control(feed: Feed, e: Input) {
     try {
-      const h = this.manager.candidate(e);
+      // Resolve the unique original target separately from its grant. An
+      // ambiguous, quoted or replayed command must not flag a different Hook.
+      const h = this.manager.direct(e);
       if (h.on !== feed.match) return;
-      const next = await this.rotate({ input: e, feed, hook: h, grants: new CurrentGrants() });
+      const generation = this.manager.rotationGrant(e, h);
+      if (!generation) {
+        if (this.hooks.refuseRotation(e.eventId))
+          this.activity.record("rotation_refused", h, this.now());
+        this.audit("control_refused");
+        return;
+      }
+      const next = await this.rotate({
+        input: e,
+        feed,
+        hook: h,
+        generation,
+        grants: new CurrentGrants(),
+      });
       this.record("rotated", next);
     } catch {
       this.hooks.refuseRotation(e.eventId);
@@ -254,13 +298,14 @@ export class Worker {
   private async ack(f: Feed, e: Input) {
     await this.manager.call("inbox.ack", { ...receipt(f), deliveryId: e.deliveryId });
   }
-  private async execute(h: Hook, f: Feed, e: Input) {
+  private async execute(h: Hook, f: Feed, e: Input, queued: QueuedAuthority) {
     if (h.managedBy) await this.manager.binding(h);
     if (!this.hooks.matches(h) || !(await this.live(f, e))) return;
     if (!this.hooks.claim(h, e.eventId)) {
       this.record("duplicate_or_stale", h);
       return;
     }
+    let delegation: ReturnType<Delegation["open"]>;
     let failure = "input_failed";
     let tail = Promise.resolve();
     let accepting = true,
@@ -269,12 +314,20 @@ export class Worker {
       idx = 0;
     const policy = plan(h);
     const publish = async (text: string, final: boolean) => {
-      if (failed || this.stopped || !this.hooks.matches(h)) return;
+      if (
+        failed ||
+        this.stopped ||
+        !this.hooks.matches(h) ||
+        (delegation && !delegation.permitted())
+      )
+        return;
       const message = { text, final, taskId: e.eventId, index: ++idx };
       sent += await this.output.route(h, message, () => !this.stopped, {
         event: e,
         feed: f,
-        check: async () => (await this.refresh(f, e))?.replyAvailable === true,
+        check: async () =>
+          (await this.refresh(f, e))?.replyAvailable === true &&
+          (!delegation || delegation.permitted()),
       });
     };
     const each = (text: string) => {
@@ -289,31 +342,71 @@ export class Worker {
       check(e.text.trim() || e.media.length, "empty_input");
       const prompt = await taskInput(e, e.text, this.manager.call, f.media, h.scope);
       if (!this.hooks.matches(h) || this.stopped) throw Error("stale_hook");
+      if (queued.delegated)
+        delegation = this.delegation?.open(h, e, () => this.live(f, e), queued.delegated);
+      const refusal = this.delegation && !delegation ? unapprovedReport(e) : undefined;
       try {
-        if (this.manager.candidate(e).id === h.id)
-          this.active.set(e.eventId, { hook: h, feed: f, input: e, grants: new CurrentGrants() });
+        if (
+          queued.rotation &&
+          !refusal &&
+          (!delegation || e.kind === "private") &&
+          this.manager.candidate(e).id === h.id
+        ) {
+          const generation = this.manager.rotationGrant(e, h);
+          if (generation === queued.rotation)
+            this.active.set(e.eventId, {
+              hook: h,
+              feed: f,
+              input: e,
+              generation,
+              grants: new CurrentGrants(),
+            });
+        }
       } catch {
         /* A normal Task needs no control grant. */
       }
       failure = "task_failed";
       const a = this.active.get(e.eventId);
+      // A DM controller may also be a steward. The first native approval
+      // owns this Task, so two concurrent calls cannot combine roles.
+      type Role = "current" | "delegated";
+      let role: Role | undefined,
+        approving = false;
+      const use = async (kind: Role, grant: () => Promise<boolean>) => {
+        if (approving || (role && role !== kind)) return false;
+        approving = true;
+        try {
+          if (!(await grant())) return false;
+          role = kind;
+          return true;
+        } finally {
+          approving = false;
+        }
+      };
       this.activity.record("task_attempted", h, this.now());
       const result = await this.run({
         ...this.manager.target,
         sessionId: h.session,
         ...prompt,
         ...(policy.emit === "each" ? { onPublicText: each } : {}),
+        ...(delegation
+          ? {
+              approveDelegatedAction: (action: DelegatedAction) =>
+                use("delegated", () => delegation!.approve(action)),
+            }
+          : {}),
         ...(a?.hook.id === h.id
           ? {
-              approveCurrentRotation: (id: string) => this.approve(a, id),
+              approveCurrentRotation: (id: string) => use("current", () => this.approve(a, id)),
               approveCurrentAction: (action: CurrentAction) =>
-                this.approve(a, action.event, action),
+                use("current", () => this.approve(a, action.event, action)),
             }
           : {}),
       });
       // Close the delegation window before resolving a late reply. A command
       // already submitted by this Task must settle before the version check.
       accepting = false;
+      delegation?.close();
       if (this.active.get(e.eventId)?.hook.id === h.id) this.active.delete(e.eventId);
       await this.rotating.get(e.eventId);
       await tail;
@@ -325,15 +418,16 @@ export class Worker {
       const fresh = await this.refresh(f, e);
       if (
         !a?.grants.replying &&
+        !delegation?.sent() &&
         policy.emit === "final" &&
         fresh?.replyAvailable &&
         this.hooks.matches(h)
       ) {
         failure = "reply_unconfirmed";
-        await publish(result.text, true);
+        await publish(delegation?.summary() ?? refusal ?? result.text, true);
       }
-      this.hooks.finish(h, e.eventId, !!fresh, false);
-      if (sent || a?.sent) return;
+      this.hooks.finish(h, e.eventId, !!fresh, false, !fresh || this.stopped);
+      if (sent || a?.sent || delegation?.sent()) return;
       if (a?.grants.replying) this.record("agent_reply_unconfirmed", h);
       else if (!fresh) this.record("input_expired", h);
       else if (!this.hooks.matches(h)) this.record("stale_hook", h);
@@ -343,7 +437,7 @@ export class Worker {
       accepting = false;
       failed = true;
       await tail;
-      this.hooks.finish(h, e.eventId, false);
+      this.hooks.finish(h, e.eventId, false, false, this.stopped);
       if (
         failure === "task_failed" &&
         err instanceof Error &&
@@ -352,13 +446,20 @@ export class Worker {
         failure = err.message;
       this.record(failure, h);
     } finally {
+      delegation?.dispose();
       if (this.active.get(e.eventId)?.hook.id === h.id) this.active.delete(e.eventId);
     }
   }
   private task(h: Hook, f: Feed, e: Input) {
+    // Another group may occupy this Session while the owner replaces a
+    // grant. Capture absence too: a queued request cannot acquire a role.
+    const queued = {
+      rotation: this.manager.rotationGrant(e, h),
+      delegated: this.delegation?.authority(h, e),
+    };
     const previous = this.sessions.get(h.session) ?? Promise.resolve();
     const next = previous
-      .then(() => this.execute(h, f, e))
+      .then(() => this.execute(h, f, e, queued))
       .catch(() => this.record("input_unavailable", h));
     this.sessions.set(h.session, next);
     return next.finally(() => {
@@ -393,12 +494,36 @@ export class Worker {
     // queued turn. An observer's copy cannot invoke the Task Hook a second time.
     const e = busy ? pending[1] : head;
     if (!e) return;
-    if (this.resolveCommand(e.text) === "hook.rotate.current") {
-      await this.control(f, e);
+    const rotate = !e.control && this.resolveCommand(e.text) === "hook.rotate.current";
+    if (busy && !e.control && !rotate) return;
+    const sources = group.filter((h) => admitted(h, e));
+    this.hooks.received(e.eventId, sources);
+    const acknowledge = async () => {
       await this.ack(f, e);
+      this.hooks.acknowledged(e.eventId, sources);
+    };
+    if (e.control) {
+      // Never allow a challenge, including malformed or stale proof, to
+      // provision a Session, enter a prompt, or appear in observations.
+      if (f.controls && e.control.op === "pair" && (await this.live(f, e))) {
+        const ok = this.hooks.identity.accept(this.manager.lease, e);
+        this.audit(ok ? "pair_verified" : "pair_refused");
+      } else if (f.controls && e.control.op === "confirm" && this.delegation) {
+        try {
+          const changed = await this.delegation.proposals.confirm(e, () => this.live(f, e));
+          for (const h of changed) this.record("change_committed", h);
+        } catch {
+          this.audit("control_refused");
+        }
+      } else this.audit("control_refused");
+      await acknowledge();
       return;
     }
-    if (busy) return;
+    if (rotate) {
+      await this.control(f, e);
+      await acknowledge();
+      return;
+    }
     const work = async () => {
       if (!e.self) {
         // Provision in the same delivery, before resolving the Task list.
@@ -419,15 +544,31 @@ export class Worker {
             this.report("allocation_unconfirmed", slot);
           }
         }
+        const activeHooks = this.hooks
+          .list()
+          .filter((h) => h.key === f.key && h.on === f.match && admitted(h, e));
+        if (activeHooks.length) {
+          this.hooks.history.record({
+            scopeKey: f.key,
+            eventId: e.eventId,
+            platform: e.platform ?? "unknown",
+            kind: e.kind === "private" ? "private" : "group",
+            sender: e.sender,
+            text: e.text,
+            media: e.media,
+            mentioned: e.mentioned,
+            receivedAt: this.now(),
+            control: e.control,
+          });
+        }
         const tasks: Promise<void>[] = [];
-        for (const h of this.hooks.list()) {
-          if (h.key !== f.key || h.on !== f.match || !admitted(h, e)) continue;
+        for (const h of activeHooks) {
           if (h.observe) this.remember(h, e);
           else tasks.push(this.task(h, f, e));
         }
         await Promise.all(tasks);
       }
-      await this.ack(f, e);
+      await acknowledge();
     };
     this.busy.set(f.subscription, {
       deliveryId: e.deliveryId,

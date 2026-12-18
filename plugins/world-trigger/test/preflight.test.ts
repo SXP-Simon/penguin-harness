@@ -16,8 +16,18 @@ test("preflight rejects wrong endpoint, protocol and missing feature before work
     expect(params.redirect).toBe("error");
     const { action, params: body } = JSON.parse(String(params.body));
     expect(action).toBe("protocol");
+    if (body.major === 1) expect(body.required).toContain("inbox.controls");
     return Response.json(
-      { simulated, data: { major, simulated, features: missing ? ["scopes"] : body.required } },
+      {
+        simulated,
+        data: {
+          major,
+          simulated,
+          features: missing
+            ? body.required.filter((f: string) => f !== "inbox.controls")
+            : body.required,
+        },
+      },
       { status },
     );
   });

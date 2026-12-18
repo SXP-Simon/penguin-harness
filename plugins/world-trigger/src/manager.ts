@@ -3,6 +3,7 @@ import { check, delivery, digest, identifier, scopeIdentity } from "./delivery.j
 import { Hooks, pathOf, cursor, type Cursor, type Hook, type Mode } from "./hooks.js";
 import { world, type Call } from "./dispatch.js";
 import { accountCatalog } from "./account-plan.js";
+import type { PairRequest } from "./identity.js";
 import type { AccountEdit, Pending } from "./accounts.js";
 import { limits, originAllowed, type OutputResource, type Presentation } from "./output-policy.js";
 
@@ -19,11 +20,18 @@ export type SetHook = Presentation & {
   shareContext?: boolean;
 };
 export type Receipt = { subscription: string; consumer: string };
-export type Feed = Receipt & { key: string; on: string; match: Mode; media: boolean };
+export type Feed = Receipt & {
+  controls?: true;
+  key: string;
+  on: string;
+  match: Mode;
+  media: boolean;
+};
 type Resource = OutputResource & {
+  exclusive?: boolean;
   autoSession?: boolean;
   on: string;
-  channel: { kind: "private" | "group" };
+  channel: { platform: string; bot: string; kind: "private" | "group" };
   key: string;
   events: Mode[];
   reply?: Receipt;
@@ -34,6 +42,8 @@ export type Input = ReturnType<typeof delivery> & {
   cursor: Cursor;
   replyAvailable: boolean;
   text: string;
+  platform?: string;
+  control?: { op: "pair" | "confirm"; proof: string };
   original: boolean;
   canRotate: boolean;
 };
@@ -44,7 +54,21 @@ export function admitted(h: Pick<Hook, "after">, e: Input) {
 
 export function incoming(raw: unknown, feed: Feed): Input {
   const e = delivery(raw);
-  const { event } = raw as { event: { text: string; original?: boolean; canRotate?: boolean } };
+  const { event, control } = raw as {
+    event: { channel: { platform: string }; text: string; original?: boolean; canRotate?: boolean };
+    control?: Input["control"];
+  };
+  if (control !== undefined)
+    check(
+      control &&
+        (control.op === "pair" || control.op === "confirm") &&
+        typeof control.proof === "string" &&
+        /^[a-f0-9]{64}$/.test(control.proof) &&
+        Object.keys(control).length === 2 &&
+        event.text === "" &&
+        event.channel.platform === "qq",
+      "invalid_control",
+    );
   check(
     e.key === feed.key && e.subscription === feed.subscription && e.consumer === feed.consumer,
     "wrong_source",
@@ -52,6 +76,8 @@ export function incoming(raw: unknown, feed: Feed): Input {
   check(feed.match !== "mention" || e.mentioned, "missing_mention");
   return {
     ...e,
+    platform: event.channel.platform,
+    ...(control ? { control } : {}),
     cursor: cursor((raw as { cursor: unknown }).cursor),
     replyAvailable: (raw as { replyAvailable?: boolean }).replyAvailable === true,
     text: event.text,
@@ -70,7 +96,7 @@ export function positive(version: unknown): number {
 export class Manager {
   private enrolling = 0;
   private readonly leases = new Map<string, Feed>();
-  private get lease() {
+  get lease() {
     const { projectId, agentId, workspace } = this.target;
     return digest(["penguin-im", projectId, agentId, workspace]);
   }
@@ -82,6 +108,54 @@ export class Manager {
     private readonly create?: CliCommandContext["createIMSession"],
   ) {
     this.hooks.accounts.checkOwner(this.lease);
+  }
+  private async pairScopes(names: string[]) {
+    const rows = await Promise.all(
+      [...new Set(names)].map(async (name) => {
+        const h = this.hooks.get(identifier(name));
+        check(h, "missing_hook");
+        const row = await this.binding(h);
+        check(
+          row.channel.platform === "qq" &&
+            row.exclusive === true &&
+            h.on !== "none" &&
+            row.events.includes(h.on),
+          "not_qq_input",
+        );
+        return { row, h };
+      }),
+    );
+    check(new Set(rows.map(({ row }) => row.channel.bot)).size === 1, "different_account");
+    return rows[0]!;
+  }
+  async beginPair(p: PairRequest) {
+    check(
+      !p.targets ||
+        (Array.isArray(p.targets) &&
+          p.targets.length <= 8 &&
+          p.targets.every(
+            (t) =>
+              t &&
+              typeof t === "object" &&
+              Object.keys(t).length === 2 &&
+              positive(t.version) &&
+              identifier(t.name),
+          )),
+      "invalid_targets",
+    );
+    positive(p.version);
+    await this.pairScopes([p.name, ...(p.targets ?? []).map((t) => t.name)]);
+    return this.hooks.identity.begin(this.lease, p);
+  }
+  async confirmPair(id: string, sender: string) {
+    const pending = this.hooks.identity.pending(this.lease).find((x) => x.id === identifier(id));
+    check(pending?.sender && pending.sender === sender, "pair_unverified");
+    const { row, h } = await this.pairScopes([pending.name, ...pending.targets]);
+    check(h.on !== "none", "not_qq_input");
+    // Include events still in the Receiver, even those outside the pending
+    // page or received between the challenge and the owner's decision.
+    const after = await this.subscribe(this.feed(row, h.on, h.back));
+    return this.hooks.identity.confirm(this.lease, id, sender, after);
   }
   async preview(account: string) {
     return this.hooks.accounts.preview(
@@ -181,12 +255,25 @@ export class Manager {
     );
     const consumer = identifier(owner?.consumer ?? "penguin");
     const media = row.media?.consumer === consumer && row.media?.subscription === subscription;
-    return { key: row.key, on: row.on, subscription, consumer, match, media };
+    const controls =
+      row.channel.platform === "qq" &&
+      row.exclusive === true &&
+      (row.channel.kind === "private" || match === "mention");
+    return {
+      key: row.key,
+      on: row.on,
+      subscription,
+      consumer,
+      match,
+      media,
+      ...(controls ? { controls: true as const } : {}),
+    };
   }
   async subscribe(f: Feed) {
     const { subscription, consumer, on, match } = f;
     const result = (await this.call("subscriptions.create", {
       checkpoint: true,
+      ...(f.controls ? { controls: true } : {}),
       lease: this.lease,
       subscription,
       consumer,
@@ -280,6 +367,55 @@ export class Manager {
       o.shareContext,
     );
   }
+  async switchGroup(
+    targets: Hook[],
+    mode: "share" | "split",
+    eligible: () => Promise<boolean>,
+    current: () => boolean,
+    receipt: { event: string; generation: string },
+  ) {
+    const create = this.create;
+    check(create && targets.length >= 2 && targets.length <= 8, "allocation_host_required");
+    check(mode === "share" || mode === "split", "invalid_group_change");
+    const verify = async () => check((await eligible()) && current(), "stale_proposal");
+    const feed = async (h: Hook) => {
+      check(h.kind === "group" && !h.observe && h.on !== "none", "not_group_input");
+      const row = await this.binding(h);
+      check(
+        row.channel.platform === "qq" &&
+          row.exclusive === true &&
+          h.scope === row.on &&
+          row.channel.kind === "group",
+        "changed_scope",
+      );
+      return this.feed(row, h.on, h.back);
+    };
+    await verify();
+    for (const h of targets) await feed(h);
+    await verify();
+    this.hooks.beginGroupChange(receipt.event, current);
+    try {
+      const sessions: string[] = [];
+      for (let i = 0; i < targets.length; i++) {
+        await verify();
+        const next =
+          mode === "share" && sessions.length
+            ? sessions[0]!
+            : identifier((await create(this.target)).sessionId);
+        sessions.push(next);
+        await verify();
+      }
+      const cursors: Cursor[] = [];
+      for (const h of targets) {
+        cursors.push(await this.subscribe(await feed(h)));
+        await verify();
+      }
+      return this.hooks.switchGroup(targets, sessions, cursors, { ...receipt, mode }, current);
+    } catch (error) {
+      this.hooks.failGroupChange(receipt.event);
+      throw error;
+    }
+  }
   async rotate(name: string, version: number) {
     const output = this.hooks.get(identifier(name))?.on === "none";
     return this.hooks.rotate(
@@ -296,10 +432,10 @@ export class Manager {
     (await this.session({ ...this.target, sessionId, rotate: true })).sessionId;
   // Input comes only from an authenticated pending delivery. Never select
   // by most recent Session, text, alias or a caller-supplied Hook name.
-  candidate(input: Input): Hook {
+  direct(input: Input): Hook {
     check(
       input.original &&
-        input.canRotate &&
+        !input.control &&
         !input.self &&
         !input.media.length &&
         (input.kind === "private" || input.mentioned),
@@ -318,19 +454,45 @@ export class Manager {
     check(targets.length === 1, "ambiguous_current");
     return targets[0]!;
   }
-  async rotateCurrent(input: Input, selected: Hook, admitted: () => Promise<boolean>) {
-    if (selected.managedBy) await this.binding(selected);
+  rotationGrant(input: Input, h: Hook) {
+    return input.canRotate
+      ? "controller"
+      : this.hooks.identity.token(this.lease, input, "rotate", [h]);
+  }
+  candidate(input: Input) {
+    const h = this.direct(input);
+    check(this.rotationGrant(input, h), "control_denied");
+    return h;
+  }
+  async rotateCurrent(
+    input: Input,
+    selected: Hook,
+    admitted: () => Promise<boolean>,
+    expected?: string,
+  ) {
+    const permit = this.rotationGrant(input, selected);
+    check(permit && (!expected || permit === expected), "control_denied");
+    const verifySource = async () => {
+      if (permit !== "controller")
+        check((await this.binding(selected)).exclusive === true, "control_denied");
+      else if (selected.managedBy) await this.binding(selected);
+    };
+    await verifySource();
     const live = () => {
       const h = this.candidate(input);
-      return h.id === selected.id && h.version === selected.version;
+      return (
+        h.id === selected.id &&
+        h.version === selected.version &&
+        permit === this.rotationGrant(input, h)
+      );
     };
-    check(live() && (await admitted()), "stale_hook");
+    check(live() && (await admitted()) && live(), "stale_hook");
     return this.hooks.rotate(
       selected.name,
       selected.version,
       async (session) => {
         const id = await this.allocate(session);
-        if (selected.managedBy) await this.binding(selected);
+        await verifySource();
         check(await admitted(), "expired_event");
         return id;
       },

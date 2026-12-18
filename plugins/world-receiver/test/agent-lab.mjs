@@ -31,10 +31,18 @@ export async function agentLab(
   world,
   trigger,
   run,
-  { conversation = false, offline = false, offlinePort = 1, pairedServer = false } = {},
+  {
+    conversation = false,
+    delegated = false,
+    offline = false,
+    offlinePort = 1,
+    offlineToken = "offline-only",
+    pairedServer = false,
+  } = {},
 ) {
+  assert.ok(!delegated || (offline && !conversation), "delegated lab needs a loopback model");
   assert.ok(Number.isSafeInteger(offlinePort) && offlinePort > 0 && offlinePort < 65536);
-  const source = process.env.WORLD_TEST_PROJECT;
+  const source = offline ? undefined : process.env.WORLD_TEST_PROJECT;
   assert.ok(
     world && trigger && (offline || source),
     "Provide trusted World and Trigger paths and opt in with WORLD_TEST_PROJECT (project TOML path)",
@@ -47,7 +55,7 @@ export async function agentLab(
           world_test: {
             base_url: "http://127.0.0.1:" + offlinePort + "/v1",
             client_type: "openai-chat",
-            api_key: "offline-only",
+            api_key: offlineToken,
           },
         },
         models: [{ provider: "world_test", model_id: "offline", context_window: 8192 }],
@@ -74,9 +82,20 @@ export async function agentLab(
     agentId = "world_test";
   const project = join(home, "projects", projectId);
   const agent = join(project, "agents", agentId, "agent_state");
-  const tool = resolve(world, "src/agent.mjs"),
+  const portable = process.env.WORLD_TEST_PORTABLE;
+  const packageVersion = portable
+    ? JSON.parse(await readFile(join(portable, "package.json"), "utf8")).version
+    : undefined;
+  if (portable) assert.ok(offline && pairedServer && !process.env.WORLD_TEST_RECEIVER);
+  const tool = portable
+      ? resolve(portable, "local-world/agent.mjs")
+      : resolve(world, "src/agent.mjs"),
     token = secret();
-  const profile = conversation ? { WORLD_AGENT_PROFILE: "conversation" } : {};
+  const profile = delegated
+    ? { WORLD_AGENT_PROFILE: "delegated" }
+    : conversation
+      ? { WORLD_AGENT_PROFILE: "conversation" }
+      : {};
   const record = {
     name: "world",
     config: {
@@ -87,13 +106,14 @@ export async function agentLab(
   };
   const hostEnv = {
     ...profile,
+    ...(delegated ? { PENGUIN_IM_DELEGATED: "1" } : {}),
     PENGUIN_HOME: home,
     PORT,
     WORLD_HOOK_PORT,
     WORLD_HOOK_TOKEN: secret(),
-    WORLD_AGENT_ENTRY: tool,
+    ...(portable ? {} : { WORLD_AGENT_ENTRY: tool }),
     WORLD_AGENT_TOKEN: token,
-    PENGUIN_WORLD_CLI: resolve(trigger, "packages/cli/dist/penguin.js"),
+    ...(portable ? {} : { PENGUIN_WORLD_CLI: resolve(trigger, "packages/cli/dist/penguin.js") }),
     PENGUIN_WORLD_HOOK: JSON.stringify({
       projectId,
       agentId,
@@ -183,8 +203,26 @@ export async function agentLab(
     const chat = await create(),
       study = await create();
     assert.ok(chat && study && chat !== study);
+    if (portable) {
+      assert.ok(
+        !process.env.PENGUIN_WORLD_CLI &&
+          !process.env.PENGUIN_CLI_ENTRY &&
+          !process.env.WORLD_AGENT_ENTRY,
+        "ambient tool path",
+      );
+    }
     Object.assign(process.env, hostEnv);
-    await run({ chat, study, history, hook: (p) => invokeHost(p, hostEnv), api, create });
+    // Keep operator requests separate from the Agent and its enrollment.
+    const owner = { WORLD_HOOK_PORT, WORLD_HOOK_TOKEN: hostEnv.WORLD_HOOK_TOKEN };
+    await run({
+      chat,
+      study,
+      history,
+      packageVersion,
+      hook: (p) => invokeHost(p, owner),
+      api,
+      create,
+    });
   } finally {
     for (const [k, v] of prior)
       if (v === undefined) delete process.env[k];

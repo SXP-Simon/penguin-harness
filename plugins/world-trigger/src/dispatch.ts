@@ -43,7 +43,13 @@ async function contact(action: string, params: object) {
 export async function preflight(mode: string | undefined) {
   if (mode === undefined) return;
   check(mode === "live" || mode === "demo", "invalid_world_mode");
-  const required = ["scopes", "inbox.lease", "origin.reply", "accounts.autoSession"];
+  const required = [
+    "scopes",
+    "inbox.lease",
+    "inbox.controls",
+    "origin.reply",
+    "accounts.autoSession",
+  ];
   const packet = await contact("protocol", { major: 1, required });
   const data = packet.data as { major?: number; simulated?: boolean; features?: string[] };
   check(

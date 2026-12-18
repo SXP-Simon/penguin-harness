@@ -1,3 +1,4 @@
+import type { PairRequest } from "./identity.js";
 import { createServer } from "node:http";
 import { check, identifier } from "./delivery.js";
 import { positive, type SetHook } from "./manager.js";
@@ -5,6 +6,23 @@ import type { Worker } from "./worker.js";
 import type { AccountEdit } from "./accounts.js";
 
 export type Request =
+  | { op: "artifact.ls" }
+  | ({ op: "artifact.approve" } & import("./delegation.js").FileSelection)
+  | { op: "binding.health" }
+  | { op: "history.policy.get"; scopeKey: string }
+  | {
+      op: "history.policy.set";
+      scopeKey: string;
+      retain: boolean;
+      maxMessages?: number;
+      ttlMs?: number;
+    }
+  | { op: "history.query"; scopeKey: string; limit?: number; sinceMs?: number }
+  | { op: "history.purge"; scopeKey: string; resetPolicy?: boolean }
+  | ({ op: "identity.begin" } & PairRequest)
+  | { op: "identity.ls" | "identity.pending" }
+  | { op: "identity.confirm"; id: string; sender: string }
+  | { op: "identity.revoke"; id: string }
   | { op: "account.ls"; account?: string }
   | ({ op: "account.set" } & AccountEdit)
   | { op: "account.pause" | "account.resume"; name: string; version: number; key: string }
@@ -38,7 +56,12 @@ export function controls(
   grants: Record<string, string> = {},
   agent?: string,
   conversation = false,
+  workerVersion?: string,
 ) {
+  check(
+    workerVersion === undefined || /^[0-9a-zA-Z._-]{1,120}$/.test(workerVersion),
+    "invalid_worker_version",
+  );
   secret(admin);
   const serviceTokens = new Set([process.env.WORLD_TOKEN, process.env.PENGUIN_API_TOKEN]);
   check(!serviceTokens.has(admin), "separate_service_tokens");
@@ -83,7 +106,16 @@ export function controls(
       if (!p.messages)
         return rows.map((h) => {
           const row = worker.watches?.describe(h) ?? h;
-          return p.status ? { ...row, activity: worker.activity.read(h) } : row;
+          // A grant may be gone while its shared Session is still mounted.
+          // Expose only the fence on this already-authorized row. Aggregate
+          // health cannot identify which window should offer a fresh Session.
+          return p.status
+            ? {
+                ...row,
+                activity: worker.activity.read(h),
+                contextBlocked: manager.hooks.blocked(h.session),
+              }
+            : row;
         });
       check(filter.session, "session_required");
       return rows.map((h) =>
@@ -102,6 +134,58 @@ export function controls(
         "unexpected_option",
       );
     switch (p.op) {
+      case "artifact.ls":
+        only();
+        check(worker.delegation, "delegation_disabled");
+        return worker.delegation.pending();
+      case "artifact.approve":
+        only("event", "name", "version", "sender", "path");
+        check(worker.delegation, "delegation_disabled");
+        return worker.delegation.approveFile(p);
+      case "binding.health":
+        only();
+        return workerVersion ? { ...(await worker.health()), workerVersion } : worker.health();
+      case "history.policy.get":
+        only("scopeKey");
+        return manager.hooks.history.getPolicy(p.scopeKey);
+      case "history.policy.set":
+        only("scopeKey", "retain", "maxMessages", "ttlMs");
+        return manager.hooks.history.setPolicy(p.scopeKey, {
+          retain: p.retain,
+          maxMessages: p.maxMessages,
+          ttlMs: p.ttlMs,
+        });
+      case "history.query":
+        only("scopeKey", "limit", "sinceMs");
+        return manager.hooks.history.queryLocalHistory({
+          scopeKey: p.scopeKey,
+          limit: p.limit,
+          sinceMs: p.sinceMs,
+        });
+      case "history.purge":
+        only("scopeKey", "resetPolicy");
+        check(
+          p.resetPolicy === undefined || typeof p.resetPolicy === "boolean",
+          "invalid_reset_policy",
+        );
+        return manager.hooks.history.purgeLocalHistory(p.scopeKey, {
+          resetPolicy: p.resetPolicy === true,
+        });
+      case "identity.begin":
+        only("name", "role", "targets", "version", "sender");
+        return manager.beginPair(p);
+      case "identity.confirm":
+        only("id", "sender");
+        return manager.confirmPair(identifier(p.id), p.sender);
+      case "identity.ls":
+        only();
+        return manager.hooks.identity.list(manager.lease);
+      case "identity.pending":
+        only();
+        return manager.hooks.identity.pending(manager.lease);
+      case "identity.revoke":
+        only("id");
+        return { revoked: manager.hooks.identity.revoke(manager.lease, identifier(p.id)) };
       case "account.ls":
         only("account");
         return p.account === undefined
@@ -180,10 +264,12 @@ export function controls(
     const current =
       conversation && req.url === "/v1/current" && agent !== undefined && key === agent;
     const tool = agent !== undefined && key === agent && (req.url === "/v1/hook" || current);
+    const owner = key === admin && req.url === "/v4/hook";
     const account = key === admin && req.url === "/v3/hook";
     if (
       req.method !== "POST" ||
-      (!account &&
+      (!owner &&
+        !account &&
         !current &&
         req.url !== "/v1/hook" &&
         req.url !== "/im/hook" &&
@@ -202,6 +288,15 @@ export function controls(
         parts.push(part);
       }
       const input = JSON.parse(Buffer.concat(parts).toString());
+      if (!tool)
+        check(
+          (typeof input?.op === "string" &&
+            (input.op.startsWith("identity.") ||
+              input.op.startsWith("artifact.") ||
+              input.op.startsWith("history.") ||
+              input.op === "binding.health")) === owner,
+          "unknown_operation",
+        );
       if (!tool)
         check(
           (typeof input?.op === "string" && input.op.startsWith("account.")) === account,
@@ -253,7 +348,17 @@ export async function request(
         input.emit !== undefined ||
         input.markdown !== undefined ||
         input.split !== undefined));
-  const path = input.op.startsWith("account.") ? "/v3/hook" : v2 ? "/v2/hook" : "/im/hook";
+  const path =
+    input.op.startsWith("identity.") ||
+    input.op.startsWith("artifact.") ||
+    input.op.startsWith("history.") ||
+    input.op === "binding.health"
+      ? "/v4/hook"
+      : input.op.startsWith("account.")
+        ? "/v3/hook"
+        : v2
+          ? "/v2/hook"
+          : "/im/hook";
   const res = await fetch("http://127.0.0.1:" + port + path, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: "Bearer " + token },
