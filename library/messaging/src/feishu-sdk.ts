@@ -842,26 +842,58 @@ export function createLarkSdk(opts: LarkSdkOpts = {}): FeishuSdk {
       const lark = await load();
       const dispatcher = new lark.EventDispatcher({}).register({
         "im.message.receive_v1": async (data) => {
-          const mentions = data.message.mentions?.map((m) => ({
-            key: m.key,
-            name: m.name,
-            ...(m.id?.open_id !== undefined ? { openId: m.id.open_id } : {}),
-          }));
+          const message = data?.message;
+          if (!message || typeof message.chat_id !== "string" || typeof message.message_id !== "string")
+            return;
+          const mentions = Array.isArray(message.mentions)
+            ? message.mentions
+                .filter(
+                  (m): m is NonNullable<typeof message.mentions>[number] =>
+                    m !== null &&
+                    typeof m === "object" &&
+                    typeof m.key === "string" &&
+                    typeof m.name === "string",
+                )
+                .map((m) => ({
+                  key: m.key,
+                  name: m.name,
+                  ...(typeof m.id?.open_id === "string" && m.id.open_id !== ""
+                    ? { openId: m.id.open_id }
+                    : {}),
+                }))
+            : undefined;
           const senderId = data.sender?.sender_id?.open_id;
+          const tenantKey = data.tenant_key || data.sender?.tenant_key;
+          const threadId =
+            typeof message.thread_id === "string" && message.thread_id.trim() !== ""
+              ? message.thread_id
+              : undefined;
+          const rootId =
+            typeof message.root_id === "string" && message.root_id.trim() !== ""
+              ? message.root_id
+              : undefined;
+          const parentId =
+            typeof message.parent_id === "string" && message.parent_id.trim() !== ""
+              ? message.parent_id
+              : undefined;
           await handlers.onMessage({
-            ...(data.app_id ? { appId: data.app_id } : {}),
-            ...(data.tenant_key ? { tenantKey: data.tenant_key } : {}),
-            ...(data.sender?.sender_type ? { senderType: data.sender.sender_type } : {}),
-            ...(data.message.thread_id !== undefined ? { threadId: data.message.thread_id } : {}),
-            ...(data.message.root_id !== undefined ? { rootId: data.message.root_id } : {}),
-            ...(data.message.parent_id !== undefined ? { parentId: data.message.parent_id } : {}),
-            chatId: data.message.chat_id,
-            chatType: data.message.chat_type,
-            messageId: data.message.message_id,
-            messageType: data.message.message_type,
-            content: data.message.content,
+            ...(typeof data.app_id === "string" && data.app_id !== ""
+              ? { appId: data.app_id }
+              : {}),
+            ...(typeof tenantKey === "string" && tenantKey !== "" ? { tenantKey } : {}),
+            ...(typeof data.sender?.sender_type === "string" && data.sender.sender_type !== ""
+              ? { senderType: data.sender.sender_type }
+              : {}),
+            ...(threadId !== undefined ? { threadId } : {}),
+            ...(rootId !== undefined ? { rootId } : {}),
+            ...(parentId !== undefined ? { parentId } : {}),
+            chatId: message.chat_id,
+            chatType: typeof message.chat_type === "string" ? message.chat_type : "",
+            messageId: message.message_id,
+            messageType: typeof message.message_type === "string" ? message.message_type : "",
+            content: typeof message.content === "string" ? message.content : "",
             ...(mentions !== undefined ? { mentions } : {}),
-            ...(senderId !== undefined && senderId !== "" ? { senderId } : {}),
+            ...(typeof senderId === "string" && senderId !== "" ? { senderId } : {}),
           });
         },
       });

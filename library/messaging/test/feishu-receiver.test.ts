@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  inspectFeishuInboundEvent,
+  normalizeFeishuInboundEvent,
   withFeishuReceivers,
+  type FeishuInboundDiagnostic,
   type FeishuObserver,
   type FeishuGatewayReceiver,
 } from "../src/feishu-receiver.js";
@@ -124,5 +127,218 @@ describe("Feishu receiver contribution", () => {
     conn.close();
     await new Promise((resolve) => setImmediate(resolve));
     expect(observer.onReady).not.toHaveBeenCalled();
+  });
+
+  it("preserves threadId, rootId and parentId metadata on topic replies without crashing", async () => {
+    const { sdk, observer, legacy, owner, events } = fixture();
+    const diagnostics: FeishuInboundDiagnostic[] = [];
+    observer.onDiagnostic = (d) => diagnostics.push(d);
+    const conn = await withFeishuReceivers(sdk, [owner]).connect(creds, legacy);
+    const topicReply: FeishuInboundEvent = {
+      appId: creds.appId,
+      tenantKey: "tenant_live",
+      senderType: "user",
+      chatId: "chat",
+      chatType: "group",
+      messageId: "om_topic_1",
+      threadId: "omt_42",
+      rootId: "om_root_42",
+      parentId: "om_parent_41",
+      messageType: "text",
+      content: JSON.stringify({ text: "@_user_1 hello topic" }),
+      mentions: [{ key: "@_user_1", name: "Bot", openId: "ou_bot" }],
+    };
+    await events().onMessage(topicReply);
+    expect(observer.onMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        threadId: "omt_42",
+        rootId: "om_root_42",
+        parentId: "om_parent_41",
+        chatId: "chat",
+        messageId: "om_topic_1",
+      }),
+    );
+    expect(legacy.onMessage).not.toHaveBeenCalled();
+    expect(diagnostics).toEqual([]);
+    conn.close();
+  });
+
+  it("emits structured diagnostics for owned non-text message types without crashing or leaking to legacy", async () => {
+    const { sdk, observer, legacy, owner, events } = fixture();
+    const diagnostics: FeishuInboundDiagnostic[] = [];
+    observer.onDiagnostic = (d) => diagnostics.push(d);
+    const conn = await withFeishuReceivers(sdk, [owner]).connect(creds, legacy);
+
+    const samples: FeishuInboundEvent[] = [
+      {
+        chatId: "chat",
+        chatType: "group",
+        messageId: "om_img",
+        messageType: "image",
+        content: JSON.stringify({ image_key: "img_v3_123" }),
+      },
+      {
+        chatId: "chat",
+        chatType: "group",
+        messageId: "om_file",
+        messageType: "file",
+        content: JSON.stringify({ file_key: "file_v3_1", file_name: "report.pdf" }),
+      },
+      {
+        chatId: "chat",
+        chatType: "group",
+        messageId: "om_audio",
+        messageType: "audio",
+        content: JSON.stringify({ file_key: "audio_v3_1" }),
+      },
+      {
+        chatId: "chat",
+        chatType: "group",
+        messageId: "om_post",
+        messageType: "post",
+        content: JSON.stringify({
+          title: "Daily",
+          content: [
+            [
+              { tag: "text", text: "status" },
+              { tag: "img", image_key: "img_post_1" },
+            ],
+          ],
+          files: [{ file_key: "f1", file_name: "a.txt" }],
+        }),
+      },
+      {
+        chatId: "chat",
+        chatType: "group",
+        messageId: "om_card",
+        messageType: "interactive",
+        content: JSON.stringify({ header: { title: { content: "Card Title" } } }),
+      },
+    ];
+
+    for (const sample of samples) {
+      await events().onMessage(sample);
+    }
+
+    expect(legacy.onMessage).not.toHaveBeenCalled();
+    expect(observer.onMessage).toHaveBeenCalledTimes(samples.length);
+    expect(diagnostics).toMatchObject([
+      {
+        kind: "non_text",
+        messageType: "image",
+        supportedByWorldText: false,
+        media: { imageKey: "img_v3_123" },
+      },
+      {
+        kind: "non_text",
+        messageType: "file",
+        supportedByWorldText: false,
+        media: { fileKey: "file_v3_1", fileName: "report.pdf" },
+      },
+      {
+        kind: "non_text",
+        messageType: "audio",
+        supportedByWorldText: false,
+        media: { audioKey: "audio_v3_1" },
+      },
+      {
+        kind: "non_text",
+        messageType: "post",
+        supportedByWorldText: false,
+        media: { imageCount: 1, fileCount: 1 },
+      },
+      {
+        kind: "non_text",
+        messageType: "interactive",
+        supportedByWorldText: false,
+        media: { hasCardTitle: true },
+      },
+    ]);
+
+    // Unowned non-text events still pass through to legacy bridge untouched.
+    await events().onMessage({ ...samples[0]!, chatId: "unmanaged_chat" });
+    expect(legacy.onMessage).toHaveBeenCalledOnce();
+    conn.close();
+  });
+
+  it("tolerates missing optional fields, malformed JSON, and observer exceptions gracefully", async () => {
+    const { sdk, observer, legacy, owner, events } = fixture();
+    const diagnostics: FeishuInboundDiagnostic[] = [];
+    observer.onDiagnostic = (d) => diagnostics.push(d);
+    const conn = await withFeishuReceivers(sdk, [owner]).connect(creds, legacy);
+
+    // Partial live payload missing optional fields & carrying invalid JSON content.
+    await events().onMessage({
+      chatId: "chat",
+      chatType: "group",
+      messageId: "om_partial",
+      messageType: "text",
+      content: "{broken-json",
+      threadId: "   ",
+      mentions: [
+        null as unknown as NonNullable<FeishuInboundEvent["mentions"]>[number],
+        { key: "@_user_1", name: "User" },
+      ],
+    });
+    expect(observer.onMessage).toHaveBeenCalledWith({
+      chatId: "chat",
+      chatType: "group",
+      messageId: "om_partial",
+      messageType: "text",
+      content: "{broken-json",
+      mentions: [{ key: "@_user_1", name: "User" }],
+    });
+    expect(diagnostics[0]).toMatchObject({
+      kind: "malformed",
+      messageType: "text",
+      reason: "invalid_text_content",
+      hasThreadId: false,
+    });
+
+    // Missing required fields (chatId/messageId) yields diagnostic and does not throw.
+    await events().onMessage({
+      chatId: "",
+      chatType: "group",
+      messageId: "",
+      messageType: "text",
+      content: "{}",
+    });
+    expect(diagnostics.at(-1)).toMatchObject({
+      kind: "malformed",
+      reason: "missing_required_fields",
+    });
+
+    // Observer throwing does not crash the SDK callback.
+    vi.mocked(observer.onMessage).mockImplementationOnce(() => {
+      throw new Error("boom");
+    });
+    await expect(
+      Promise.resolve(
+        events().onMessage({
+          chatId: "chat",
+          chatType: "group",
+          messageId: "om_throw",
+          messageType: "text",
+          content: JSON.stringify({ text: "hi" }),
+        }),
+      ),
+    ).resolves.toBeUndefined();
+    expect(diagnostics.at(-1)).toMatchObject({
+      kind: "malformed",
+      reason: "observer_rejected",
+    });
+
+    // Pure helpers tolerate null/garbage safely.
+    expect(normalizeFeishuInboundEvent(null)).toBeNull();
+    expect(
+      inspectFeishuInboundEvent({
+        chatId: "chat",
+        chatType: "group",
+        messageId: "m1",
+        messageType: "post",
+        content: "not-json",
+      }),
+    ).toMatchObject({ kind: "non_text", messageType: "post", reason: "malformed_post_content" });
+    conn.close();
   });
 });
