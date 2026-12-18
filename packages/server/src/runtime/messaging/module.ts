@@ -7,6 +7,7 @@
  */
 import { Bind, Component, Module, Provide, Use } from "@prismshadow/penguin-core/kernel";
 import type { Slot, ClassCtx } from "@prismshadow/penguin-core/kernel";
+import { registerHostToolsProvider } from "@prismshadow/penguin-core";
 import { Hono } from "hono";
 import type { Channels, Clock, Log, Paths } from "../../hmr/capabilities.js";
 import type { Machines } from "../../machines/service.js";
@@ -34,6 +35,10 @@ import {
 } from "@prismshadow/penguin-library-messaging/account-routes";
 import { worldRoutes } from "@prismshadow/penguin-library-messaging/world-routes";
 import { WorldLiveController } from "@prismshadow/penguin-library-messaging/world-live-controller";
+import {
+  createWorldAgentTools,
+  type WorldAgentToolsController,
+} from "@prismshadow/penguin-library-messaging/world-agent-tools";
 import type {
   MessagingBindings,
   MessagingHistory,
@@ -303,7 +308,20 @@ export class WorldMessagingModule {
     });
 
     await controller.start();
-    effect(() => controller.stop());
+    const unregisterTools = registerHostToolsProvider("messaging.world", (ctx) =>
+      createWorldAgentTools(
+        {
+          worldState: this.worldState,
+          messagingHistory: this.messagingHistory,
+          controller: controller as unknown as WorldAgentToolsController,
+        },
+        ctx,
+      ),
+    );
+    effect(() => {
+      unregisterTools();
+      controller.stop();
+    });
 
     this.worldRoutesGroup = worldRoutes({
       worldState: this.worldState,

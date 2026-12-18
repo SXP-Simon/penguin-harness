@@ -194,6 +194,10 @@
       "types": "./dist/wechat-scan.d.ts",
       "import": "./dist/wechat-scan.js"
     },
+    "./world-agent-tools": {
+      "types": "./dist/world-agent-tools.d.ts",
+      "import": "./dist/world-agent-tools.js"
+    },
     "./world-capabilities": {
       "types": "./dist/world-capabilities.d.ts",
       "import": "./dist/world-capabilities.js"

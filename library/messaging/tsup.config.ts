@@ -52,6 +52,7 @@ export default defineConfig({
     "src/wechat-connector.ts",
     "src/wechat-markdown.ts",
     "src/wechat-scan.ts",
+    "src/world-agent-tools.ts",
     "src/world-capabilities.ts",
     "src/world-live-controller.ts",
     "src/world-routes.ts",
