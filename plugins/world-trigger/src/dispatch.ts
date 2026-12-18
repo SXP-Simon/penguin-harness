@@ -19,7 +19,7 @@ type Options = {
 };
 export type Call = (action: string, params: object) => Promise<unknown>;
 
-export async function world(action: string, params: object) {
+async function contact(action: string, params: object) {
   const { WORLD_TOKEN: token, WORLD_PORT: port } = process.env;
   check(
     token && /^[a-zA-Z0-9_-]{32,128}$/.test(token) && port && /^\d{1,5}$/.test(port),
@@ -34,8 +34,31 @@ export async function world(action: string, params: object) {
     // Match World CLI's send deadline without extending ordinary inbox calls.
     signal: AbortSignal.timeout(action === "send" ? 30000 : 10000),
   });
-  check(res.ok, "world_request_failed");
-  const packet = (await res.json()) as { simulated: boolean; data: unknown };
+  check(res.ok, action === "protocol" ? "world_protocol_unavailable" : "world_request_failed");
+  return (await res.json()) as { simulated: boolean; data: unknown };
+}
+
+// A managed host can require a verified World endpoint before claiming a
+// platform. A simulation can exercise lifecycle, never take live deliveries.
+export async function preflight(mode: string | undefined) {
+  if (mode === undefined) return;
+  check(mode === "live" || mode === "demo", "invalid_world_mode");
+  const required = ["scopes", "inbox.lease", "origin.reply", "accounts.autoSession"];
+  const packet = await contact("protocol", { major: 1, required });
+  const data = packet.data as { major?: number; simulated?: boolean; features?: string[] };
+  check(
+    data?.major === 1 &&
+      packet.simulated === (mode === "demo") &&
+      data.simulated === packet.simulated &&
+      Array.isArray(data.features) &&
+      required.every((f) => data.features!.includes(f)),
+    "incompatible_world_protocol",
+  );
+  return { major: 1, mode };
+}
+
+export async function world(action: string, params: object) {
+  const packet = await contact(action, params);
   check(packet.simulated === false, "simulation_refused");
   return packet.data;
 }

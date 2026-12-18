@@ -19,7 +19,7 @@ export function workerLock(db: string) {
 
 export function lifetime(parent = process): {
   signal: AbortSignal;
-  ready(port: number): void;
+  ready(port: number, protocol?: { major: number; mode: string }): void;
   dispose(): void;
 } {
   const managed = parent.env.PENGUIN_WORLD_MANAGED === "1";
@@ -37,12 +37,15 @@ export function lifetime(parent = process): {
   }
   return {
     signal: controller.signal,
-    ready(port: number) {
+    ready(port, protocol) {
       if (!managed || controller.signal.aborted) return;
       if (!parent.connected) return stop();
-      parent.send?.({ type: "world-hook-ready", port }, (err) => {
-        if (err) stop();
-      });
+      parent.send?.(
+        { type: "world-hook-ready", port, ...(protocol ? { protocol } : {}) },
+        (err) => {
+          if (err) stop();
+        },
+      );
     },
     dispose() {
       stop();

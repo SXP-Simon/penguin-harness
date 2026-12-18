@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import type { Command } from "commander";
 import type { CliCommandContext } from "@prismshadow/penguin-core/cli";
 import { Hooks } from "./hooks.js";
+import { preflight } from "./dispatch.js";
 import { Manager } from "./manager.js";
 import { Worker } from "./worker.js";
 import { commands } from "./command-map.js";
@@ -111,6 +112,7 @@ export function registerIM(
         port: imPort(o.port),
         workspace: resolve(o.workspace),
       };
+      const protocol = await preflight(process.env.PENGUIN_IM_HANDSHAKE);
       const hooks = new Hooks(resolve(o.db), target.projectId);
       const worker = new Worker(
         new Manager(hooks, target, ctx.imSession, undefined, ctx.createIMSession),
@@ -135,7 +137,7 @@ export function registerIM(
         );
         server.listen(port, "127.0.0.1");
         await once(server, "listening");
-        life.ready(port);
+        life.ready(port, protocol);
         write({ listening: port, projectId: target.projectId, hooks: hooks.list().length });
         await worker.serve(life.signal);
       } finally {
