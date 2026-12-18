@@ -8,11 +8,15 @@
  * - Kills the Penguin Server process and restarts it to verify 100% restart self-healing!
  */
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, rmSync } from "node:fs";
+import http from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const port = Number(process.env.WORLD_E2E_PORT || "7389");
@@ -122,10 +126,10 @@ function createClient() {
     });
     assert.ok(login.status === 200 || login.status === 204, `login failed: ${login.status} ${JSON.stringify(login.json)}`);
   }
-  return { request, signIn };
+  return { request, signIn, getCookie: () => cookie };
 }
 
-let server1, server2;
+let server1, server2, mockProtoServer;
 try {
   console.log("=== 1. Booting integrated Penguin Server #1 ===");
   server1 = startServer();
@@ -786,6 +790,239 @@ try {
     console.log("PASS Round 6 `penguin world demo --json` thin CLI proxy");
   }
 
+  // 3g. Round 7: Local High-Fidelity Mock Protocol Gateway (Live Probe + Remote History) + Real-Model `world_manage_binding` & `world_call_action` + `penguin world --server` Live Sync
+  const mockFeishuOutbound = [];
+  mockProtoServer = http.createServer((req, res) => {
+    const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const rawBody = Buffer.concat(chunks).toString("utf8");
+      const jsonBody = (() => {
+        try {
+          return rawBody ? JSON.parse(rawBody) : {};
+        } catch {
+          return {};
+        }
+      })();
+      const sendJson = (status, payload) => {
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(JSON.stringify(payload));
+      };
+
+      // Feishu OpenAPI endpoints
+      if (reqUrl.pathname === "/open-apis/auth/v3/tenant_access_token/internal") {
+        if (jsonBody.app_secret === "r7_feishu_live_secret_xyz") {
+          return sendJson(200, { code: 0, msg: "ok", tenant_access_token: "t-r7-mock-token", expire: 7200 });
+        }
+        return sendJson(401, { code: 10003, msg: "invalid app_secret" });
+      }
+      if (reqUrl.pathname === "/open-apis/bot/v3/info") {
+        return sendJson(200, { code: 0, msg: "ok", bot: { app_name: "飞书实测助手", open_id: "ou_r7_feishu_bot" } });
+      }
+      if (reqUrl.pathname === "/open-apis/im/v1/messages" && req.method === "GET") {
+        return sendJson(200, {
+          code: 0,
+          msg: "ok",
+          data: {
+            items: [
+              {
+                message_id: "om_remote_fs_001",
+                create_time: String(Date.now() - 60_000),
+                sender: { id: "ou_alice", sender_type: "user" },
+                msg_type: "text",
+                body: { content: JSON.stringify({ text: "远端飞书历史消息：今晚九点发版" }) },
+              },
+            ],
+            has_more: false,
+          },
+        });
+      }
+      if (reqUrl.pathname === "/open-apis/im/v1/messages" && req.method === "POST") {
+        mockFeishuOutbound.push(jsonBody);
+        return sendJson(200, { code: 0, msg: "ok", data: { message_id: `om_out_${mockFeishuOutbound.length}` } });
+      }
+      if (reqUrl.pathname === "/callback/ws/endpoint") {
+        return sendJson(200, { code: 0, msg: "ok", data: { URL: "" } });
+      }
+
+      // Telegram Bot API endpoints
+      if (reqUrl.pathname.endsWith("/getMe")) {
+        if (reqUrl.pathname.includes("123456:R7_TG_LIVE_TOKEN")) {
+          return sendJson(200, { ok: true, result: { id: 123456, is_bot: true, username: "r7_tg_live_bot", first_name: "R7TG" } });
+        }
+        return sendJson(401, { ok: false, error_code: 401, description: "Unauthorized" });
+      }
+      if (reqUrl.pathname.endsWith("/getUpdates")) {
+        return sendJson(200, { ok: true, result: [] });
+      }
+      if (reqUrl.pathname.endsWith("/sendMessage")) {
+        return sendJson(200, { ok: true, result: { message_id: 9001 } });
+      }
+      return sendJson(404, { ok: false, error: "not_found" });
+    });
+  });
+  await new Promise((r) => mockProtoServer.listen(0, "127.0.0.1", r));
+  const mockAddr = mockProtoServer.address();
+  const mockApiBase = `http://127.0.0.1:${mockAddr.port}`;
+
+  // 3g-1. Real protocol live probe (`liveProbe: true`) for Feishu & Telegram + zero secret leak
+  const liveProbeFs = await api.request("/api/world/accounts/test", {
+    method: "POST",
+    body: {
+      platform: "feishu",
+      botId: "cli_r7_live_fs",
+      liveProbe: true,
+      apiBaseUrl: mockApiBase,
+      credentials: { appId: "cli_r7_live_fs", appSecret: "r7_feishu_live_secret_xyz" },
+    },
+  });
+  assert.equal(liveProbeFs.status, 200, `live probe feishu failed: ${JSON.stringify(liveProbeFs.json)}`);
+  assert.equal(liveProbeFs.json.ok, true);
+  assert.equal(liveProbeFs.json.probeMode, "live");
+  assert.ok(String(liveProbeFs.json.identityLabel || "").includes("飞书实测助手"), `Expected bot identity, got: ${JSON.stringify(liveProbeFs.json)}`);
+  assert.ok(!JSON.stringify(liveProbeFs.json).includes("r7_feishu_live_secret_xyz"), "Live probe MUST NOT leak secret");
+
+  const liveProbeTg = await api.request("/api/world/accounts/test", {
+    method: "POST",
+    body: {
+      platform: "telegram",
+      botId: "tg_r7_live",
+      liveProbe: true,
+      apiBaseUrl: mockApiBase,
+      credentials: { botToken: "123456:R7_TG_LIVE_TOKEN" },
+    },
+  });
+  assert.equal(liveProbeTg.status, 200);
+  assert.equal(liveProbeTg.json.ok, true);
+  assert.equal(liveProbeTg.json.probeMode, "live");
+  assert.ok(String(liveProbeTg.json.identityLabel || "").includes("r7_tg_live_bot"));
+  assert.ok(!JSON.stringify(liveProbeTg.json).includes("123456:R7_TG_LIVE_TOKEN"), "TG live probe MUST NOT leak token");
+  console.log("PASS Round 7 live protocol probes:", liveProbeFs.json.identityLabel, "&", liveProbeTg.json.identityLabel);
+
+  // 3g-2. Register live Feishu account (`liveTransport: true`) + verify remote history (`source: "remote"`)
+  const liveFsAcc = await api.request("/api/world/accounts", {
+    method: "POST",
+    body: {
+      name: "acc-feishu-r7-live",
+      platform: "feishu",
+      botId: "cli_r7_live_fs",
+      botLabel: "飞书实测长连接机器人",
+      agentId: "default_agent",
+      autoSession: true,
+      defaultOn: "mention",
+      defaultBack: "reply",
+      retainHistory: false,
+      enabled: true,
+      credentials: { appId: "cli_r7_live_fs", appSecret: "r7_feishu_live_secret_xyz" },
+      config: { liveTransport: true, apiBaseUrl: mockApiBase },
+    },
+  });
+  assert.equal(liveFsAcc.status, 201, `live feishu account save failed: ${JSON.stringify(liveFsAcc.json)}`);
+  assert.ok(!JSON.stringify(liveFsAcc.json).includes("r7_feishu_live_secret_xyz"), "Account response MUST NOT leak secret");
+
+  const r7RemoteScope = "feishu/cli_r7_live_fs/group/oc_r7_remote_room";
+  const remoteHist = await api.request(`/api/world/scopes/${encodeURIComponent(r7RemoteScope)}/messages?limit=10`);
+  assert.equal(remoteHist.status, 200, `remote history failed: ${JSON.stringify(remoteHist.json)}`);
+  assert.equal(remoteHist.json.source, "remote", `Expected remote history source: ${JSON.stringify(remoteHist.json)}`);
+  assert.ok(
+    remoteHist.json.messages?.some((m) => String(m.body).includes("今晚九点发版")),
+    `Expected remote message content: ${JSON.stringify(remoteHist.json)}`,
+  );
+  console.log("PASS Round 7 Feishu remote history (source: remote):", remoteHist.json.messages[0].body);
+
+  // 3g-3. Real Penguin Go model calling BOTH Round 7 tools: `world_manage_binding` & `world_call_action`
+  const r7ToolsSession = toolSessionId;
+  const manageTask = await api.request(`/api/sessions/${encodeURIComponent(r7ToolsSession)}/tasks`, {
+    method: "POST",
+    body: {
+      input: [
+        {
+          type: "text",
+          text: `请立即调用 world_manage_binding 工具，把空间 ${qqScope} 的接收模式改为 on: "all" 且 retainHistory: true，然后调用 world_call_action 工具对 ${qqScope} 执行 qq.group.state 动作，最后用一句中文总结结果。`,
+        },
+      ],
+    },
+  });
+  assert.equal(manageTask.status, 202, `R7 agent tools task failed: ${JSON.stringify(manageTask.json)}`);
+  await waitForSessionIdle(r7ToolsSession, 60_000);
+  await new Promise((r) => setTimeout(r, 800));
+  const r7Trace = await parseTraceRecords(r7ToolsSession);
+  const manageCall = r7Trace.find(
+    (r) => r?.payload?.type === "tool_call" && r?.payload?.name === "world_manage_binding",
+  );
+  const actionCall = r7Trace.find(
+    (r) => r?.payload?.type === "tool_call" && r?.payload?.name === "world_call_action",
+  );
+  assert.ok(manageCall, `Expected real Penguin Go model to call world_manage_binding (${r7Trace.length} trace records)`);
+  assert.ok(actionCall, `Expected real Penguin Go model to call world_call_action (${r7Trace.length} trace records)`);
+  const manageOut = r7Trace.find(
+    (r) => r?.payload?.type === "tool_call_output" && r?.payload?.tool_call_id === manageCall.payload.tool_call_id,
+  );
+  const actionOut = r7Trace.find(
+    (r) => r?.payload?.type === "tool_call_output" && r?.payload?.tool_call_id === actionCall.payload.tool_call_id,
+  );
+  assert.equal(manageOut?.payload?.status, "completed", `world_manage_binding failed: ${JSON.stringify(manageOut)}`);
+  assert.equal(actionOut?.payload?.status, "completed", `world_call_action failed: ${JSON.stringify(actionOut)}`);
+  const ovAfterAgentManage = await api.request("/api/world/overview");
+  const updatedQqBinding = ovAfterAgentManage.json.bindings.find((b) => b.scopeKey === qqScope);
+  assert.equal(updatedQqBinding?.on, "all", `Expected world_manage_binding to update on="all": ${JSON.stringify(updatedQqBinding)}`);
+  console.log("PASS Round 7 real-model native tools: world_manage_binding & world_call_action -> completed");
+
+  // 3g-4. Live Bidirectional `penguin world --server` CLI Sync
+  if (existsSync(cliDist)) {
+    const authCookie = api.getCookie();
+    const runCliServer = async (cliArgs) => {
+      const { stdout } = await execFileAsync(
+        process.execPath,
+        [cliDist, "world", "--server", baseUrl, "--token", authCookie, ...cliArgs, "--json"],
+        {
+          cwd: root,
+          encoding: "utf8",
+          timeout: 15_000,
+        },
+      );
+      return JSON.parse(stdout);
+    };
+
+    const cliLs = await runCliServer(["ls"]);
+    assert.ok(Array.isArray(cliLs.bots) && cliLs.bots.length >= 4, "Expected CLI ls to return live bots");
+
+    const cliRemoteHist = await runCliServer(["history", r7RemoteScope, "--limit", "5"]);
+    assert.equal(cliRemoteHist.source, "remote", "Expected CLI history to receive source=remote from live Server");
+
+    const cliBindName = "b-cli-sync-r7";
+    const cliBindRes = await runCliServer([
+      "binding",
+      "set",
+      "--name",
+      cliBindName,
+      "--scope",
+      "qq/10088001/group/qq_cli_sync_room",
+      "--session",
+      broadcastSession,
+      "--on",
+      "mention",
+      "--back",
+      "reply",
+    ]);
+    assert.equal(cliBindRes.binding?.name, cliBindName, `CLI binding set failed: ${JSON.stringify(cliBindRes)}`);
+
+    const ovAfterCliSet = await api.request("/api/world/overview");
+    assert.ok(
+      ovAfterCliSet.json.bindings.some((b) => b.name === cliBindName),
+      "Expected CLI binding set to appear immediately in Server overview",
+    );
+
+    await runCliServer(["binding", "rm", cliBindName]);
+    const ovAfterCliRm = await api.request("/api/world/overview");
+    assert.ok(
+      !ovAfterCliRm.json.bindings.some((b) => b.name === cliBindName),
+      "Expected CLI binding rm to disappear immediately from Server overview",
+    );
+    console.log("PASS Round 7 `penguin world --server` live bidirectional CLI sync (ls / history / binding set & rm)");
+  }
+
   // Verify the Session trace stored on disk is parseable as a native External IM Envelope!
   const qqHistSession = await api.request(`/api/sessions/${encodeURIComponent(qqSession)}/history`);
   assert.equal(qqHistSession.status, 200);
@@ -868,6 +1105,9 @@ try {
 
   console.log("\n=== ALL ZERO-SEED INTEGRATED E2E + REAL MODEL + PROCESS-RESTART CHECKS PASSED! ===");
 } finally {
+  if (mockProtoServer) {
+    await new Promise((r) => mockProtoServer.close(r));
+  }
   await stopServer(server1?.child);
   await stopServer(server2?.child);
   try {
