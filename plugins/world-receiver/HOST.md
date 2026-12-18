@@ -10,11 +10,20 @@
 4. 相同配置的重叠加载共享一个实例，最后一个使用者释放时关闭。子进程必须在 20 秒内报告就绪，启动失败不会无限重试。曾就绪后异常退出，短时最多尝试重启 3 次，持续运行 60 秒清除连续失败计数。父进程断开也会触发退出。正常停止后若超过 3 秒仍未退出，宿主终止该子进程。
 5. 同一数据库有独立的 `.worker` 文件锁。换端口不能重复启动同一份 Worker。此锁不阻止另一个数据库或外部进程同时使用同一平台账号。
 
+## 选择安装方式
+
+| 场景 | 入口与检查 |
+| --- | --- |
+| 验收两群、一条私聊、配对与受托操作 | 使用 [Connector 联合安装](https://github.com/Prism-Shadow/penguin-harness-im-connector/pull/1)。从同一目录加载 `receiver/dist/index.js`、`penguin/packages/cli/dist/penguin.js` 和 `receiver/runtime/node_modules/world/src/cli.mjs`。先执行随构建提供的验收步骤 |
+| 单独开发接收端 | 下面的分支构建方式仍然适用。仅源码开发时使用 `local-world` |
+
+[运行时加载器](src/runtime.ts)会识别已安装的包。联合安装缺文件时应重新构建，不能将旧源码复制进去补齐。包名变化不改变执行入口。专用项目下的服务器、绑定执行器和平台只能使用与本次安装匹配的配置。配对与角色管理参考 [QQ 操作指南](https://github.com/Prism-Shadow/penguin-harness-im-connector/blob/feat/qq-integration/docs/QQ.md)。
+
 ## 安装与环境
 
 先按[联合构建](VERIFICATION.md)准备本地来源。两个 Penguin 分支也可以分别构建，Server 从 Receiver 目录运行，CLI 指向 Trigger 的产物。Node 24 或更新版本。服务端加载的代码具有本机权限，只使用可信检出。
 
-- 在开发插件目录放置 `dist`、`package.json` 和 `ifaces.json`。将配套 World 的整个 `src` 复制到同级 `local-world`，例如 `local-world/server.mjs`。此目录已忽略，更新时整套替换。勿在聊天中接受模块路径。
+- 仅采用源码开发方式时，在开发插件目录放置 `dist`、`package.json` 和 `ifaces.json`。将配套 World 的整个 `src` 复制到同级 `local-world`，例如 `local-world/server.mjs`。此目录已忽略，更新时整套替换。勿在聊天中接受模块路径。
 - 在独立项目的 `.project_config.toml` 的 `[plugins]` 表中加入 `"C:/dev/penguin/plugins/world-receiver/dist/index.js" = "*"`。沿用已有表，不要重复声明。插件由 Server 进程装配，项目名本身无法隔离共享进程里的不同用户。
 - 只为开发服务进程配置下表的实际值。三个端口互不相同。令牌分别随机生成，使用 32 到 128 个字母、数字、下划线或连字符。例如 PowerShell 7 可用 `[Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))`。不要把真实凭据提交到仓库或放入命令参数。
 
