@@ -8,7 +8,7 @@
  * - Kills the Penguin Server process and restarts it to verify 100% restart self-healing!
  */
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -653,6 +653,138 @@ try {
   assert.ok(actRes.json.count >= 5, `Expected >=5 live activity entries, got ${actRes.json.count}`);
   assert.ok(!JSON.stringify(actRes.json).includes(fakeSecret), "Activity feed MUST NOT leak secret");
   console.log("PASS Round 5 capabilityMatrix + cross-group share -> split-independent + activity feed:", actRes.json.count, "events");
+
+  // 3f. Round 6: Real Penguin Go Agent calling native World tools + Persistent Pure-Output Hook + `penguin world` CLI
+  async function parseTraceRecords(sid) {
+    const hRes = await api.request(`/api/sessions/${encodeURIComponent(sid)}/history`);
+    assert.equal(hRes.status, 200);
+    const sseText = typeof hRes.json === "string" ? hRes.json : JSON.stringify(hRes.json);
+    const records = [];
+    for (const line of sseText.split("\n")) {
+      if (!line.startsWith("data: ")) continue;
+      try {
+        const evt = JSON.parse(line.slice(6));
+        if (typeof evt.text === "string") {
+          for (const row of evt.text.split("\n").filter(Boolean)) {
+            try { records.push(JSON.parse(row)); } catch {}
+          }
+        }
+      } catch {}
+    }
+    return records;
+  }
+
+  async function waitForSessionIdle(sid, timeoutMs = 45_000) {
+    const deadline = Date.now() + timeoutMs;
+    let sawRunning = false;
+    while (Date.now() < deadline) {
+      const s = await api.request(`/api/sessions/${encodeURIComponent(sid)}`);
+      if (s.status === 200) {
+        const st = s.json?.session?.status;
+        if (st === "running") sawRunning = true;
+        if (st === "idle" && sawRunning) return;
+      }
+      await new Promise((r) => setTimeout(r, 400));
+    }
+  }
+
+  // 3f-1. Real Penguin Go model calling native World tools (`world_inspect_capabilities`) from desktop chat!
+  const toolSessionId = splitRes.json.newSessionId;
+  const toolTask = await api.request(`/api/sessions/${encodeURIComponent(toolSessionId)}/tasks`, {
+    method: "POST",
+    body: {
+      input: [
+        {
+          type: "text",
+          text: "请调用 world_inspect_capabilities 工具查看当前会话所绑定 QQ 群的能力清单，然后用一句中文回答有哪些可用能力和未开通能力。",
+        },
+      ],
+    },
+  });
+  assert.equal(toolTask.status, 202, `tool task start failed: ${JSON.stringify(toolTask.json)}`);
+  await waitForSessionIdle(toolSessionId, 45_000);
+  // Wait briefly for trace flush
+  await new Promise((r) => setTimeout(r, 800));
+  const toolTrace = await parseTraceRecords(toolSessionId);
+  const worldToolCall = toolTrace.find(
+    (r) => r?.payload?.type === "tool_call" && typeof r?.payload?.name === "string" && r.payload.name.startsWith("world_"),
+  );
+  const worldToolOut = toolTrace.find(
+    (r) =>
+      r?.payload?.type === "tool_call_output" &&
+      worldToolCall &&
+      r?.payload?.tool_call_id === worldToolCall.payload.tool_call_id,
+  );
+  assert.ok(
+    worldToolCall,
+    `Expected real Penguin Go model to call a world_* tool (${toolTrace.length} records)`,
+  );
+  assert.equal(worldToolOut?.payload?.status, "completed", `Expected world tool completed: ${JSON.stringify(worldToolOut)}`);
+  console.log("PASS Round 6 real-model native World tool call:", worldToolCall.payload.name, "->", worldToolOut.payload.status);
+
+  // 3f-2. Persistent Pure-Output Hook (`on: "off", back: "send"`) forwarding desktop-initiated chat automatically!
+  const broadcastSession = await makeSession("E2E 桌面纯输出播报");
+  const broadcastScope = "qq/10088001/group/qq_pure_broadcast";
+  const bindBroadcast = await api.request("/api/world/bindings", {
+    method: "POST",
+    body: {
+      name: "b-qq-pure-broadcast",
+      scopeKey: broadcastScope,
+      sessionId: broadcastSession,
+      botId: "10088001",
+      platform: "qq",
+      chatKind: "group",
+      chatLabel: "桌面日报播报群",
+      on: "off",
+      observe: false,
+      back: "send",
+      emit: "final",
+      split: false,
+      markdown: true,
+      retainHistory: true,
+    },
+  });
+  assert.equal(bindBroadcast.status, 201, `pure-output bind failed: ${JSON.stringify(bindBroadcast.json)}`);
+
+  const desktopTask = await api.request(`/api/sessions/${encodeURIComponent(broadcastSession)}/tasks`, {
+    method: "POST",
+    body: {
+      input: [{ type: "text", text: "不要调用任何工具，请只回复：桌面日报同步成功9527" }],
+    },
+  });
+  assert.equal(desktopTask.status, 202, `desktop broadcast task failed: ${JSON.stringify(desktopTask.json)}`);
+
+  let broadcastReceipt = null;
+  const broadcastDeadline = Date.now() + 45_000;
+  while (Date.now() < broadcastDeadline) {
+    const ob = await api.request(`/api/world/runtime/outbox?scopeKey=${encodeURIComponent(broadcastScope)}&limit=10`);
+    if (ob.status === 200 && ob.json.receipts?.length > 0) {
+      broadcastReceipt = ob.json.receipts[0];
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  assert.ok(broadcastReceipt, "Expected persistent pure-output hook to auto-deliver desktop reply to outbox");
+  assert.ok(
+    broadcastReceipt.text.includes("9527"),
+    `Expected pure-output reply to contain 9527, got: ${broadcastReceipt.text}`,
+  );
+  const broadcastHist = await api.request(`/api/world/scopes/${encodeURIComponent(broadcastScope)}/messages?limit=10`);
+  assert.ok(broadcastHist.json.messages?.length >= 1, "Expected pure-output reply saved to opt-in local history");
+  console.log("PASS Round 6 persistent pure-output hook (desktop -> outbox):", broadcastReceipt.text.trim());
+
+  // 3f-3. Unified `penguin world` CLI thin proxy
+  const cliDist = join(root, "packages", "cli", "dist", "penguin.js");
+  if (existsSync(cliDist)) {
+    const demoOut = execFileSync(process.execPath, [cliDist, "world", "demo", "--json"], {
+      cwd: root,
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    const parsedDemo = JSON.parse(demoOut);
+    assert.ok(parsedDemo && typeof parsedDemo === "object", "Expected valid JSON from `penguin world demo --json`");
+    console.log("PASS Round 6 `penguin world demo --json` thin CLI proxy");
+  }
 
   // Verify the Session trace stored on disk is parseable as a native External IM Envelope!
   const qqHistSession = await api.request(`/api/sessions/${encodeURIComponent(qqSession)}/history`);
