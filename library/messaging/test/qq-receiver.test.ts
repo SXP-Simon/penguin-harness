@@ -135,6 +135,7 @@ test("only a claimed chat suppresses legacy and can spend one original message",
     openid: "room",
     msgId: "one",
     msgSeq: 1,
+    replyValid: expect.any(Function),
     content: "ok",
   });
 });
@@ -260,3 +261,30 @@ test("one dial, isolated observer and unchanged legacy event, error and close", 
   conn.close();
   expect(gateway.close).toHaveBeenCalledOnce();
 });
+
+test.each(["ready", "error", "close"])(
+  "invalidates an owned reply on %s before dispatch",
+  async (phase) => {
+    const { base, receiver, observer } = setup();
+    const onOwned = vi.fn();
+    const sendMessage = vi.fn(async () => {});
+    vi.mocked(base.createClient).mockReturnValue({
+      sendMessage,
+      checkCredentials: vi.fn(),
+      uploadFile: vi.fn(),
+    });
+    Object.assign(observer, { owns: () => true, onOwned });
+    const connection = await withQQReceivers(base, [receiver]).openGateway(config, {
+      onMessage: vi.fn(),
+    });
+    const handlers = vi.mocked(base.openGateway).mock.calls[0]![1];
+    handlers.onReady?.();
+    await handlers.onMessage({ ...event });
+    if (phase === "close") connection.close();
+    else if (phase === "ready") handlers.onReady?.();
+    else handlers.onError?.("gone");
+    await expect(onOwned.mock.calls[0]![1]("old")).rejects.toThrow("expired");
+    expect(sendMessage).not.toHaveBeenCalled();
+    connection.close();
+  },
+);

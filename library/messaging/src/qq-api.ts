@@ -170,6 +170,8 @@ export interface QQSendArgs {
    * this must genuinely increment per reply.
    */
   msgSeq: number;
+  /** A Receiver-owned reply must still be current after auth and earn its own receipt. */
+  replyValid?: () => boolean;
   /**
    * A rich-media handle from {@link QQBotClient.uploadFile}: sent as `msg_type: 7` with
    * `media.file_info`, and `content` / `markdown` are not part of that message at all.
@@ -513,7 +515,7 @@ function createProductionClient(
     payload: Record<string, unknown>,
     what: string,
     timeoutMs = CALL_TIMEOUT_MS,
-    retry = true,
+    policy: "legacy" | "once" | "origin" = "legacy",
     current?: () => boolean,
   ): Promise<unknown> => {
     const token = await tokens.get();
@@ -532,7 +534,23 @@ function createProductionClient(
         signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (err) {
+      if (policy === "origin") throw Error("send_unconfirmed");
       throw new MessagingChannelError(`${what} failed: ${fetchErrorText(err)}`, true);
+    }
+    if (policy === "origin") {
+      // 202 may still be under review. Do not replay an unknown submission,
+      // including a 401, or pass the platform's body back to the model.
+      if (res.status === 401) tokens.invalidate();
+      const ack = (await res.json().catch(() => null)) as (QQErrorBody & { id?: unknown }) | null;
+      if (
+        res.status !== 200 ||
+        typeof ack?.id !== "string" ||
+        !ack.id.trim() ||
+        (ack.code !== undefined && ack.code !== 0) ||
+        (ack.err_code !== undefined && ack.err_code !== 0)
+      )
+        throw Error("send_unconfirmed");
+      return;
     }
     if (res.status >= 200 && res.status < 300) return res.json().catch(() => null);
     const body = (await res.json().catch(() => null)) as QQErrorBody | null;
@@ -541,7 +559,7 @@ function createProductionClient(
       // or a clock further off than the refresh margin covers. Drop it and replay ONCE, so
       // a genuinely revoked credential still surfaces as an error instead of looping.
       tokens.invalidate();
-      if (retry) return post(path, payload, what, timeoutMs, false, current);
+      if (policy === "legacy") return post(path, payload, what, timeoutMs, "once", current);
     }
     const errCode = body?.err_code ?? body?.code;
     const detail = qqSendErrorText(errCode, body?.message ?? `HTTP ${res.status}`);
@@ -584,7 +602,7 @@ function createProductionClient(
     ...qqAccess(QQ_API_BASE, tokens, userAgent, (args, current) =>
       uploadQQMedia(
         {
-          post: (path, body, timeout) => post(path, body, "Upload", timeout, true, current),
+          post: (path, body, timeout) => post(path, body, "Upload", timeout, "legacy", current),
           async put(url, bytes) {
             if (!current() || new URL(url).protocol !== "https:") throw Error("send_denied");
             await put(url, bytes);
@@ -603,12 +621,16 @@ function createProductionClient(
           ? `/v2/groups/${encodeURIComponent(args.openid)}/messages`
           : `/v2/users/${encodeURIComponent(args.openid)}/messages`;
       const ids = { msg_id: args.msgId, msg_seq: args.msgSeq };
+      const policy = args.replyValid ? "origin" : "legacy";
       if (args.fileInfo !== undefined) {
         // 7 = rich media: the body is the handle alone.
         await post(
           path,
           { msg_type: 7, media: { file_info: args.fileInfo }, ...ids },
           "Message send",
+          undefined,
+          policy,
+          args.replyValid,
         );
         return;
       }
@@ -624,6 +646,9 @@ function createProductionClient(
           ...ids,
         },
         "Message send",
+        undefined,
+        policy,
+        args.replyValid,
       );
     },
     uploadFile: (args: QQUploadFileArgs): Promise<string> =>

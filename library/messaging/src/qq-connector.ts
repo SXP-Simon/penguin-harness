@@ -860,14 +860,17 @@ export function withQQReceivers(
       if (!owners.length) return transport.openGateway(creds, legacy);
       if (owners.length !== 1) return Promise.reject(new Error("ambiguous_qq_receiver"));
       let dialed = false;
-      return owners[0]!.open(creds.appId, (observer) => {
+      return owners[0]!.open(creds.appId, async (observer) => {
         if (dialed) return Promise.reject(new Error("qq_already_dialed"));
         dialed = true;
         let client: ReturnType<QQTransport["createClient"]> | undefined;
-        return transport.openGateway(creds, {
+        let generation = 0;
+        let closed = false;
+        const connection = await transport.openGateway(creds, {
           receivesGroup: (openid, mentioned) =>
             observer.receivesGroup?.(openid, mentioned) === true,
           onReady() {
+            generation++;
             legacy.onReady?.();
             observer.onReady?.();
             if (observer.onAccess) {
@@ -886,10 +889,12 @@ export function withQQReceivers(
             observer.onPermission?.(change);
           },
           onError(error) {
+            generation++;
             legacy.onError?.(error);
             observer.onError?.(undefined);
           },
           onMessage(event) {
+            if (closed) return;
             const { kind, openid, messageId, content, senderOpenid } = event;
             const media =
               observer.onMedia && event.attachments?.length && (!event.full || event.mentioned)
@@ -910,10 +915,12 @@ export function withQQReceivers(
               // Never fall through to the old bridge after an exclusive claim.
               let spent = false;
               const until = Date.now() + 60000;
+              const owner = generation;
+              const replyValid = () => owner === generation && Date.now() < until;
               observer.onOwned?.(
                 inbound,
                 async (text) => {
-                  if (spent || Date.now() >= until) throw Error("qq_reply_expired");
+                  if (spent || !replyValid()) throw Error("qq_reply_expired");
                   spent = true;
                   client ??= transport.createClient(creds);
                   await client.sendMessage({
@@ -921,6 +928,7 @@ export function withQQReceivers(
                     openid,
                     msgId: messageId,
                     msgSeq: 1,
+                    replyValid,
                     content: text,
                   });
                 },
@@ -944,6 +952,14 @@ export function withQQReceivers(
               return legacy.onMessage(event);
           },
         });
+        return {
+          close() {
+            if (closed) return;
+            closed = true;
+            generation++;
+            connection.close();
+          },
+        };
       });
     },
   };

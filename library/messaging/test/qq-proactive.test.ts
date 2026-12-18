@@ -165,3 +165,46 @@ it.each([
   await expect(client.sendProactive!("group", "foo", "hi", () => true)).rejects.toThrow(reason);
   expect(request).toHaveBeenCalledTimes(2);
 });
+
+const origin = {
+  kind: "group" as const,
+  openid: "a",
+  content: "reply",
+  msgId: "in",
+  msgSeq: 1,
+  replyValid: () => true,
+};
+it.each([
+  [200, {}],
+  [200, { id: " " }],
+  [200, { id: "out", err_code: 1 }],
+  [200, { id: "out", code: 1 }],
+  [202, { id: "review" }],
+  [401, {}],
+] as const)(
+  "requires a synchronous message receipt for a claimed origin (%s)",
+  async (status, data) => {
+    const { request, client } = setup(Response.json({ ...data, message: "private" }, { status }));
+    await expect(client.sendMessage(origin)).rejects.toThrow("send_unconfirmed");
+    expect(request).toHaveBeenCalledTimes(2);
+  },
+);
+it("checks the claimed reply after loading the token and never serializes its guard", async () => {
+  const { request, client } = setup(Response.json({ id: "accepted", code: 0 }));
+  await expect(client.sendMessage({ ...origin, replyValid: () => false })).rejects.toThrow(
+    "send_denied",
+  );
+  expect(request).toHaveBeenCalledTimes(1);
+  await client.sendMessage(origin);
+  expect(JSON.parse(String(request.mock.calls[1]![1].body))).toEqual({
+    msg_type: 0,
+    content: "reply",
+    msg_id: "in",
+    msg_seq: 1,
+  });
+});
+it("a malformed successful body cannot confirm a claimed origin", async () => {
+  const { request, client } = setup(new Response("not json"));
+  await expect(client.sendMessage(origin)).rejects.toThrow("send_unconfirmed");
+  expect(request).toHaveBeenCalledTimes(2);
+});
