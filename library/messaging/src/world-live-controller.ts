@@ -260,6 +260,40 @@ export interface WorldRequestCrossGroupShareResult {
   approval: WorldApprovalRecord;
 }
 
+export interface WorldRequestGroupReopenOptions {
+  reason?: string;
+  requestedBy?: string;
+}
+
+export interface WorldRequestFileSendOptions {
+  summary?: string;
+  reason?: string;
+  requestedBy?: string;
+}
+
+export interface WorldApprovalRequestResult {
+  approval: WorldApprovalRecord;
+}
+
+export interface WorldProactiveSendArgs {
+  scopeKey: string;
+  text: string;
+  sessionId?: string;
+  markdown?: boolean;
+  /** Deterministic pre-send check simulation: target account or scope drift. */
+  simulateTargetDrift?: "account" | "scope";
+  /** Deterministic pre-send check simulation: ambiguous transport timeout -> `uncertain` (no auto-retry). */
+  simulateUncertainError?: boolean;
+}
+
+export interface WorldProactiveSendResult {
+  ok: boolean;
+  code?: string;
+  reason: string;
+  receipt?: WorldOutboxReceipt;
+  delivery?: WorldDeliveryRecord;
+}
+
 export class WorldControllerError extends Error {
   constructor(
     public readonly statusCode: number,
@@ -1118,6 +1152,8 @@ export class WorldLiveController {
   private readonly deliveries: WorldDeliveryRecord[] = [];
   private readonly activityLog: WorldActivityEntry[] = [];
   private readonly activeWatchers = new Set<() => void>();
+  private readonly outputHookUnsubs = new Map<string, () => void>();
+  private readonly activeInboundSessions = new Map<string, number>();
   private readonly botCredentialPresence = new Map<string, boolean>();
   private readonly botDiagnostics = new Map<string, WorldDiagnosticResult>();
 
@@ -1136,8 +1172,9 @@ export class WorldLiveController {
     this.startedAtMs = this.now();
     this.startedAtIso = new Date(this.startedAtMs).toISOString();
     this.sync();
+    this.syncOutputHooks();
     this.log(
-      `[world] live controller started (protocol=${this.worldProtocolMajor ?? "fallback"}, receivers=${this.mounted.size})`,
+      `[world] live controller started (protocol=${this.worldProtocolMajor ?? "fallback"}, receivers=${this.mounted.size}, outputHooks=${this.outputHookUnsubs.size})`,
     );
   }
 
@@ -1184,9 +1221,44 @@ export class WorldLiveController {
       const entry = this.mountBotReceiver(platform, botId, botBindings, account);
       this.mounted.set(key, entry);
     }
+
+    this.syncOutputHooks();
   }
 
-  /** Cleanly disposes all session channel watchers and live `world-im` receivers. */
+  /**
+   * Synchronizes persistent Session channel output hooks so desktop-initiated turns
+   * on any `sessionId` with an enabled `back === "send"` binding (including pure-output
+   * `on === "off" && back === "send"` bindings) are automatically mirrored outward.
+   */
+  syncOutputHooks(): void {
+    const desiredSessions = new Set<string>();
+    if (this.online) {
+      for (const b of this.deps.worldState.listBindings()) {
+        if (b.enabled && b.back === "send" && b.sessionId) {
+          desiredSessions.add(b.sessionId);
+        }
+      }
+    }
+
+    for (const [sessionId, unsub] of [...this.outputHookUnsubs.entries()]) {
+      if (!desiredSessions.has(sessionId)) {
+        this.outputHookUnsubs.delete(sessionId);
+        try {
+          unsub();
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    for (const sessionId of desiredSessions) {
+      if (this.outputHookUnsubs.has(sessionId)) continue;
+      const unsub = this.attachPersistentOutputHook(sessionId);
+      this.outputHookUnsubs.set(sessionId, unsub);
+    }
+  }
+
+  /** Cleanly disposes all session channel watchers, persistent output hooks, and live `world-im` receivers. */
   stop(): void {
     this.online = false;
     for (const dispose of [...this.activeWatchers]) {
@@ -1197,6 +1269,15 @@ export class WorldLiveController {
       }
     }
     this.activeWatchers.clear();
+    for (const unsub of [...this.outputHookUnsubs.values()]) {
+      try {
+        unsub();
+      } catch {
+        // ignore
+      }
+    }
+    this.outputHookUnsubs.clear();
+    this.activeInboundSessions.clear();
     for (const entry of this.mounted.values()) {
       try {
         entry.receiver?.state("idle");
@@ -1448,6 +1529,285 @@ export class WorldLiveController {
     return { approval };
   }
 
+  /**
+   * Creates a real pending `group_reopen` local approval (`viewVersion: 1`) for a bound group scope.
+   * Rejects unbound scopes (404) and private/DM scopes (400).
+   */
+  requestGroupReopenApproval(
+    scopeKey: string,
+    opts: WorldRequestGroupReopenOptions = {},
+  ): WorldApprovalRequestResult {
+    const allBindings = this.deps.worldState.listBindings();
+    const binding =
+      allBindings.find((b) => b.enabled && b.scopeKey === scopeKey) ??
+      allBindings.find((b) => b.scopeKey === scopeKey);
+    if (!binding) {
+      throw new WorldControllerError(
+        404,
+        "world_scope_not_bound",
+        "未找到该群聊的挂载记录，请先为它关联对话。",
+      );
+    }
+    if (binding.chatKind !== "group") {
+      throw new WorldControllerError(
+        400,
+        "world_private_reopen_no_approval",
+        "私聊会话无需群聊重开审批，可直接重开对话。",
+      );
+    }
+
+    const parsed = parseScopeKey(binding.scopeKey, binding.platform, binding.botId, binding.chatKind);
+    const reason = opts.reason?.trim();
+    const approval = this.deps.worldState.createApproval({
+      kind: "group_reopen",
+      title: `单群重开会话授权：${binding.chatLabel}`,
+      summary: reason
+        ? `「${binding.chatLabel}」请求重开新会话：${reason}`
+        : `请求为「${binding.chatLabel}」创建全新会话并切换挂载。`,
+      impact: `批准后将为「${binding.chatLabel}」创建全新 Penguin 会话并切换挂载，原有会话与历史记录将完整保留。`,
+      sourceScopeKey: binding.scopeKey,
+      sessionId: binding.sessionId,
+      requestedBy: opts.requestedBy?.trim() || "local_user",
+      payload: {
+        bindingName: binding.name,
+        platform: binding.platform,
+        botId: binding.botId,
+        chatId: parsed.chatId,
+        ...(parsed.threadId ? { threadId: parsed.threadId } : {}),
+        ...(reason ? { reason } : {}),
+      },
+    });
+
+    this.recordActivity({
+      kind: "approval",
+      status: "warning",
+      platform: binding.platform,
+      scopeKey: binding.scopeKey,
+      chatLabel: binding.chatLabel,
+      sessionId: binding.sessionId,
+      summary: `已发起单群重开审批：「${binding.chatLabel}」`,
+      detail: approval.summary,
+    });
+
+    return { approval };
+  }
+
+  /**
+   * Creates a real pending `file_send` local approval (`viewVersion: 1`) for a bound scope.
+   * Rejects unbound scopes (404).
+   */
+  requestFileSendApproval(
+    scopeKey: string,
+    opts: WorldRequestFileSendOptions = {},
+  ): WorldApprovalRequestResult {
+    const allBindings = this.deps.worldState.listBindings();
+    const binding =
+      allBindings.find((b) => b.enabled && b.scopeKey === scopeKey) ??
+      allBindings.find((b) => b.scopeKey === scopeKey);
+    if (!binding) {
+      throw new WorldControllerError(
+        404,
+        "world_scope_not_bound",
+        "未找到该空间的挂载记录，请先为它关联对话。",
+      );
+    }
+
+    const parsed = parseScopeKey(binding.scopeKey, binding.platform, binding.botId, binding.chatKind);
+    const summaryText = opts.summary?.trim();
+    const reasonText = opts.reason?.trim();
+    const detailText =
+      summaryText && reasonText
+        ? `${summaryText}（${reasonText}）`
+        : summaryText || reasonText;
+    const approval = this.deps.worldState.createApproval({
+      kind: "file_send",
+      title: `外部文件发送确认：${binding.chatLabel}`,
+      summary: detailText
+        ? `请求向「${binding.chatLabel}」发送文件或资料：${detailText}`
+        : `请求向「${binding.chatLabel}」发送文件或资料。`,
+      impact: `批准后将向「${binding.chatLabel}」投递本次确认的文件或资料；拒绝则不会向外部发送任何内容。`,
+      sourceScopeKey: binding.scopeKey,
+      targetScopeKey: binding.scopeKey,
+      sessionId: binding.sessionId,
+      requestedBy: opts.requestedBy?.trim() || "local_user",
+      payload: {
+        bindingName: binding.name,
+        platform: binding.platform,
+        botId: binding.botId,
+        chatId: parsed.chatId,
+        ...(parsed.threadId ? { threadId: parsed.threadId } : {}),
+        ...(summaryText
+          ? { requestText: summaryText }
+          : reasonText
+            ? { requestText: reasonText }
+            : {}),
+        ...(reasonText ? { reason: reasonText } : {}),
+      },
+    });
+
+    this.recordActivity({
+      kind: "approval",
+      status: "warning",
+      platform: binding.platform,
+      scopeKey: binding.scopeKey,
+      chatLabel: binding.chatLabel,
+      sessionId: binding.sessionId,
+      summary: `已发起文件发送审批：「${binding.chatLabel}」`,
+      detail: approval.summary,
+    });
+
+    return { approval };
+  }
+
+  /**
+   * Sends a controlled proactive message to a bound scope that has `back === "send"`.
+   * Enforces `sendChecked` pre-send verification (account fingerprint + stable `scopeKey`),
+   * respects `binding.split` & `markdown`, records `deliveries`, `outbox`, opt-in
+   * `messagingHistory`, and `activityLog`.
+   */
+  async sendProactiveMessage(args: WorldProactiveSendArgs): Promise<WorldProactiveSendResult> {
+    const scopeKey = args.scopeKey.trim();
+    const enabledForScope = this.deps.worldState
+      .listBindings()
+      .filter((b) => b.enabled && b.scopeKey === scopeKey);
+
+    const binding =
+      (args.sessionId
+        ? (enabledForScope.find((b) => b.sessionId === args.sessionId && b.back === "send") ??
+          enabledForScope.find((b) => b.sessionId === args.sessionId))
+        : undefined) ??
+      enabledForScope.find((b) => b.back === "send") ??
+      enabledForScope[0];
+
+    if (!binding) {
+      return {
+        ok: false,
+        code: "binding_not_found",
+        reason: "未找到该空间的已启用挂载规则，无法发送消息。",
+      };
+    }
+
+    if (binding.back !== "send") {
+      return {
+        ok: false,
+        code: "proactive_send_disabled",
+        reason: "当前空间未开启主动发送（独立输出）权限，无法主动发消息。",
+      };
+    }
+
+    const body = toFallbackMarkdown(args.text).trim();
+    if (!body) {
+      return {
+        ok: false,
+        code: "empty_text",
+        reason: "发送内容不能为空。",
+      };
+    }
+
+    const expectedFingerprint = this.computeAccountFingerprint(binding);
+    const deliveryRecord = this.createProactiveDeliveryRecord(
+      binding,
+      `proactive_${randomUUID().slice(0, 10)}`,
+      expectedFingerprint,
+      binding.scopeKey,
+    );
+
+    const fresh = this.deps.worldState.findBinding(binding.name);
+    if (!fresh || !fresh.enabled || fresh.back !== "send") {
+      const reason = "目标挂载规则已停用或主动发送权限已关闭，已拦截本次主动发送。";
+      this.transitionDelivery(deliveryRecord, "blocked_target_changed", reason);
+      return {
+        ok: false,
+        code: "blocked_target_changed",
+        reason,
+        delivery: { ...deliveryRecord },
+      };
+    }
+
+    const matchingAccount = this.deps.worldState
+      .listAccounts()
+      .find((a) => a.platform === fresh.platform && a.botId === fresh.botId);
+    const currentFingerprint = this.computeAccountFingerprint(fresh);
+    if (
+      args.simulateTargetDrift === "account" ||
+      (matchingAccount && !matchingAccount.enabled) ||
+      currentFingerprint !== deliveryRecord.accountFingerprint
+    ) {
+      const reason = "目标机器人账号指纹已变更或账号已停用，已拦截主动发送以防止错发到其他账号。";
+      this.transitionDelivery(deliveryRecord, "blocked_target_changed", reason);
+      return {
+        ok: false,
+        code: "blocked_target_changed",
+        reason,
+        delivery: { ...deliveryRecord },
+      };
+    }
+
+    if (args.simulateTargetDrift === "scope" || fresh.scopeKey !== deliveryRecord.scopeKey) {
+      const reason = "目标群聊或话题路径已漂移（scopeKey 不一致），已拦截本次主动发送。";
+      this.transitionDelivery(deliveryRecord, "blocked_target_changed", reason);
+      return {
+        ok: false,
+        code: "blocked_target_changed",
+        reason,
+        delivery: { ...deliveryRecord },
+      };
+    }
+
+    const parsed = parseScopeKey(fresh.scopeKey, fresh.platform, fresh.botId, fresh.chatKind);
+    const markdown = args.markdown ?? fresh.markdown;
+    const rawPieces = fresh.split ? splitReplyLines(body) : [body];
+    const pieces = rawPieces.length > 0 ? rawPieces : [body];
+    let lastReceipt: WorldOutboxReceipt | undefined;
+
+    for (const piece of pieces) {
+      try {
+        if (args.simulateUncertainError === true) {
+          throw new Error("ETIMEDOUT: uncertain transport outcome");
+        }
+        lastReceipt = await this.deliverOutbound({
+          binding: fresh,
+          chatId: parsed.chatId,
+          threadId: parsed.threadId,
+          text: piece,
+          markdown,
+          lease: null,
+          throwOnAmbiguousError: true,
+          activitySummary: `已向 ${PLATFORM_LABELS[fresh.platform]}「${fresh.chatLabel}」主动发送消息`,
+        });
+      } catch (err) {
+        const reason =
+          "外发通道返回不确定结果（网络超时或状态未知），已暂停且绝不自动重发，请人工核实。";
+        this.transitionDelivery(deliveryRecord, "uncertain", reason, {
+          chatLabel: fresh.chatLabel,
+        });
+        this.log(
+          `[world] uncertain proactive send paused (no auto-retry) for binding=${fresh.name}: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+        return {
+          ok: false,
+          code: "uncertain",
+          reason,
+          delivery: { ...deliveryRecord },
+        };
+      }
+    }
+
+    const okReason = "消息已通过发送前复核并成功投递。";
+    this.transitionDelivery(deliveryRecord, "delivered", okReason, {
+      ...(lastReceipt ? { receiptId: lastReceipt.id } : {}),
+      chatLabel: fresh.chatLabel,
+    });
+
+    return {
+      ok: true,
+      reason: okReason,
+      ...(lastReceipt ? { receipt: lastReceipt } : {}),
+      delivery: { ...deliveryRecord },
+    };
+  }
   /** Records in-memory credential presence for a bot without ever persisting raw secrets to World SQLite. */
   markBotCredentialsSaved(platform: WorldPlatform, botId: string, hasCredentials: boolean): void {
     const key = `${platform}:${botId}`;
@@ -3244,6 +3604,225 @@ export class WorldLiveController {
     return record;
   }
 
+  private createProactiveDeliveryRecord(
+    binding: Pick<
+      WorldBindingRecord,
+      "name" | "scopeKey" | "sessionId" | "platform" | "botId" | "chatLabel"
+    >,
+    eventId: string,
+    accountFingerprint: string,
+    scopeKey: string,
+  ): WorldDeliveryRecord {
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const record: WorldDeliveryRecord = {
+      id: `dlv_${randomUUID().slice(0, 12)}`,
+      scopeKey,
+      bindingName: binding.name,
+      sessionId: binding.sessionId,
+      platform: binding.platform,
+      botId: binding.botId,
+      accountFingerprint,
+      chatLabel: binding.chatLabel,
+      eventId,
+      state: "waiting",
+      stateLabel: DELIVERY_STATE_LABELS.waiting,
+      reason: "正在执行发送前复核（账号指纹与目标路径校验）。",
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    this.deliveries.push(record);
+    while (this.deliveries.length > MAX_OUTBOX_ENTRIES) {
+      this.deliveries.shift();
+    }
+    return record;
+  }
+
+  private attachPersistentOutputHook(sessionId: string): () => void {
+    let disposed = false;
+    let inCompaction = false;
+    let sawRunning = false;
+    const heldByBinding = new Map<
+      string,
+      { text: string; accountFingerprint: string; scopeKey: string; chatLabel: string }
+    >();
+    let sendChain: Promise<void> = Promise.resolve();
+
+    const enqueueHookDelivery = (
+      bindingName: string,
+      body: string,
+      snapshot: { accountFingerprint: string; scopeKey: string; chatLabel: string },
+    ) => {
+      sendChain = sendChain.then(async () => {
+        if (disposed || !this.online) return;
+        const fresh = this.deps.worldState.findBinding(bindingName);
+        const fallbackParsed = parseScopeKey(snapshot.scopeKey, "qq");
+        const deliveryRecord = this.createProactiveDeliveryRecord(
+          fresh ?? {
+            name: bindingName,
+            scopeKey: snapshot.scopeKey,
+            sessionId,
+            platform: fallbackParsed.platform,
+            botId: fallbackParsed.botId,
+            chatLabel: snapshot.chatLabel,
+          },
+          `hook_${randomUUID().slice(0, 10)}`,
+          snapshot.accountFingerprint,
+          snapshot.scopeKey,
+        );
+
+        if (!fresh || !fresh.enabled || fresh.sessionId !== sessionId || fresh.back !== "send") {
+          this.transitionDelivery(
+            deliveryRecord,
+            "blocked_target_changed",
+            "挂载会话已切换、规则已停用或主动发送权限已关闭，已拦截桌面自动同步。",
+          );
+          return;
+        }
+
+        const currentFingerprint = this.computeAccountFingerprint(fresh);
+        if (currentFingerprint !== deliveryRecord.accountFingerprint) {
+          this.transitionDelivery(
+            deliveryRecord,
+            "blocked_target_changed",
+            "目标机器人账号指纹已变更，已拦截桌面自动同步以防止错发到其他账号。",
+          );
+          return;
+        }
+
+        if (fresh.scopeKey !== deliveryRecord.scopeKey) {
+          this.transitionDelivery(
+            deliveryRecord,
+            "blocked_target_changed",
+            "目标群聊或话题路径已漂移（scopeKey 不一致），已拦截桌面自动同步。",
+          );
+          return;
+        }
+
+        const parsed = parseScopeKey(fresh.scopeKey, fresh.platform, fresh.botId, fresh.chatKind);
+        const rawPieces = fresh.split ? splitReplyLines(body) : [body];
+        const pieces = rawPieces.length > 0 ? rawPieces : [body];
+        const renamedDisplayOnly = fresh.chatLabel !== snapshot.chatLabel;
+
+        for (const piece of pieces) {
+          try {
+            const receipt = await this.deliverOutbound({
+              binding: fresh,
+              chatId: parsed.chatId,
+              threadId: parsed.threadId,
+              text: piece,
+              markdown: fresh.markdown,
+              lease: null,
+              throwOnAmbiguousError: true,
+              activitySummary: `桌面回复已自动同步至「${fresh.chatLabel}」`,
+            });
+            this.transitionDelivery(
+              deliveryRecord,
+              "delivered",
+              renamedDisplayOnly
+                ? `群显示名已变更为「${fresh.chatLabel}」，桌面回复已完成账号指纹与目标路径复核并自动同步投递。`
+                : "桌面回复已完成账号指纹与目标路径复核并自动同步投递。",
+              { receiptId: receipt.id, chatLabel: fresh.chatLabel },
+            );
+          } catch (err) {
+            this.transitionDelivery(
+              deliveryRecord,
+              "uncertain",
+              "桌面自动同步外发通道返回不确定结果（网络超时或状态未知），已暂停且绝不自动重发，请人工核实。",
+              { chatLabel: fresh.chatLabel },
+            );
+            this.log(
+              `[world] uncertain desktop output hook delivery paused (no auto-retry) for binding=${fresh.name}: ${
+                err instanceof Error ? err.message : String(err)
+              }`,
+            );
+            return;
+          }
+        }
+      });
+    };
+
+    const channel = this.deps.channels.get(sessionId);
+    const unsub = channel.subscribe((evt: ChannelEvent) => {
+      if (disposed || !this.online) return;
+      // Strict mutual exclusion: NEVER duplicate replies for active inbound IM tasks!
+      if ((this.activeInboundSessions.get(sessionId) ?? 0) > 0) return;
+
+      let data: unknown;
+      try {
+        data = JSON.parse(evt.data);
+      } catch {
+        return;
+      }
+
+      if (evt.event === "server_event") {
+        const ev = data as { type?: string; state?: string };
+        if (ev.type === "task_state" && typeof ev.state === "string") {
+          if (ev.state === "running") {
+            sawRunning = true;
+            inCompaction = false;
+            heldByBinding.clear();
+          } else if (ev.state === "idle") {
+            if (heldByBinding.size > 0) {
+              const entries = [...heldByBinding.entries()];
+              heldByBinding.clear();
+              for (const [bindingName, held] of entries) {
+                enqueueHookDelivery(bindingName, held.text, held);
+              }
+            }
+            if (sawRunning) {
+              sawRunning = false;
+            }
+          }
+        }
+        return;
+      }
+
+      const msg = data as AmspRecord;
+      if (msg.origin !== undefined && msg.origin.length > 0) return;
+      const payload = msg.payload as { type?: string; role?: string; text?: string } | undefined;
+      if (!payload || typeof payload !== "object") return;
+
+      if (msg.type === "event_msg") {
+        if (payload.type === "compaction_begin") inCompaction = true;
+        else if (payload.type === "compaction_end") inCompaction = false;
+        return;
+      }
+
+      if (msg.type !== "model_msg" || inCompaction) return;
+      if (payload.type !== "text" || payload.role !== "assistant" || typeof payload.text !== "string") {
+        return;
+      }
+
+      const body = toFallbackMarkdown(payload.text).trim();
+      if (!body) return;
+
+      const targetBindings = this.deps.worldState
+        .listBindings()
+        .filter((b) => b.enabled && b.sessionId === sessionId && b.back === "send");
+      if (targetBindings.length === 0) return;
+
+      for (const binding of targetBindings) {
+        const snapshot = {
+          accountFingerprint: this.computeAccountFingerprint(binding),
+          scopeKey: binding.scopeKey,
+          chatLabel: binding.chatLabel,
+        };
+        if (binding.emit === "final") {
+          heldByBinding.set(binding.name, { text: body, ...snapshot });
+        } else {
+          enqueueHookDelivery(binding.name, body, snapshot);
+        }
+      }
+    });
+
+    return () => {
+      disposed = true;
+      heldByBinding.clear();
+      unsub();
+    };
+  }
+
   private transitionDelivery(
     record: WorldDeliveryRecord,
     state: WorldDeliveryState,
@@ -3338,6 +3917,7 @@ export class WorldLiveController {
     });
 
     let settled = false;
+    let inboundTracked = false;
     let inCompaction = false;
     let sawRunning = false;
     let heldReply: string | null = null;
@@ -3345,7 +3925,19 @@ export class WorldLiveController {
     let unsubscribe: (() => void) | null = null;
     let safetyTimer: ReturnType<typeof setTimeout> | null = null;
 
+    const releaseInboundTracking = () => {
+      if (!inboundTracked) return;
+      inboundTracked = false;
+      const remaining = (this.activeInboundSessions.get(runSessionId) ?? 1) - 1;
+      if (remaining <= 0) {
+        this.activeInboundSessions.delete(runSessionId);
+      } else {
+        this.activeInboundSessions.set(runSessionId, remaining);
+      }
+    };
+
     const cleanup = () => {
+      releaseInboundTracking();
       if (safetyTimer) {
         clearTimeout(safetyTimer);
         safetyTimer = null;
@@ -3538,6 +4130,12 @@ export class WorldLiveController {
     this.activeWatchers.add(cleanup);
     safetyTimer = setTimeout(() => cleanup(), WATCHER_SAFETY_TTL_MS);
 
+    this.activeInboundSessions.set(
+      runSessionId,
+      (this.activeInboundSessions.get(runSessionId) ?? 0) + 1,
+    );
+    inboundTracked = true;
+
     try {
       await this.deps.runner.startTask(runSessionId, [inputRecord], { queueIfBusy: true });
     } catch (err) {
@@ -3557,8 +4155,19 @@ export class WorldLiveController {
     markdown: boolean;
     lease: WorldReplyLease | null;
     throwOnAmbiguousError?: boolean;
+    activitySummary?: string;
   }): Promise<WorldOutboxReceipt> {
-    const { binding, chatId, threadId, replyToMessageId, text, markdown, lease, throwOnAmbiguousError } = args;
+    const {
+      binding,
+      chatId,
+      threadId,
+      replyToMessageId,
+      text,
+      markdown,
+      lease,
+      throwOnAmbiguousError,
+      activitySummary,
+    } = args;
     const nowMs = this.now();
     const id = `out_${randomUUID().slice(0, 12)}`;
     let viaWorldRuntime = false;
@@ -3650,7 +4259,7 @@ export class WorldLiveController {
       scopeKey: binding.scopeKey,
       chatLabel: binding.chatLabel,
       sessionId: binding.sessionId,
-      summary: `已向 ${PLATFORM_LABELS[binding.platform]}「${binding.chatLabel}」送达回复`,
+      summary: activitySummary ?? `已向 ${PLATFORM_LABELS[binding.platform]}「${binding.chatLabel}」送达回复`,
       ...(this.safeActivityPreview(text) ? { detail: this.safeActivityPreview(text) } : {}),
       at: receipt.deliveredAt,
     });

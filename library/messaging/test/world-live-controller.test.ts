@@ -23,6 +23,7 @@ import type { MessagingChannels } from "../src/ports.js";
 import { MessagingHistoryRepo } from "../src/repos/messaging-history.js";
 import { WorldStateRepo } from "../src/repos/world-state.js";
 import {
+  WorldControllerError,
   WorldLiveController,
   type WorldSessionRecord,
 } from "../src/world-live-controller.js";
@@ -1758,5 +1759,438 @@ describe("WorldLiveController end-to-end closed loop", () => {
     expect(ovAfterSplit.recentActivity!.length).toBeLessThanOrEqual(25);
     expect(JSON.stringify(ovAfterSplit.recentActivity)).not.toContain(secretInMsg);
     expect(controller.getRecentActivity({ limit: 5 })).toHaveLength(5);
+  });
+
+  it("mirrors desktop-initiated replies on pure-output bindings (on=off, back=send, emit=final) and strictly filters non-public/internal messages", async () => {
+    const { client, controller, channels, messagingHistory } = await createLiveHarness();
+    const scopeKey = "telegram/777900/group/-1009911";
+
+    const bindRes = await client.post("/api/world/bindings", {
+      name: "tg-pure-final",
+      scopeKey,
+      sessionId: "sess-main",
+      botId: "777900",
+      platform: "telegram",
+      chatKind: "group",
+      chatLabel: "桌面同步播报群",
+      on: "off",
+      back: "send",
+      emit: "final",
+      split: false,
+      markdown: true,
+      retainHistory: true,
+    });
+    expect(bindRes.status).toBe(201);
+
+    // Desktop starts a turn on `sess-main` with internal/non-public events mixed in.
+    channels.emit("sess-main", "server_event", { type: "task_state", state: "running" });
+    channels.emit("sess-main", "amsp", {
+      type: "model_msg",
+      payload: { role: "user", type: "text", text: "桌面用户提问" },
+    });
+    channels.emit("sess-main", "amsp", {
+      type: "model_msg",
+      payload: { role: "system", type: "text", text: "系统提示词" },
+    });
+    channels.emit("sess-main", "amsp", {
+      type: "model_msg",
+      payload: { role: "assistant", type: "thinking", text: "内部思考过程绝对不能外发" },
+    });
+    channels.emit("sess-main", "amsp", {
+      type: "model_msg",
+      payload: { role: "assistant", type: "tool_call", text: "bash ls" },
+    });
+    channels.emit("sess-main", "amsp", {
+      type: "model_msg",
+      payload: { role: "tool", type: "tool_call_output", text: "file1.txt" },
+    });
+    channels.emit("sess-main", "amsp", {
+      type: "model_msg",
+      origin: ["subagent-worker-1"],
+      payload: { role: "assistant", type: "text", text: "子代理内部输出绝不能外发" },
+    });
+    // Compaction window should be skipped completely.
+    channels.emit("sess-main", "amsp", {
+      type: "event_msg",
+      payload: { type: "compaction_begin" },
+    });
+    channels.emit("sess-main", "amsp", {
+      type: "model_msg",
+      payload: { role: "assistant", type: "text", text: "压缩摘要绝不能外发" },
+    });
+    channels.emit("sess-main", "amsp", {
+      type: "event_msg",
+      payload: { type: "compaction_end" },
+    });
+
+    // Two public assistant text turns during the run: `emit: "final"` must hold and send ONLY the last on idle!
+    channels.emit("sess-main", "amsp", {
+      type: "model_msg",
+      payload: { role: "assistant", type: "text", text: "中间工作进度（不应在 final 模式下发送）" },
+    });
+    channels.emit("sess-main", "amsp", {
+      type: "model_msg",
+      payload: { role: "assistant", type: "text", text: "最终桌面结论：发布已就绪" },
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+    // Still running -> nothing delivered yet under `emit: "final"`!
+    expect(controller.getOutbox({ scopeKey })).toHaveLength(0);
+
+    // Transition to idle -> flushes ONLY the last public assistant text!
+    channels.emit("sess-main", "server_event", { type: "task_state", state: "idle" });
+    await new Promise((r) => setTimeout(r, 35));
+
+    const outbox = controller.getOutbox({ scopeKey });
+    expect(outbox).toHaveLength(1);
+    expect(outbox[0]!.text).toBe("最终桌面结论：发布已就绪");
+    expect(outbox[0]!.sessionId).toBe("sess-main");
+    expect(outbox[0]!.viaWorldRuntime).toBe(true);
+
+    const deliveries = controller.getDeliveries({ scopeKey });
+    expect(deliveries).toHaveLength(1);
+    expect(deliveries[0]!.state).toBe("delivered");
+    expect(deliveries[0]!.receiptId).toBe(outbox[0]!.id);
+
+    const hist = messagingHistory.query(scopeKey, { limit: 10 });
+    expect(hist.retained).toBe(true);
+    expect(hist.messages.filter((m) => m.direction === "outbound").map((m) => m.body)).toEqual([
+      "最终桌面结论：发布已就绪",
+    ]);
+
+    const outboundActivities = controller
+      .getRecentActivity({ scopeKey, limit: 10 })
+      .filter((a) => a.kind === "outbound");
+    expect(outboundActivities).toHaveLength(1);
+    expect(outboundActivities[0]!.summary).toContain("桌面回复已自动同步至「桌面同步播报群」");
+
+    // Teardown on `stop()` must detach persistent output hooks so subsequent events do NOT deliver.
+    controller.stop();
+    channels.emitAssistantTurn("sess-main", ["停机后的桌面回复不应投递"]);
+    await new Promise((r) => setTimeout(r, 25));
+    expect(controller.getOutbox({ scopeKey })).toHaveLength(1);
+  });
+
+  it("streams pure-output binding with emit=each and split=true immediately line-by-line", async () => {
+    const { client, controller, channels } = await createLiveHarness();
+    const scopeKey = "discord/998877665544/group/112233446600";
+
+    const bindRes = await client.post("/api/world/bindings", {
+      name: "dc-pure-each-split",
+      scopeKey,
+      sessionId: "sess-main",
+      botId: "998877665544",
+      platform: "discord",
+      chatKind: "group",
+      chatLabel: "逐条拆行频道",
+      on: "off",
+      back: "send",
+      emit: "each",
+      split: true,
+      markdown: false,
+    });
+    expect(bindRes.status).toBe(201);
+
+    channels.emit("sess-main", "server_event", { type: "task_state", state: "running" });
+    channels.emit("sess-main", "amsp", {
+      type: "model_msg",
+      payload: { role: "assistant", type: "text", text: "第一行进度\n\n第二行进度" },
+    });
+
+    // Delivered immediately BEFORE `task_state === "idle"`!
+    await new Promise((r) => setTimeout(r, 35));
+    const midOutbox = controller.getOutbox({ scopeKey });
+    expect(midOutbox.map((r) => r.text)).toEqual(["第一行进度", "第二行进度"]);
+    expect(midOutbox.every((r) => r.markdown === false)).toBe(true);
+
+    // Second assistant message in the same turn is also sent immediately.
+    channels.emit("sess-main", "amsp", {
+      type: "model_msg",
+      payload: { role: "assistant", type: "text", text: "第三行完成" },
+    });
+    channels.emit("sess-main", "server_event", { type: "task_state", state: "idle" });
+    await new Promise((r) => setTimeout(r, 35));
+
+    const finalOutbox = controller.getOutbox({ scopeKey });
+    expect(finalOutbox.map((r) => r.text)).toEqual(["第一行进度", "第二行进度", "第三行完成"]);
+  });
+
+  it("prevents double-send during inbound IM tasks on back=send sessions while still forwarding later desktop turns", async () => {
+    const { client, controller, channels } = await createLiveHarness();
+    const scopeKey = "telegram/777901/group/-1009922";
+
+    const bindRes = await client.post("/api/world/bindings", {
+      name: "tg-bidi-send",
+      scopeKey,
+      sessionId: "sess-main",
+      botId: "777901",
+      platform: "telegram",
+      chatKind: "group",
+      chatLabel: "双向主动群",
+      on: "mention",
+      back: "send",
+      emit: "final",
+    });
+    expect(bindRes.status).toBe(201);
+
+    // 1. Inbound IM message triggers Task on `sess-main` -> MUST deliver ONCE, NOT twice!
+    const ingestRes = await client.post("/api/world/runtime/ingest", {
+      platform: "telegram",
+      botId: "777901",
+      waitForReplyMs: 2_000,
+      frame: {
+        message: {
+          message_id: 9101,
+          chat: { id: -1009922, type: "supergroup", title: "双向主动群" },
+          from: { id: 12345, first_name: "Alice", is_bot: false },
+          text: "@penguin_world_bot 你好",
+          entities: [{ type: "mention", offset: 0, length: 18 }],
+        },
+      },
+    });
+    expect(ingestRes.status).toBe(200);
+    const ingestOut = (await ingestRes.json()) as {
+      outcome: string;
+      receipts: WorldOutboxReceipt[];
+    };
+    expect(ingestOut.outcome).toBe("dispatched");
+    expect(ingestOut.receipts).toHaveLength(1);
+
+    // Wait a tick to ensure persistent output hook did NOT enqueue a duplicate send.
+    await new Promise((r) => setTimeout(r, 40));
+    expect(controller.getOutbox({ scopeKey })).toHaveLength(1);
+
+    // 2. Subsequent desktop-initiated turn on the SAME session IS automatically forwarded once!
+    channels.emitAssistantTurn("sess-main", ["这是后来在桌面端发起的对话回复"]);
+    await new Promise((r) => setTimeout(r, 40));
+
+    const outbox = controller.getOutbox({ scopeKey });
+    expect(outbox).toHaveLength(2);
+    expect(outbox[1]!.text).toBe("这是后来在桌面端发起的对话回复");
+  });
+
+  it("supports sendProactiveMessage when back=send, rejects back=reply/off/missing, and enforces sendChecked", async () => {
+    const { client, controller, messagingHistory } = await createLiveHarness();
+    const sendScope = "telegram/777902/group/-1009933";
+    const replyScope = "telegram/777902/group/-1009934";
+    const offScope = "telegram/777902/group/-1009935";
+
+    await client.post("/api/world/bindings", {
+      name: "proactive-allowed",
+      scopeKey: sendScope,
+      sessionId: "sess-main",
+      botId: "777902",
+      platform: "telegram",
+      chatKind: "group",
+      chatLabel: "主动播报群",
+      on: "off",
+      back: "send",
+      split: true,
+      markdown: true,
+      retainHistory: true,
+    });
+    await client.post("/api/world/bindings", {
+      name: "proactive-reply-only",
+      scopeKey: replyScope,
+      sessionId: "sess-main",
+      botId: "777902",
+      platform: "telegram",
+      chatKind: "group",
+      chatLabel: "仅回复原消息群",
+      on: "mention",
+      back: "reply",
+    });
+    await client.post("/api/world/bindings", {
+      name: "proactive-off",
+      scopeKey: offScope,
+      sessionId: "sess-main",
+      botId: "777902",
+      platform: "telegram",
+      chatKind: "group",
+      chatLabel: "禁发群",
+      on: "off",
+      back: "off",
+    });
+
+    // 1. Missing binding -> binding_not_found
+    const missing = await controller.sendProactiveMessage({
+      scopeKey: "telegram/777902/group/-1009999",
+      text: "hello",
+    });
+    expect(missing.ok).toBe(false);
+    expect(missing.code).toBe("binding_not_found");
+
+    // 2. back === "reply" -> proactive_send_disabled
+    const deniedReply = await controller.sendProactiveMessage({
+      scopeKey: replyScope,
+      text: "不应该发出去",
+    });
+    expect(deniedReply.ok).toBe(false);
+    expect(deniedReply.code).toBe("proactive_send_disabled");
+    expect(controller.getOutbox({ scopeKey: replyScope })).toHaveLength(0);
+
+    // 3. back === "off" -> proactive_send_disabled
+    const deniedOff = await controller.sendProactiveMessage({
+      scopeKey: offScope,
+      text: "也不应该发出去",
+    });
+    expect(deniedOff.ok).toBe(false);
+    expect(deniedOff.code).toBe("proactive_send_disabled");
+    expect(controller.getOutbox({ scopeKey: offScope })).toHaveLength(0);
+
+    // 4. back === "send" -> succeeds, respects split=true, records outbox/delivery/history/activity!
+    const okRes = await controller.sendProactiveMessage({
+      scopeKey: sendScope,
+      text: "发版提醒第一行\n发版提醒第二行",
+      sessionId: "sess-main",
+    });
+    expect(okRes.ok).toBe(true);
+    expect(okRes.receipt).toBeDefined();
+    expect(okRes.delivery?.state).toBe("delivered");
+    const sentOutbox = controller.getOutbox({ scopeKey: sendScope });
+    expect(sentOutbox.map((r) => r.text)).toEqual(["发版提醒第一行", "发版提醒第二行"]);
+    expect(messagingHistory.query(sendScope, { limit: 10 }).messages).toHaveLength(2);
+    expect(
+      controller
+        .getRecentActivity({ scopeKey: sendScope, limit: 10 })
+        .some((a) => a.kind === "outbound"),
+    ).toBe(true);
+
+    // 5. sendChecked drift checks: account drift, scope drift, uncertain transport
+    const accDrift = await controller.sendProactiveMessage({
+      scopeKey: sendScope,
+      text: "账号漂移拦截",
+      simulateTargetDrift: "account",
+    });
+    expect(accDrift.ok).toBe(false);
+    expect(accDrift.code).toBe("blocked_target_changed");
+    expect(accDrift.delivery?.state).toBe("blocked_target_changed");
+    expect(controller.getOutbox({ scopeKey: sendScope })).toHaveLength(2);
+
+    const scopeDrift = await controller.sendProactiveMessage({
+      scopeKey: sendScope,
+      text: "目标漂移拦截",
+      simulateTargetDrift: "scope",
+    });
+    expect(scopeDrift.ok).toBe(false);
+    expect(scopeDrift.code).toBe("blocked_target_changed");
+    expect(scopeDrift.delivery?.state).toBe("blocked_target_changed");
+    expect(controller.getOutbox({ scopeKey: sendScope })).toHaveLength(2);
+
+    const unc = await controller.sendProactiveMessage({
+      scopeKey: sendScope,
+      text: "超时未知状态",
+      simulateUncertainError: true,
+    });
+    expect(unc.ok).toBe(false);
+    expect(unc.code).toBe("uncertain");
+    expect(unc.delivery?.state).toBe("uncertain");
+    expect(controller.getOutbox({ scopeKey: sendScope })).toHaveLength(2);
+  });
+
+  it("creates real pending v1 approvals for requestGroupReopenApproval and requestFileSendApproval with activity & real resolve effects", async () => {
+    const { client, controller, worldState } = await createLiveHarness();
+    const grpScope = "qq/bot_req/group/grp_req_1";
+    const dmScope = "qq/bot_req/private/u_req_dm";
+
+    await client.post("/api/world/bindings", {
+      name: "req-grp",
+      scopeKey: grpScope,
+      sessionId: "sess-main",
+      botId: "bot_req",
+      platform: "qq",
+      chatKind: "group",
+      chatLabel: "审批测试群",
+      on: "mention",
+      back: "reply",
+    });
+    await client.post("/api/world/bindings", {
+      name: "req-dm",
+      scopeKey: dmScope,
+      sessionId: "sess-main",
+      botId: "bot_req",
+      platform: "qq",
+      chatKind: "private",
+      chatLabel: "测试私聊",
+      on: "all",
+      back: "reply",
+    });
+
+    // Unbound scope throws WorldControllerError(404)
+    expect(() => controller.requestGroupReopenApproval("qq/bot_req/group/nonexistent")).toThrow(
+      WorldControllerError,
+    );
+    expect(() => controller.requestFileSendApproval("qq/bot_req/group/nonexistent")).toThrow(
+      WorldControllerError,
+    );
+    // Private DM rejects group_reopen with WorldControllerError(400)
+    expect(() => controller.requestGroupReopenApproval(dmScope)).toThrow(WorldControllerError);
+
+    // 1. requestGroupReopenApproval creates pending v1 approval + activity, and executes real session rotation on approve!
+    const { approval: reopenApr } = controller.requestGroupReopenApproval(grpScope, {
+      reason: "需要开启全新话题上下文",
+      requestedBy: "agent-tool",
+    });
+    expect(reopenApr.kind).toBe("group_reopen");
+    expect(reopenApr.status).toBe("pending");
+    expect(reopenApr.viewVersion).toBe(1);
+    expect(reopenApr.sourceScopeKey).toBe(grpScope);
+    expect(reopenApr.payload).toMatchObject({
+      bindingName: "req-grp",
+      platform: "qq",
+      botId: "bot_req",
+      chatId: "grp_req_1",
+    });
+    expect(
+      controller
+        .getRecentActivity({ scopeKey: grpScope, limit: 10 })
+        .some((a) => a.kind === "approval" && a.summary.includes("单群重开")),
+    ).toBe(true);
+
+    const reopenResolved = await controller.resolveApprovalWithGuard(reopenApr.id, {
+      decision: "approved",
+      resolvedBy: "owner",
+      viewVersion: 1,
+    });
+    expect(reopenResolved.status).toBe("accepted");
+    if (reopenResolved.status === "accepted") {
+      expect(reopenResolved.effect.applied).toBe(true);
+      expect(reopenResolved.effect.newSessionId).toBeTruthy();
+      expect(worldState.findBinding("req-grp")!.sessionId).toBe(reopenResolved.effect.newSessionId);
+    }
+
+    // 2. requestFileSendApproval creates pending v1 approval + activity, and delivers outbox receipt on approve!
+    const { approval: fileApr } = controller.requestFileSendApproval(grpScope, {
+      summary: "weekly-report.pdf",
+      reason: "同步本周研发进展",
+      requestedBy: "agent-tool",
+    });
+    expect(fileApr.kind).toBe("file_send");
+    expect(fileApr.status).toBe("pending");
+    expect(fileApr.viewVersion).toBe(1);
+    expect(fileApr.sourceScopeKey).toBe(grpScope);
+    expect(fileApr.targetScopeKey).toBe(grpScope);
+    expect(fileApr.payload).toMatchObject({
+      bindingName: "req-grp",
+      platform: "qq",
+      botId: "bot_req",
+      chatId: "grp_req_1",
+    });
+    expect(
+      controller
+        .getRecentActivity({ scopeKey: grpScope, limit: 10 })
+        .some((a) => a.kind === "approval" && a.summary.includes("文件发送")),
+    ).toBe(true);
+
+    const fileResolved = await controller.resolveApprovalWithGuard(fileApr.id, {
+      decision: "approved",
+      resolvedBy: "owner",
+      viewVersion: 1,
+    });
+    expect(fileResolved.status).toBe("accepted");
+    if (fileResolved.status === "accepted") {
+      expect(fileResolved.effect.applied).toBe(true);
+      expect(fileResolved.effect.receiptId).toBeTruthy();
+    }
   });
 });
