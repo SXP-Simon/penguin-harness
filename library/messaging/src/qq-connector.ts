@@ -838,6 +838,15 @@ export interface QQTransportHandleSlots {
   receivers: Slot<{ version: number }, QQGatewayReceiver>;
 }
 
+// World reserves these commands even with an invalid code. A copied prompt
+// can also embed the code in prose. Check every text source the legacy
+// bridge would combine, before it grants reply budget or records a message.
+function containsQQControl(text = "") {
+  return (
+    /^\s*\/(?:pair|confirm)(?:\s|$)/i.test(text) || /\/(?:pair|confirm)\s+[a-f0-9]{24}/i.test(text)
+  );
+}
+
 export function withQQReceivers(
   transport: QQTransport,
   receivers: QQGatewayReceiver[],
@@ -926,7 +935,13 @@ export function withQQReceivers(
                   : observer.onMessage(inbound),
               )
               .catch(() => {});
-            if (!event.full) return legacy.onMessage(event);
+            if (
+              !event.full &&
+              !containsQQControl(content) &&
+              !containsQQControl(event.quoted) &&
+              !event.attachments?.some((a) => containsQQControl(a.asrText))
+            )
+              return legacy.onMessage(event);
           },
         });
       });

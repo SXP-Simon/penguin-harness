@@ -161,6 +161,70 @@ function setup() {
   return { base, observer, receiver, gateway };
 }
 
+test("nonexclusive QQ gateway keeps pairing and confirmation codes out of the legacy bridge", async () => {
+  const { base, receiver, observer } = setup();
+  Object.assign(observer, { owns: () => false });
+  observer.onMessage.mockRejectedValueOnce(Error("offline"));
+  const legacy = { onMessage: vi.fn() };
+  await withQQReceivers(base, [receiver]).openGateway(config, legacy);
+  const handlers = vi.mocked(base.openGateway).mock.calls[0]![1];
+  const code = "ab".repeat(12);
+  const frame = (kind: "group" | "c2c", content: string, extra: object = {}) =>
+    normalizeDispatch({
+      op: 0,
+      t: kind === "group" ? "GROUP_AT_MESSAGE_CREATE" : "C2C_MESSAGE_CREATE",
+      d: {
+        id: "one",
+        group_openid: "room",
+        author: { member_openid: "member", user_openid: "user" },
+        content,
+        ...extra,
+      },
+    })!;
+  const inputs = [
+    frame("group", "<@bot> /pair " + code, { mentions: [{ id: "bot", is_you: true }] }),
+    frame("c2c", "/confirm " + code),
+    frame("group", "/confirm malformed"),
+    frame("c2c", "  /PAIR\tbad-code  "),
+    frame("group", "copy: /pair " + code),
+    frame("c2c", "please send /confirm " + code + " here"),
+    frame("group", "a reply", { message_type: 103, msg_elements: [{ content: "/pair " + code }] }),
+    frame("c2c", "a reply", {
+      message_type: 103,
+      msg_elements: [{ content: "send /confirm " + code }],
+    }),
+    frame("c2c", "", { attachments: [{ content_type: "voice", asr_refer_text: "/pair " + code }] }),
+  ];
+  for (const input of inputs) await handlers.onMessage(input);
+  expect(legacy.onMessage).not.toHaveBeenCalled();
+  expect(observer.onMessage).toHaveBeenCalledTimes(inputs.length);
+  expect(observer.onMessage.mock.calls[0]![0]).toMatchObject({
+    content: "/pair " + code,
+    original: true,
+  });
+  expect(observer.onMessage.mock.calls[1]![0]).toMatchObject({
+    content: "/confirm " + code,
+    original: true,
+  });
+  const ordinary = ["hello", "/new", "/pairing", "/confirmation", "How does /pair work?"];
+  for (const content of ordinary) await handlers.onMessage(frame("c2c", content));
+  expect(legacy.onMessage.mock.calls.map(([e]) => e.content)).toEqual(ordinary);
+});
+
+test("a missing receiver or unrelated account leaves even command-like legacy messages intact", async () => {
+  for (const installed of [false, true]) {
+    const { base, receiver } = setup();
+    const legacy = { onMessage: vi.fn() };
+    const transport = withQQReceivers(base, installed ? [receiver] : []);
+    await transport.openGateway({ ...config, appId: "other" }, legacy);
+    const handlers = vi.mocked(base.openGateway).mock.calls[0]![1];
+    const raw = { ...event, content: "/pair " + "ab".repeat(12), quoted: "/confirm malformed" };
+    await handlers.onMessage(raw);
+    expect(legacy.onMessage).toHaveBeenCalledExactlyOnceWith(raw);
+    expect(receiver.open).not.toHaveBeenCalled();
+  }
+});
+
 test("no receiver, unrelated account and competing owners", async () => {
   const { base, receiver } = setup();
   expect(withQQReceivers(base, [])).toBe(base);
