@@ -122,6 +122,76 @@ const TOKEN_ANSWER: Answer = {
 };
 
 describe("feishu adapter against the SDK's HTTP boundary", () => {
+  it("reads a single thread page and sanitizes both refusal paths", async () => {
+    const data = { has_more: false, items: [] };
+    let answer: Answer = { body: { code: 0, data } };
+    const { http, calls } = larkHttp((url) =>
+      url.includes("tenant_access_token") ? TOKEN_ANSWER : answer,
+    );
+    const api = await createLarkSdk({ httpInstance: http, timeoutMs: 100 }).createClient(CREDS);
+    await expect(api.threadHistory!("omt_target", 51)).rejects.toThrow("invalid_history");
+    expect(calls).toHaveLength(0);
+    await expect(api.threadHistory!("omt_target", 8)).resolves.toEqual(data);
+    const query = calls.at(-1)!;
+    expect(query.method?.toLowerCase()).toBe("get");
+    expect(query.url).toContain("/im/v1/messages");
+    expect(query.params).toEqual({
+      container_id_type: "thread",
+      container_id: "omt_target",
+      sort_type: "ByCreateTimeDesc",
+      page_size: 8,
+    });
+    answer = { body: { code: 99991672, msg: "private details" } };
+    await expect(api.threadHistory!("omt_target", 8)).rejects.toThrow(/^history_denied$/);
+    answer = { status: 400, streamError: { code: 230073, msg: "private details" } };
+    await expect(api.threadHistory!("omt_target", 8)).rejects.toThrow(/^history_denied$/);
+    answer = { body: { data } };
+    await expect(api.threadHistory!("omt_target", 8)).rejects.toThrow(/^history_unavailable$/);
+    answer = { stall: true };
+    await expect(api.threadHistory!("omt_target", 8)).rejects.toThrow(/^history_unavailable$/);
+  });
+  it("binds an emoji reaction to the message path and requires an actual reaction id", async () => {
+    let confirmed = true;
+    const { http, calls } = larkHttp((url) =>
+      url.includes("tenant_access_token")
+        ? TOKEN_ANSWER
+        : { body: { code: 0, data: confirmed ? { reaction_id: "one" } : {} } },
+    );
+    const api = await createLarkSdk({ httpInstance: http }).createClient(CREDS);
+    await api.addReaction!("om_42", "THUMBSUP");
+    expect(calls.at(-1)?.url).toContain("/im/v1/messages/om_42/reactions");
+    expect(calls.at(-1)?.data).toEqual({ reaction_type: { emoji_type: "THUMBSUP" } });
+    confirmed = false;
+    await expect(api.addReaction!("om_43", "OK")).rejects.toThrow("unconfirmed_reaction");
+  });
+
+  it("keeps threaded replies on the original message and standalone sends on their own chat", async () => {
+    const { http, calls } = larkHttp((url) =>
+      url.includes("tenant_access_token")
+        ? TOKEN_ANSWER
+        : { body: { code: 0, msg: "ok", data: { message_id: "om_result" } } },
+    );
+    const api = await createLarkSdk({ httpInstance: http }).createClient(CREDS);
+    await api.replyText("om_42", "thread", { uuid: "first", reply_in_thread: true });
+    await api.replyCard("om_43", feishuCardOf("**second**"), {
+      uuid: "second",
+      reply_in_thread: true,
+    });
+    await api.sendText("oc_report", "daily", "third");
+    await api.replyText("om_old", "old");
+    const sent = calls.filter((x) => x.url?.includes("im/v1/messages"));
+    expect(sent).toHaveLength(4);
+    expect(sent[0]!.url).toContain("om_42/reply");
+    expect(sent[0]!.data).toMatchObject({ uuid: "first", reply_in_thread: true, msg_type: "text" });
+    expect(sent[1]!.url).toContain("om_43/reply");
+    expect(sent[1]!.data).toMatchObject({
+      uuid: "second",
+      reply_in_thread: true,
+      msg_type: "interactive",
+    });
+    expect(sent[2]!.data).toMatchObject({ receive_id: "oc_report", uuid: "third" });
+    expect(sent[3]!.data).toEqual({ content: JSON.stringify({ text: "old" }), msg_type: "text" });
+  });
   it("downloads a message image from the resource endpoint and reads the type off the bytes", async () => {
     const { http, calls } = larkHttp((url) =>
       url.includes("tenant_access_token")

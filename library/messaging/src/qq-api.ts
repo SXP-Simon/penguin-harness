@@ -26,12 +26,12 @@
  *      made Feishu a long connection and Telegram a long poll. So this seam opens a
  *      WebSocket, identifies with the group-and-C2C intent, heartbeats, and resumes.
  *
- * A THIRD property does not live here but is worth naming from the transport, because it
- * is the reason `QQSendArgs` has no "just send" shape: QQ has no free outbound. Every send
- * this product makes is a PASSIVE REPLY carrying the `msg_id` of an inbound message, and
- * that is a budget — see qq-connector.ts, which owns the accounting.
+ * QQSendArgs is exclusively for replies with an inbound msg_id. Proactive
+ * output is a separate, permission-gated operation for the World receiver.
  */
 import { userAgent } from "@prismshadow/penguin-core";
+import { qqAccess, type QQAccess } from "./qq-proactive.js";
+import { permissionChange, type QQPermissionChange } from "./qq-permission-events.js";
 import { WebSocket } from "undici";
 import {
   MessagingChannelError,
@@ -52,8 +52,8 @@ export const QQ_API_BASE = "https://api.bot.qq.com";
 
 /**
  * The one intent this bot subscribes: `GROUP_AND_C2C_EVENT` (1 << 25). It carries the two
- * events this product reads — `C2C_MESSAGE_CREATE` (a single chat with the bot) and
- * `GROUP_AT_MESSAGE_CREATE` (a group message that @-mentions it) — along with eight
+ * traditional events — `C2C_MESSAGE_CREATE` and `GROUP_AT_MESSAGE_CREATE` — plus
+ * `GROUP_MESSAGE_CREATE` (including mentions) in enabled groups, along with
  * others (friend add/remove, the push-permission toggles, robot add/remove) that
  * normalizeDispatch drops.
  *
@@ -97,6 +97,13 @@ export type QQChatKind = "c2c" | "group";
  * also the send endpoint's path segment, so it doubles as the chat id.
  */
 export interface QQInboundEvent {
+  /** Plain user input with no quote, forward or attachment. Never inferred from a transcript. */
+  original?: true;
+  /** Receiver projection only. No platform URLs or credentials. */
+  media?: string[];
+  /** Only set on an explicitly selected GROUP_MESSAGE_CREATE frame. */
+  full?: boolean;
+  mentioned?: boolean;
   kind: QQChatKind;
   /** `author.user_openid` for a single chat, `group_openid` for a group. */
   openid: string;
@@ -126,7 +133,7 @@ export interface QQInboundEvent {
  * fetches are what the Agent actually gets.
  */
 export interface QQAttachment {
-  /** Download URL, already carrying a scheme (the platform sometimes omits it). */
+  /** Download URL with scheme. Empty only for voice references without an audio link. */
   url: string;
   filename?: string;
   contentType?: string;
@@ -163,6 +170,8 @@ export interface QQSendArgs {
    * this must genuinely increment per reply.
    */
   msgSeq: number;
+  /** A Receiver-owned reply must still be current after auth and earn its own receipt. */
+  replyValid?: () => boolean;
   /**
    * A rich-media handle from {@link QQBotClient.uploadFile}: sent as `msg_type: 7` with
    * `media.file_info`, and `content` / `markdown` are not part of that message at all.
@@ -174,7 +183,7 @@ export interface QQSendArgs {
 export type QQUploadFileArgs = QQUploadArgs;
 
 /** OpenAPI half of the seam, bound to one credential pair. Every method throws on failure with a readable reason. */
-export interface QQBotClient {
+export interface QQBotClient extends Partial<QQAccess> {
   /**
    * Credential check: exchanges the App ID / App Secret for an access token. The platform
    * has no cheaper "who am I" call — and no call at all that identifies the bot by name —
@@ -192,6 +201,8 @@ export interface QQBotClient {
 }
 
 export interface QQGatewayHandlers {
+  onPermission?(change: QQPermissionChange): void;
+  receivesGroup?(openid: string, mentioned?: boolean): boolean;
   onMessage(evt: QQInboundEvent): void | Promise<void>;
   /** The gateway completed a handshake (fires again after an automatic reconnect). */
   onReady?(): void;
@@ -214,7 +225,12 @@ export interface QQTransport {
    * proxy-aware fetch as every other call. `what` names the transfer in an error — never the
    * URL, which is a signed link.
    */
-  fetchAttachment(url: string, maxBytes: number, what: string): Promise<Buffer>;
+  fetchAttachment(
+    url: string,
+    maxBytes: number,
+    what: string,
+    denyRedirects?: boolean,
+  ): Promise<Buffer>;
   /**
    * Opens the gateway for one bot. Resolves as soon as the session is constructed and
    * connecting — lifecycle arrives via the handlers (`onReady` / `onError`), because the
@@ -499,9 +515,11 @@ function createProductionClient(
     payload: Record<string, unknown>,
     what: string,
     timeoutMs = CALL_TIMEOUT_MS,
-    retry = true,
+    policy: "legacy" | "once" | "origin" | "registration" = "legacy",
+    current?: () => boolean,
   ): Promise<unknown> => {
     const token = await tokens.get();
+    if (current && !current()) throw Error("send_denied");
     let res: Response;
     try {
       res = await fetch(`${QQ_API_BASE}${path}`, {
@@ -512,10 +530,26 @@ function createProductionClient(
           "user-agent": userAgent(),
         },
         body: JSON.stringify(payload),
+        redirect: "error",
         signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (err) {
+      if (policy === "origin") throw Error("send_unconfirmed");
       throw new MessagingChannelError(`${what} failed: ${fetchErrorText(err)}`, true);
+    }
+    if (policy === "origin" || policy === "registration") {
+      // 202 may still be under review. Do not replay an unknown submission,
+      // including a 401, or pass the platform's body back to the model.
+      if (res.status === 401) tokens.invalidate();
+      const ack = (await res.json().catch(() => null)) as (QQErrorBody & { id?: unknown }) | null;
+      if (
+        res.status !== 200 ||
+        (policy === "origin" && (typeof ack?.id !== "string" || !ack.id.trim())) ||
+        (ack?.code !== undefined && ack.code !== 0) ||
+        (ack?.err_code !== undefined && ack.err_code !== 0)
+      )
+        throw Error("send_unconfirmed");
+      return ack;
     }
     if (res.status >= 200 && res.status < 300) return res.json().catch(() => null);
     const body = (await res.json().catch(() => null)) as QQErrorBody | null;
@@ -524,7 +558,7 @@ function createProductionClient(
       // or a clock further off than the refresh margin covers. Drop it and replay ONCE, so
       // a genuinely revoked credential still surfaces as an error instead of looping.
       tokens.invalidate();
-      if (retry) return post(path, payload, what, timeoutMs, false);
+      if (policy === "legacy") return post(path, payload, what, timeoutMs, "once", current);
     }
     const errCode = body?.err_code ?? body?.code;
     const detail = qqSendErrorText(errCode, body?.message ?? `HTTP ${res.status}`);
@@ -547,6 +581,7 @@ function createProductionClient(
     try {
       res = await fetch(url, {
         method: "PUT",
+        redirect: "error",
         headers: { "user-agent": userAgent() },
         body: bytes,
         signal: AbortSignal.timeout(UPLOAD_PART_TIMEOUT_MS),
@@ -563,6 +598,20 @@ function createProductionClient(
 
   return {
     tokens,
+    ...qqAccess(QQ_API_BASE, tokens, userAgent, (args, current) =>
+      uploadQQMedia(
+        {
+          post: (path, body, timeout) =>
+            post(path, body, "Upload", timeout, "registration", current),
+          async put(url, bytes) {
+            if (!current() || new URL(url).protocol !== "https:") throw Error("send_denied");
+            await put(url, bytes);
+          },
+        },
+        args,
+        uploadTuning,
+      ),
+    ),
     async checkCredentials(): Promise<void> {
       await tokens.get();
     },
@@ -572,12 +621,16 @@ function createProductionClient(
           ? `/v2/groups/${encodeURIComponent(args.openid)}/messages`
           : `/v2/users/${encodeURIComponent(args.openid)}/messages`;
       const ids = { msg_id: args.msgId, msg_seq: args.msgSeq };
+      const policy = args.replyValid ? "origin" : "legacy";
       if (args.fileInfo !== undefined) {
         // 7 = rich media: the body is the handle alone.
         await post(
           path,
           { msg_type: 7, media: { file_info: args.fileInfo }, ...ids },
           "Message send",
+          undefined,
+          policy,
+          args.replyValid,
         );
         return;
       }
@@ -593,6 +646,9 @@ function createProductionClient(
           ...ids,
         },
         "Message send",
+        undefined,
+        policy,
+        args.replyValid,
       );
     },
     uploadFile: (args: QQUploadFileArgs): Promise<string> =>
@@ -615,13 +671,19 @@ const DOWNLOAD_TIMEOUT_MS = 60_000;
 /** One chunked-upload part's deadline: a part is megabytes, not a JSON body. */
 const UPLOAD_PART_TIMEOUT_MS = 60_000;
 
-async function fetchAttachmentBytes(url: string, maxBytes: number, what: string): Promise<Buffer> {
+async function fetchAttachmentBytes(
+  url: string,
+  maxBytes: number,
+  what: string,
+  denyRedirects = false,
+): Promise<Buffer> {
   let res: Response;
   try {
     // Attachment URLs are public signed links: no Authorization header, and none must be
     // added — the QQBot token is for api.bot.qq.com only.
     res = await fetch(url, {
       headers: { "user-agent": userAgent() },
+      ...(denyRedirects ? { redirect: "error" as const } : {}),
       signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
     });
   } catch (err) {
@@ -913,7 +975,12 @@ class GatewaySession {
       this.onHandshake();
       return;
     }
-    const evt = normalizeDispatch(frame);
+    const change = permissionChange(frame);
+    if (change) {
+      this.handlers.onPermission?.(change);
+      return;
+    }
+    const evt = normalizeDispatch(frame, this.handlers.receivesGroup);
     if (evt !== null) void this.handlers.onMessage(evt);
   }
 
@@ -1033,10 +1100,12 @@ export interface QQGatewayFrame {
  * group event too and is empty there, so reading it would quietly yield blanks.
  *
  * `GROUP_MESSAGE_CREATE` — every group message rather than only the @-mentions — rides the
- * same intent when a console switch is on, and is deliberately dropped: a bot that answered
- * everything said in a group is not what binding a conversation to it asks for.
+ * same intent. Ignore it unless the receiver selected this group explicitly.
  */
-export function normalizeDispatch(frame: QQGatewayFrame): QQInboundEvent | null {
+export function normalizeDispatch(
+  frame: QQGatewayFrame,
+  receivesGroup?: QQGatewayHandlers["receivesGroup"],
+): QQInboundEvent | null {
   const d = frame.d as
     | {
         id?: string;
@@ -1044,16 +1113,57 @@ export function normalizeDispatch(frame: QQGatewayFrame): QQInboundEvent | null 
         group_openid?: string;
         author?: { user_openid?: string; member_openid?: string };
         message_type?: number;
+        message_reference?: unknown;
         attachments?: unknown;
+        mentions?: unknown;
         msg_elements?: unknown;
       }
     | undefined;
-  if (d === undefined || typeof d.id !== "string" || d.id === "") return null;
-  // The platform strips the "@bot" prefix but not the space it sat in.
-  const content = typeof d.content === "string" ? d.content.trim() : "";
+  if (!d || typeof d.id !== "string" || d.id === "") return null;
+  const full = frame.t === "GROUP_MESSAGE_CREATE";
+  const mentioned =
+    full &&
+    Array.isArray(d.mentions) &&
+    d.mentions.some(
+      (m) => m?.is_you === true && typeof m.id === "string" && m.id.trim().length > 0,
+    );
+  if (
+    full &&
+    (!d.group_openid ||
+      typeof d.group_openid !== "string" ||
+      !receivesGroup?.(d.group_openid, mentioned))
+  )
+    return null;
+  // A full frame may retain the platform tag for THIS bot. Never strip an
+  // arbitrary @name or a mention of somebody else to make a command match.
+  let content = typeof d.content === "string" ? d.content.trim() : "";
+  const mentions = d.mentions ?? [];
+  const single =
+    Array.isArray(mentions) &&
+    mentions.length === 1 &&
+    mentions[0]?.is_you === true &&
+    typeof mentions[0].id === "string" &&
+    /^[A-Za-z0-9_-]{1,128}$/.test(mentions[0].id);
+  if (frame.t !== "C2C_MESSAGE_CREATE" && single) {
+    for (const tag of ["<@" + mentions[0].id + ">", "<@!" + mentions[0].id + ">"]) {
+      if (content.startsWith(tag)) {
+        content = content.slice(tag.length).trimStart();
+        break;
+      }
+    }
+  }
+  const original =
+    content !== "" &&
+    (d.message_type === undefined || d.message_type === 0) &&
+    d.message_reference == null &&
+    (d.attachments == null || (Array.isArray(d.attachments) && !d.attachments.length)) &&
+    (d.msg_elements == null || (Array.isArray(d.msg_elements) && !d.msg_elements.length)) &&
+    (single || (Array.isArray(mentions) && !mentions.length)) &&
+    (!full || mentioned);
   const attachments = attachmentsOf(d.attachments);
   const quoted = d.message_type === 103 ? quotedTextOf(d.msg_elements) : "";
   const extras = {
+    ...(original ? { original: true as const } : {}),
     ...(attachments.length > 0 ? { attachments } : {}),
     ...(quoted !== "" ? { quoted } : {}),
   };
@@ -1062,12 +1172,13 @@ export function normalizeDispatch(frame: QQGatewayFrame): QQInboundEvent | null 
     if (typeof openid !== "string" || openid === "") return null;
     return { kind: "c2c", openid, messageId: d.id, content, senderOpenid: openid, ...extras };
   }
-  if (frame.t === "GROUP_AT_MESSAGE_CREATE") {
+  if (frame.t === "GROUP_AT_MESSAGE_CREATE" || full) {
     const openid = d.group_openid;
     if (typeof openid !== "string" || openid === "") return null;
     const sender = d.author?.member_openid;
     return {
       kind: "group",
+      ...(full ? { full: true, mentioned } : {}),
       openid,
       messageId: d.id,
       content,
@@ -1079,7 +1190,7 @@ export function normalizeDispatch(frame: QQGatewayFrame): QQInboundEvent | null 
 }
 
 /**
- * The platform's `attachments` array, reduced. An entry with no URL is unusable and dropped;
+ * Voice text is inline, so a recording URL is optional. Other media require a URL;
  * a URL without a scheme (`//host/path`, which older payloads carry) gets `https:`, and a
  * scheme other than http(s) is dropped rather than handed to fetch.
  */
@@ -1087,15 +1198,20 @@ function attachmentsOf(raw: unknown): QQAttachment[] {
   if (!Array.isArray(raw)) return [];
   const out: QQAttachment[] = [];
   for (const item of raw as Array<Record<string, unknown>>) {
+    if (!item || typeof item !== "object") continue;
     const rawUrl = typeof item?.url === "string" ? item.url.trim() : "";
-    if (rawUrl === "") continue;
     const url = rawUrl.startsWith("//") ? `https:${rawUrl}` : rawUrl;
-    if (!/^https?:\/\//i.test(url)) continue;
+    if (url && !/^https?:\/\//i.test(url)) continue;
     const str = (v: unknown): string | undefined =>
       typeof v === "string" && v !== "" ? v : undefined;
     const filename = str(item.filename);
-    const contentType = str(item.content_type);
-    const asrText = str(item.asr_refer_text)?.trim();
+    const type = str(item.content_type);
+    const mime = type?.split(";")[0]?.trim().toLowerCase();
+    const voice = mime === "voice" || mime?.startsWith("audio/");
+    if (!url && !voice) continue;
+    const asrText = voice ? str(item.asr_refer_text)?.trim() : undefined;
+    // Canonical voice never produces a download handle in the legacy bridge.
+    const contentType = voice && (!url || asrText || mime === "voice") ? "voice" : type;
     out.push({
       url,
       ...(filename !== undefined ? { filename } : {}),
