@@ -22,15 +22,31 @@ import {
 } from "./bridge.js";
 import type { MessagingChannels } from "./ports.js";
 import type { MessagingHistory, WorldState } from "./messaging.js";
+import type { ResolveApprovalGuardedResult } from "./repos/world-state.js";
+import {
+  checkBindingCompatibility,
+  DELIVERY_STATE_LABELS,
+  evaluateExplain,
+  getPlatformManifest,
+  type BindingCompatibilityInput,
+  type WorldImCapabilitiesHooks,
+} from "./world-capabilities.js";
 import type {
   WorldAccountRecord,
   WorldApprovalEffect,
   WorldApprovalRecord,
   WorldBindingRecord,
   WorldChatKind,
+  WorldCompatibilityResult,
+  WorldDeliveryRecord,
+  WorldDeliveryState,
+  WorldExplainRequest,
+  WorldExplainResponse,
   WorldHistoryAttachment,
+  WorldMessagePart,
   WorldOutboxReceipt,
   WorldPlatform,
+  WorldPlatformManifest,
   WorldRuntimeReceiverInfo,
   WorldRuntimeStatus,
 } from "./world-vocabulary.js";
@@ -78,7 +94,7 @@ interface WorldImReceiver {
   accept(event: unknown, send?: unknown, read?: unknown): void;
 }
 
-interface WorldImModule {
+interface WorldImModule extends WorldImCapabilitiesHooks {
   protocol?: WorldImProtocol;
   negotiate: (request: { major: number; required: readonly string[] }) => WorldImProtocol;
   qqReceiver: (token: string, config: Record<string, unknown>, now?: () => number) => WorldImReceiver;
@@ -86,6 +102,12 @@ interface WorldImModule {
   feishuReceiver: (token: string, config: Record<string, unknown>, now?: () => number) => WorldImReceiver;
   telegramReceiver: (token: string, config: Record<string, unknown>, now?: () => number) => WorldImReceiver;
   discordReceiver: (token: string, config: Record<string, unknown>, now?: () => number) => WorldImReceiver;
+  sendChecked?: (
+    target: Record<string, unknown>,
+    expected: Record<string, unknown>,
+    sendFn: () => Promise<unknown>,
+    now?: () => number,
+  ) => Promise<{ state: WorldDeliveryState; reason?: string; result?: unknown }>;
 }
 
 export interface WorldSessionRecord {
@@ -141,6 +163,16 @@ export interface WorldIngestRequest {
   frame: Record<string, unknown>;
   waitForReplyMs?: number;
   authorizedReopen?: boolean;
+  /** Optional explicit interaction id for idempotency testing or structured callbacks. */
+  interactionId?: string;
+  /** Optional override for original-event reply TTL in ms (for deterministic deferred/expiry verification). */
+  replyTtlMs?: number;
+  /** Deterministic pre-send check simulation: target account or scope drift. */
+  simulateTargetDrift?: "account" | "scope";
+  /** Deterministic pre-send check simulation: ambiguous transport timeout -> `uncertain` (no auto-retry). */
+  simulateUncertainError?: boolean;
+  /** Optional artificial delay (ms) before running `sendChecked` delivery. */
+  simulateDelayMs?: number;
 }
 
 export interface WorldIngestResult {
@@ -150,10 +182,14 @@ export interface WorldIngestResult {
     | "duplicate"
     | "ignored"
     | "rotated"
-    | "approval_requested";
+    | "approval_requested"
+    | "approval_resolved"
+    | "conflict";
   scopeKey: string;
   eventId: string;
   reason?: string;
+  conflictCode?: "stale_view" | "already_resolved" | "not_found";
+  duplicate?: boolean;
   sessionId?: string;
   oldSessionId?: string;
   newSessionId?: string;
@@ -161,7 +197,9 @@ export interface WorldIngestResult {
   viaWorldRuntime?: boolean;
   bindingNames?: string[];
   approval?: WorldApprovalRecord;
+  effect?: WorldApprovalEffect;
   receipts?: WorldOutboxReceipt[];
+  delivery?: WorldDeliveryRecord;
   pending?: boolean;
 }
 
@@ -171,6 +209,37 @@ export interface WorldOutboxFilter {
   sessionId?: string;
   limit?: number;
 }
+
+export interface WorldDeliveryFilter {
+  scopeKey?: string;
+  bindingName?: string;
+  state?: WorldDeliveryState;
+  limit?: number;
+}
+
+export type WorldResolveGuardedOutcome =
+  | { status: "not_found" }
+  | {
+      status: "duplicate";
+      approval: WorldApprovalRecord;
+      effect?: WorldApprovalEffect;
+    }
+  | {
+      status: "stale_view";
+      approval: WorldApprovalRecord;
+      currentViewVersion: number;
+      reason: string;
+    }
+  | {
+      status: "already_resolved";
+      approval: WorldApprovalRecord;
+      reason: string;
+    }
+  | {
+      status: "accepted";
+      approval: WorldApprovalRecord;
+      effect: WorldApprovalEffect;
+    };
 
 interface EnvelopeAttachment {
   kind: "voice" | "image" | "file" | "unsupported";
@@ -192,6 +261,7 @@ interface NormalizedFrame {
   senderLabel?: string;
   mentioned: boolean;
   text: string;
+  parts?: WorldMessagePart[];
   attachments: EnvelopeAttachment[];
   historyAttachments: WorldHistoryAttachment[];
   timestampMs: number;
@@ -420,6 +490,161 @@ function stripLeadingMention(text: string, pattern: RegExp): string {
   return text.replace(pattern, "").trim();
 }
 
+function normalizeMessageParts(raw: unknown): WorldMessagePart[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: WorldMessagePart[] = [];
+  for (const item of raw.slice(0, 64)) {
+    if (!isRecord(item)) continue;
+    const type = asNonEmptyString(item.type);
+    if (!type || type.length > 64) continue;
+    const part: WorldMessagePart = { ...item, type };
+    if (typeof item.text === "string") part.text = item.text.slice(0, 4_000);
+    if (typeof item.target === "string") part.target = item.target.slice(0, 160);
+    out.push(part);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+interface ParsedApprovalInteraction {
+  interactionId: string;
+  approvalId: string;
+  decision: "approved" | "rejected";
+  viewVersion?: number;
+  resolvedBy: string;
+  note?: string;
+  scopeKey?: string;
+}
+
+function parseDecisionValue(raw: unknown): "approved" | "rejected" | null {
+  if (raw === "approve" || raw === "approved" || raw === "confirm") return "approved";
+  if (raw === "reject" || raw === "rejected" || raw === "deny") return "rejected";
+  return null;
+}
+
+function extractApprovalInteraction(req: WorldIngestRequest): ParsedApprovalInteraction | null {
+  const { frame, platform } = req;
+
+  // 1. Canonical World `interaction.created` frame
+  if (frame.type === "interaction.created") {
+    const approvalId = asNonEmptyString(frame.approvalId);
+    const decision = parseDecisionValue(frame.decision ?? frame.action);
+    if (!approvalId || !decision) return null;
+    const interactionId =
+      asNonEmptyString(frame.interactionId) ??
+      asNonEmptyString(req.interactionId) ??
+      `int_${randomUUID().slice(0, 12)}`;
+    const vvRaw = frame.viewVersion;
+    const viewVersion =
+      typeof vvRaw === "number" && Number.isFinite(vvRaw) ? Math.floor(vvRaw) : undefined;
+    const resolvedBy =
+      asNonEmptyString(frame.senderLabel) ??
+      asNonEmptyString(frame.sender) ??
+      asNonEmptyString(frame.operatorId) ??
+      "platform_user";
+    const note = asNonEmptyString(frame.note);
+    return {
+      interactionId,
+      approvalId,
+      decision,
+      ...(viewVersion !== undefined ? { viewVersion } : {}),
+      resolvedBy,
+      ...(note ? { note } : {}),
+      ...(req.scopeKey ? { scopeKey: req.scopeKey } : {}),
+    };
+  }
+
+  // 2. Discord `INTERACTION_CREATE` approval button callback
+  if (platform === "discord" && asNonEmptyString(frame.t) === "INTERACTION_CREATE") {
+    const d = isRecord(frame.d) ? frame.d : frame;
+    const data = isRecord(d.data) ? d.data : {};
+    const customId = asNonEmptyString(data.custom_id) ?? "";
+    let approvalId = asNonEmptyString(data.approvalId);
+    let decision = parseDecisionValue(data.decision);
+    let viewVersion =
+      typeof data.viewVersion === "number" && Number.isFinite(data.viewVersion)
+        ? Math.floor(data.viewVersion)
+        : undefined;
+
+    const cidMatch = /^(approve|reject|confirm):([A-Za-z0-9_-]+)(?::v(\d+))?$/i.exec(customId);
+    if (cidMatch) {
+      decision = decision ?? parseDecisionValue(cidMatch[1]!.toLowerCase());
+      approvalId = approvalId ?? cidMatch[2]!;
+      if (viewVersion === undefined && cidMatch[3]) {
+        viewVersion = Number(cidMatch[3]);
+      }
+    }
+    if (!approvalId || !decision) return null;
+    const actor = isRecord(d.member) && isRecord(d.member.user)
+      ? d.member.user
+      : isRecord(d.user)
+        ? d.user
+        : {};
+    const resolvedBy =
+      asNonEmptyString(actor.username) ??
+      asNonEmptyString(actor.id) ??
+      "discord_user";
+    const interactionId =
+      asNonEmptyString(d.id) ??
+      asNonEmptyString(req.interactionId) ??
+      `dc_int_${randomUUID().slice(0, 10)}`;
+    return {
+      interactionId,
+      approvalId,
+      decision,
+      ...(viewVersion !== undefined ? { viewVersion } : {}),
+      resolvedBy,
+      ...(req.scopeKey ? { scopeKey: req.scopeKey } : {}),
+    };
+  }
+
+  // 3. Feishu card action trigger (`card.action.trigger` or `event.action.value`)
+  if (platform === "feishu") {
+    const header = isRecord(frame.header) ? frame.header : {};
+    const event = isRecord(frame.event) ? frame.event : frame;
+    const actionObj = isRecord(event.action) ? event.action : null;
+    const value = actionObj && isRecord(actionObj.value) ? actionObj.value : null;
+    if (value && (header.event_type === "card.action.trigger" || value.approvalId)) {
+      const approvalId = asNonEmptyString(value.approvalId);
+      const decision = parseDecisionValue(value.decision ?? value.action);
+      if (!approvalId || !decision) return null;
+      const vvRaw = value.viewVersion;
+      const viewVersion =
+        typeof vvRaw === "number" && Number.isFinite(vvRaw) ? Math.floor(vvRaw) : undefined;
+      const operator = isRecord(event.operator) ? event.operator : {};
+      const resolvedBy =
+        asNonEmptyString(operator.open_id) ??
+        asNonEmptyString(operator.user_id) ??
+        "feishu_user";
+      const interactionId =
+        asNonEmptyString(header.event_id) ??
+        asNonEmptyString(event.token) ??
+        asNonEmptyString(req.interactionId) ??
+        `fs_int_${randomUUID().slice(0, 10)}`;
+      return {
+        interactionId,
+        approvalId,
+        decision,
+        ...(viewVersion !== undefined ? { viewVersion } : {}),
+        resolvedBy,
+        ...(req.scopeKey ? { scopeKey: req.scopeKey } : {}),
+      };
+    }
+  }
+
+  return null;
+}
+
+function defaultPlatformReplyTtlMs(platform: WorldPlatform): number {
+  if (platform === "qq") return 5 * 60_000;
+  if (platform === "wechat") return 10 * 60_000;
+  return 60 * 60_000;
+}
+
+function isAmbiguousTransportError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /ETIMEDOUT|ECONNRESET|EPIPE|EAI_AGAIN|timeout|timed out|uncertain|ambiguous|network/i.test(msg);
+}
+
 function normalizePlatformFrame(
   req: WorldIngestRequest,
   nowMs: number,
@@ -454,6 +679,7 @@ function normalizePlatformFrame(
       ? stripLeadingMention(rawContent.trim(), /^<@![^>]+>\s*/)
       : rawContent.trim();
     const att = normalizeAttachments(d.attachments);
+    const parts = normalizeMessageParts(d.parts ?? frame.parts);
     return {
       platform: "qq",
       botId: fallbackBotId,
@@ -465,6 +691,7 @@ function normalizePlatformFrame(
       senderLabel: asNonEmptyString(author.username ?? author.nick),
       mentioned,
       text: cleanText,
+      ...(parts ? { parts } : {}),
       attachments: att.envelope,
       historyAttachments: att.history,
       timestampMs: nowMs,
@@ -546,6 +773,7 @@ function normalizePlatformFrame(
       }
     }
     const att = normalizeAttachments(extraAttachments);
+    const parts = normalizeMessageParts(message.parts ?? frame.parts);
     return {
       platform: "feishu",
       botId: req.botId?.trim() || appId,
@@ -559,6 +787,7 @@ function normalizePlatformFrame(
       senderLabel: asNonEmptyString(sender.name),
       mentioned,
       text: cleanText,
+      ...(parts ? { parts } : {}),
       attachments: att.envelope,
       historyAttachments: att.history,
       timestampMs: nowMs,
@@ -661,6 +890,7 @@ function normalizePlatformFrame(
       extraAttachments.push({ kind: "image", content: "telegram_photo" });
     }
     const att = normalizeAttachments(extraAttachments);
+    const parts = normalizeMessageParts(msg.parts ?? frame.parts);
     return {
       platform: "telegram",
       botId: fallbackBotId,
@@ -674,6 +904,7 @@ function normalizePlatformFrame(
       ...(senderLabel ? { senderLabel } : {}),
       mentioned,
       text: cleanText,
+      ...(parts ? { parts } : {}),
       attachments: att.envelope,
       historyAttachments: att.history,
       timestampMs: nowMs,
@@ -736,6 +967,7 @@ function normalizePlatformFrame(
     }
 
     const att = normalizeAttachments(d.attachments);
+    const parts = normalizeMessageParts(d.parts ?? frame.parts);
     return {
       platform: "discord",
       botId: fallbackBotId,
@@ -749,6 +981,7 @@ function normalizePlatformFrame(
       ...(senderLabel ? { senderLabel } : {}),
       mentioned,
       text,
+      ...(parts ? { parts } : {}),
       attachments: att.envelope,
       historyAttachments: att.history,
       timestampMs: nowMs,
@@ -763,6 +996,7 @@ function normalizePlatformFrame(
   const eventId = asNonEmptyString(frame.id ?? frame.messageId) ?? `wx_${nowMs}_${randomUUID().slice(0, 8)}`;
   const text = (asNonEmptyString(frame.text ?? frame.content) ?? "").trim();
   const att = normalizeAttachments(frame.attachments);
+  const parts = normalizeMessageParts(frame.parts);
   return {
     platform: "wechat",
     botId: fallbackBotId,
@@ -774,6 +1008,7 @@ function normalizePlatformFrame(
     senderLabel: asNonEmptyString(frame.senderLabel),
     mentioned: frame.mentioned === true || chatKind === "private",
     text,
+    ...(parts ? { parts } : {}),
     attachments: att.envelope,
     historyAttachments: att.history,
     timestampMs: nowMs,
@@ -826,6 +1061,7 @@ export class WorldLiveController {
   private readonly mounted = new Map<string, MountedReceiverEntry>();
   private readonly dedupeKeys = new Set<string>();
   private readonly outbox: WorldOutboxReceipt[] = [];
+  private readonly deliveries: WorldDeliveryRecord[] = [];
   private readonly activeWatchers = new Set<() => void>();
 
   constructor(private readonly deps: WorldLiveControllerDeps) {
@@ -953,6 +1189,91 @@ export class WorldLiveController {
     return items.slice(-limit);
   }
 
+  /** Lists delivery state-machine records (newest first, optional filters). */
+  getDeliveries(filter: WorldDeliveryFilter = {}): WorldDeliveryRecord[] {
+    let items = this.deliveries;
+    if (filter.scopeKey) items = items.filter((d) => d.scopeKey === filter.scopeKey);
+    if (filter.bindingName) items = items.filter((d) => d.bindingName === filter.bindingName);
+    if (filter.state) items = items.filter((d) => d.state === filter.state);
+    const limit = Math.max(1, Math.min(500, Math.floor(filter.limit ?? 100)));
+    return items.slice(-limit).reverse().map((d) => ({ ...d }));
+  }
+
+  /** Returns declarative Platform Manifest (from loaded `world-im` or built-in Contract 1 fallback). */
+  getManifest(platform: string): WorldPlatformManifest {
+    return getPlatformManifest(platform, this.worldMod);
+  }
+
+  /** Evaluates Platform & Consumer Manifest compatibility for a binding or event specification. */
+  checkCompatibility(input: BindingCompatibilityInput): WorldCompatibilityResult {
+    return checkBindingCompatibility(input, this.worldMod);
+  }
+
+  /**
+   * Side-Effect-Free Routing & Capability Explain (Contract 3):
+   * Pure evaluation with ZERO DB writes, ZERO inbox mutations, ZERO model tasks, ZERO sends.
+   */
+  explainEvent(input: WorldExplainRequest): WorldExplainResponse {
+    return evaluateExplain(
+      input,
+      {
+        bindings: this.deps.worldState.listBindings(),
+        accounts: this.deps.worldState.listAccounts(),
+        isHistoryRetained: (scopeKey) => this.deps.messagingHistory.getPolicy(scopeKey).retain,
+      },
+      this.worldMod,
+    );
+  }
+
+  /**
+   * Guarded approval resolution with interactionId idempotency & viewVersion optimistic concurrency.
+   * Shared by HTTP `/api/world/approvals/:id/resolve`, structured `interaction.created` callbacks,
+   * and text fallback commands (`/confirm`, `/approve`, `/reject`).
+   */
+  async resolveApprovalWithGuard(
+    id: string,
+    input: {
+      decision: "approved" | "rejected";
+      resolvedBy: string;
+      note?: string;
+      viewVersion?: number;
+      interactionId?: string;
+    },
+  ): Promise<WorldResolveGuardedOutcome> {
+    const guarded: ResolveApprovalGuardedResult = this.deps.worldState.resolveApprovalGuarded(
+      id,
+      input,
+    );
+    if (guarded.status === "not_found") return { status: "not_found" };
+    if (guarded.status === "duplicate") {
+      return {
+        status: "duplicate",
+        approval: guarded.approval,
+        ...(guarded.cachedEffect ? { effect: guarded.cachedEffect } : {}),
+      };
+    }
+    if (guarded.status === "stale_view") {
+      return guarded;
+    }
+    if (guarded.status === "already_resolved") {
+      return guarded;
+    }
+    const effect = await this.executeApproval(guarded.approval);
+    if (input.interactionId) {
+      this.deps.worldState.recordInteractionReceipt(
+        input.interactionId,
+        guarded.approval.id,
+        input.decision,
+        effect,
+      );
+    }
+    return {
+      status: "accepted",
+      approval: guarded.approval,
+      effect,
+    };
+  }
+
   /**
    * Ingests an authentic platform protocol frame (QQ / Feishu / Telegram / Discord / WeChat)
    * through the real `world-im` runtime -> deduplication -> opt-in history -> binding/autoSession
@@ -960,6 +1281,64 @@ export class WorldLiveController {
    */
   async ingestFrame(req: WorldIngestRequest): Promise<WorldIngestResult> {
     const nowMs = this.now();
+
+    // 0. Structured `interaction.created` callbacks (Discord/Feishu/canonical World buttons)
+    //    bypass message dedupe so the Interaction Guard handles idempotency & viewVersion cleanly!
+    const interaction = extractApprovalInteraction(req);
+    if (interaction) {
+      const outcome = await this.resolveApprovalWithGuard(interaction.approvalId, {
+        decision: interaction.decision,
+        resolvedBy: interaction.resolvedBy,
+        ...(interaction.note ? { note: interaction.note } : {}),
+        ...(interaction.viewVersion !== undefined ? { viewVersion: interaction.viewVersion } : {}),
+        interactionId: interaction.interactionId,
+      });
+      const fallbackScope =
+        interaction.scopeKey ??
+        (outcome.status !== "not_found" ? outcome.approval.sourceScopeKey : undefined) ??
+        `${req.platform}/${req.botId ?? "default"}`;
+
+      if (outcome.status === "not_found") {
+        return {
+          outcome: "conflict",
+          conflictCode: "not_found",
+          reason: "未找到对应的审批请求。",
+          scopeKey: fallbackScope,
+          eventId: interaction.interactionId,
+        };
+      }
+      if (outcome.status === "duplicate") {
+        return {
+          outcome: "duplicate",
+          duplicate: true,
+          reason: "重复交互已幂等返回上次处理结果，未重复执行副作用。",
+          scopeKey: fallbackScope,
+          eventId: interaction.interactionId,
+          approval: outcome.approval,
+          ...(outcome.effect ? { effect: outcome.effect } : {}),
+        };
+      }
+      if (outcome.status === "stale_view" || outcome.status === "already_resolved") {
+        return {
+          outcome: "conflict",
+          conflictCode: outcome.status,
+          reason: outcome.reason,
+          scopeKey: fallbackScope,
+          eventId: interaction.interactionId,
+          approval: outcome.approval,
+        };
+      }
+      this.inboundCount += 1;
+      this.lastEventAt = new Date(nowMs).toISOString();
+      return {
+        outcome: "approval_resolved",
+        scopeKey: fallbackScope,
+        eventId: interaction.interactionId,
+        approval: outcome.approval,
+        effect: outcome.effect,
+      };
+    }
+
     const preEntry = req.botId ? this.mounted.get(`${req.platform}:${req.botId}`) : undefined;
     const normalized = normalizePlatformFrame(req, nowMs, {
       selfOpenId: preEntry?.config.selfOpenId,
@@ -1040,6 +1419,111 @@ export class WorldLiveController {
 
     const activePrimary = wakingBindings[0]!;
     const trimmedText = normalized.text.trim();
+
+    // 5b. Text fallback approval commands (`/confirm`, `/approve`, `/reject`) routed through
+    //     the EXACT same idempotency + viewVersion guard as structured button clicks!
+    const textApprovalCmd = /^\/(confirm|approve|reject)(?:\s+(apr_[A-Za-z0-9_-]+))?(?:\s+v(\d+))?(?:\s+(.*))?$/i.exec(
+      trimmedText,
+    );
+    if (textApprovalCmd) {
+      const cmdVerb = textApprovalCmd[1]!.toLowerCase();
+      const decision: "approved" | "rejected" = cmdVerb === "reject" ? "rejected" : "approved";
+      const explicitId = textApprovalCmd[2];
+      const explicitVersion = textApprovalCmd[3] ? Number(textApprovalCmd[3]) : undefined;
+      const note = textApprovalCmd[4]?.trim() || undefined;
+      const allApprovals = this.deps.worldState.listApprovals();
+      const targetApproval = explicitId
+        ? this.deps.worldState.findApproval(explicitId)
+        : (allApprovals.find(
+            (a) =>
+              a.status === "pending" &&
+              (a.sourceScopeKey === scopeKey || a.targetScopeKey === scopeKey),
+          ) ??
+          allApprovals.find((a) => a.sourceScopeKey === scopeKey || a.targetScopeKey === scopeKey) ??
+          null);
+
+      if (!targetApproval) {
+        return {
+          outcome: "conflict",
+          conflictCode: "not_found",
+          reason: "当前空间未找到待处理的审批请求。",
+          scopeKey,
+          eventId: normalized.eventId,
+          viaWorldRuntime,
+        };
+      }
+
+      const guardOutcome = await this.resolveApprovalWithGuard(targetApproval.id, {
+        decision,
+        resolvedBy: normalized.senderLabel || normalized.senderId,
+        ...(note ? { note } : {}),
+        ...(explicitVersion !== undefined ? { viewVersion: explicitVersion } : {}),
+        interactionId: req.interactionId ?? `txt_${normalized.eventId}`,
+      });
+
+      if (guardOutcome.status === "not_found") {
+        return {
+          outcome: "conflict",
+          conflictCode: "not_found",
+          reason: "未找到对应的审批请求。",
+          scopeKey,
+          eventId: normalized.eventId,
+          viaWorldRuntime,
+        };
+      }
+      if (guardOutcome.status === "duplicate") {
+        return {
+          outcome: "duplicate",
+          duplicate: true,
+          reason: "重复指令已幂等返回上次结果，未重复执行。",
+          scopeKey,
+          eventId: normalized.eventId,
+          viaWorldRuntime,
+          approval: guardOutcome.approval,
+          ...(guardOutcome.effect ? { effect: guardOutcome.effect } : {}),
+        };
+      }
+      if (guardOutcome.status === "stale_view" || guardOutcome.status === "already_resolved") {
+        const receipt = await this.deliverOutbound({
+          binding: activePrimary,
+          chatId: normalized.chatId,
+          threadId: normalized.threadId,
+          replyToMessageId: normalized.eventId,
+          text: guardOutcome.reason,
+          markdown: activePrimary.markdown,
+          lease,
+        });
+        return {
+          outcome: "conflict",
+          conflictCode: guardOutcome.status,
+          reason: guardOutcome.reason,
+          scopeKey,
+          eventId: normalized.eventId,
+          viaWorldRuntime,
+          approval: guardOutcome.approval,
+          receipts: [receipt],
+        };
+      }
+      const receipt = await this.deliverOutbound({
+        binding: activePrimary,
+        chatId: normalized.chatId,
+        threadId: normalized.threadId,
+        replyToMessageId: normalized.eventId,
+        text: `已通过文本指令完成审批：${guardOutcome.effect.summary}`,
+        markdown: activePrimary.markdown,
+        lease,
+      });
+      return {
+        outcome: "approval_resolved",
+        scopeKey,
+        eventId: normalized.eventId,
+        viaWorldRuntime,
+        approval: guardOutcome.approval,
+        effect: guardOutcome.effect,
+        receipts: [receipt],
+      };
+    }
+
     const isNewCmd = /^\/new(?:\s|$)/i.test(trimmedText);
     const isAuthorizedReopen = this.isAuthorizedForDirectReopen(
       activePrimary,
@@ -1125,13 +1609,18 @@ export class WorldLiveController {
     }
 
     const replyPromises: Array<Promise<WorldOutboxReceipt[]>> = [];
+    const trackedDeliveries: WorldDeliveryRecord[] = [];
     for (const [idx, binding] of wakingBindings.entries()) {
       const bindingLease = idx === 0 ? lease : null;
+      const deliveryRec = this.createDeliveryRecord(binding, normalized.eventId, req);
+      trackedDeliveries.push(deliveryRec);
       const replyPromise = this.dispatchToSession(
         binding,
         normalized,
         envelopeRecord,
         bindingLease,
+        deliveryRec,
+        req,
       );
       replyPromises.push(replyPromise);
     }
@@ -1149,6 +1638,17 @@ export class WorldLiveController {
           setTimeout(() => resolve({ done: false, receipts: [] }), waitMs),
         ),
       ]);
+      if (!raced.done) {
+        for (const d of trackedDeliveries) {
+          if (d.state === "waiting") {
+            this.transitionDelivery(
+              d,
+              "running_deferred",
+              "前台等待超时，后台任务继续运行，完成后将自动复核目标并延迟投递。",
+            );
+          }
+        }
+      }
       return {
         outcome: "dispatched",
         scopeKey,
@@ -1158,11 +1658,21 @@ export class WorldLiveController {
         viaWorldRuntime,
         bindingNames: wakingBindings.map((b) => b.name),
         receipts: raced.receipts,
+        ...(trackedDeliveries[0] ? { delivery: { ...trackedDeliveries[0] } } : {}),
         pending: !raced.done,
       };
     }
 
-    // Background execution: ensure unhandled rejections are logged cleanly.
+    // Background execution: mark as running_deferred immediately & log unhandled rejections cleanly.
+    for (const d of trackedDeliveries) {
+      if (d.state === "waiting") {
+        this.transitionDelivery(
+          d,
+          "running_deferred",
+          "已转入后台延迟投递模式，任务完成后将执行账号指纹、目标路径与回复窗口复核。",
+        );
+      }
+    }
     void Promise.all(replyPromises).catch((err: unknown) => {
       this.log(`[world] background task delivery error: ${err instanceof Error ? err.message : String(err)}`);
     });
@@ -1175,6 +1685,7 @@ export class WorldLiveController {
       autoCreatedSession,
       viaWorldRuntime,
       bindingNames: wakingBindings.map((b) => b.name),
+      ...(trackedDeliveries[0] ? { delivery: { ...trackedDeliveries[0] } } : {}),
       pending: true,
     };
   }
@@ -2191,10 +2702,82 @@ export class WorldLiveController {
       sender: toSafeOpaqueId(frame.senderId),
       ...(frame.senderLabel ? { senderLabel: frame.senderLabel } : {}),
       text,
+      ...(frame.parts && frame.parts.length > 0 ? { parts: frame.parts } : {}),
       ...(attachments.length > 0 ? { attachments } : {}),
     };
 
     return userText(JSON.stringify(envelope));
+  }
+
+  private computeAccountFingerprint(binding: WorldBindingRecord): string {
+    const acc = this.deps.worldState
+      .listAccounts()
+      .find((a) => a.platform === binding.platform && a.botId === binding.botId);
+    const mounted = this.mounted.get(`${binding.platform}:${binding.botId}`);
+    const identityToken =
+      mounted?.config.appId ??
+      mounted?.config.tgBotId ??
+      mounted?.config.applicationId ??
+      binding.botId;
+    // Notice: chatLabel (display name) is intentionally EXCLUDED so display renames pass!
+    return sha256Hex([
+      binding.platform,
+      binding.botId,
+      identityToken,
+      acc?.agentId ?? "",
+      acc?.enabled ?? true,
+    ]).slice(0, 16);
+  }
+
+  private createDeliveryRecord(
+    binding: WorldBindingRecord,
+    eventId: string,
+    req: WorldIngestRequest,
+  ): WorldDeliveryRecord {
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const ttlMs =
+      typeof req.replyTtlMs === "number" && Number.isFinite(req.replyTtlMs)
+        ? req.replyTtlMs
+        : binding.back === "reply"
+          ? defaultPlatformReplyTtlMs(binding.platform)
+          : undefined;
+    const record: WorldDeliveryRecord = {
+      id: `dlv_${randomUUID().slice(0, 12)}`,
+      scopeKey: binding.scopeKey,
+      bindingName: binding.name,
+      sessionId: binding.sessionId,
+      platform: binding.platform,
+      botId: binding.botId,
+      accountFingerprint: this.computeAccountFingerprint(binding),
+      chatLabel: binding.chatLabel,
+      eventId,
+      state: "waiting",
+      stateLabel: DELIVERY_STATE_LABELS.waiting,
+      reason: "任务已入队，等待助手生成回复。",
+      ...(ttlMs !== undefined ? { replyExpiresAtMs: nowMs + ttlMs } : {}),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    this.deliveries.push(record);
+    while (this.deliveries.length > MAX_OUTBOX_ENTRIES) {
+      this.deliveries.shift();
+    }
+    return record;
+  }
+
+  private transitionDelivery(
+    record: WorldDeliveryRecord,
+    state: WorldDeliveryState,
+    reason: string,
+    extra?: { receiptId?: string; chatLabel?: string },
+  ): void {
+    record.state = state;
+    record.stateLabel = DELIVERY_STATE_LABELS[state];
+    record.reason = reason;
+    record.updatedAt = new Date(this.now()).toISOString();
+    if (extra?.receiptId) record.receiptId = extra.receiptId;
+    if (extra?.chatLabel) record.chatLabel = extra.chatLabel;
   }
 
   private isBindingStillOnSession(bindingName: string, sessionId: string): WorldBindingRecord | null {
@@ -2208,6 +2791,8 @@ export class WorldLiveController {
     frame: NormalizedFrame,
     inputRecord: AmspRecord,
     lease: WorldReplyLease | null,
+    deliveryRecord: WorldDeliveryRecord,
+    req: WorldIngestRequest,
   ): Promise<WorldOutboxReceipt[]> {
     const runSessionId = binding.sessionId;
     const delivered: WorldOutboxReceipt[] = [];
@@ -2248,26 +2833,113 @@ export class WorldLiveController {
 
     const enqueueDelivery = (body: string) => {
       sendChain = sendChain.then(async () => {
-        const fresh = this.isBindingStillOnSession(binding.name, runSessionId);
-        if (!fresh) {
+        if (
+          typeof req.simulateDelayMs === "number" &&
+          Number.isFinite(req.simulateDelayMs) &&
+          req.simulateDelayMs > 0
+        ) {
+          await new Promise((r) => setTimeout(r, Math.min(10_000, Math.floor(req.simulateDelayMs!))));
+        }
+
+        // `sendChecked` Pre-Send Verification (dsh-im-inspired, Contract 5):
+        const fresh = this.deps.worldState.findBinding(binding.name);
+        if (!fresh || !fresh.enabled || fresh.sessionId !== runSessionId) {
+          this.transitionDelivery(
+            deliveryRecord,
+            "blocked_target_changed",
+            "挂载会话已切换或规则已停用，旧会话迟到回复已拦截。",
+          );
           this.log(
             `[world] suppressed stale reply for binding=${binding.name} oldSession=${runSessionId}`,
           );
           return;
         }
         if (fresh.back === "off") return;
+
+        // 1. Account Fingerprint verification (blocks bot switch / drift).
+        const currentFingerprint = this.computeAccountFingerprint(fresh);
+        if (
+          req.simulateTargetDrift === "account" ||
+          currentFingerprint !== deliveryRecord.accountFingerprint
+        ) {
+          this.transitionDelivery(
+            deliveryRecord,
+            "blocked_target_changed",
+            "目标机器人账号指纹已变更，已拦截投递以防止错发到其他账号。",
+          );
+          return;
+        }
+
+        // 2. Stable scopeKey verification (display chatLabel rename ALLOWED; scope/topic drift BLOCKED).
+        if (
+          req.simulateTargetDrift === "scope" ||
+          fresh.scopeKey !== deliveryRecord.scopeKey
+        ) {
+          this.transitionDelivery(
+            deliveryRecord,
+            "blocked_target_changed",
+            "目标群聊或话题路径已漂移（scopeKey 不一致），已拦截本次投递。",
+          );
+          return;
+        }
+
+        const renamedDisplayOnly = fresh.chatLabel !== binding.chatLabel;
+
+        // 3. Original-event reply TTL verification (NEVER silently downgrades to proactive send!).
+        if (
+          fresh.back === "reply" &&
+          deliveryRecord.replyExpiresAtMs !== undefined &&
+          this.now() > deliveryRecord.replyExpiresAtMs
+        ) {
+          this.transitionDelivery(
+            deliveryRecord,
+            "reply_expired",
+            "原消息回复窗口已过期，已停止投递（绝不静默降级为主动发送）。",
+            { chatLabel: fresh.chatLabel },
+          );
+          return;
+        }
+
+        // 4. Execute checked outbound send; ambiguous transport failure -> `uncertain` (NEVER auto-retry!).
         const pieces = fresh.split ? splitReplyLines(body) : [body];
         for (const piece of pieces) {
-          const r = await this.deliverOutbound({
-            binding: fresh,
-            chatId: frame.chatId,
-            threadId: frame.threadId,
-            replyToMessageId: fresh.back === "reply" ? frame.eventId : undefined,
-            text: piece,
-            markdown: fresh.markdown,
-            lease,
-          });
-          delivered.push(r);
+          try {
+            if (req.simulateUncertainError === true) {
+              throw new Error("ETIMEDOUT: uncertain transport outcome");
+            }
+            const r = await this.deliverOutbound({
+              binding: fresh,
+              chatId: frame.chatId,
+              threadId: frame.threadId,
+              replyToMessageId: fresh.back === "reply" ? frame.eventId : undefined,
+              text: piece,
+              markdown: fresh.markdown,
+              lease,
+              throwOnAmbiguousError: true,
+            });
+            delivered.push(r);
+            this.transitionDelivery(
+              deliveryRecord,
+              "delivered",
+              renamedDisplayOnly
+                ? `群显示名已变更为「${fresh.chatLabel}」，账号指纹与目标路径复核通过，已成功投递。`
+                : "已完成账号指纹、目标路径与回复窗口复核并成功投递。",
+              { receiptId: r.id, chatLabel: fresh.chatLabel },
+            );
+          } catch (err) {
+            this.transitionDelivery(
+              deliveryRecord,
+              "uncertain",
+              "外发通道返回不确定结果（网络超时或状态未知），已暂停且绝不自动重发，请人工核实。",
+              { chatLabel: fresh.chatLabel },
+            );
+            this.log(
+              `[world] uncertain delivery paused (no auto-retry) for binding=${fresh.name}: ${
+                err instanceof Error ? err.message : String(err)
+              }`,
+            );
+            return;
+          }
         }
       });
     };
@@ -2312,7 +2984,14 @@ export class WorldLiveController {
         const body = toFallbackMarkdown(payload.text).trim();
         if (!body) return;
         const fresh = this.isBindingStillOnSession(binding.name, runSessionId);
-        if (!fresh) return;
+        if (!fresh) {
+          this.transitionDelivery(
+            deliveryRecord,
+            "blocked_target_changed",
+            "挂载会话在任务运行期间已切换，已拦截旧会话的迟到回复。",
+          );
+          return;
+        }
         if (fresh.emit === "final") {
           heldReply = body;
         } else {
@@ -2342,8 +3021,9 @@ export class WorldLiveController {
     text: string;
     markdown: boolean;
     lease: WorldReplyLease | null;
+    throwOnAmbiguousError?: boolean;
   }): Promise<WorldOutboxReceipt> {
-    const { binding, chatId, threadId, replyToMessageId, text, markdown, lease } = args;
+    const { binding, chatId, threadId, replyToMessageId, text, markdown, lease, throwOnAmbiguousError } = args;
     const nowMs = this.now();
     const id = `out_${randomUUID().slice(0, 12)}`;
     let viaWorldRuntime = false;
@@ -2374,7 +3054,10 @@ export class WorldLiveController {
           // ignore ack error
         }
         viaWorldRuntime = true;
-      } catch {
+      } catch (err) {
+        if (throwOnAmbiguousError && isAmbiguousTransportError(err)) {
+          throw err;
+        }
         // Fallback to proactive send or direct outbox receipt below.
       }
     }
@@ -2394,7 +3077,10 @@ export class WorldLiveController {
             }),
           );
           viaWorldRuntime = true;
-        } catch {
+        } catch (err) {
+          if (throwOnAmbiguousError && isAmbiguousTransportError(err)) {
+            throw err;
+          }
           // Scope may not have proactive send enabled in world-im; record receipt cleanly.
         }
       }

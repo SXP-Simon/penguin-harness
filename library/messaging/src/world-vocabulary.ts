@@ -5,7 +5,153 @@
 
 export type WorldPlatform = "qq" | "feishu" | "telegram" | "discord" | "wechat";
 
+export type WorldResourceKind = "private" | "group" | "resource" | "video" | "post" | "board";
+
 export type WorldChatKind = "private" | "group";
+
+export interface WorldMessagePart {
+  type: string;
+  text?: string;
+  target?: string;
+  [key: string]: unknown;
+}
+
+export interface WorldPlatformManifestResource {
+  kind: string;
+  maxDepth: number;
+  segmentKinds?: string[];
+}
+
+export interface WorldPlatformManifestEvent {
+  type: string;
+  versions: number[];
+  optionalFields?: string[];
+  matchFilters?: string[];
+}
+
+export interface WorldPlatformManifest {
+  platform: string;
+  adapter: string;
+  readOnly: boolean;
+  supportedResources: WorldPlatformManifestResource[];
+  supportedEvents: WorldPlatformManifestEvent[];
+  requiredActions: string[];
+  optionalActions: string[];
+  platformSpecificActions: string[];
+  dynamicConditions?: Record<string, string>;
+}
+
+export interface WorldConsumerAcceptRule {
+  kind: string;
+  segments?: string[] | null;
+  eventType: string;
+  versions: number[];
+  fields?: string[];
+  requiredFields?: string[];
+}
+
+export interface WorldConsumerManifest {
+  consumer: string;
+  accepts: WorldConsumerAcceptRule[];
+  supportsInteractions?: boolean;
+  supportsParts?: boolean;
+}
+
+export type WorldCompatibilityStatus = "compatible" | "degraded" | "incompatible";
+
+export interface WorldCompatibilityResult {
+  status: WorldCompatibilityStatus;
+  code: string;
+  reason: string;
+  warnings: string[];
+  missingFields?: string[];
+}
+
+export type WorldExplainPreset =
+  | "plain_group"
+  | "mention_group"
+  | "rich_parts"
+  | "channel_button"
+  | "topic_button"
+  | "board_event";
+
+export interface WorldExplainRequest {
+  preset?: WorldExplainPreset;
+  scopeKey?: string;
+  platform?: WorldPlatform | "board";
+  chatKind?: string;
+  topicLabel?: string;
+  text?: string;
+  mentioned?: boolean;
+  eventType?: "message.created" | "interaction.created";
+  eventVersion?: number;
+  parts?: WorldMessagePart[];
+  interactionId?: string;
+  action?: string;
+  senderId?: string;
+  consumer?: string;
+}
+
+export interface WorldExplainMatch {
+  bindingName: string;
+  sessionId?: string;
+  decision: "matched" | "skipped" | "incompatible";
+  code: string;
+  reason: string;
+  compatibility?: WorldCompatibilityResult;
+}
+
+export interface WorldExplainAction {
+  name: string;
+  available: boolean;
+  reason: string;
+  ttlMs?: number;
+}
+
+export interface WorldExplainResponse {
+  sideEffects: false;
+  eventSummary: {
+    type: string;
+    version: number;
+    kind: string;
+    mentioned: boolean;
+    hasParts: boolean;
+    partsCount?: number;
+    interactionId?: string;
+    platform: string;
+    scopeKey?: string;
+    textPreview?: string;
+  };
+  matches: WorldExplainMatch[];
+  actions: WorldExplainAction[];
+}
+
+export type WorldDeliveryState =
+  | "waiting"
+  | "running_deferred"
+  | "delivered"
+  | "reply_expired"
+  | "blocked_target_changed"
+  | "uncertain";
+
+export interface WorldDeliveryRecord {
+  id: string;
+  scopeKey: string;
+  bindingName: string;
+  sessionId: string;
+  platform: WorldPlatform;
+  botId: string;
+  accountFingerprint: string;
+  chatLabel: string;
+  eventId?: string;
+  state: WorldDeliveryState;
+  stateLabel: string;
+  reason: string;
+  replyExpiresAtMs?: number;
+  receiptId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
 
 /** Inbound wakeup mode: off (muted), mention (@ only), or all messages. */
 export type WorldOnMode = "off" | "mention" | "all";
@@ -90,6 +236,7 @@ export interface WorldScopeNode {
   capabilities: WorldScopeCapabilities;
   boundSessionIds: string[];
   bindingNames: string[];
+  compatibility?: WorldCompatibilityResult;
 }
 
 export interface WorldBindingRecord {
@@ -109,6 +256,7 @@ export interface WorldBindingRecord {
   markdown: boolean;
   retainHistory: boolean;
   enabled: boolean;
+  compatibility?: WorldCompatibilityResult;
   createdAt: string;
   updatedAt: string;
 }
@@ -142,6 +290,8 @@ export interface WorldApprovalRecord {
   sessionId?: string;
   requestedBy?: string;
   payload: Record<string, unknown>;
+  /** Optimistic concurrency revision (starts at 1, increments on resolution). */
+  viewVersion?: number;
   createdAt: string;
   resolvedAt?: string;
   resolvedBy?: string;
@@ -196,6 +346,13 @@ export interface WorldApprovalEffect {
   receiptId?: string;
 }
 
+export interface WorldResolveApprovalResponse {
+  approval: WorldApprovalRecord;
+  effect?: WorldApprovalEffect;
+  duplicate?: boolean;
+  guardStatus?: "accepted" | "duplicate";
+}
+
 export interface WorldOverviewResponse {
   bots: WorldBotInfo[];
   scopes: WorldScopeNode[];
@@ -203,4 +360,5 @@ export interface WorldOverviewResponse {
   accounts: WorldAccountRecord[];
   approvals: WorldApprovalRecord[];
   runtime?: WorldRuntimeStatus;
+  deliveries?: WorldDeliveryRecord[];
 }

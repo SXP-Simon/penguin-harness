@@ -41,6 +41,31 @@ export function scopeIdentity(channel: unknown) {
   return { key, kind: c.kind, version: ids.length ? 2 : 1 };
 }
 
+export interface DeliveryPart {
+  type: string;
+  text?: string;
+  target?: string;
+  [key: string]: unknown;
+}
+
+function normalizeParts(raw: unknown): DeliveryPart[] | undefined {
+  if (raw === undefined) return undefined;
+  check(Array.isArray(raw) && raw.length <= 64, "invalid_parts");
+  const out: DeliveryPart[] = [];
+  for (const item of raw) {
+    const p = record(item);
+    check(typeof p.type === "string" && p.type.length > 0 && p.type.length <= 64, "invalid_parts");
+    if (p.text !== undefined) {
+      check(typeof p.text === "string" && p.text.length <= 8000, "invalid_parts");
+    }
+    if (p.target !== undefined) {
+      check(typeof p.target === "string" && p.target.length <= 160, "invalid_parts");
+    }
+    out.push({ ...p, type: p.type });
+  }
+  return out;
+}
+
 // Trust only the authenticated local publisher. Validate identifiers again at
 // receipt so neither a renamed alias nor an adjacent topic can redirect a turn.
 export function delivery(raw: unknown) {
@@ -59,6 +84,7 @@ export function delivery(raw: unknown) {
       media.every((k) => ["image", "voice", "file", "unsupported"].includes(k)),
     "invalid_media",
   );
+  const parts = normalizeParts(e.parts);
   const subscription = identifier(d.subscription);
   const consumer = identifier(d.consumer);
   const deliveryId = digest([consumer, subscription, eventId]);
@@ -72,6 +98,7 @@ export function delivery(raw: unknown) {
     kind,
     sender: identifier(e.sender),
     media: media as string[],
+    ...(parts !== undefined ? { parts } : {}),
     self: e.self,
     mentioned: e.mentioned,
   };

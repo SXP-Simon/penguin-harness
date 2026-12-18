@@ -9,6 +9,7 @@ import type { Db } from "@prismshadow/penguin-library-db";
 import type { WorldState } from "../messaging.js";
 import type {
   WorldAccountRecord,
+  WorldApprovalEffect,
   WorldApprovalKind,
   WorldApprovalRecord,
   WorldApprovalStatus,
@@ -24,6 +25,12 @@ const APPROVAL_KIND_LABELS: Readonly<Record<WorldApprovalKind, string>> = {
   cross_group_share: "跨群信息共享",
   group_reopen: "单群重开授权",
   file_send: "外部文件发送",
+};
+
+const APPROVAL_STATUS_LABELS: Readonly<Record<WorldApprovalStatus, string>> = {
+  pending: "待确认",
+  approved: "已批准",
+  rejected: "已拒绝",
 };
 
 function parseJsonObject(raw: unknown): Record<string, unknown> {
@@ -110,6 +117,10 @@ function mapApprovalRow(r: Record<string, unknown>): WorldApprovalRecord {
       ? { requestedBy: r.requested_by }
       : {}),
     payload: parseJsonObject(r.payload_json),
+    viewVersion:
+      typeof r.view_version === "number" && Number.isFinite(r.view_version) && r.view_version >= 1
+        ? Math.floor(r.view_version)
+        : 1,
     createdAt: r.created_at as string,
     ...(typeof r.resolved_at === "string" && r.resolved_at !== "" ? { resolvedAt: r.resolved_at } : {}),
     ...(typeof r.resolved_by === "string" && r.resolved_by !== "" ? { resolvedBy: r.resolved_by } : {}),
@@ -179,6 +190,37 @@ export interface CreateWorldApprovalInput {
   payload?: Record<string, unknown>;
 }
 
+export interface ResolveApprovalGuardedInput {
+  decision: "approved" | "rejected";
+  resolvedBy: string;
+  note?: string;
+  viewVersion?: number;
+  interactionId?: string;
+}
+
+export type ResolveApprovalGuardedResult =
+  | { status: "not_found" }
+  | {
+      status: "duplicate";
+      approval: WorldApprovalRecord;
+      cachedEffect?: WorldApprovalEffect;
+    }
+  | {
+      status: "stale_view";
+      approval: WorldApprovalRecord;
+      currentViewVersion: number;
+      reason: string;
+    }
+  | {
+      status: "already_resolved";
+      approval: WorldApprovalRecord;
+      reason: string;
+    }
+  | {
+      status: "accepted";
+      approval: WorldApprovalRecord;
+    };
+
 @Component()
 export class WorldStateRepo implements WorldState {
   @Use() private readonly db!: Db;
@@ -239,13 +281,32 @@ export class WorldStateRepo implements WorldState {
         session_id       TEXT,
         requested_by     TEXT,
         payload_json     TEXT NOT NULL DEFAULT '{}',
+        view_version     INTEGER NOT NULL DEFAULT 1,
         created_at       TEXT NOT NULL,
         resolved_at      TEXT,
         resolved_by      TEXT,
         resolution_note  TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_world_approvals_status ON world_approvals(status, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS world_interaction_receipts (
+        interaction_id TEXT PRIMARY KEY,
+        approval_id    TEXT NOT NULL,
+        decision       TEXT NOT NULL,
+        response_json  TEXT NOT NULL DEFAULT '{}',
+        created_at     TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_world_interaction_approval ON world_interaction_receipts(approval_id);
     `);
+    // Non-breaking additive migration for existing SQLite databases created before Round 3.
+    try {
+      const cols = this.db.prepare("PRAGMA table_info(world_approvals)").all() as Array<{ name?: string }>;
+      if (!cols.some((c) => c.name === "view_version")) {
+        this.db.exec("ALTER TABLE world_approvals ADD COLUMN view_version INTEGER NOT NULL DEFAULT 1");
+      }
+    } catch {
+      // Ignore if column already exists or database engine does not require migration.
+    }
     this.initialized = true;
   }
 
@@ -517,10 +578,113 @@ export class WorldStateRepo implements WorldState {
     this.db
       .prepare(
         `UPDATE world_approvals
-           SET status = ?, resolved_at = ?, resolved_by = ?, resolution_note = ?
+           SET status = ?, view_version = view_version + 1, resolved_at = ?, resolved_by = ?, resolution_note = ?
          WHERE id = ? AND status = 'pending'`,
       )
       .run(decision, now, resolvedBy, note ?? null, id);
     return this.findApproval(id);
+  }
+
+  resolveApprovalGuarded(
+    id: string,
+    input: ResolveApprovalGuardedInput,
+  ): ResolveApprovalGuardedResult {
+    this.ensureSchema();
+
+    // 1. Idempotent replay check by interactionId (survives restarts; ZERO duplicate side effects).
+    const interactionId = input.interactionId?.trim();
+    if (interactionId) {
+      const cached = this.db
+        .prepare("SELECT approval_id, response_json FROM world_interaction_receipts WHERE interaction_id = ?")
+        .get(interactionId) as { approval_id?: string; response_json?: string } | undefined;
+      if (cached) {
+        const current = this.findApproval(cached.approval_id ?? id);
+        if (current) {
+          const parsed = parseJsonObject(cached.response_json);
+          const cachedEffect =
+            parsed.effect && typeof parsed.effect === "object"
+              ? (parsed.effect as WorldApprovalEffect)
+              : undefined;
+          return {
+            status: "duplicate",
+            approval: current,
+            ...(cachedEffect ? { cachedEffect } : {}),
+          };
+        }
+      }
+    }
+
+    const existing = this.findApproval(id);
+    if (!existing) return { status: "not_found" };
+
+    const currentVersion = existing.viewVersion ?? 1;
+
+    // 2. View version optimistic concurrency check.
+    if (input.viewVersion !== undefined && input.viewVersion !== currentVersion) {
+      const extra =
+        existing.status !== "pending"
+          ? `（当前状态：${APPROVAL_STATUS_LABELS[existing.status]}，最新版本 v${currentVersion}）`
+          : `（最新版本 v${currentVersion}）`;
+      return {
+        status: "stale_view",
+        approval: existing,
+        currentViewVersion: currentVersion,
+        reason: `审批视图已过期，请刷新查看最新状态${extra}`,
+      };
+    }
+
+    // 3. Concurrent already-resolved check.
+    if (existing.status !== "pending") {
+      return {
+        status: "already_resolved",
+        approval: existing,
+        reason: `该审批请求已处理完成（当前状态：${APPROVAL_STATUS_LABELS[existing.status]}）。`,
+      };
+    }
+
+    // 4. Atomic CAS update incrementing view_version.
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `UPDATE world_approvals
+           SET status = ?, view_version = view_version + 1, resolved_at = ?, resolved_by = ?, resolution_note = ?
+         WHERE id = ? AND status = 'pending' AND view_version = ?`,
+      )
+      .run(input.decision, now, input.resolvedBy, input.note ?? null, id, currentVersion);
+
+    if (Number(res.changes ?? 0) === 0) {
+      const latest = this.findApproval(id)!;
+      return {
+        status: "already_resolved",
+        approval: latest,
+        reason: `该审批请求已由他人处理完成（当前状态：${APPROVAL_STATUS_LABELS[latest.status]}）。`,
+      };
+    }
+
+    const updated = this.findApproval(id)!;
+    if (interactionId) {
+      this.recordInteractionReceipt(interactionId, updated.id, input.decision);
+    }
+    return { status: "accepted", approval: updated };
+  }
+
+  recordInteractionReceipt(
+    interactionId: string,
+    approvalId: string,
+    decision: "approved" | "rejected",
+    effect?: WorldApprovalEffect,
+  ): void {
+    this.ensureSchema();
+    const trimmed = interactionId.trim();
+    if (!trimmed) return;
+    const now = new Date().toISOString();
+    const responseJson = JSON.stringify(effect ? { effect } : {});
+    this.db
+      .prepare(
+        `INSERT INTO world_interaction_receipts (interaction_id, approval_id, decision, response_json, created_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(interaction_id) DO UPDATE SET response_json = excluded.response_json`,
+      )
+      .run(trimmed, approvalId, decision, responseJson, now);
   }
 }

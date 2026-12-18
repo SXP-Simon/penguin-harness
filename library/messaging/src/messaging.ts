@@ -10,11 +10,14 @@ import type {
 import type {
   CreateWorldApprovalInput,
   PatchWorldBindingInput,
+  ResolveApprovalGuardedInput,
+  ResolveApprovalGuardedResult,
   UpsertWorldAccountInput,
   UpsertWorldBindingInput,
 } from "./repos/world-state.js";
 import type {
   WorldAccountRecord,
+  WorldApprovalEffect,
   WorldApprovalRecord,
   WorldApprovalStatus,
   WorldBindingRecord,
@@ -112,4 +115,14 @@ export abstract class WorldState {
     resolvedBy: string,
     note?: string,
   ): WorldApprovalRecord | null;
+  abstract resolveApprovalGuarded(
+    id: string,
+    input: ResolveApprovalGuardedInput,
+  ): ResolveApprovalGuardedResult;
+  abstract recordInteractionReceipt(
+    interactionId: string,
+    approvalId: string,
+    decision: "approved" | "rejected",
+    effect?: WorldApprovalEffect,
+  ): void;
 }

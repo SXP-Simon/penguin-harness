@@ -24,13 +24,24 @@ import {
 import type { MessagingBridge } from "./bridge.js";
 import type { MessagingBindings, MessagingHistory, WorldState } from "./messaging.js";
 import type { WorldLiveController } from "./world-live-controller.js";
+import {
+  checkBindingCompatibility,
+  evaluateExplain,
+  type BindingCompatibilityInput,
+} from "./world-capabilities.js";
 import type {
   WorldApprovalKind,
   WorldApprovalStatus,
   WorldBackMode,
+  WorldBindingRecord,
   WorldBotInfo,
   WorldChatKind,
+  WorldCompatibilityResult,
+  WorldDeliveryState,
   WorldEmitMode,
+  WorldExplainPreset,
+  WorldExplainRequest,
+  WorldMessagePart,
   WorldOnMode,
   WorldOverviewResponse,
   WorldPlatform,
@@ -86,6 +97,54 @@ function isWorldApprovalKind(v: unknown): v is WorldApprovalKind {
   return v === "cross_group_share" || v === "group_reopen" || v === "file_send";
 }
 
+function isWorldExplainPreset(v: unknown): v is WorldExplainPreset {
+  return (
+    v === "plain_group" ||
+    v === "mention_group" ||
+    v === "rich_parts" ||
+    v === "channel_button" ||
+    v === "topic_button" ||
+    v === "board_event"
+  );
+}
+
+function isWorldDeliveryState(v: unknown): v is WorldDeliveryState {
+  return (
+    v === "waiting" ||
+    v === "running_deferred" ||
+    v === "delivered" ||
+    v === "reply_expired" ||
+    v === "blocked_target_changed" ||
+    v === "uncertain"
+  );
+}
+
+function evaluateCompatibility(
+  deps: WorldRouteDeps,
+  input: BindingCompatibilityInput,
+): WorldCompatibilityResult {
+  return deps.controller
+    ? deps.controller.checkCompatibility(input)
+    : checkBindingCompatibility(input);
+}
+
+function mergeCompatibility(
+  a: WorldCompatibilityResult | undefined,
+  b: WorldCompatibilityResult,
+): WorldCompatibilityResult {
+  if (!a) return b;
+  const rank = (s: WorldCompatibilityResult["status"]) =>
+    s === "incompatible" ? 2 : s === "degraded" ? 1 : 0;
+  const worst = rank(b.status) > rank(a.status) ? b : a;
+  const warnings = [...new Set([...a.warnings, ...b.warnings])];
+  return {
+    status: worst.status,
+    code: worst.code,
+    reason: worst.reason,
+    warnings,
+  };
+}
+
 function safeDecodeParam(raw: string): string {
   try {
     return decodeURIComponent(raw);
@@ -116,7 +175,19 @@ function friendlyBotState(
 }
 
 function buildOverview(deps: WorldRouteDeps): WorldOverviewResponse {
-  const bindings = deps.worldState.listBindings();
+  const rawBindings = deps.worldState.listBindings();
+  const bindings: WorldBindingRecord[] = rawBindings.map((b) => ({
+    ...b,
+    compatibility: evaluateCompatibility(deps, {
+      platform: b.platform,
+      scopeKey: b.scopeKey,
+      chatKind: b.chatKind,
+      topicLabel: b.topicLabel,
+      on: b.on,
+      observe: b.observe,
+      back: b.back,
+    }),
+  }));
   const accounts = deps.worldState.listAccounts();
   const approvals = deps.worldState.listApprovals();
   const policies = new Map(
@@ -221,6 +292,7 @@ function buildOverview(deps: WorldRouteDeps): WorldOverviewResponse {
         },
         boundSessionIds: [],
         bindingNames: [],
+        ...(b.compatibility ? { compatibility: b.compatibility } : {}),
       };
       scopeMap.set(b.scopeKey, node);
     } else {
@@ -230,6 +302,9 @@ function buildOverview(deps: WorldRouteDeps): WorldOverviewResponse {
       }
       if (b.back === "send") node.capabilities.proactiveSend = true;
       if (localHistoryEnabled) node.capabilities.localHistoryEnabled = true;
+      if (b.compatibility) {
+        node.compatibility = mergeCompatibility(node.compatibility, b.compatibility);
+      }
     }
 
     if (!node.boundSessionIds.includes(b.sessionId)) {
@@ -305,6 +380,8 @@ function buildOverview(deps: WorldRouteDeps): WorldOverviewResponse {
     }
   }
 
+  const deliveries = deps.controller?.getDeliveries({ limit: 30 }) ?? [];
+
   return {
     bots: [...botMap.values()],
     scopes: [...scopeMap.values()],
@@ -312,6 +389,7 @@ function buildOverview(deps: WorldRouteDeps): WorldOverviewResponse {
     accounts,
     approvals,
     ...(runtime ? { runtime } : {}),
+    deliveries,
   };
 }
 
@@ -363,6 +441,17 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
     const waitForReplyMs =
       typeof waitRaw === "number" && Number.isFinite(waitRaw) ? waitRaw : undefined;
     const authorizedReopen = optionalBoolean(body, "authorizedReopen") ?? false;
+    const interactionId = optionalString(body, "interactionId", { maxLen: 200 })?.trim();
+    const replyTtlRaw = (body as { replyTtlMs?: unknown }).replyTtlMs;
+    const replyTtlMs =
+      typeof replyTtlRaw === "number" && Number.isFinite(replyTtlRaw) ? replyTtlRaw : undefined;
+    const driftRaw = (body as { simulateTargetDrift?: unknown }).simulateTargetDrift;
+    const simulateTargetDrift =
+      driftRaw === "account" || driftRaw === "scope" ? driftRaw : undefined;
+    const simulateUncertainError = optionalBoolean(body, "simulateUncertainError") ?? false;
+    const delayRaw = (body as { simulateDelayMs?: unknown }).simulateDelayMs;
+    const simulateDelayMs =
+      typeof delayRaw === "number" && Number.isFinite(delayRaw) ? delayRaw : undefined;
 
     const result = await deps.controller.ingestFrame({
       platform: rawPlatform,
@@ -371,8 +460,121 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
       frame: rawFrame as Record<string, unknown>,
       ...(waitForReplyMs !== undefined ? { waitForReplyMs } : {}),
       ...(authorizedReopen ? { authorizedReopen: true } : {}),
+      ...(interactionId ? { interactionId } : {}),
+      ...(replyTtlMs !== undefined ? { replyTtlMs } : {}),
+      ...(simulateTargetDrift ? { simulateTargetDrift } : {}),
+      ...(simulateUncertainError ? { simulateUncertainError: true } : {}),
+      ...(simulateDelayMs !== undefined ? { simulateDelayMs } : {}),
     });
     return c.json(result);
+  });
+
+  app.post("/runtime/explain", async (c) => {
+    const body = await readJson(c);
+    const rawPreset = (body as { preset?: unknown }).preset;
+    if (rawPreset !== undefined && !isWorldExplainPreset(rawPreset)) {
+      throw badRequest(
+        "preset 必须为 plain_group、mention_group、rich_parts、channel_button、topic_button 或 board_event 之一。",
+      );
+    }
+    const rawPlatform = (body as { platform?: unknown }).platform;
+    if (rawPlatform !== undefined && rawPlatform !== "board" && !isWorldPlatform(rawPlatform)) {
+      throw badRequest("platform 必须为 qq、feishu、telegram、discord、wechat 或 board 之一。");
+    }
+    const rawEventType = (body as { eventType?: unknown }).eventType;
+    if (
+      rawEventType !== undefined &&
+      rawEventType !== "message.created" &&
+      rawEventType !== "interaction.created"
+    ) {
+      throw badRequest("eventType 必须为 message.created 或 interaction.created。");
+    }
+    const rawParts = (body as { parts?: unknown }).parts;
+    const parts = Array.isArray(rawParts)
+      ? (rawParts.filter((p) => p !== null && typeof p === "object" && !Array.isArray(p)) as WorldMessagePart[])
+      : undefined;
+    const versionRaw = (body as { eventVersion?: unknown }).eventVersion;
+    const eventVersion =
+      typeof versionRaw === "number" && Number.isFinite(versionRaw) ? Math.floor(versionRaw) : undefined;
+
+    const explainInput: WorldExplainRequest = {
+      ...(rawPreset ? { preset: rawPreset } : {}),
+      ...(optionalString(body, "scopeKey", { maxLen: 200 })?.trim()
+        ? { scopeKey: optionalString(body, "scopeKey", { maxLen: 200 })!.trim() }
+        : {}),
+      ...(rawPlatform ? { platform: rawPlatform } : {}),
+      ...(optionalString(body, "chatKind", { maxLen: 40 })?.trim()
+        ? { chatKind: optionalString(body, "chatKind", { maxLen: 40 })!.trim() }
+        : {}),
+      ...(optionalString(body, "topicLabel", { maxLen: 120 })?.trim()
+        ? { topicLabel: optionalString(body, "topicLabel", { maxLen: 120 })!.trim() }
+        : {}),
+      ...(optionalString(body, "text", { maxLen: 2_000 }) !== undefined
+        ? { text: optionalString(body, "text", { maxLen: 2_000 }) }
+        : {}),
+      ...(optionalBoolean(body, "mentioned") !== undefined
+        ? { mentioned: optionalBoolean(body, "mentioned") }
+        : {}),
+      ...(rawEventType ? { eventType: rawEventType } : {}),
+      ...(eventVersion !== undefined ? { eventVersion } : {}),
+      ...(parts ? { parts } : {}),
+      ...(optionalString(body, "interactionId", { maxLen: 160 })?.trim()
+        ? { interactionId: optionalString(body, "interactionId", { maxLen: 160 })!.trim() }
+        : {}),
+      ...(optionalString(body, "action", { maxLen: 120 })?.trim()
+        ? { action: optionalString(body, "action", { maxLen: 120 })!.trim() }
+        : {}),
+      ...(optionalString(body, "senderId", { maxLen: 160 })?.trim()
+        ? { senderId: optionalString(body, "senderId", { maxLen: 160 })!.trim() }
+        : {}),
+      ...(optionalString(body, "consumer", { maxLen: 80 })?.trim()
+        ? { consumer: optionalString(body, "consumer", { maxLen: 80 })!.trim() }
+        : {}),
+    };
+
+    const result = deps.controller
+      ? deps.controller.explainEvent(explainInput)
+      : evaluateExplain(explainInput, {
+          bindings: deps.worldState.listBindings(),
+          accounts: deps.worldState.listAccounts(),
+          isHistoryRetained: (key) => deps.messagingHistory.getPolicy(key).retain,
+        });
+    return c.json(result);
+  });
+
+  app.get("/runtime/deliveries", (c) => {
+    const scopeKey = c.req.query("scopeKey")?.trim();
+    const bindingName = c.req.query("bindingName")?.trim();
+    const rawState = c.req.query("state")?.trim();
+    if (rawState !== undefined && rawState !== "" && !isWorldDeliveryState(rawState)) {
+      throw badRequest(
+        "state 必须为 waiting、running_deferred、delivered、reply_expired、blocked_target_changed 或 uncertain。",
+      );
+    }
+    const limitRaw = c.req.query("limit");
+    const limit = limitRaw !== undefined ? Number(limitRaw) : 100;
+    if (!Number.isFinite(limit) || limit < 1) {
+      throw badRequest("limit 必须为正整数。");
+    }
+    const deliveries =
+      deps.controller?.getDeliveries({
+        ...(scopeKey ? { scopeKey } : {}),
+        ...(bindingName ? { bindingName } : {}),
+        ...(rawState && isWorldDeliveryState(rawState) ? { state: rawState } : {}),
+        limit: Math.min(500, Math.floor(limit)),
+      }) ?? [];
+    const summary: Record<WorldDeliveryState, number> = {
+      waiting: 0,
+      running_deferred: 0,
+      delivered: 0,
+      reply_expired: 0,
+      blocked_target_changed: 0,
+      uncertain: 0,
+    };
+    for (const d of deliveries) {
+      summary[d.state] += 1;
+    }
+    return c.json({ deliveries, count: deliveries.length, summary });
   });
 
   app.get("/runtime/outbox", (c) => {
@@ -461,7 +663,7 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
     const scopeKey = requireString(body, "scopeKey", { minLen: 1, maxLen: 200 }).trim();
     const sessionId = requireString(body, "sessionId", { minLen: 1, maxLen: 200 }).trim();
     const rawPlatform = (body as { platform?: unknown }).platform;
-    if (!isWorldPlatform(rawPlatform)) {
+    if (rawPlatform !== "board" && !isWorldPlatform(rawPlatform)) {
       throw badRequest("platform 必须为 qq、feishu、telegram、discord 或 wechat 之一。");
     }
     const botId =
@@ -469,7 +671,19 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
       scopeKey.split("/")[1] ||
       "default";
     const chatKindRaw = (body as { chatKind?: unknown }).chatKind;
+    const resourceKindRaw = optionalString(body, "resourceKind", { maxLen: 64 })?.trim();
+    const eventTypeRaw = optionalString(body, "eventType", { maxLen: 64 })?.trim();
+    const consumerRaw = optionalString(body, "consumer", { maxLen: 80 })?.trim();
+    const rawReqFields = (body as { requiredFields?: unknown }).requiredFields;
+    const requiredFields = Array.isArray(rawReqFields)
+      ? rawReqFields.filter((f): f is string => typeof f === "string" && f.trim() !== "")
+      : undefined;
+
     const chatKind: WorldChatKind = isWorldChatKind(chatKindRaw) ? chatKindRaw : "group";
+    const explicitNonImKind =
+      resourceKindRaw ??
+      (typeof chatKindRaw === "string" && !isWorldChatKind(chatKindRaw) ? chatKindRaw.trim() : undefined);
+
     const chatLabel =
       optionalString(body, "chatLabel", { maxLen: 120 })?.trim() ||
       (chatKind === "private" ? "私聊" : "群聊");
@@ -496,6 +710,34 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
     const retainHistory = optionalBoolean(body, "retainHistory") ?? false;
     const enabled = optionalBoolean(body, "enabled") ?? true;
 
+    // Platform / Consumer Manifest Compatibility Check (Contract 1 & 2)
+    const compatibility = evaluateCompatibility(deps, {
+      platform: rawPlatform,
+      scopeKey,
+      chatKind,
+      ...(explicitNonImKind ? { resourceKind: explicitNonImKind } : {}),
+      ...(topicLabel ? { topicLabel } : {}),
+      on: onRaw ?? "mention",
+      observe,
+      back: backRaw ?? "reply",
+      ...(eventTypeRaw ? { eventType: eventTypeRaw } : {}),
+      ...(requiredFields ? { requiredFields } : {}),
+      ...(consumerRaw ? { consumer: consumerRaw } : {}),
+    });
+
+    if (compatibility.status === "incompatible" || !isWorldPlatform(rawPlatform)) {
+      return c.json(
+        {
+          error: {
+            code: compatibility.code || "incompatible_binding",
+            message: compatibility.reason || "当前平台或资源类型与 IM 消费者不兼容，无法创建挂载。",
+          },
+          compatibility,
+        },
+        422,
+      );
+    }
+
     const binding = deps.worldState.upsertBinding({
       name,
       scopeKey,
@@ -519,7 +761,7 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
     deps.messagingHistory.setPolicy(scopeKey, { retain: retainHistory });
     deps.controller?.sync();
 
-    return c.json({ binding }, 201);
+    return c.json({ binding: { ...binding, compatibility }, compatibility }, 201);
   });
 
   app.patch("/bindings/:name", async (c) => {
@@ -577,7 +819,22 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
     }
     deps.controller?.sync();
 
-    return c.json({ binding });
+    const compatibility = binding
+      ? evaluateCompatibility(deps, {
+          platform: binding.platform,
+          scopeKey: binding.scopeKey,
+          chatKind: binding.chatKind,
+          topicLabel: binding.topicLabel,
+          on: binding.on,
+          observe: binding.observe,
+          back: binding.back,
+        })
+      : undefined;
+
+    return c.json({
+      binding: binding && compatibility ? { ...binding, compatibility } : binding,
+      ...(compatibility ? { compatibility } : {}),
+    });
   });
 
   app.delete("/bindings/:name", (c) => {
@@ -730,20 +987,129 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
       throw badRequest("decision 必须为 approve 或 reject。");
     }
     const note = optionalString(body, "note", { maxLen: 500 })?.trim();
-    const existing = deps.worldState.findApproval(id);
-    if (!existing) {
-      throw new HttpError(404, "world_approval_not_found", "未找到对应的审批请求。");
+    const interactionId = optionalString(body, "interactionId", { maxLen: 200 })?.trim();
+    const vvRaw = (body as { viewVersion?: unknown }).viewVersion;
+    if (vvRaw !== undefined && (typeof vvRaw !== "number" || !Number.isFinite(vvRaw))) {
+      throw badRequest("viewVersion 必须为正整数。");
     }
-    if (existing.status !== "pending") {
-      throw new HttpError(409, "world_approval_already_resolved", "该审批请求已处理完成。");
-    }
+    const viewVersion = vvRaw !== undefined ? Math.floor(vvRaw) : undefined;
     const resolvedBy = c.var.user?.userId ?? "local_user";
-    const approval = deps.worldState.resolveApproval(id, decision, resolvedBy, note);
-    if (!approval) {
+
+    if (deps.controller) {
+      const outcome = await deps.controller.resolveApprovalWithGuard(id, {
+        decision,
+        resolvedBy,
+        ...(note ? { note } : {}),
+        ...(viewVersion !== undefined ? { viewVersion } : {}),
+        ...(interactionId ? { interactionId } : {}),
+      });
+      if (outcome.status === "not_found") {
+        throw new HttpError(404, "world_approval_not_found", "未找到对应的审批请求。");
+      }
+      if (outcome.status === "duplicate") {
+        return c.json({
+          approval: outcome.approval,
+          ...(outcome.effect ? { effect: outcome.effect } : {}),
+          duplicate: true,
+          guardStatus: "duplicate",
+        });
+      }
+      if (outcome.status === "stale_view") {
+        return c.json(
+          {
+            error: {
+              code: "stale_view",
+              message: outcome.reason,
+              details: {
+                currentViewVersion: String(outcome.currentViewVersion),
+                status: outcome.approval.status,
+              },
+            },
+            approval: outcome.approval,
+          },
+          409,
+        );
+      }
+      if (outcome.status === "already_resolved") {
+        return c.json(
+          {
+            error: {
+              code: "already_resolved",
+              message: outcome.reason,
+              details: {
+                currentViewVersion: String(outcome.approval.viewVersion ?? 1),
+                status: outcome.approval.status,
+              },
+            },
+            approval: outcome.approval,
+          },
+          409,
+        );
+      }
+      return c.json({
+        approval: outcome.approval,
+        effect: outcome.effect,
+        duplicate: false,
+        guardStatus: "accepted",
+      });
+    }
+
+    // Fallback when routes run without a mounted WorldLiveController (still full guard!)
+    const guarded = deps.worldState.resolveApprovalGuarded(id, {
+      decision,
+      resolvedBy,
+      ...(note ? { note } : {}),
+      ...(viewVersion !== undefined ? { viewVersion } : {}),
+      ...(interactionId ? { interactionId } : {}),
+    });
+    if (guarded.status === "not_found") {
       throw new HttpError(404, "world_approval_not_found", "未找到对应的审批请求。");
     }
-    const effect = deps.controller ? await deps.controller.executeApproval(approval) : undefined;
-    return c.json({ approval, ...(effect ? { effect } : {}) });
+    if (guarded.status === "duplicate") {
+      return c.json({
+        approval: guarded.approval,
+        ...(guarded.cachedEffect ? { effect: guarded.cachedEffect } : {}),
+        duplicate: true,
+        guardStatus: "duplicate",
+      });
+    }
+    if (guarded.status === "stale_view") {
+      return c.json(
+        {
+          error: {
+            code: "stale_view",
+            message: guarded.reason,
+            details: {
+              currentViewVersion: String(guarded.currentViewVersion),
+              status: guarded.approval.status,
+            },
+          },
+          approval: guarded.approval,
+        },
+        409,
+      );
+    }
+    if (guarded.status === "already_resolved") {
+      return c.json(
+        {
+          error: {
+            code: "already_resolved",
+            message: guarded.reason,
+            details: {
+              currentViewVersion: String(guarded.approval.viewVersion ?? 1),
+              status: guarded.approval.status,
+            },
+          },
+          approval: guarded.approval,
+        },
+        409,
+      );
+    }
+    return c.json({
+      approval: guarded.approval,
+      duplicate: false,
+      guardStatus: "accepted",
+    });
   });
 
   return app;
