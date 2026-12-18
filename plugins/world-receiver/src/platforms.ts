@@ -4,6 +4,7 @@ import type { ClassCtx } from "@prismshadow/penguin-core/plugin";
 import { ownGateway, type Receiver, type Runtime } from "./qq.js";
 import { ownFeishu, type FeishuReceiver, type FeishuRuntime } from "./feishu.js";
 import type { Channel } from "./qq-access.js";
+import { loadRuntime } from "./runtime.js";
 import { acquire } from "./receiver.js";
 
 export const disabled = {
@@ -27,13 +28,15 @@ function config(raw: string | undefined, app: RegExp) {
   return c;
 }
 
-import { loadRuntime } from "./runtime.js";
-
 export async function enablePlatforms(ctx: ClassCtx, env: NodeJS.ProcessEnv) {
   const qq = config(env.PENGUIN_WORLD_QQ, /^\d{1,32}$/);
   const fs = config(env.PENGUIN_WORLD_FEISHU, /^[a-zA-Z0-9_-]{1,128}$/);
   if (!qq && !fs) {
-    if (env.PENGUIN_WORLD_DEMO === "1") ctx.effect(await acquire(ctx.resources, env));
+    if (env.PENGUIN_WORLD_DEMO === "1") {
+      const release = await acquire(ctx.resources, env);
+      ctx.effect(release);
+      return { worldQQ: disabled, worldFeishu: disabled, release };
+    }
     return;
   }
   if (env.PENGUIN_WORLD_DEMO === "1") throw Error("mode_conflict");
@@ -67,5 +70,6 @@ export async function enablePlatforms(ctx: ClassCtx, env: NodeJS.ProcessEnv) {
     profile,
   );
   ctx.effect(release);
-  return release.server as Server & Bindings;
+  const { worldQQ, worldFeishu } = release.server as Server & Bindings;
+  return { worldQQ, worldFeishu, release };
 }

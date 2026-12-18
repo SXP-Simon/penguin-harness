@@ -73,6 +73,7 @@ export function hookPlan(env: NodeJS.ProcessEnv) {
     LANG: env.LANG,
     PENGUIN_HOME: home,
     PENGUIN_WORLD_MANAGED: "1",
+    PENGUIN_IM_HANDSHAKE: env.PENGUIN_WORLD_DEMO === "1" ? "demo" : "live",
     ELECTRON_RUN_AS_NODE: "1",
     WORLD_PORT: runtime,
     WORLD_TOKEN: world,
@@ -126,14 +127,26 @@ function supervise(plan: Plan, start: Launch) {
       if (child === current && !startedAt) current.kill();
     }, 20000);
     timer.unref();
-    current.on("message", (m: { type?: string; port?: number } | null) => {
-      if (child !== current || stopped || m?.type !== "world-hook-ready" || m.port !== plan.port)
-        return;
-      clearTimeout(timer);
-      startedAt = Date.now();
-      online = true;
-      resolveReady();
-    });
+    current.on(
+      "message",
+      (
+        m: { type?: string; port?: number; protocol?: { major?: number; mode?: string } } | null,
+      ) => {
+        if (child !== current || stopped || m?.type !== "world-hook-ready" || m.port !== plan.port)
+          return;
+        if (startedAt) return;
+        if (m.protocol?.major !== 1 || m.protocol.mode !== plan.env.PENGUIN_IM_HANDSHAKE) {
+          clearTimeout(timer);
+          if (!online) rejectReady(Error("incompatible_hook_worker"));
+          current.kill();
+          return;
+        }
+        clearTimeout(timer);
+        startedAt = Date.now();
+        online = true;
+        resolveReady();
+      },
+    );
     const ended = () => {
       clearTimeout(timer);
       if (child !== current) return;

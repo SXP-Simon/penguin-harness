@@ -32,25 +32,27 @@ export class WorldReceiver {
   async setup(ctx: ClassCtx) {
     this.receiver = disabled;
     this.feishu = disabled;
+    let active: Awaited<ReturnType<typeof enablePlatforms>>;
     try {
-      const active = await enablePlatforms(ctx, process.env);
+      active = await enablePlatforms(ctx, process.env);
+      if (process.env.PENGUIN_WORLD_HOOK !== undefined)
+        ctx.effect(await acquireHooks(ctx.resources, process.env));
+      // Publish ownership only once the requesting worker has checked the
+      // actual World endpoint. Failed startup leaves the old connector usable.
       if (active) {
         this.receiver = active.worldQQ;
         this.feishu = active.worldFeishu;
       }
-    } catch {
-      // The rest of the platform must boot even when this optional receiver cannot.
-      console.warn(
-        "[world-receiver] unavailable; check mode, local module, account scope, token and port",
-      );
-      return;
-    }
-    if (process.env.PENGUIN_WORLD_HOOK !== undefined) {
-      try {
-        ctx.effect(await acquireHooks(ctx.resources, process.env));
-      } catch {
-        console.warn("[world-receiver] hook host unavailable; check local cli, project and ports");
-      }
+    } catch (err) {
+      active?.release();
+      const code =
+        err instanceof Error &&
+        /^(incompatible_world_protocol|missing_world_protocol|missing_world_feature|incompatible_hook_worker|hook_start_failed|hook_profile_conflict|untrusted_world_runtime)$/.test(
+          err.message,
+        )
+          ? err.message
+          : "startup_failed";
+      console.warn("[world-receiver] " + code + "; no platform claimed by this instance");
     }
   }
 }

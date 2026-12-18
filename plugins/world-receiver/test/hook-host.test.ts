@@ -44,7 +44,12 @@ function setup() {
     children.push(c);
     return c as unknown as ChildProcess;
   });
-  const ready = (i = 0) => children[i]!.emit("message", { type: "world-hook-ready", port: 17474 });
+  const ready = (i = 0) =>
+    children[i]!.emit("message", {
+      type: "world-hook-ready",
+      port: 17474,
+      protocol: { major: 1, mode: "live" },
+    });
   return { resources, env, start, children, ready, entries };
 }
 afterEach(() => {
@@ -141,4 +146,17 @@ test("pre-ready exits release the registration. Final release cancels scheduled 
   release();
   await vi.advanceTimersByTimeAsync(60000);
   expect(children).toHaveLength(2);
+});
+
+test("a listening socket is insufficient without acknowledgment of the matching World contract", async () => {
+  for (const protocol of [undefined, { major: 1, mode: "demo" }, { major: 2, mode: "live" }]) {
+    const { resources, env, start, children, entries } = setup();
+    const boot = acquireHooks(resources, env, start);
+    expect(hookPlan(env).env.PENGUIN_IM_HANDSHAKE).toBe("live");
+    children[0]!.emit("message", { type: "world-hook-ready", port: 17474, protocol });
+    await expect(boot).rejects.toThrow("incompatible_hook_worker");
+    expect(children[0]!.kill).toHaveBeenCalledTimes(1);
+    children[0]!.emit("close", 1);
+    expect(entries.size).toBe(0);
+  }
 });
