@@ -138,7 +138,20 @@ try {
   assert.equal(statusRes.status, 200);
   assert.equal(statusRes.json.online, true, "World runtime must be online");
   assert.equal(statusRes.json.worldProtocolMajor, 1, "world-im protocol v1 must be loaded");
-  for (const feat of ["qq.receiver", "feishu.receiver", "telegram.receiver", "discord.receiver", "cli.adapter", "interactions", "message.chain"]) {
+  for (const feat of [
+    "qq.receiver",
+    "feishu.receiver",
+    "telegram.receiver",
+    "discord.receiver",
+    "cli.adapter",
+    "interactions",
+    "message.chain",
+    "manifests",
+    "compatibility",
+    "explain",
+    "interaction.guard",
+    "delivery.checked",
+  ]) {
     assert.ok(statusRes.json.worldFeatures.includes(feat), `missing world feature: ${feat}`);
   }
   console.log("PASS runtime/status:", {
@@ -347,12 +360,157 @@ try {
 
   const resolved = await api.request(`/api/world/approvals/${encodeURIComponent(approvalId)}/resolve`, {
     method: "POST",
-    body: { decision: "approve", note: "E2E 本机批准重开" },
+    body: { decision: "approve", note: "E2E 本机批准重开", viewVersion: 1, interactionId: "ix_e2e_reopen_001" },
   });
   assert.equal(resolved.status, 200, `Approval resolve failed: ${JSON.stringify(resolved.json)}`);
+  assert.equal(resolved.json.duplicate, false);
   assert.equal(resolved.json.effect?.applied, true, `Expected live approval side effect: ${JSON.stringify(resolved.json)}`);
   assert.ok(resolved.json.effect?.newSessionId && resolved.json.effect.newSessionId !== qqSession, "Expected new rotated Session");
   console.log("PASS natural approval -> real session rotation:", qqSession, "->", resolved.json.effect.newSessionId);
+
+  // 3a. Round 3 Interaction Guard: duplicate click (same interactionId) -> 200 duplicate:true; stale viewVersion -> 409 stale_view; second actor -> 409 already_resolved
+  const dupResolve = await api.request(`/api/world/approvals/${encodeURIComponent(approvalId)}/resolve`, {
+    method: "POST",
+    body: { decision: "approve", viewVersion: 1, interactionId: "ix_e2e_reopen_001" },
+  });
+  assert.equal(dupResolve.status, 200, `Expected idempotent 200 on duplicate click: ${JSON.stringify(dupResolve.json)}`);
+  assert.equal(dupResolve.json.duplicate, true);
+  assert.equal(dupResolve.json.guardStatus, "duplicate");
+
+  const staleResolve = await api.request(`/api/world/approvals/${encodeURIComponent(approvalId)}/resolve`, {
+    method: "POST",
+    body: { decision: "reject", viewVersion: 1, interactionId: "ix_e2e_reopen_stale_002" },
+  });
+  assert.equal(staleResolve.status, 409, `Expected 409 on stale viewVersion: ${JSON.stringify(staleResolve.json)}`);
+  assert.equal(staleResolve.json.error?.code, "stale_view");
+
+  const conflictResolve = await api.request(`/api/world/approvals/${encodeURIComponent(approvalId)}/resolve`, {
+    method: "POST",
+    body: { decision: "reject", viewVersion: 2, interactionId: "ix_e2e_reopen_conflict_003" },
+  });
+  assert.equal(conflictResolve.status, 409, `Expected 409 on already_resolved: ${JSON.stringify(conflictResolve.json)}`);
+  assert.equal(conflictResolve.json.error?.code, "already_resolved");
+  console.log("PASS Round 3 interaction guard: duplicate / stale_view / already_resolved");
+
+  // 3b. Round 3 Bind-time Compatibility Guard (422 for board resource) + Side-Effect-Free Explain across all 6 presets
+  const boardBind = await api.request("/api/world/bindings", {
+    method: "POST",
+    body: {
+      name: "b-board-invalid",
+      scopeKey: "board/demo/board/sprint-1",
+      sessionId: qqSession,
+      platform: "board",
+      chatKind: "board",
+      chatLabel: "Sprint 看板",
+    },
+  });
+  assert.equal(boardBind.status, 422, `Expected 422 incompatible for board binding: ${JSON.stringify(boardBind.json)}`);
+  assert.equal(boardBind.json.compatibility?.status, "incompatible");
+
+  const beforeExplainStatus = await api.request("/api/world/runtime/status");
+  const beforeExplainHist = await api.request(`/api/world/scopes/${encodeURIComponent(qqScope)}/messages?limit=50`);
+  const beforeExplainOutbox = await api.request("/api/world/runtime/outbox?limit=200");
+  for (const preset of ["plain_group", "mention_group", "rich_parts", "channel_button", "topic_button", "board_event"]) {
+    const exp = await api.request("/api/world/runtime/explain", {
+      method: "POST",
+      body: {
+        preset,
+        ...(preset === "board_event" ? { platform: "board" } : { scopeKey: qqScope, platform: "qq" }),
+      },
+    });
+    assert.equal(exp.status, 200, `explain ${preset} failed: ${JSON.stringify(exp.json)}`);
+    assert.equal(exp.json.sideEffects, false);
+    assert.ok(Array.isArray(exp.json.matches) && exp.json.matches.length >= 1, `explain ${preset} missing matches`);
+    assert.ok(Array.isArray(exp.json.actions) && exp.json.actions.length >= 1, `explain ${preset} missing actions`);
+    if (preset === "board_event") {
+      assert.ok(exp.json.matches.some((m) => m.decision === "incompatible"), "board_event must report incompatible");
+    }
+    if (preset === "rich_parts") {
+      assert.equal(exp.json.eventSummary.hasParts, true);
+    }
+  }
+  const afterExplainStatus = await api.request("/api/world/runtime/status");
+  const afterExplainHist = await api.request(`/api/world/scopes/${encodeURIComponent(qqScope)}/messages?limit=50`);
+  const afterExplainOutbox = await api.request("/api/world/runtime/outbox?limit=200");
+  assert.equal(afterExplainStatus.json.inboundCount, beforeExplainStatus.json.inboundCount, "explain must NOT increment inboundCount");
+  assert.equal(afterExplainHist.json.messages.length, beforeExplainHist.json.messages.length, "explain must NOT write local history");
+  assert.equal(afterExplainOutbox.json.count, beforeExplainOutbox.json.count, "explain must NOT write outbox");
+  console.log("PASS Round 3 compatibility (422) + side-effect-free explain (6/6 presets, 0 side effects)");
+
+  // 3c. Round 3 Deferred Delivery & sendChecked pre-send guards (reply_expired / blocked_target_changed / uncertain)
+  const expIngest = await api.request("/api/world/runtime/ingest", {
+    method: "POST",
+    body: {
+      platform: "qq",
+      botId: "10088001",
+      scopeKey: qqScope,
+      replyTtlMs: -1000,
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: {
+          id: "qq_msg_e2e_ttl_expired",
+          group_openid: "qq_grp_alpha",
+          content: "只回复：TTL测试",
+          author: { member_openid: "qq_user_alice" },
+        },
+      },
+      waitForReplyMs: 45_000,
+    },
+  });
+  assert.equal(expIngest.status, 200);
+  assert.equal(expIngest.json.delivery?.state, "reply_expired", `Expected reply_expired: ${JSON.stringify(expIngest.json)}`);
+
+  const driftIngest = await api.request("/api/world/runtime/ingest", {
+    method: "POST",
+    body: {
+      platform: "qq",
+      botId: "10088001",
+      scopeKey: qqScope,
+      simulateTargetDrift: "account",
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: {
+          id: "qq_msg_e2e_target_drift",
+          group_openid: "qq_grp_alpha",
+          content: "只回复：切号复核测试",
+          author: { member_openid: "qq_user_alice" },
+        },
+      },
+      waitForReplyMs: 45_000,
+    },
+  });
+  assert.equal(driftIngest.status, 200);
+  assert.equal(driftIngest.json.delivery?.state, "blocked_target_changed", `Expected blocked_target_changed: ${JSON.stringify(driftIngest.json)}`);
+
+  const uncIngest = await api.request("/api/world/runtime/ingest", {
+    method: "POST",
+    body: {
+      platform: "qq",
+      botId: "10088001",
+      scopeKey: qqScope,
+      simulateUncertainError: true,
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: {
+          id: "qq_msg_e2e_uncertain",
+          group_openid: "qq_grp_alpha",
+          content: "只回复：结果不明测试",
+          author: { member_openid: "qq_user_alice" },
+        },
+      },
+      waitForReplyMs: 45_000,
+    },
+  });
+  assert.equal(uncIngest.status, 200);
+  assert.equal(uncIngest.json.delivery?.state, "uncertain", `Expected uncertain: ${JSON.stringify(uncIngest.json)}`);
+
+  const deliveriesRes = await api.request("/api/world/runtime/deliveries?limit=50");
+  assert.equal(deliveriesRes.status, 200);
+  assert.ok(deliveriesRes.json.summary.delivered >= 4, `Expected >=4 delivered: ${JSON.stringify(deliveriesRes.json.summary)}`);
+  assert.ok(deliveriesRes.json.summary.reply_expired >= 1, `Expected >=1 reply_expired: ${JSON.stringify(deliveriesRes.json.summary)}`);
+  assert.ok(deliveriesRes.json.summary.blocked_target_changed >= 1, `Expected >=1 blocked_target_changed: ${JSON.stringify(deliveriesRes.json.summary)}`);
+  assert.ok(deliveriesRes.json.summary.uncertain >= 1, `Expected >=1 uncertain: ${JSON.stringify(deliveriesRes.json.summary)}`);
+  console.log("PASS Round 3 sendChecked & deferred delivery summary:", deliveriesRes.json.summary);
 
   // Verify the Session trace stored on disk is parseable as a native External IM Envelope!
   const qqHistSession = await api.request(`/api/sessions/${encodeURIComponent(qqSession)}/history`);
