@@ -62,6 +62,10 @@
       "types": "./dist/connector.d.ts",
       "import": "./dist/connector.js"
     },
+    "./discord-receiver": {
+      "types": "./dist/discord-receiver.d.ts",
+      "import": "./dist/discord-receiver.js"
+    },
     "./enabled-channel": {
       "types": "./dist/enabled-channel.d.ts",
       "import": "./dist/enabled-channel.js"
@@ -77,6 +81,10 @@
     "./feishu-connector": {
       "types": "./dist/feishu-connector.d.ts",
       "import": "./dist/feishu-connector.js"
+    },
+    "./feishu-receiver": {
+      "types": "./dist/feishu-receiver.d.ts",
+      "import": "./dist/feishu-receiver.js"
     },
     "./feishu-sdk": {
       "types": "./dist/feishu-sdk.d.ts",
@@ -153,6 +161,10 @@
     "./telegram-html": {
       "types": "./dist/telegram-html.d.ts",
       "import": "./dist/telegram-html.js"
+    },
+    "./telegram-receiver": {
+      "types": "./dist/telegram-receiver.d.ts",
+      "import": "./dist/telegram-receiver.js"
     },
     "./vocabulary": {
       "types": "./dist/vocabulary.d.ts",

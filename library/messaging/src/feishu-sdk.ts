@@ -42,6 +42,12 @@ export interface FeishuMention {
 
 /** One inbound `im.message.receive_v1` event, reduced to what the connector consumes. */
 export interface FeishuInboundEvent {
+  appId?: string;
+  tenantKey?: string;
+  senderType?: string;
+  threadId?: string;
+  rootId?: string;
+  parentId?: string;
   chatId: string;
   /** `p2p` for a direct chat with the bot, `group` for a group chat. */
   chatType: string;
@@ -80,6 +86,10 @@ export interface FeishuOutboundFile {
 
 /** OpenAPI half of the seam: credential probe, text sends, media in both directions. Every method throws on failure. */
 export interface FeishuApiClient {
+  /** Optional original-event action, independent of sending text. */
+  addReaction?(messageId: string, emojiType: string): Promise<void>;
+  /** One descending thread page. Only the receiver adapter interprets the response. */
+  threadHistory?(threadId: string, limit: number): Promise<unknown>;
   /**
    * Credential check: obtains a tenant access token (no scopes needed); throws with a
    * readable reason. Resolves null — the token exchange yields no account label to
@@ -87,21 +97,21 @@ export interface FeishuApiClient {
    */
   checkCredentials(): Promise<null>;
   /** Sends a text message into a chat by chat_id. */
-  sendText(chatId: string, text: string): Promise<void>;
+  sendText(chatId: string, text: string, uuid?: string): Promise<void>;
   /** Replies a text message to a specific inbound message (threads correctly in group chats). */
-  replyText(messageId: string, text: string): Promise<void>;
+  replyText(messageId: string, text: string, options?: ThreadReply): Promise<void>;
   /**
    * Sends an interactive card into a chat by chat_id — how a reply's Markdown renders (see
    * feishu-card.ts). `msg_type: "interactive"` with the card JSON serialized into `content`;
    * a refusal throws FeishuApiError, so the caller can send the plain text instead.
    */
-  sendCard(chatId: string, card: FeishuCard): Promise<void>;
+  sendCard(chatId: string, card: FeishuCard, uuid?: string): Promise<void>;
   /**
    * Replies an interactive card to a specific inbound message. The reply endpoint takes the
    * same `msg_type` set as the send one, so a card threads in a group exactly as text does —
    * which is what keeps the group's one reply-to relation working with formatting on.
    */
-  replyCard(messageId: string, card: FeishuCard): Promise<void>;
+  replyCard(messageId: string, card: FeishuCard, options?: ThreadReply): Promise<void>;
   /**
    * This app's own bot open id, so a group message's mention of THIS bot can be told apart
    * from a mention of anyone else (the ids are the only thing that distinguishes them —
@@ -147,6 +157,7 @@ export interface FeishuApiClient {
   sendFile(chatId: string, file: FeishuOutboundFile): Promise<void>;
 }
 
+type ThreadReply = { reply_in_thread?: boolean; uuid?: string };
 export interface FeishuEventHandlers {
   onMessage(evt: FeishuInboundEvent): void | Promise<void>;
   /** The long connection completed a handshake (fires again after an automatic reconnect). */
@@ -265,14 +276,28 @@ interface LarkClient {
   im: {
     v1: {
       message: {
+        list(payload: {
+          params: {
+            container_id_type: "thread";
+            container_id: string;
+            sort_type: "ByCreateTimeDesc";
+            page_size: number;
+          };
+        }): Promise<LarkResponse & { data?: unknown }>;
         create(payload: {
           params: { receive_id_type: "chat_id" };
-          data: { receive_id: string; content: string; msg_type: FeishuMessageType };
+          data: { receive_id: string; content: string; msg_type: FeishuMessageType; uuid?: string };
         }): Promise<LarkResponse>;
         reply(payload: {
           path: { message_id: string };
-          data: { content: string; msg_type: FeishuMessageType };
+          data: { content: string; msg_type: FeishuMessageType } & ThreadReply;
         }): Promise<LarkResponse>;
+      };
+      messageReaction: {
+        create(payload: {
+          path: { message_id: string };
+          data: { reaction_type: { emoji_type: string } };
+        }): Promise<LarkResponse & { data?: { reaction_id?: string } }>;
       };
       messageResource: {
         get(payload: {
@@ -302,9 +327,14 @@ interface LarkWsClient {
 interface LarkEventDispatcher {
   register(handlers: {
     "im.message.receive_v1": (data: {
-      sender?: { sender_id?: { open_id?: string } };
+      app_id?: string;
+      tenant_key?: string;
+      sender?: { sender_id?: { open_id?: string }; sender_type?: string; tenant_key?: string };
       message: {
         message_id: string;
+        thread_id?: string;
+        parent_id?: string;
+        root_id?: string;
         chat_id: string;
         chat_type: string;
         message_type: string;
@@ -591,13 +621,19 @@ export function createLarkSdk(opts: LarkSdkOpts = {}): FeishuSdk {
         chatId: string,
         msgType: FeishuMessageType,
         content: unknown,
+        uuid?: string,
       ): Promise<void> => {
         let res: LarkResponse;
         try {
           res = await deadline(
             client.im.v1.message.create({
               params: { receive_id_type: "chat_id" },
-              data: { receive_id: chatId, content: JSON.stringify(content), msg_type: msgType },
+              data: {
+                receive_id: chatId,
+                content: JSON.stringify(content),
+                msg_type: msgType,
+                ...(uuid ? { uuid } : {}),
+              },
             }),
             "Message send",
           );
@@ -611,13 +647,19 @@ export function createLarkSdk(opts: LarkSdkOpts = {}): FeishuSdk {
         messageId: string,
         msgType: FeishuMessageType,
         content: unknown,
+        options?: ThreadReply,
       ): Promise<void> => {
         let res: LarkResponse;
         try {
           res = await deadline(
             client.im.v1.message.reply({
               path: { message_id: messageId },
-              data: { content: JSON.stringify(content), msg_type: msgType },
+              data: {
+                content: JSON.stringify(content),
+                msg_type: msgType,
+                ...(options?.uuid ? { uuid: options.uuid } : {}),
+                ...(options?.reply_in_thread === true ? { reply_in_thread: true } : {}),
+              },
             }),
             "Message reply",
           );
@@ -643,17 +685,68 @@ export function createLarkSdk(opts: LarkSdkOpts = {}): FeishuSdk {
           ensureOk(res, "Credential check");
           return null;
         },
-        sendText(chatId: string, text: string): Promise<void> {
-          return sendContent(chatId, "text", { text });
+        sendText(chatId: string, text: string, uuid?: string): Promise<void> {
+          return sendContent(chatId, "text", { text }, uuid);
         },
-        sendCard(chatId: string, card: FeishuCard): Promise<void> {
-          return sendContent(chatId, "interactive", card);
+        sendCard(chatId: string, card: FeishuCard, uuid?: string): Promise<void> {
+          return sendContent(chatId, "interactive", card, uuid);
         },
-        replyText(messageId: string, text: string): Promise<void> {
-          return replyContent(messageId, "text", { text });
+        replyText(messageId: string, text: string, options?: ThreadReply): Promise<void> {
+          return replyContent(messageId, "text", { text }, options);
         },
-        replyCard(messageId: string, card: FeishuCard): Promise<void> {
-          return replyContent(messageId, "interactive", card);
+        replyCard(messageId: string, card: FeishuCard, options?: ThreadReply): Promise<void> {
+          return replyContent(messageId, "interactive", card, options);
+        },
+        async threadHistory(threadId, limit) {
+          if (
+            typeof threadId !== "string" ||
+            !/^[a-zA-Z0-9_-]{1,128}$/.test(threadId) ||
+            !Number.isSafeInteger(limit) ||
+            limit < 1 ||
+            limit > 50
+          )
+            throw Error("invalid_history");
+          const refused = (code?: number) =>
+            Error(
+              code === FEISHU_SCOPE_DENIED_CODE || code === 230073
+                ? "history_denied"
+                : "history_unavailable",
+            );
+          let res;
+          try {
+            res = await withDeadline(
+              client.im.v1.message.list({
+                params: {
+                  container_id_type: "thread",
+                  container_id: threadId,
+                  sort_type: "ByCreateTimeDesc",
+                  page_size: limit,
+                },
+              }),
+              Math.min(timeoutMs, 15000),
+              "Thread history",
+            );
+          } catch (err) {
+            throw refused(larkErrorEnvelope(err)?.code);
+          }
+          if (res?.code !== 0 || !res.data) throw refused(res?.code);
+          return res.data;
+        },
+        async addReaction(messageId, emojiType) {
+          let res;
+          try {
+            res = await deadline(
+              client.im.v1.messageReaction.create({
+                path: { message_id: messageId },
+                data: { reaction_type: { emoji_type: emojiType } },
+              }),
+              "Message reaction",
+            );
+          } catch (err) {
+            throw larkFailure(larkErrorEnvelope(err), err);
+          }
+          ensureOk(res, "Message reaction");
+          if (!res.data?.reaction_id) throw Error("unconfirmed_reaction");
         },
         async botOpenId(): Promise<string | null> {
           // Best effort by contract (see FeishuApiClient.botOpenId): every failure shape —
@@ -749,20 +842,58 @@ export function createLarkSdk(opts: LarkSdkOpts = {}): FeishuSdk {
       const lark = await load();
       const dispatcher = new lark.EventDispatcher({}).register({
         "im.message.receive_v1": async (data) => {
-          const mentions = data.message.mentions?.map((m) => ({
-            key: m.key,
-            name: m.name,
-            ...(m.id?.open_id !== undefined ? { openId: m.id.open_id } : {}),
-          }));
+          const message = data?.message;
+          if (!message || typeof message.chat_id !== "string" || typeof message.message_id !== "string")
+            return;
+          const mentions = Array.isArray(message.mentions)
+            ? message.mentions
+                .filter(
+                  (m): m is NonNullable<typeof message.mentions>[number] =>
+                    m !== null &&
+                    typeof m === "object" &&
+                    typeof m.key === "string" &&
+                    typeof m.name === "string",
+                )
+                .map((m) => ({
+                  key: m.key,
+                  name: m.name,
+                  ...(typeof m.id?.open_id === "string" && m.id.open_id !== ""
+                    ? { openId: m.id.open_id }
+                    : {}),
+                }))
+            : undefined;
           const senderId = data.sender?.sender_id?.open_id;
+          const tenantKey = data.tenant_key || data.sender?.tenant_key;
+          const threadId =
+            typeof message.thread_id === "string" && message.thread_id.trim() !== ""
+              ? message.thread_id
+              : undefined;
+          const rootId =
+            typeof message.root_id === "string" && message.root_id.trim() !== ""
+              ? message.root_id
+              : undefined;
+          const parentId =
+            typeof message.parent_id === "string" && message.parent_id.trim() !== ""
+              ? message.parent_id
+              : undefined;
           await handlers.onMessage({
-            chatId: data.message.chat_id,
-            chatType: data.message.chat_type,
-            messageId: data.message.message_id,
-            messageType: data.message.message_type,
-            content: data.message.content,
+            ...(typeof data.app_id === "string" && data.app_id !== ""
+              ? { appId: data.app_id }
+              : {}),
+            ...(typeof tenantKey === "string" && tenantKey !== "" ? { tenantKey } : {}),
+            ...(typeof data.sender?.sender_type === "string" && data.sender.sender_type !== ""
+              ? { senderType: data.sender.sender_type }
+              : {}),
+            ...(threadId !== undefined ? { threadId } : {}),
+            ...(rootId !== undefined ? { rootId } : {}),
+            ...(parentId !== undefined ? { parentId } : {}),
+            chatId: message.chat_id,
+            chatType: typeof message.chat_type === "string" ? message.chat_type : "",
+            messageId: message.message_id,
+            messageType: typeof message.message_type === "string" ? message.message_type : "",
+            content: typeof message.content === "string" ? message.content : "",
             ...(mentions !== undefined ? { mentions } : {}),
-            ...(senderId !== undefined && senderId !== "" ? { senderId } : {}),
+            ...(typeof senderId === "string" && senderId !== "" ? { senderId } : {}),
           });
         },
       });

@@ -8,13 +8,11 @@
  *
  * ## Why this file has a budget in it
  *
- * QQ has two ways to send a message and this product can only use one of them. A PASSIVE
+ * The legacy bridge sends passive replies only. A PASSIVE
  * REPLY carries the `msg_id` of an inbound message, and the platform allows a small,
  * fixed number of them per inbound message inside a short window (see
- * QQ_REPLY_BUDGET / QQ_PASSIVE_WINDOW_MS). An ACTIVE message carries no `msg_id`, is rate
- * limited per bot and per relationship, is capped at a thousand a day, and fails outright
- * for any user who has turned bot pushes off in their QQ client — a switch this product
- * cannot see, ask about, or work around. So every send here is a passive reply, and the
+ * QQ_REPLY_BUDGET / QQ_PASSIVE_WINDOW_MS). Only a separately configured receiver
+ * can request proactive output via QQAccess. The bridge's passive
  * budget is not an optimization: past it the platform answers 40034128 and the message is
  * simply gone.
  *
@@ -89,6 +87,7 @@
 import { MESSAGING_TEXT_CHUNK_CHARS, chunkMessagingText } from "./bridge.js";
 import type { MessagingTuning } from "./bridge.js";
 import { MessagingMediaTooLargeError, MessagingUnsupportedError, sniffImageMime } from "./media.js";
+import { receiverMedia } from "./qq-receiver-media.js";
 import type {
   MessagingChannelConnector,
   MessagingClient,
@@ -105,6 +104,8 @@ import type {
   QQBotClient,
   QQChatKind,
   QQCredentials,
+  QQGatewayConnection,
+  QQGatewayHandlers,
   QQInboundEvent,
   QQTransport,
 } from "./qq-api.js";
@@ -112,7 +113,7 @@ import type { QQFileType } from "./qq-upload.js";
 import { QQ_BODY_INDEPENDENT_SEND_CODES, QQApiError, createQQTransport } from "./qq-api.js";
 import { qqMarkdownOf } from "./qq-markdown.js";
 import { Bind, Component, Interface, Module, Provide, Use } from "@prismshadow/penguin-core/kernel";
-import type { ClassCtx, Opaque } from "@prismshadow/penguin-core/kernel";
+import type { ClassCtx, Opaque, Slot } from "@prismshadow/penguin-core/kernel";
 import type { MessagingClock } from "./ports.js";
 
 /** The QQ binding's stored config document (`messaging_bindings.config_json`). */
@@ -812,10 +813,163 @@ export class QqMessaging {
 export abstract class QQTransportHandle {
   abstract transport: Opaque<"QQTransport", QQTransport>;
 }
+
+/** A receiver may run one connection. Credentials, arbitrary sends, error
+ * payloads, attachment URLs and quoted material stay in the messaging layer. */
+export interface QQReceiverObserver extends QQGatewayHandlers {
+  onAccess?(access: import("./qq-proactive.js").QQAccess): void;
+  onMedia?(event: QQInboundEvent, read: () => Promise<string[]>): void;
+  owns?(event: Parameters<QQGatewayHandlers["onMessage"]>[0]): boolean;
+  onOwned?(
+    event: Parameters<QQGatewayHandlers["onMessage"]>[0],
+    reply: (text: string) => Promise<void>,
+    read?: () => Promise<string[]>,
+  ): void;
+}
+export interface QQGatewayReceiver {
+  accepts(appId: string): boolean;
+  open(
+    appId: string,
+    dial: (observer: QQReceiverObserver) => Promise<QQGatewayConnection>,
+  ): Promise<QQGatewayConnection>;
+}
+
+export interface QQTransportHandleSlots {
+  receivers: Slot<{ version: number }, QQGatewayReceiver>;
+}
+
+// World reserves these commands even with an invalid code. A copied prompt
+// can also embed the code in prose. Check every text source the legacy
+// bridge would combine, before it grants reply budget or records a message.
+function containsQQControl(text = "") {
+  return (
+    /^\s*\/(?:pair|confirm)(?:\s|$)/i.test(text) || /\/(?:pair|confirm)\s+[a-f0-9]{24}/i.test(text)
+  );
+}
+
+export function withQQReceivers(
+  transport: QQTransport,
+  receivers: QQGatewayReceiver[],
+): QQTransport {
+  if (!receivers.length) return transport;
+  return {
+    createClient: (creds) => transport.createClient(creds),
+    fetchAttachment: (...args) => transport.fetchAttachment(...args),
+    openGateway(creds, legacy) {
+      const owners = receivers.filter((r) => r.accepts(creds.appId));
+      if (!owners.length) return transport.openGateway(creds, legacy);
+      if (owners.length !== 1) return Promise.reject(new Error("ambiguous_qq_receiver"));
+      let dialed = false;
+      return owners[0]!.open(creds.appId, async (observer) => {
+        if (dialed) return Promise.reject(new Error("qq_already_dialed"));
+        dialed = true;
+        let client: ReturnType<QQTransport["createClient"]> | undefined;
+        let generation = 0;
+        let closed = false;
+        const connection = await transport.openGateway(creds, {
+          receivesGroup: (openid, mentioned) =>
+            observer.receivesGroup?.(openid, mentioned) === true,
+          onReady() {
+            generation++;
+            legacy.onReady?.();
+            observer.onReady?.();
+            if (observer.onAccess) {
+              client ??= transport.createClient(creds);
+              if (client.permissions && client.sendProactive)
+                observer.onAccess({
+                  permissions: client.permissions.bind(client),
+                  sendProactive: client.sendProactive.bind(client),
+                  ...(client.prepareMedia
+                    ? { prepareMedia: client.prepareMedia.bind(client) }
+                    : {}),
+                });
+            }
+          },
+          onPermission(change) {
+            observer.onPermission?.(change);
+          },
+          onError(error) {
+            generation++;
+            legacy.onError?.(error);
+            observer.onError?.(undefined);
+          },
+          onMessage(event) {
+            if (closed) return;
+            const { kind, openid, messageId, content, senderOpenid } = event;
+            const media =
+              observer.onMedia && event.attachments?.length && (!event.full || event.mentioned)
+                ? receiverMedia(transport, event.attachments)
+                : undefined;
+            const inbound = {
+              ...(event.original === true ? { original: true as const } : {}),
+              ...(media ? { media: media.kinds } : {}),
+              kind,
+              openid,
+              messageId,
+              content,
+              senderOpenid,
+              ...(event.full ? { full: true, mentioned: event.mentioned === true } : {}),
+            };
+            if (event.full && !observer.receivesGroup?.(openid, event.mentioned === true)) return;
+            if ((!event.full || event.mentioned === true) && observer.owns?.(inbound)) {
+              // Never fall through to the old bridge after an exclusive claim.
+              let spent = false;
+              const until = Date.now() + 60000;
+              const owner = generation;
+              const replyValid = () => owner === generation && Date.now() < until;
+              observer.onOwned?.(
+                inbound,
+                async (text) => {
+                  if (spent || !replyValid()) throw Error("qq_reply_expired");
+                  spent = true;
+                  client ??= transport.createClient(creds);
+                  await client.sendMessage({
+                    kind,
+                    openid,
+                    msgId: messageId,
+                    msgSeq: 1,
+                    replyValid,
+                    content: text,
+                  });
+                },
+                media?.read,
+              );
+              return;
+            }
+            void Promise.resolve()
+              .then(() =>
+                media && observer.onMedia
+                  ? observer.onMedia(inbound, media.read)
+                  : observer.onMessage(inbound),
+              )
+              .catch(() => {});
+            if (
+              !event.full &&
+              !containsQQControl(content) &&
+              !containsQQControl(event.quoted) &&
+              !event.attachments?.some((a) => containsQQControl(a.asrText))
+            )
+              return legacy.onMessage(event);
+          },
+        });
+        return {
+          close() {
+            if (closed) return;
+            closed = true;
+            generation++;
+            connection.close();
+          },
+        };
+      });
+    },
+  };
+}
+
 @Module()
 export class QQTransportProvider {
   @Provide() qqTransport!: QQTransportHandle;
-  setup() {
-    this.qqTransport = { transport: createQQTransport() };
+  setup({ contributions }: ClassCtx) {
+    const receivers = (contributions.receivers ?? []).map((c) => c.code as QQGatewayReceiver);
+    this.qqTransport = { transport: withQQReceivers(createQQTransport(), receivers) };
   }
 }
