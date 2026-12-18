@@ -11,7 +11,8 @@
  * - `POST /api/world/accounts`, `DELETE /api/world/accounts/:name`
  * - `GET /api/world/approvals`, `POST /api/world/approvals`, `POST /api/world/approvals/:id/resolve`
  */
-import { Hono } from "hono";
+import { randomUUID } from "node:crypto";
+import { Hono, type Context } from "hono";
 import type { AppEnv } from "@prismshadow/penguin-library-http";
 import { HttpError } from "@prismshadow/penguin-library-http";
 import {
@@ -23,11 +24,14 @@ import {
 } from "@prismshadow/penguin-library-http/validate";
 import type { MessagingBridge } from "./bridge.js";
 import type { MessagingBindings, MessagingHistory, WorldState } from "./messaging.js";
-import type { WorldLiveController } from "./world-live-controller.js";
+import { WorldControllerError, type WorldLiveController } from "./world-live-controller.js";
 import {
+  buildScopeCapabilityMatrix,
   checkBindingCompatibility,
+  computeScopeIsolation,
   diagnoseBotSetupFallback,
   evaluateExplain,
+  getScopePromptExamples,
   getSetupGuides,
   type BindingCompatibilityInput,
 } from "./world-capabilities.js";
@@ -233,6 +237,28 @@ function safeDecodeParam(raw: string): string {
   } catch {
     return raw;
   }
+}
+
+async function readOptionalJson(c: Context<AppEnv>): Promise<Record<string, unknown>> {
+  const raw = await c.req.text();
+  if (!raw || raw.trim() === "") return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw badRequest("请求体必须为合法的 JSON 对象。");
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw badRequest("请求体必须为 JSON 对象。");
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function rethrowControllerError(err: unknown): never {
+  if (err instanceof WorldControllerError) {
+    throw new HttpError(err.statusCode, err.code, err.message);
+  }
+  throw err;
 }
 
 function sanitizeSlug(raw: string): string {
@@ -539,10 +565,50 @@ function buildOverview(
 
   const deliveries = deps.controller?.getDeliveries({ limit: 30 }) ?? [];
   const setupGuides = deps.controller ? deps.controller.getSetupGuides() : getSetupGuides();
+  const scopes = [...scopeMap.values()];
+
+  const primaryBindingByScope = new Map<string, WorldBindingRecord>();
+  for (const b of bindings) {
+    const existing = primaryBindingByScope.get(b.scopeKey);
+    if (!existing || (!existing.enabled && b.enabled)) {
+      primaryBindingByScope.set(b.scopeKey, b);
+    }
+  }
+
+  for (const scope of scopes) {
+    const primaryBinding = primaryBindingByScope.get(scope.scopeKey);
+    scope.capabilityMatrix = deps.controller
+      ? deps.controller.buildScopeCapabilityMatrix({
+          platform: scope.platform,
+          chatKind: scope.chatKind,
+          ...(scope.topicLabel ? { topicLabel: scope.topicLabel } : {}),
+          capabilities: scope.capabilities,
+          ...(primaryBinding ? { binding: primaryBinding } : {}),
+        })
+      : buildScopeCapabilityMatrix({
+          platform: scope.platform,
+          chatKind: scope.chatKind,
+          ...(scope.topicLabel ? { topicLabel: scope.topicLabel } : {}),
+          capabilities: scope.capabilities,
+          ...(primaryBinding ? { binding: primaryBinding } : {}),
+        });
+    scope.isolation = computeScopeIsolation(scope.scopeKey, bindings, scopes);
+    scope.promptExamples = deps.controller
+      ? deps.controller.getScopePromptExamples(scope.platform, scope.chatLabel)
+      : getScopePromptExamples(scope.platform, scope.chatLabel);
+  }
+
+  for (const b of bindings) {
+    b.isolation =
+      scopeMap.get(b.scopeKey)?.isolation ??
+      computeScopeIsolation(b.scopeKey, bindings, scopes);
+  }
+
+  const recentActivity = deps.controller?.getRecentActivity({ limit: 25 }) ?? [];
 
   return {
     bots: [...botMap.values()],
-    scopes: [...scopeMap.values()],
+    scopes,
     bindings,
     accounts,
     approvals,
@@ -551,6 +617,7 @@ function buildOverview(
     setupGuides,
     discoveredScopes,
     diagnosticsByBot,
+    recentActivity,
   };
 }
 
@@ -764,6 +831,21 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
     return c.json({ receipts, count: receipts.length });
   });
 
+  app.get("/runtime/activity", (c) => {
+    const scopeKey = c.req.query("scopeKey")?.trim();
+    const limitRaw = c.req.query("limit");
+    const limit = limitRaw !== undefined ? Number(limitRaw) : 50;
+    if (!Number.isFinite(limit) || limit < 1) {
+      throw badRequest("limit 必须为正整数。");
+    }
+    const activities =
+      deps.controller?.getRecentActivity({
+        ...(scopeKey ? { scopeKey } : {}),
+        limit: Math.min(100, Math.floor(limit)),
+      }) ?? [];
+    return c.json({ activities, count: activities.length });
+  });
+
   // ---- Local message history per scope ----
 
   app.get("/scopes/:scopeKey/messages", (c) => {
@@ -819,6 +901,118 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
     }
     deps.controller?.sync();
     return c.json({ policy });
+  });
+
+  // ---- Scope context isolation actions (split independent / request cross-group share) ----
+
+  app.post("/scopes/:scopeKey/split-independent", async (c) => {
+    const scopeKey = safeDecodeParam(c.req.param("scopeKey")).trim();
+    if (scopeKey === "") throw badRequest("scopeKey 不能为空。");
+
+    if (deps.controller) {
+      try {
+        const result = await deps.controller.splitScopeToIndependentSession(scopeKey);
+        return c.json(result, 200);
+      } catch (err) {
+        rethrowControllerError(err);
+      }
+    }
+
+    const scopeBindings = deps.worldState.listBindings().filter((b) => b.scopeKey === scopeKey);
+    if (scopeBindings.length === 0) {
+      throw new HttpError(404, "world_scope_not_bound", "未找到该聊天的挂载记录，请先为它关联对话。");
+    }
+    const anchor = scopeBindings.find((b) => b.enabled) ?? scopeBindings[0]!;
+    const previousSessionId = anchor.sessionId;
+    const newSessionId = `sess_indep_${randomUUID().slice(0, 10)}`;
+    let updatedPrimary: WorldBindingRecord = { ...anchor, sessionId: newSessionId };
+    for (const b of scopeBindings) {
+      const patched = deps.worldState.patchBinding(b.name, { sessionId: newSessionId });
+      if (patched && b.name === anchor.name) {
+        updatedPrimary = patched;
+      }
+    }
+    const summary = `已为「${anchor.chatLabel}」创建全新独立对话，后续发言将与其它群完全隔离（原对话记录已完整保留）。`;
+    return c.json({ binding: updatedPrimary, newSessionId, previousSessionId, summary }, 200);
+  });
+
+  app.post("/scopes/:scopeKey/request-share", async (c) => {
+    const scopeKey = safeDecodeParam(c.req.param("scopeKey")).trim();
+    if (scopeKey === "") throw badRequest("scopeKey 不能为空。");
+    const body = await readOptionalJson(c);
+    const targetScopeKey = optionalString(body, "targetScopeKey", { maxLen: 200 })?.trim();
+    const requestedBy = c.var.user?.userId ?? "local_user";
+
+    if (deps.controller) {
+      try {
+        const result = deps.controller.requestCrossGroupShare(scopeKey, {
+          ...(targetScopeKey ? { targetScopeKey } : {}),
+          requestedBy,
+        });
+        return c.json(result, 201);
+      } catch (err) {
+        rethrowControllerError(err);
+      }
+    }
+
+    const allBindings = deps.worldState.listBindings();
+    const sourceBinding =
+      allBindings.find((b) => b.enabled && b.scopeKey === scopeKey) ??
+      allBindings.find((b) => b.scopeKey === scopeKey);
+    if (!sourceBinding) {
+      throw new HttpError(404, "world_scope_not_bound", "未找到该群聊的挂载记录，请先为它关联对话。");
+    }
+    if (sourceBinding.chatKind !== "group") {
+      throw new HttpError(400, "world_private_share_forbidden", "私聊会话严格隔离，不允许参与跨群共享。");
+    }
+
+    let targetBinding: WorldBindingRecord | undefined;
+    if (targetScopeKey) {
+      if (targetScopeKey === scopeKey) {
+        throw new HttpError(400, "world_same_scope_share", "源群与目标群不能是同一个群聊。");
+      }
+      targetBinding =
+        allBindings.find((b) => b.enabled && b.scopeKey === targetScopeKey) ??
+        allBindings.find((b) => b.scopeKey === targetScopeKey);
+      if (!targetBinding) {
+        throw new HttpError(404, "world_target_scope_not_found", "未找到目标群聊的挂载记录，请先为目标群关联对话。");
+      }
+      if (targetBinding.chatKind !== "group") {
+        throw new HttpError(400, "world_private_share_forbidden", "目标聊天为私聊，私聊会话绝不参与跨群共享。");
+      }
+    } else {
+      const otherGroupBindings = allBindings.filter(
+        (b) => b.enabled && b.chatKind === "group" && b.scopeKey !== scopeKey,
+      );
+      targetBinding =
+        otherGroupBindings.find(
+          (b) => b.platform === sourceBinding.platform && b.botId === sourceBinding.botId,
+        ) ?? otherGroupBindings[0];
+    }
+
+    const approval = deps.worldState.createApproval({
+      kind: "cross_group_share",
+      title: targetBinding
+        ? `跨群共享会话授权：${sourceBinding.chatLabel} ↔ ${targetBinding.chatLabel}`
+        : "跨群共享会话授权",
+      summary: targetBinding
+        ? `请求创建全新共享会话，让「${sourceBinding.chatLabel}」与「${targetBinding.chatLabel}」共享同一 AI 对话上下文。`
+        : `请求为「${sourceBinding.chatLabel}」创建独立跨群共享会话。`,
+      impact: targetBinding
+        ? `批准后将创建全新共享会话，并将「${sourceBinding.chatLabel}」与「${targetBinding.chatLabel}」共同挂载至该会话，绝不触碰任何私聊会话。`
+        : "批准后将创建独立跨群共享会话并完成群挂载，绝不触碰任何私聊会话。",
+      sourceScopeKey: sourceBinding.scopeKey,
+      ...(targetBinding ? { targetScopeKey: targetBinding.scopeKey } : {}),
+      sessionId: sourceBinding.sessionId,
+      requestedBy,
+      payload: {
+        sourceBindingName: sourceBinding.name,
+        ...(targetBinding ? { targetBindingName: targetBinding.name } : {}),
+        platform: sourceBinding.platform,
+        botId: sourceBinding.botId,
+      },
+    });
+    return c.json({ approval }, 201);
   });
 
   // ---- Multi-to-many Scope <-> Session bindings ----

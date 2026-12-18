@@ -50,6 +50,69 @@ export interface WorldSetupGuideTroubleshootItem {
   fix: string;
 }
 
+export interface WorldCapabilityCatalogItem {
+  key: string;
+  label: string;
+  category: "core" | "optional" | "platform";
+  description: string;
+  unlockSteps?: string;
+}
+
+export interface WorldPromptExample {
+  id: string;
+  title: string;
+  subtitle: string;
+  prompt: string;
+  category: "history" | "reopen" | "share" | "capabilities" | "send";
+}
+
+export interface WorldScopeCapabilityItem {
+  key: string;
+  label: string;
+  category: "core" | "optional" | "platform";
+  status: "allowed" | "locked" | "unsupported";
+  statusLabel: string;
+  reason: string;
+  unlockHint?: string;
+  ttlMs?: number;
+}
+
+export interface WorldScopeIsolationPeer {
+  scopeKey: string;
+  chatLabel: string;
+  topicLabel?: string;
+  platformLabel: string;
+}
+
+export interface WorldScopeIsolationInfo {
+  mode: "unbound" | "independent" | "shared";
+  label: string;
+  summary: string;
+  sharedWith: WorldScopeIsolationPeer[];
+}
+
+export type WorldActivityKind =
+  | "inbound"
+  | "outbound"
+  | "discovered"
+  | "approval"
+  | "skipped"
+  | "delivery"
+  | "isolation";
+
+export interface WorldActivityEntry {
+  id: string;
+  kind: WorldActivityKind;
+  status: "ok" | "info" | "warning" | "error";
+  platform?: WorldPlatform;
+  scopeKey?: string;
+  chatLabel?: string;
+  sessionId?: string;
+  summary: string;
+  detail?: string;
+  at: string;
+}
+
 export interface WorldPlatformSetupGuide {
   displayName: string;
   tagline: string;
@@ -62,6 +125,8 @@ export interface WorldPlatformSetupGuide {
   troubleshooting: WorldSetupGuideTroubleshootItem[];
   friendlyHint: string;
   capabilitiesSummary: string[];
+  capabilityCatalog?: WorldCapabilityCatalogItem[];
+  promptExamples?: WorldPromptExample[];
 }
 
 export type WorldDiagnosticStage =
@@ -327,6 +392,12 @@ export interface WorldScopeNode {
   lastSeenAt?: string;
   firstMessagePreview?: string;
   whitelistHint?: string;
+  /** Live per-scope dynamic Capability Discovery matrix (✅ 可用 / 🔒 未开通 / ⛔ 平台不支持). */
+  capabilityMatrix?: WorldScopeCapabilityItem[];
+  /** Explicit context isolation state (unbound / independent / shared with peer groups). */
+  isolation?: WorldScopeIsolationInfo;
+  /** Ready-to-use natural-language prompt examples for this scope. */
+  promptExamples?: WorldPromptExample[];
 }
 
 export interface WorldBindingRecord {
@@ -347,6 +418,7 @@ export interface WorldBindingRecord {
   retainHistory: boolean;
   enabled: boolean;
   compatibility?: WorldCompatibilityResult;
+  isolation?: WorldScopeIsolationInfo;
   createdAt: string;
   updatedAt: string;
 }
@@ -467,4 +539,5 @@ export interface WorldOverviewResponse {
   setupGuides?: Partial<Record<WorldPlatform, WorldPlatformSetupGuide>>;
   discoveredScopes?: WorldDiscoveredScope[];
   diagnosticsByBot?: Record<string, WorldDiagnosticResult>;
+  recentActivity?: WorldActivityEntry[];
 }

@@ -12,6 +12,8 @@ import type {
   WorldAccountTestRequest,
   WorldBackMode,
   WorldBindingRecord,
+  WorldCapabilityCatalogItem,
+  WorldChatKind,
   WorldCompatibilityResult,
   WorldConsumerManifest,
   WorldDeliveryState,
@@ -28,11 +30,19 @@ import type {
   WorldPlatform,
   WorldPlatformManifest,
   WorldPlatformSetupGuide,
+  WorldPromptExample,
+  WorldScopeCapabilities,
+  WorldScopeCapabilityItem,
+  WorldScopeIsolationInfo,
+  WorldScopeIsolationPeer,
+  WorldScopeNode,
 } from "./world-vocabulary.js";
 
 export interface WorldImCapabilitiesHooks {
   manifests?: Record<string, WorldPlatformManifest>;
   getManifest?: (platform: string) => WorldPlatformManifest | null | undefined;
+  getCapabilityCatalog?: (platform: string) => WorldCapabilityCatalogItem[] | null | undefined;
+  getPromptExamples?: (platform: string) => WorldPromptExample[] | null | undefined;
   checkCompatibility?: (
     platformManifest: WorldPlatformManifest,
     consumerManifest: WorldConsumerManifest,
@@ -121,6 +131,87 @@ export const PLATFORM_SETUP_GUIDES: Readonly<Record<WorldPlatform, WorldPlatform
     ],
     friendlyHint: "真实 QQ 群不用手动填群号！保存机器人后，去群里 @ 它发一句话，群就会自动出现。",
     capabilitiesSummary: ["支持群聊 @ 回复", "支持私聊对话", "默认安全白名单，不乱插嘴"],
+    capabilityCatalog: [
+      {
+        key: "receive",
+        label: "接收群聊 @ 与私聊消息",
+        category: "core",
+        description: "在 QQ 群里 @ 机器人或直接私聊它时，消息会实时送入已关联的 AI 对话。",
+        unlockSteps: "在 QQ 开放平台勾选群聊 @ 与私聊消息事件，并在本机为该群关联一个 AI 对话。",
+      },
+      {
+        key: "reply",
+        label: "原处快捷回复",
+        category: "core",
+        description: "AI 回复后会在原消息有效窗口内直接回复到 QQ 群或私聊，过期绝不静默群发。",
+        unlockSteps: "确保回复规则中的发回方式为「回复原处」。",
+      },
+      {
+        key: "send",
+        label: "主动推送消息",
+        category: "optional",
+        description: "无需先收到消息即可向 QQ 群主动发送总结或提醒（受 QQ 平台主动消息额度与权限限制）。",
+        unlockSteps: "在 QQ 开放平台确认已开通主动消息权限，并在「回复规则」中切换为「独立主动发送」。",
+      },
+      {
+        key: "local_history",
+        label: "本机聊天记录",
+        category: "optional",
+        description: "按群自愿开启，只保存在你自己的电脑里，方便让 AI 回顾群里刚才聊了什么。",
+        unlockSteps: "在「本机记录」打开开关即可记录。",
+      },
+      {
+        key: "media.read",
+        label: "读取图片与语音附件",
+        category: "optional",
+        description: "在原消息有效期内读取群友发来的图片、语音转写与文件附件。",
+        unlockSteps: "关联 AI 对话后自动启用。",
+      },
+      {
+        key: "qq.group.state",
+        label: "QQ 群能力状态核验",
+        category: "platform",
+        description: "自动核验 QQ 群的接收范围与主动消息开关，提前提示哪些能力尚未开通。",
+        unlockSteps: "保持 QQ 机器人在线并关联目标群后自动生效。",
+      },
+    ],
+    promptExamples: [
+      {
+        id: "qq-history",
+        title: "查群里刚才聊了什么",
+        subtitle: "快速汇总本机记录中的近期群聊要点",
+        prompt: "帮我查一下这个群刚才聊了什么，用 3 条要点总结一下。",
+        category: "history",
+      },
+      {
+        id: "qq-reopen",
+        title: "帮这个群重开新对话",
+        subtitle: "切换全新独立记忆，旧记录完整保留",
+        prompt: "帮这个群重开一个全新的独立对话，以前的记录保留着别删。",
+        category: "reopen",
+      },
+      {
+        id: "qq-capabilities",
+        title: "看看这个群能用哪些能力",
+        subtitle: "盘点当前哪些能力已可用、哪些待开通",
+        prompt: "帮我看看这个群现在能用哪些能力，还有哪些权限没开通？",
+        category: "capabilities",
+      },
+      {
+        id: "qq-share",
+        title: "申请把两个群合并共享对话",
+        subtitle: "发起本机审批，让两个群共享上下文记忆",
+        prompt: "我想申请把这个群和另一个测试群合并共享同一个 AI 对话，请先帮我发起本机审批。",
+        category: "share",
+      },
+      {
+        id: "qq-send",
+        title: "整理今日进展准备发到群里",
+        subtitle: "先在对话里起草要点，确认后再发往 QQ 群",
+        prompt: "请帮我把今天的工作进展整理成一段简洁的 QQ 群公告，先给我看一下再发送。",
+        category: "send",
+      },
+    ],
   },
   feishu: {
     displayName: "飞书机器人",
@@ -177,6 +268,94 @@ export const PLATFORM_SETUP_GUIDES: Readonly<Record<WorldPlatform, WorldPlatform
     ],
     friendlyHint: "支持飞书群聊、私聊与话题回复，保存后直接去群里给它发句话即可自动发现该群。",
     capabilitiesSummary: ["支持长连接免公网", "支持群聊与话题回复", "支持 Markdown 排版与审批卡片"],
+    capabilityCatalog: [
+      {
+        key: "receive",
+        label: "接收飞书群聊与话题消息",
+        category: "core",
+        description: "通过长连接免公网直接接收飞书私聊、群聊以及群内独立话题串消息。",
+        unlockSteps: "在飞书后台选择长连接接收事件并订阅 im.message.receive_v1，然后发布应用版本。",
+      },
+      {
+        key: "reply",
+        label: "原处与话题内回复",
+        category: "core",
+        description: "将 AI 回复精准发回原群或对应话题串，支持 Markdown 清晰排版。",
+        unlockSteps: "确认应用已开通发送消息权限（im:message:send_as_bot）并发布版本。",
+      },
+      {
+        key: "send",
+        label: "主动发消息到群",
+        category: "optional",
+        description: "允许 AI 主动向飞书根群聊发送日报、提醒或会议纪要（话题子串请使用原处回复）。",
+        unlockSteps: "在「回复规则」中将发回方式切换为「独立主动发送」。",
+      },
+      {
+        key: "local_history",
+        label: "本机聊天记录",
+        category: "optional",
+        description: "按群或按话题单独开启，只在本地保留近期聊天记录，便于 AI 随时回顾。",
+        unlockSteps: "在「本机记录」打开开关即可记录。",
+      },
+      {
+        key: "topic",
+        label: "群内话题串（Thread）隔离",
+        category: "optional",
+        description: "把同一个飞书群里的不同话题串分别绑定到不同 AI 对话，互不干扰。",
+        unlockSteps: "在飞书群话题内 @ 机器人即可自动识别为独立话题空间。",
+      },
+      {
+        key: "reaction.add",
+        label: "飞书表情回应",
+        category: "platform",
+        description: "对收到的群消息贴上表情回应（如已收到、处理完成），沟通更自然。",
+        unlockSteps: "在飞书权限管理开启消息表情回应权限并关联对话即可使用。",
+      },
+      {
+        key: "feishu.card.update",
+        label: "飞书交互卡片与审批",
+        category: "platform",
+        description: "支持发送结构化 Markdown 卡片并接收按钮审批回调。",
+        unlockSteps: "关联 AI 对话后自动启用。",
+      },
+    ],
+    promptExamples: [
+      {
+        id: "feishu-history",
+        title: "查飞书群刚才聊了什么",
+        subtitle: "提取本机记录里的关键讨论与待办",
+        prompt: "帮我查一下这个群刚才聊了什么，列出关键结论和待办事项。",
+        category: "history",
+      },
+      {
+        id: "feishu-reopen",
+        title: "帮这个群重开新对话",
+        subtitle: "开启新会话，旧讨论记录留在原会话",
+        prompt: "帮这个群重开一个新对话，我们开始聊下一个需求评审。",
+        category: "reopen",
+      },
+      {
+        id: "feishu-capabilities",
+        title: "看看这个群能用哪些能力",
+        subtitle: "检查话题隔离、表情回应和主动发消息状态",
+        prompt: "看看这个群现在开通了哪些飞书能力，表情回应和本机记录都开了吗？",
+        category: "capabilities",
+      },
+      {
+        id: "feishu-share",
+        title: "申请把两个飞书群共享对话",
+        subtitle: "走本机审批，安全同步两个项目群的上下文",
+        prompt: "帮我申请把这个群和另一个研发群合并共享上下文，请先走本机审批。",
+        category: "share",
+      },
+      {
+        id: "feishu-send",
+        title: "生成飞书群日报并发送",
+        subtitle: "整理今日进展为清晰的分点播报",
+        prompt: "把今天完成的事情整理成一份飞书群播报卡片内容，发到这个群里。",
+        category: "send",
+      },
+    ],
   },
   telegram: {
     displayName: "Telegram 机器人",
@@ -225,6 +404,94 @@ export const PLATFORM_SETUP_GUIDES: Readonly<Record<WorldPlatform, WorldPlatform
     ],
     friendlyHint: "支持普通群、超级群和 Forum 话题，保存后发一句话就能自动识别，无需手填负号群 ID。",
     capabilitiesSummary: ["支持私聊、群聊与话题", "支持自由主动发送", "支持交互按钮与命令"],
+    capabilityCatalog: [
+      {
+        key: "receive",
+        label: "接收私聊、群聊与话题消息",
+        category: "core",
+        description: "自动识别 @ 提及、引用回复与 Forum 话题消息。",
+        unlockSteps: "粘贴 @BotFather 给的 Bot Token 并为该聊天关联对话；若要看全群消息需关闭隐私模式。",
+      },
+      {
+        key: "reply",
+        label: "原处回复",
+        category: "core",
+        description: "AI 回复会准确落回对应的群聊或 Forum 话题内。",
+        unlockSteps: "确保回复规则中的发回方式为「回复原处」。",
+      },
+      {
+        key: "send",
+        label: "主动发消息",
+        category: "optional",
+        description: "支持随时向私聊、群聊或指定 Forum 话题主动发送提醒与汇总。",
+        unlockSteps: "在「回复规则」中将发回方式切换为「独立主动发送」。",
+      },
+      {
+        key: "local_history",
+        label: "本机聊天记录",
+        category: "optional",
+        description: "自愿开启后在本地缓存近期消息，方便 AI 快速回看群聊上下文。",
+        unlockSteps: "在「本机记录」打开开关即可记录。",
+      },
+      {
+        key: "topic",
+        label: "Forum 话题独立隔离",
+        category: "optional",
+        description: "把 Telegram 超级群中的每个话题分别绑定到独立 AI 对话，彻底不串题。",
+        unlockSteps: "在目标话题里发一句 @机器人，系统会自动识别该话题。",
+      },
+      {
+        key: "reaction.add",
+        label: "表情回应",
+        category: "platform",
+        description: "给群友消息贴上轻量表情，提示机器人已收到。",
+        unlockSteps: "关联 AI 对话后即可使用。",
+      },
+      {
+        key: "telegram.callback.answer",
+        label: "内联按钮回调应答",
+        category: "platform",
+        description: "响应群内审批或快捷操作按钮，及时反馈结果。",
+        unlockSteps: "关联 AI 对话后自动启用。",
+      },
+    ],
+    promptExamples: [
+      {
+        id: "tg-history",
+        title: "查群里刚才聊了什么",
+        subtitle: "总结本机记录里的近期群聊重点",
+        prompt: "帮我查一下这个群刚才聊了什么，挑出最重要的 3 件事告诉我。",
+        category: "history",
+      },
+      {
+        id: "tg-reopen",
+        title: "帮这个群重开新对话",
+        subtitle: "开启干净的新上下文，保留旧记忆",
+        prompt: "帮这个群重开一个新对话，之前的聊天记录留着以后查。",
+        category: "reopen",
+      },
+      {
+        id: "tg-capabilities",
+        title: "看看这个群能用哪些能力",
+        subtitle: "检查隐私模式、话题隔离与主动发送状态",
+        prompt: "帮我检查一下这个群现在能用哪些能力，哪些还没打开？",
+        category: "capabilities",
+      },
+      {
+        id: "tg-share",
+        title: "申请把两个群合并共享对话",
+        subtitle: "发起本机审批，让两个群共享 AI 记忆",
+        prompt: "申请把这个群和另一个群合并共享同一个 AI 对话，请帮我提交本机审批。",
+        category: "share",
+      },
+      {
+        id: "tg-send",
+        title: "主动发一条总结到群里",
+        subtitle: "草拟简洁公告并按规则发往当前群/话题",
+        prompt: "请帮我写一段简短的版本更新说明，发到这个群里通知大家。",
+        category: "send",
+      },
+    ],
   },
   discord: {
     displayName: "Discord 机器人",
@@ -281,6 +548,94 @@ export const PLATFORM_SETUP_GUIDES: Readonly<Record<WorldPlatform, WorldPlatform
     ],
     friendlyHint: "支持服务器频道与子区（Thread），保存后在频道里 @ 机器人发句话即可自动发现。",
     capabilitiesSummary: ["支持频道与子区对话", "支持按钮审批交互", "支持主动推送与回复"],
+    capabilityCatalog: [
+      {
+        key: "receive",
+        label: "接收频道与子区消息",
+        category: "core",
+        description: "接收服务器文字频道与子区（Thread）中的 @ 提及或全量消息。",
+        unlockSteps: "在 Discord 开发者后台开启 Message Content Intent，并在本机为频道关联对话。",
+      },
+      {
+        key: "reply",
+        label: "原处频道回复",
+        category: "core",
+        description: "将 AI 回答直接发回原频道或子区，超长内容可自动分段避免 2000 字截断。",
+        unlockSteps: "确保回复规则中发回方式为「回复原处」，需要时可勾选长消息分段。",
+      },
+      {
+        key: "send",
+        label: "主动推送到频道",
+        category: "optional",
+        description: "支持 AI 主动在频道播报构建结果、提醒或总结。",
+        unlockSteps: "在「回复规则」中将发回方式切换为「独立主动发送」。",
+      },
+      {
+        key: "local_history",
+        label: "本机聊天记录",
+        category: "optional",
+        description: "按频道自愿开启本地记录，帮助 AI 快速回顾最近讨论。",
+        unlockSteps: "在「本机记录」打开开关即可记录。",
+      },
+      {
+        key: "interaction.created",
+        label: "原生按钮交互审批",
+        category: "optional",
+        description: "支持在 Discord 频道直接点击按钮批准或拒绝敏感操作，自带防重复点击保护。",
+        unlockSteps: "关联 AI 对话后自动支持。",
+      },
+      {
+        key: "discord.defer",
+        label: "3 秒交互延迟确认 (Defer)",
+        category: "platform",
+        description: "当 AI 思考较慢时自动向 Discord 发送延迟确认，防止按钮点击超时失败。",
+        unlockSteps: "关联 AI 对话后自动启用。",
+      },
+      {
+        key: "reaction.add",
+        label: "频道表情回应",
+        category: "platform",
+        description: "支持对频道消息添加表情回应，直观提示处理状态。",
+        unlockSteps: "确认机器人在频道有 Add Reactions 权限并关联对话。",
+      },
+    ],
+    promptExamples: [
+      {
+        id: "dc-history",
+        title: "查频道里刚才聊了什么",
+        subtitle: "快速梳理本机记录中的频道讨论要点",
+        prompt: "帮我查一下这个群刚才聊了什么，把大家的结论和待处理问题整理一下。",
+        category: "history",
+      },
+      {
+        id: "dc-reopen",
+        title: "帮这个频道重开新对话",
+        subtitle: "切到全新独立记忆，旧对话完整保留",
+        prompt: "帮这个群重开一个新对话，准备开始新一轮讨论。",
+        category: "reopen",
+      },
+      {
+        id: "dc-capabilities",
+        title: "看看这个频道能用哪些能力",
+        subtitle: "查看按钮交互、延迟确认与主动推送状态",
+        prompt: "看看这个群现在能用哪些 Discord 能力，还有哪些开关没开？",
+        category: "capabilities",
+      },
+      {
+        id: "dc-share",
+        title: "申请两个频道共享对话",
+        subtitle: "发起本机审批，让两个频道共享上下文",
+        prompt: "我想申请把这个群和另一个频道合并共享对话，请帮我发起本机审批。",
+        category: "share",
+      },
+      {
+        id: "dc-send",
+        title: "发一条频道播报",
+        subtitle: "整理要点并按 2000 字分段安全发送",
+        prompt: "请把这次发布的变更摘要整理清楚，发到这个群里同步给大家。",
+        category: "send",
+      },
+    ],
   },
   wechat: {
     displayName: "微信机器人",
@@ -319,6 +674,73 @@ export const PLATFORM_SETUP_GUIDES: Readonly<Record<WorldPlatform, WorldPlatform
     ],
     friendlyHint: "微信机器人默认推荐扫码登录，并优先使用原处回复模式以符合平台窗口限制。",
     capabilitiesSummary: ["支持微信扫码登录", "支持私聊与群聊回复", "默认安全白名单保护"],
+    capabilityCatalog: [
+      {
+        key: "receive",
+        label: "接收微信消息",
+        category: "core",
+        description: "扫码登录后自动接收微信私聊或群聊消息，新聊天默认进入安全白名单。",
+        unlockSteps: "在「添加机器人」里扫码完成微信登录，再为聊天关联 AI 对话。",
+      },
+      {
+        key: "reply",
+        label: "互动窗口内原处回复",
+        category: "core",
+        description: "收到消息后在微信互动有效窗口内及时回复原处，符合平台规范。",
+        unlockSteps: "保持回复规则中的发回方式为「回复原处」。",
+      },
+      {
+        key: "send",
+        label: "主动发消息（受窗口限制）",
+        category: "optional",
+        description: "微信对非互动窗口内的主动推送有严格限制，默认关闭以防触发拦截。",
+        unlockSteps: "建议在收到消息后的互动窗口内通过「回复原处」及时回应。",
+      },
+      {
+        key: "local_history",
+        label: "本机聊天记录",
+        category: "optional",
+        description: "按聊天单独开启本地缓存，方便回顾近期对话要点。",
+        unlockSteps: "在「本机记录」打开开关即可记录。",
+      },
+      {
+        key: "wechat.window",
+        label: "微信互动窗口保护",
+        category: "platform",
+        description: "自动识别互动窗口状态，避免在窗口过期后盲目重试造成风控。",
+        unlockSteps: "扫码登录并关联对话后自动生效。",
+      },
+    ],
+    promptExamples: [
+      {
+        id: "wx-history",
+        title: "查刚才聊了什么",
+        subtitle: "整理本机记录里的近期对话要点",
+        prompt: "帮我查一下这个群刚才聊了什么，整理成简短要点。",
+        category: "history",
+      },
+      {
+        id: "wx-reopen",
+        title: "帮这个聊天重开新对话",
+        subtitle: "切换到干净的新上下文，保留旧记录",
+        prompt: "帮这个群重开一个新对话，以前的记录保留好。",
+        category: "reopen",
+      },
+      {
+        id: "wx-capabilities",
+        title: "看看现在能用哪些能力",
+        subtitle: "了解微信窗口限制与当前已开启的能力",
+        prompt: "帮我看看这个群现在能用哪些能力，哪些受微信限制不能用？",
+        category: "capabilities",
+      },
+      {
+        id: "wx-share",
+        title: "申请两个群共享对话",
+        subtitle: "发起本机审批，安全合并两个群的上下文",
+        prompt: "我想申请把这个群和另一个微信群合并共享对话，请帮我发起本机审批。",
+        category: "share",
+      },
+    ],
   },
 };
 
@@ -675,9 +1097,43 @@ function isValidSetupGuide(raw: unknown): raw is WorldPlatformSetupGuide {
   );
 }
 
+function isValidCapabilityCatalog(raw: unknown): raw is WorldCapabilityCatalogItem[] {
+  if (!Array.isArray(raw) || raw.length === 0) return false;
+  return raw.every(
+    (item) =>
+      item !== null &&
+      typeof item === "object" &&
+      typeof (item as Record<string, unknown>).key === "string" &&
+      typeof (item as Record<string, unknown>).label === "string" &&
+      typeof (item as Record<string, unknown>).description === "string" &&
+      ((item as Record<string, unknown>).category === "core" ||
+        (item as Record<string, unknown>).category === "optional" ||
+        (item as Record<string, unknown>).category === "platform"),
+  );
+}
+
+function isValidPromptExamples(raw: unknown): raw is WorldPromptExample[] {
+  if (!Array.isArray(raw) || raw.length === 0) return false;
+  return raw.every(
+    (item) =>
+      item !== null &&
+      typeof item === "object" &&
+      typeof (item as Record<string, unknown>).id === "string" &&
+      typeof (item as Record<string, unknown>).title === "string" &&
+      typeof (item as Record<string, unknown>).subtitle === "string" &&
+      typeof (item as Record<string, unknown>).prompt === "string" &&
+      ((item as Record<string, unknown>).category === "history" ||
+        (item as Record<string, unknown>).category === "reopen" ||
+        (item as Record<string, unknown>).category === "share" ||
+        (item as Record<string, unknown>).category === "capabilities" ||
+        (item as Record<string, unknown>).category === "send"),
+  );
+}
+
 /**
  * Returns plain-Chinese setup guides for all 5 platforms, preferring loaded `world-im`
- * manifest `setupGuide` entries when available and falling back to built-in guides cleanly.
+ * manifest `setupGuide` entries (including `capabilityCatalog` & `promptExamples`) when available
+ * and falling back to built-in guides cleanly.
  */
 export function getSetupGuides(
   worldMod?: WorldImCapabilitiesHooks | null,
@@ -685,6 +1141,8 @@ export function getSetupGuides(
   const result = {} as Record<WorldPlatform, WorldPlatformSetupGuide>;
   for (const platform of WORLD_PLATFORMS) {
     let fromManifest: WorldPlatformSetupGuide | undefined;
+    let externalCatalog: WorldCapabilityCatalogItem[] | undefined;
+    let externalPrompts: WorldPromptExample[] | undefined;
     try {
       const candidate =
         worldMod?.getManifest?.(platform)?.setupGuide ??
@@ -692,10 +1150,20 @@ export function getSetupGuides(
       if (isValidSetupGuide(candidate)) {
         fromManifest = candidate;
       }
+      const rawCat = candidate?.capabilityCatalog ?? worldMod?.getCapabilityCatalog?.(platform);
+      if (isValidCapabilityCatalog(rawCat)) {
+        externalCatalog = rawCat;
+      }
+      const rawPrompts = candidate?.promptExamples ?? worldMod?.getPromptExamples?.(platform);
+      if (isValidPromptExamples(rawPrompts)) {
+        externalPrompts = rawPrompts;
+      }
     } catch {
       // Fall back to built-in setup guide.
     }
     const fallback = PLATFORM_SETUP_GUIDES[platform];
+    const capabilityCatalog = externalCatalog ?? fallback.capabilityCatalog;
+    const promptExamples = externalPrompts ?? fallback.promptExamples;
     result[platform] = fromManifest
       ? {
           ...fallback,
@@ -715,8 +1183,14 @@ export function getSetupGuides(
             fromManifest.capabilitiesSummary.length > 0
               ? fromManifest.capabilitiesSummary
               : fallback.capabilitiesSummary,
+          ...(capabilityCatalog ? { capabilityCatalog } : {}),
+          ...(promptExamples ? { promptExamples } : {}),
         }
-      : fallback;
+      : {
+          ...fallback,
+          ...(capabilityCatalog ? { capabilityCatalog } : {}),
+          ...(promptExamples ? { promptExamples } : {}),
+        };
   }
   return result;
 }
@@ -1910,4 +2384,573 @@ export function evaluateExplain(
     matches,
     actions,
   };
+}
+
+const CAPABILITY_STATUS_LABELS: Readonly<Record<WorldScopeCapabilityItem["status"], string>> = {
+  allowed: "可用",
+  locked: "未开通",
+  unsupported: "平台不支持",
+};
+
+const PLATFORM_DISPLAY_LABELS: Readonly<Record<WorldPlatform, string>> = {
+  qq: "QQ",
+  feishu: "飞书",
+  telegram: "Telegram",
+  discord: "Discord",
+  wechat: "微信",
+};
+
+export interface BuildScopeCapabilityMatrixInput {
+  platform: WorldPlatform;
+  chatKind: WorldChatKind;
+  topicLabel?: string;
+  capabilities: WorldScopeCapabilities;
+  binding?: WorldBindingRecord;
+  worldMod?: WorldImCapabilitiesHooks | null;
+}
+
+function makeCapabilityItem(
+  item: Omit<WorldScopeCapabilityItem, "statusLabel">,
+): WorldScopeCapabilityItem {
+  return {
+    ...item,
+    statusLabel: CAPABILITY_STATUS_LABELS[item.status],
+  };
+}
+
+/**
+ * Computes a live per-scope Capability Discovery matrix showing exactly what this scope
+ * can do right now (`allowed` / `locked` / `unsupported`), why, how to unlock it, and any TTL window.
+ */
+export function buildScopeCapabilityMatrix(
+  input: BuildScopeCapabilityMatrixInput,
+): WorldScopeCapabilityItem[] {
+  const { platform, chatKind, topicLabel, capabilities, binding, worldMod } = input;
+  const manifest = getPlatformManifest(platform, worldMod);
+  const isBound = Boolean(binding && binding.enabled);
+  const isGroup = chatKind === "group";
+  const observeAll = capabilities.observeAll || binding?.on === "all" || binding?.observe === true;
+  const localHistoryEnabled = capabilities.localHistoryEnabled || binding?.retainHistory === true;
+  const replyTtlMs =
+    platform === "qq" ? 5 * 60_000 : platform === "wechat" ? 10 * 60_000 : 60 * 60_000;
+
+  const items: WorldScopeCapabilityItem[] = [];
+
+  // 1. Core: Inbound Receive
+  if (!binding) {
+    items.push(
+      makeCapabilityItem({
+        key: "receive",
+        label: "接收消息",
+        category: "core",
+        status: "locked",
+        reason: "当前聊天处于安全白名单状态，尚未关联 AI 对话，默认不会自动触发回复。",
+        unlockHint: "在「关联对话」中为这个聊天选一个或新建 AI 对话即可开始接收处理。",
+      }),
+    );
+  } else if (!binding.enabled || binding.on === "off") {
+    items.push(
+      makeCapabilityItem({
+        key: "receive",
+        label: "接收消息",
+        category: "core",
+        status: "locked",
+        reason: !binding.enabled
+          ? "当前挂载规则已暂停，机器人暂时不会处理入站消息。"
+          : binding.observe
+            ? "当前为「仅观察不回复」模式，不会主动唤醒 AI。"
+            : "当前规则已关闭入站接收（on=off）。",
+        unlockHint: "在「回复规则」中将触发方式改为「被 @ 时」或「全部消息」并启用规则。",
+      }),
+    );
+  } else {
+    items.push(
+      makeCapabilityItem({
+        key: "receive",
+        label: "接收消息",
+        category: "core",
+        status: "allowed",
+        reason: isGroup
+          ? observeAll
+            ? "群聊已开启全量消息接收，所有群成员发言都会送入处理。"
+            : "群聊已开启被 @ 唤醒模式，在群里 @ 机器人即可触发对话。"
+          : "私聊消息会直接送达已关联的专属 AI 对话。",
+      }),
+    );
+  }
+
+  // 2. Core: In-Place Reply
+  if (!binding) {
+    items.push(
+      makeCapabilityItem({
+        key: "reply",
+        label: "原处回复",
+        category: "core",
+        status: "locked",
+        reason: "尚未关联 AI 对话，机器人默认不会向聊天窗口发送任何消息。",
+        unlockHint: "点击「一键关联对话」或新建独立对话即可启用原处回复。",
+        ttlMs: replyTtlMs,
+      }),
+    );
+  } else if (!binding.enabled || binding.back === "off") {
+    items.push(
+      makeCapabilityItem({
+        key: "reply",
+        label: "原处回复",
+        category: "core",
+        status: "locked",
+        reason: "当前规则设为「不自动发（back=off）」，AI 仅在本机思考，不会回发到平台。",
+        unlockHint: "在「回复规则」中将发回方式切换为「回复原处」即可自动回发。",
+        ttlMs: replyTtlMs,
+      }),
+    );
+  } else {
+    items.push(
+      makeCapabilityItem({
+        key: "reply",
+        label: "原处回复",
+        category: "core",
+        status: "allowed",
+        reason:
+          platform === "qq"
+            ? "可在原消息 5 分钟/60 秒快捷回复窗口内直接回复（超时绝不静默改为群发）。"
+            : platform === "wechat"
+              ? "可在微信互动有效窗口内直接原处回复。"
+              : "AI 生成回复后会自动精准回发到当前聊天原处。",
+        ttlMs: replyTtlMs,
+      }),
+    );
+  }
+
+  // 3. Optional: Proactive Send
+  if (platform === "wechat") {
+    items.push(
+      makeCapabilityItem({
+        key: "send",
+        label: "主动发消息",
+        category: "optional",
+        status: "locked",
+        reason: "微信受平台互动时间窗口限制，非互动期的主动推送容易被拦截。",
+        unlockHint: "建议保持「回复原处」模式，在收到消息后的互动窗口内及时回复。",
+        ttlMs: 10 * 60_000,
+      }),
+    );
+  } else if (platform === "feishu" && Boolean(topicLabel)) {
+    items.push(
+      makeCapabilityItem({
+        key: "send",
+        label: "主动发消息",
+        category: "optional",
+        status: "unsupported",
+        reason: "飞书话题子串（Thread）不支持独立主动发送，请使用「回复原处」在话题内响应。",
+      }),
+    );
+  } else if (platform === "qq") {
+    const qqProactiveOn = binding ? binding.enabled && binding.back === "send" : capabilities.proactiveSend;
+    if (qqProactiveOn) {
+      items.push(
+        makeCapabilityItem({
+          key: "send",
+          label: "主动发消息",
+          category: "optional",
+          status: "allowed",
+          reason: "已开启 QQ 主动发送模式（投递前仍会核验平台主动消息权限与目标指纹）。",
+        }),
+      );
+    } else {
+      items.push(
+        makeCapabilityItem({
+          key: "send",
+          label: "主动发消息",
+          category: "optional",
+          status: "locked",
+          reason: "QQ 群聊受平台主动推送额度与权限限制，默认关闭主动发送以防打扰群成员。",
+          unlockHint: "确认 QQ 开放平台已开通主动消息权限后，在「回复规则」切换为「独立主动发送」。",
+        }),
+      );
+    }
+  } else {
+    const proactiveOn = binding ? binding.enabled && binding.back === "send" : capabilities.proactiveSend;
+    if (proactiveOn) {
+      items.push(
+        makeCapabilityItem({
+          key: "send",
+          label: "主动发消息",
+          category: "optional",
+          status: "allowed",
+          reason: "已开启独立主动发送，AI 可在核对账号指纹与目标路径后主动向本聊天发送提醒或总结。",
+        }),
+      );
+    } else {
+      items.push(
+        makeCapabilityItem({
+          key: "send",
+          label: "主动发消息",
+          category: "optional",
+          status: "locked",
+          reason: binding
+            ? "平台支持主动发送，但当前规则仅开启了「回复原处」以保持克制。"
+            : "平台支持主动发送，请先关联对话并按需开启。",
+          unlockHint: "在「回复规则」中将发回方式切换为「独立主动发送」即可开启。",
+        }),
+      );
+    }
+  }
+
+  // 4. Optional: Observe All Group Messages
+  if (isGroup) {
+    if (observeAll) {
+      items.push(
+        makeCapabilityItem({
+          key: "observe_all",
+          label: "全量看群消息",
+          category: "optional",
+          status: "allowed",
+          reason:
+            platform === "telegram"
+              ? "已开启全量看群消息（请确保已在 @BotFather 执行 /setprivacy → Disable）。"
+              : platform === "discord"
+                ? "已开启全量看频道消息（请确保已在开发者后台开启 Message Content Intent）。"
+                : "已开启全量群消息观察，不 @ 机器人也能同步上下文。",
+        }),
+      );
+    } else {
+      items.push(
+        makeCapabilityItem({
+          key: "observe_all",
+          label: "全量看群消息",
+          category: "optional",
+          status: "locked",
+          reason: "当前默认仅在被 @ 时响应，不会读取群里与机器人无关的普通闲聊。",
+          unlockHint:
+            platform === "telegram"
+              ? "先给 @BotFather 发送 /setprivacy 设为 Disable，再在「回复规则」开启「全部消息」或「仅观察」。"
+              : platform === "discord"
+                ? "在 Discord 开发者后台开启 Message Content Intent，再在「回复规则」开启「全部消息」或「仅观察」。"
+                : platform === "qq"
+                  ? "确认 QQ 开放平台已开通全量群消息权限后，在「回复规则」切换为「全部消息」或「仅观察」。"
+                  : "在「回复规则」中将触发方式切换为「全部消息」或勾选「仅观察不回复」。",
+        }),
+      );
+    }
+  }
+
+  // 5. Optional: Opt-in Local History
+  if (localHistoryEnabled) {
+    items.push(
+      makeCapabilityItem({
+        key: "local_history",
+        label: "本机聊天记录",
+        category: "optional",
+        status: "allowed",
+        reason: `已开启本机记录（当前缓存 ${capabilities.localHistoryCount} 条），AI 可安全回顾本机保存的近期群聊上下文。`,
+      }),
+    );
+  } else {
+    items.push(
+      makeCapabilityItem({
+        key: "local_history",
+        label: "本机聊天记录",
+        category: "optional",
+        status: "locked",
+        reason: "出于隐私保护，本机记录默认关闭；关闭期间不会保存任何聊天内容。",
+        unlockHint: "在「本机记录」打开开关即可记录",
+      }),
+    );
+  }
+
+  // 6. Optional: Media Read
+  items.push(
+    makeCapabilityItem({
+      key: "media.read",
+      label: "读取图片与语音附件",
+      category: "optional",
+      status: isBound ? "allowed" : "locked",
+      reason: isBound
+        ? "支持读取对方发来的图片、语音转写与文件附件信息。"
+        : "关联 AI 对话后即可自动读取聊天中的图片与语音附件。",
+      ...(isBound ? {} : { unlockHint: "先为该聊天关联一个 AI 对话即可自动启用。" }),
+      ...(platform === "qq" ? { ttlMs: 60_000 } : {}),
+    }),
+  );
+
+  // 7. Optional: Topic / Thread Isolation
+  const supportsTopics =
+    platform === "telegram" ||
+    platform === "feishu" ||
+    platform === "discord" ||
+    manifest.supportedResources.some((r) => r.kind === "group" && r.maxDepth >= 2);
+  if (supportsTopics) {
+    items.push(
+      makeCapabilityItem({
+        key: "topic",
+        label: "话题 / 子区隔离",
+        category: "optional",
+        status: "allowed",
+        reason: topicLabel
+          ? `当前已定位到独立子话题「${topicLabel}」，上下文与主群天然隔离。`
+          : platform === "telegram"
+            ? "支持将 Telegram 超级群中的不同 Forum 话题分别绑定到独立 AI 对话。"
+            : platform === "feishu"
+              ? "支持将飞书群内的不同话题串（Thread）分别绑定到独立 AI 对话。"
+              : "支持将 Discord 频道与子区（Thread）分别绑定到独立 AI 对话。",
+      }),
+    );
+  } else {
+    items.push(
+      makeCapabilityItem({
+        key: "topic",
+        label: "话题 / 子区隔离",
+        category: "optional",
+        status: "unsupported",
+        reason:
+          platform === "qq"
+            ? "QQ 群聊为扁平结构，平台本身不支持按子话题拆分独立会话。"
+            : "微信聊天为扁平结构，平台不支持按子话题拆分独立会话。",
+      }),
+    );
+  }
+
+  // 8. Optional: Interactive Card / Button Approvals
+  const supportsInteractions =
+    platform === "discord" ||
+    platform === "feishu" ||
+    platform === "telegram" ||
+    manifest.supportedEvents.some((e) => e.type === "interaction.created");
+  if (supportsInteractions) {
+    items.push(
+      makeCapabilityItem({
+        key: "interaction.created",
+        label: "卡片按钮交互审批",
+        category: "optional",
+        status: "allowed",
+        reason:
+          platform === "discord"
+            ? "支持在 Discord 频道内点击原生审批按钮直接批准或拒绝（自带防重复点击与版本冲突保护）。"
+            : platform === "feishu"
+              ? "支持飞书交互卡片审批回调，并兼容 /confirm 文本指令与本机审批弹窗。"
+              : "支持 Telegram 按钮回调与命令审批，并兼容本机审批弹窗。",
+        ttlMs: platform === "discord" ? 15 * 60_000 : 5 * 60_000,
+      }),
+    );
+  } else {
+    items.push(
+      makeCapabilityItem({
+        key: "interaction.created",
+        label: "卡片按钮交互审批",
+        category: "optional",
+        status: "unsupported",
+        reason:
+          platform === "qq"
+            ? "QQ 平台暂不支持原生卡片审批按钮，敏感操作会自动走本机审批弹窗或 /confirm 文本指令。"
+            : "微信通道暂不支持原生卡片审批按钮，敏感操作会走本机审批面板或 /confirm 指令。",
+      }),
+    );
+  }
+
+  // 9. Platform-specific capabilities
+  if (platform === "qq") {
+    items.push(
+      makeCapabilityItem({
+        key: "qq.group.state",
+        label: "QQ 群能力状态核验",
+        category: "platform",
+        status: isBound ? "allowed" : "locked",
+        reason: isBound
+          ? "可随运行态核验 QQ 群的消息接收范围与主动消息开关，防止静默失败。"
+          : "为该 QQ 群关联对话后即可自动启用群能力状态核验。",
+        ...(isBound ? {} : { unlockHint: "先在「关联对话」中绑定该群并保持 QQ 机器人在线。" }),
+      }),
+    );
+  } else if (platform === "feishu") {
+    items.push(
+      makeCapabilityItem({
+        key: "reaction.add",
+        label: "飞书表情回应",
+        category: "platform",
+        status: isBound ? "allowed" : "locked",
+        reason: isBound
+          ? "支持对群友发来的原消息贴表情回应（如已收到、处理完成）。"
+          : "关联对话后可对收到的飞书消息自动贴表情回应。",
+        ...(isBound ? {} : { unlockHint: "先为该飞书群关联 AI 对话即可启用。" }),
+        ttlMs: 60_000,
+      }),
+    );
+    items.push(
+      makeCapabilityItem({
+        key: "feishu.card.update",
+        label: "飞书 Markdown 卡片排版",
+        category: "platform",
+        status: isBound ? "allowed" : "locked",
+        reason: isBound
+          ? "支持使用飞书 Markdown 卡片清晰呈现汇报摘要与代码清单。"
+          : "关联对话后自动启用飞书 Markdown 卡片排版。",
+        ...(isBound ? {} : { unlockHint: "先为该飞书群关联 AI 对话即可启用。" }),
+      }),
+    );
+  } else if (platform === "telegram") {
+    items.push(
+      makeCapabilityItem({
+        key: "reaction.add",
+        label: "Telegram 表情回应",
+        category: "platform",
+        status: isBound ? "allowed" : "locked",
+        reason: isBound
+          ? "支持对原消息添加轻量表情回应以提示机器人已收到。"
+          : "关联对话后可启用消息表情回应。",
+        ...(isBound ? {} : { unlockHint: "先为该聊天关联 AI 对话即可启用。" }),
+      }),
+    );
+    items.push(
+      makeCapabilityItem({
+        key: "telegram.callback.answer",
+        label: "Telegram 按钮回调应答",
+        category: "platform",
+        status: isBound ? "allowed" : "locked",
+        reason: isBound
+          ? "支持即时应答内联按钮点击，避免客户端按钮一直转圈。"
+          : "关联对话后自动启用按钮回调应答。",
+        ...(isBound ? {} : { unlockHint: "先为该聊天关联 AI 对话即可启用。" }),
+      }),
+    );
+  } else if (platform === "discord") {
+    items.push(
+      makeCapabilityItem({
+        key: "discord.defer",
+        label: "Discord 交互延迟确认 (Defer)",
+        category: "platform",
+        status: isBound ? "allowed" : "locked",
+        reason: isBound
+          ? "AI 思考超过 3 秒时会自动发送延迟确认，避免按钮交互超时报错。"
+          : "关联对话后自动启用 Discord 3 秒延迟确认保护。",
+        ...(isBound ? {} : { unlockHint: "先为该频道关联 AI 对话即可启用。" }),
+        ttlMs: 3_000,
+      }),
+    );
+    items.push(
+      makeCapabilityItem({
+        key: "reaction.add",
+        label: "Discord 表情回应",
+        category: "platform",
+        status: isBound ? "allowed" : "locked",
+        reason: isBound
+          ? "支持对频道消息贴表情回应，直观提示处理进度。"
+          : "关联对话后可启用频道表情回应。",
+        ...(isBound ? {} : { unlockHint: "先为该频道关联 AI 对话即可启用。" }),
+        ttlMs: 60_000,
+      }),
+    );
+  } else if (platform === "wechat") {
+    items.push(
+      makeCapabilityItem({
+        key: "wechat.window",
+        label: "微信互动窗口保护",
+        category: "platform",
+        status: isBound ? "allowed" : "locked",
+        reason: isBound
+          ? "自动监测微信互动窗口，仅在有效窗口内原处回复，防止触发风控拦截。"
+          : "关联对话后自动启用微信互动窗口保护机制。",
+        ...(isBound ? {} : { unlockHint: "完成微信扫码登录并为该聊天关联 AI 对话。" }),
+        ttlMs: 10 * 60_000,
+      }),
+    );
+  }
+
+  return items;
+}
+
+/**
+ * Computes explicit context isolation state for a scope:
+ * - `"unbound"`: no active enabled binding
+ * - `"independent"`: bound to its own session(s), sharing with ZERO other scopes
+ * - `"shared"`: shares at least one sessionId with one or more peer enabled scopes
+ */
+export function computeScopeIsolation(
+  scopeKey: string,
+  allBindings: readonly WorldBindingRecord[],
+  allScopes: readonly Pick<
+    WorldScopeNode,
+    "scopeKey" | "chatLabel" | "topicLabel" | "platformLabel" | "chatKind"
+  >[] = [],
+): WorldScopeIsolationInfo {
+  const scopeBindings = allBindings.filter((b) => b.enabled && b.scopeKey === scopeKey);
+  if (scopeBindings.length === 0) {
+    return {
+      mode: "unbound",
+      label: "暂未绑定对话",
+      summary: "当前聊天尚未关联 AI 对话，不会与其他群共享任何上下文。",
+      sharedWith: [],
+    };
+  }
+
+  const scopeByKey = new Map(allScopes.map((s) => [s.scopeKey, s]));
+  const sessionIds = new Set(scopeBindings.map((b) => b.sessionId));
+  const peerMap = new Map<string, WorldScopeIsolationPeer>();
+
+  for (const b of allBindings) {
+    if (!b.enabled || b.scopeKey === scopeKey) continue;
+    if (!sessionIds.has(b.sessionId)) continue;
+    if (peerMap.has(b.scopeKey)) continue;
+    const scopeMeta = scopeByKey.get(b.scopeKey);
+    peerMap.set(b.scopeKey, {
+      scopeKey: b.scopeKey,
+      chatLabel: scopeMeta?.chatLabel ?? b.chatLabel,
+      ...((scopeMeta?.topicLabel ?? b.topicLabel)
+        ? { topicLabel: scopeMeta?.topicLabel ?? b.topicLabel }
+        : {}),
+      platformLabel: scopeMeta?.platformLabel ?? PLATFORM_DISPLAY_LABELS[b.platform],
+    });
+  }
+
+  const sharedWith = [...peerMap.values()];
+  const selfKind = scopeByKey.get(scopeKey)?.chatKind ?? scopeBindings[0]!.chatKind;
+
+  if (sharedWith.length === 0) {
+    return {
+      mode: "independent",
+      label: "独立对话（不串群）",
+      summary:
+        selfKind === "private"
+          ? "当前私聊拥有专属独立对话，记忆严格隔离，绝不会串到任何群聊。"
+          : "当前群拥有专属独立对话，发言不会串到其他群。",
+      sharedWith: [],
+    };
+  }
+
+  const peerNames = sharedWith
+    .map((p) => `「${p.chatLabel}${p.topicLabel ? ` / ${p.topicLabel}` : ""}」`)
+    .join("、");
+
+  return {
+    mode: "shared",
+    label: `与 ${sharedWith.length} 个群共享上下文`,
+    summary: `当前群与${peerNames}共用同一个 AI 对话，两边互相能看到对方聊过的内容。`,
+    sharedWith,
+  };
+}
+
+/**
+ * Returns 4–5 natural-language prompt examples tailored to the platform and optional chatLabel.
+ * Prefers loaded `world-im` manifest examples when available.
+ */
+export function getScopePromptExamples(
+  platform: WorldPlatform,
+  chatLabel?: string,
+  worldMod?: WorldImCapabilitiesHooks | null,
+): WorldPromptExample[] {
+  const guide = getSetupGuides(worldMod)[platform];
+  const base = guide.promptExamples ?? PLATFORM_SETUP_GUIDES[platform].promptExamples ?? [];
+  const trimmed = chatLabel?.trim();
+  const shouldPersonalize =
+    Boolean(trimmed) &&
+    trimmed !== "群聊" &&
+    trimmed !== "私聊" &&
+    trimmed !== "这个群";
+
+  return base.map((item) => ({
+    ...item,
+    prompt: shouldPersonalize
+      ? item.prompt.replace(/这个群/g, `「${trimmed}」`)
+      : item.prompt,
+  }));
 }

@@ -29,8 +29,10 @@ import {
 import { worldRoutes } from "../src/world-routes.js";
 import type {
   WorldAccountRecord,
+  WorldActivityEntry,
   WorldApprovalEffect,
   WorldApprovalRecord,
+  WorldBindingRecord,
   WorldCompatibilityResult,
   WorldDeliveryRecord,
   WorldDiagnosticResult,
@@ -38,6 +40,7 @@ import type {
   WorldExplainResponse,
   WorldOutboxReceipt,
   WorldOverviewResponse,
+  WorldResolveApprovalResponse,
   WorldRuntimeStatus,
 } from "../src/world-vocabulary.js";
 import { makeStores, stubBridge, testClient, TestIdentities } from "./routes-helpers.js";
@@ -1529,5 +1532,231 @@ describe("WorldLiveController end-to-end closed loop", () => {
     expect(fsBot?.hasCredentials).toBe(true);
     expect(fsBot?.lastDiagnostic?.status).toBe("healthy");
     expect(ov.setupGuides?.feishu?.quickstartSteps.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("supports end-to-end request-share -> approval resolve -> shared -> split-independent -> independent and tracks live activity without leaking secrets", async () => {
+    const { client, sessions, controller } = await createLiveHarness();
+
+    // Register a QQ account (autoSession=false so unknown groups auto-discover)
+    await client.post("/api/world/accounts", {
+      name: "qq-r5-bot",
+      platform: "qq",
+      botId: "qq_r5",
+      botLabel: "R5 展示机器人",
+      agentId: "agent-default",
+      autoSession: false,
+      credentials: { appId: "qq_r5", appSecret: "qq_secret_r5_never_leak_999" },
+    });
+
+    // Bind two independent QQ groups + one private DM
+    const scopeA = "qq/qq_r5/group/grp_alpha";
+    const scopeB = "qq/qq_r5/group/grp_beta";
+    const scopeDm = "qq/qq_r5/private/u_owner";
+
+    await client.post("/api/world/bindings", {
+      name: "r5-alpha",
+      scopeKey: scopeA,
+      sessionId: "sess-main",
+      botId: "qq_r5",
+      platform: "qq",
+      chatKind: "group",
+      chatLabel: "5 人测试群",
+      on: "mention",
+      back: "reply",
+    });
+
+    await client.post("/api/world/bindings", {
+      name: "r5-beta",
+      scopeKey: scopeB,
+      sessionId: "sess-beta-orig",
+      botId: "qq_r5",
+      platform: "qq",
+      chatKind: "group",
+      chatLabel: "发版同步群",
+      on: "mention",
+      back: "reply",
+    });
+
+    await client.post("/api/world/bindings", {
+      name: "r5-dm",
+      scopeKey: scopeDm,
+      sessionId: "sess-dm-private",
+      botId: "qq_r5",
+      platform: "qq",
+      chatKind: "private",
+      chatLabel: "主人私聊",
+      on: "all",
+      back: "reply",
+    });
+
+    // 1. Trigger multiple live activity events:
+    //    (a) discovered unbound group
+    await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId: "qq_r5",
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: {
+          id: "r5-disc-1",
+          group_openid: "grp_new_discover",
+          group_name: "新发现群",
+          content: "<@!qq_r5> 机器人你好",
+          author: { member_openid: "u_new", username: "新人" },
+        },
+      },
+    });
+
+    //    (b) skipped (not mentioned in group)
+    await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId: "qq_r5",
+      frame: {
+        t: "GROUP_MESSAGE_CREATE",
+        d: {
+          id: "r5-skip-1",
+          group_openid: "grp_alpha",
+          content: "群里随便聊一句不提机器人",
+          author: { member_openid: "u_1" },
+        },
+      },
+    });
+
+    //    (c) inbound + outbound containing a fake secret string that MUST be redacted in activity log!
+    const secretInMsg = "sk-SecretLeakCheckValue987654321";
+    await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId: "qq_r5",
+      waitForReplyMs: 2_000,
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: {
+          id: "r5-in-1",
+          group_openid: "grp_alpha",
+          content: `<@!qq_r5> 帮我排查一下配置 ${secretInMsg}`,
+          author: { member_openid: "u_1" },
+        },
+      },
+    });
+
+    //    (d) delivery expired check
+    await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId: "qq_r5",
+      waitForReplyMs: 2_000,
+      replyTtlMs: -10,
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: {
+          id: "r5-exp-1",
+          group_openid: "grp_alpha",
+          content: "<@!qq_r5> 这条故意过期",
+          author: { member_openid: "u_1" },
+        },
+      },
+    });
+
+    // 2. Request cross-group share via POST /scopes/:scopeKey/request-share -> creates pending approval
+    const reqShareRes = await client.post(
+      `/api/world/scopes/${encodeURIComponent(scopeA)}/request-share`,
+      { targetScopeKey: scopeB },
+    );
+    expect(reqShareRes.status).toBe(201);
+    const { approval } = (await reqShareRes.json()) as { approval: WorldApprovalRecord };
+    expect(approval.kind).toBe("cross_group_share");
+    expect(approval.status).toBe("pending");
+    expect(approval.sourceScopeKey).toBe(scopeA);
+    expect(approval.targetScopeKey).toBe(scopeB);
+
+    // Verify private DM is rejected with 400
+    const dmRejectRes = await client.post(
+      `/api/world/scopes/${encodeURIComponent(scopeDm)}/request-share`,
+      {},
+    );
+    expect(dmRejectRes.status).toBe(400);
+
+    // 3. Approve via POST /api/world/approvals/:id/resolve -> creates real shared session & flips BOTH groups to shared!
+    const resolveRes = await client.post(`/api/world/approvals/${approval.id}/resolve`, {
+      decision: "approve",
+      viewVersion: approval.viewVersion,
+      note: "批准两个测试群共享上下文",
+    });
+    expect(resolveRes.status).toBe(200);
+    const resolved = (await resolveRes.json()) as WorldResolveApprovalResponse;
+    expect(resolved.approval.status).toBe("approved");
+    expect(resolved.effect?.applied).toBe(true);
+    const sharedSessionId = resolved.effect?.newSessionId!;
+    expect(sharedSessionId).toBeTruthy();
+    expect(sessions.has(sharedSessionId)).toBe(true);
+
+    // Check overview: scopeA and scopeB are now `shared` with each other; private DM untouched & independent!
+    const ovShared = (await (await client.get("/api/world/overview")).json()) as WorldOverviewResponse;
+    const nodeA = ovShared.scopes.find((s) => s.scopeKey === scopeA)!;
+    const nodeB = ovShared.scopes.find((s) => s.scopeKey === scopeB)!;
+    const nodeDm = ovShared.scopes.find((s) => s.scopeKey === scopeDm)!;
+
+    expect(nodeA.boundSessionIds).toEqual([sharedSessionId]);
+    expect(nodeB.boundSessionIds).toEqual([sharedSessionId]);
+    expect(nodeA.isolation?.mode).toBe("shared");
+    expect(nodeA.isolation?.sharedWith.map((p) => p.scopeKey)).toEqual([scopeB]);
+    expect(nodeB.isolation?.mode).toBe("shared");
+    expect(nodeB.isolation?.sharedWith.map((p) => p.scopeKey)).toEqual([scopeA]);
+    expect(nodeDm.boundSessionIds).toEqual(["sess-dm-private"]);
+    expect(nodeDm.isolation?.mode).toBe("independent");
+
+    // 4. Split scopeA back to an independent session via POST /scopes/:scopeKey/split-independent
+    const splitRes = await client.post(
+      `/api/world/scopes/${encodeURIComponent(scopeA)}/split-independent`,
+      {},
+    );
+    expect(splitRes.status).toBe(200);
+    const splitBody = (await splitRes.json()) as {
+      binding: WorldBindingRecord;
+      newSessionId: string;
+      previousSessionId: string;
+      summary: string;
+    };
+    expect(splitBody.previousSessionId).toBe(sharedSessionId);
+    expect(splitBody.newSessionId).not.toBe(sharedSessionId);
+    expect(sessions.has(splitBody.newSessionId)).toBe(true);
+    expect(splitBody.binding.sessionId).toBe(splitBody.newSessionId);
+
+    // Both scopeA and scopeB are now `independent` again!
+    const ovAfterSplit = (await (await client.get("/api/world/overview")).json()) as WorldOverviewResponse;
+    expect(ovAfterSplit.scopes.find((s) => s.scopeKey === scopeA)?.isolation?.mode).toBe("independent");
+    expect(ovAfterSplit.scopes.find((s) => s.scopeKey === scopeB)?.isolation?.mode).toBe("independent");
+
+    // 5. GET /api/world/runtime/activity captures ALL 7 event kinds with ZERO secret leakage!
+    const actRes = await client.get("/api/world/runtime/activity?limit=50");
+    expect(actRes.status).toBe(200);
+    const actRaw = await actRes.text();
+    expect(actRaw).not.toContain(secretInMsg);
+    expect(actRaw).not.toContain("qq_secret_r5_never_leak_999");
+
+    const actBody = JSON.parse(actRaw) as { activities: WorldActivityEntry[]; count: number };
+    expect(actBody.count).toBe(actBody.activities.length);
+    const kinds = new Set(actBody.activities.map((a) => a.kind));
+    expect(kinds.has("discovered")).toBe(true);
+    expect(kinds.has("skipped")).toBe(true);
+    expect(kinds.has("inbound")).toBe(true);
+    expect(kinds.has("outbound")).toBe(true);
+    expect(kinds.has("delivery")).toBe(true);
+    expect(kinds.has("approval")).toBe(true);
+    expect(kinds.has("isolation")).toBe(true);
+
+    // Scope-filtered activity query works cleanly
+    const scopedActRes = await client.get(
+      `/api/world/runtime/activity?scopeKey=${encodeURIComponent(scopeA)}&limit=10`,
+    );
+    expect(scopedActRes.status).toBe(200);
+    const scopedAct = (await scopedActRes.json()) as { activities: WorldActivityEntry[]; count: number };
+    expect(scopedAct.count).toBeGreaterThan(0);
+    expect(scopedAct.activities.every((a) => a.scopeKey === scopeA)).toBe(true);
+
+    // Overview also exposes recentActivity (capped <= 25) with zero secret leakage
+    expect(ovAfterSplit.recentActivity).toBeDefined();
+    expect(ovAfterSplit.recentActivity!.length).toBeGreaterThan(0);
+    expect(ovAfterSplit.recentActivity!.length).toBeLessThanOrEqual(25);
+    expect(JSON.stringify(ovAfterSplit.recentActivity)).not.toContain(secretInMsg);
+    expect(controller.getRecentActivity({ limit: 5 })).toHaveLength(5);
   });
 });

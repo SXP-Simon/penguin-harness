@@ -514,4 +514,248 @@ describe("World Management HTTP API (/api/world/...)", () => {
     expect(tgBot?.hasCredentials).toBe(true);
     expect(tgBot?.lastDiagnostic?.status).toBe("healthy");
   });
+
+  it("populates capabilityMatrix (allowed/locked/unsupported + unlockHint + platform actions), promptExamples, and isolation (independent vs shared) in GET /overview", async () => {
+    const { client } = createWorldHarness();
+
+    // 1. QQ group with default mention/reply & retainHistory=false
+    await client.post("/api/world/bindings", {
+      name: "qq-dev",
+      scopeKey: "qq/qq1/group/grp_dev",
+      sessionId: "sess-shared-1",
+      botId: "qq1",
+      platform: "qq",
+      chatKind: "group",
+      chatLabel: "5 人测试群",
+      on: "mention",
+      back: "reply",
+      retainHistory: false,
+    });
+
+    // 2. Feishu group sharing the SAME sessionId -> both should report isolation.mode === "shared"
+    await client.post("/api/world/bindings", {
+      name: "fs-ops",
+      scopeKey: "feishu/fs1/group/oc_ops",
+      sessionId: "sess-shared-1",
+      botId: "fs1",
+      platform: "feishu",
+      chatKind: "group",
+      chatLabel: "飞书运维群",
+      on: "all",
+      back: "send",
+      retainHistory: true,
+    });
+
+    // 3. Discord channel on its own isolated session
+    await client.post("/api/world/bindings", {
+      name: "dc-indep",
+      scopeKey: "discord/dc1/group/ch_indep",
+      sessionId: "sess-discord-only",
+      botId: "dc1",
+      platform: "discord",
+      chatKind: "group",
+      chatLabel: "Discord 研发频道",
+      on: "mention",
+      back: "reply",
+      retainHistory: false,
+    });
+
+    // 4. WeChat group (proactive window locked)
+    await client.post("/api/world/bindings", {
+      name: "wx-grp",
+      scopeKey: "wechat/wx1/group/wx_room",
+      sessionId: "sess-wx-only",
+      botId: "wx1",
+      platform: "wechat",
+      chatKind: "group",
+      chatLabel: "微信项目群",
+      on: "mention",
+      back: "reply",
+      retainHistory: false,
+    });
+
+    // 5. Telegram topic scope
+    await client.post("/api/world/bindings", {
+      name: "tg-topic",
+      scopeKey: "telegram/tg1/group/-10099/topic/7",
+      sessionId: "sess-tg-topic",
+      botId: "tg1",
+      platform: "telegram",
+      chatKind: "group",
+      chatLabel: "TG 超级群",
+      topicLabel: "发布话题",
+      on: "mention",
+      back: "reply",
+      retainHistory: false,
+    });
+
+    const ov = (await (await client.get("/api/world/overview")).json()) as WorldOverviewResponse;
+
+    // Setup guides expose capabilityCatalog & promptExamples for all 5 platforms
+    for (const p of ["qq", "feishu", "telegram", "discord", "wechat"] as const) {
+      expect(ov.setupGuides?.[p]?.capabilityCatalog?.length).toBeGreaterThanOrEqual(4);
+      expect(ov.setupGuides?.[p]?.promptExamples?.length).toBeGreaterThanOrEqual(4);
+    }
+
+    // QQ capabilityMatrix checks: allowed + locked + unsupported + unlockHint + ttlMs + qq.group.state
+    const qqScope = ov.scopes.find((s) => s.scopeKey === "qq/qq1/group/grp_dev")!;
+    const qqMatrix = qqScope.capabilityMatrix ?? [];
+    const qqReply = qqMatrix.find((i) => i.key === "reply");
+    expect(qqReply?.status).toBe("allowed");
+    expect(qqReply?.statusLabel).toBe("可用");
+    expect(qqReply?.ttlMs).toBeGreaterThan(0);
+
+    const qqSend = qqMatrix.find((i) => i.key === "send");
+    expect(qqSend?.status).toBe("locked");
+    expect(qqSend?.statusLabel).toBe("未开通");
+    expect(qqSend?.unlockHint).toBeTruthy();
+
+    const qqHistory = qqMatrix.find((i) => i.key === "local_history");
+    expect(qqHistory?.status).toBe("locked");
+    expect(qqHistory?.unlockHint).toContain("在「本机记录」打开开关即可记录");
+
+    const qqTopic = qqMatrix.find((i) => i.key === "topic");
+    expect(qqTopic?.status).toBe("unsupported");
+    expect(qqTopic?.statusLabel).toBe("平台不支持");
+
+    const qqGroupState = qqMatrix.find((i) => i.key === "qq.group.state");
+    expect(qqGroupState?.status).toBe("allowed");
+    expect(qqGroupState?.category).toBe("platform");
+
+    // Prompt examples customized with chatLabel
+    expect(qqScope.promptExamples?.length).toBeGreaterThanOrEqual(4);
+    expect(qqScope.promptExamples!.some((p) => p.prompt.includes("「5 人测试群」"))).toBe(true);
+
+    // Feishu capabilityMatrix: send allowed, local_history allowed, reaction.add platform capability
+    const fsScope = ov.scopes.find((s) => s.scopeKey === "feishu/fs1/group/oc_ops")!;
+    expect(fsScope.capabilityMatrix?.find((i) => i.key === "send")?.status).toBe("allowed");
+    expect(fsScope.capabilityMatrix?.find((i) => i.key === "local_history")?.status).toBe("allowed");
+    expect(fsScope.capabilityMatrix?.find((i) => i.key === "reaction.add")?.status).toBe("allowed");
+
+    // Discord capabilityMatrix: interaction.created + discord.defer (3000ms)
+    const dcScope = ov.scopes.find((s) => s.scopeKey === "discord/dc1/group/ch_indep")!;
+    expect(dcScope.capabilityMatrix?.find((i) => i.key === "interaction.created")?.status).toBe("allowed");
+    const dcDefer = dcScope.capabilityMatrix?.find((i) => i.key === "discord.defer");
+    expect(dcDefer?.status).toBe("allowed");
+    expect(dcDefer?.ttlMs).toBe(3_000);
+
+    // Telegram topic capability allowed & mentions topicLabel
+    const tgScope = ov.scopes.find((s) => s.scopeKey === "telegram/tg1/group/-10099/topic/7")!;
+    const tgTopic = tgScope.capabilityMatrix?.find((i) => i.key === "topic");
+    expect(tgTopic?.status).toBe("allowed");
+    expect(tgTopic?.reason).toContain("发布话题");
+
+    // WeChat proactive window locked with ttlMs + wechat.window platform action
+    const wxScope = ov.scopes.find((s) => s.scopeKey === "wechat/wx1/group/wx_room")!;
+    expect(wxScope.capabilityMatrix?.find((i) => i.key === "send")?.status).toBe("locked");
+    expect(wxScope.capabilityMatrix?.find((i) => i.key === "wechat.window")?.status).toBe("allowed");
+
+    // Isolation checks: qq-dev & fs-ops share sess-shared-1 -> shared; dc-indep -> independent
+    expect(qqScope.isolation?.mode).toBe("shared");
+    expect(qqScope.isolation?.label).toBe("与 1 个群共享上下文");
+    expect(qqScope.isolation?.sharedWith).toHaveLength(1);
+    expect(qqScope.isolation?.sharedWith[0]!.scopeKey).toBe("feishu/fs1/group/oc_ops");
+    expect(qqScope.isolation?.summary).toContain("飞书运维群");
+
+    expect(fsScope.isolation?.mode).toBe("shared");
+    expect(fsScope.isolation?.sharedWith[0]!.scopeKey).toBe("qq/qq1/group/grp_dev");
+
+    expect(dcScope.isolation?.mode).toBe("independent");
+    expect(dcScope.isolation?.label).toBe("独立对话（不串群）");
+    expect(dcScope.isolation?.sharedWith).toEqual([]);
+
+    // Bindings also carry isolation info
+    const qqBinding = ov.bindings.find((b) => b.name === "qq-dev");
+    const dcBinding = ov.bindings.find((b) => b.name === "dc-indep");
+    expect(qqBinding?.isolation?.mode).toBe("shared");
+    expect(dcBinding?.isolation?.mode).toBe("independent");
+  });
+
+  it("supports POST /scopes/:scopeKey/split-independent, POST /scopes/:scopeKey/request-share, and GET /runtime/activity fallback", async () => {
+    const { client } = createWorldHarness();
+
+    await client.post("/api/world/bindings", {
+      name: "grp-a",
+      scopeKey: "qq/bot1/group/g_a",
+      sessionId: "sess-common",
+      botId: "bot1",
+      platform: "qq",
+      chatKind: "group",
+      chatLabel: "研发群 A",
+    });
+    await client.post("/api/world/bindings", {
+      name: "grp-b",
+      scopeKey: "qq/bot1/group/g_b",
+      sessionId: "sess-common",
+      botId: "bot1",
+      platform: "qq",
+      chatKind: "group",
+      chatLabel: "测试群 B",
+    });
+    await client.post("/api/world/bindings", {
+      name: "dm-owner",
+      scopeKey: "qq/bot1/private/u_owner",
+      sessionId: "sess-dm",
+      botId: "bot1",
+      platform: "qq",
+      chatKind: "private",
+      chatLabel: "主人私聊",
+    });
+
+    // Split grp-a into independent session -> flips both grp-a and grp-b from shared -> independent!
+    const splitRes = await client.post(
+      `/api/world/scopes/${encodeURIComponent("qq/bot1/group/g_a")}/split-independent`,
+      {},
+    );
+    expect(splitRes.status).toBe(200);
+    const splitBody = (await splitRes.json()) as {
+      binding: WorldBindingRecord;
+      newSessionId: string;
+      previousSessionId: string;
+      summary: string;
+    };
+    expect(splitBody.previousSessionId).toBe("sess-common");
+    expect(splitBody.newSessionId).not.toBe("sess-common");
+    expect(splitBody.binding.sessionId).toBe(splitBody.newSessionId);
+    expect(splitBody.summary).toContain("研发群 A");
+
+    const ovAfterSplit = (await (await client.get("/api/world/overview")).json()) as WorldOverviewResponse;
+    expect(ovAfterSplit.scopes.find((s) => s.scopeKey === "qq/bot1/group/g_a")?.isolation?.mode).toBe("independent");
+    expect(ovAfterSplit.scopes.find((s) => s.scopeKey === "qq/bot1/group/g_b")?.isolation?.mode).toBe("independent");
+
+    // 404 when splitting an unbound scope
+    const missingSplit = await client.post(
+      `/api/world/scopes/${encodeURIComponent("qq/bot1/group/nope")}/split-independent`,
+      {},
+    );
+    expect(missingSplit.status).toBe(404);
+
+    // 400 when requesting cross-group share on a private DM
+    const dmShare = await client.post(
+      `/api/world/scopes/${encodeURIComponent("qq/bot1/private/u_owner")}/request-share`,
+      {},
+    );
+    expect(dmShare.status).toBe(400);
+
+    // 201 when requesting cross-group share between grp-a and grp-b
+    const shareRes = await client.post(
+      `/api/world/scopes/${encodeURIComponent("qq/bot1/group/g_a")}/request-share`,
+      { targetScopeKey: "qq/bot1/group/g_b" },
+    );
+    expect(shareRes.status).toBe(201);
+    const { approval } = (await shareRes.json()) as { approval: WorldApprovalRecord };
+    expect(approval.kind).toBe("cross_group_share");
+    expect(approval.status).toBe("pending");
+    expect(approval.sourceScopeKey).toBe("qq/bot1/group/g_a");
+    expect(approval.targetScopeKey).toBe("qq/bot1/group/g_b");
+    expect(approval.payload.sourceBindingName).toBe("grp-a");
+    expect(approval.payload.targetBindingName).toBe("grp-b");
+
+    // GET /api/world/runtime/activity returns clean empty list in controller-less route mode
+    const actRes = await client.get("/api/world/runtime/activity?limit=10");
+    expect(actRes.status).toBe(200);
+    const actBody = (await actRes.json()) as { activities: unknown[]; count: number };
+    expect(actBody.activities).toEqual([]);
+    expect(actBody.count).toBe(0);
+  });
 });

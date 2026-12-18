@@ -24,20 +24,26 @@ import type { MessagingChannels } from "./ports.js";
 import type { MessagingHistory, WorldState } from "./messaging.js";
 import type { ResolveApprovalGuardedResult } from "./repos/world-state.js";
 import {
+  buildScopeCapabilityMatrix,
   checkBindingCompatibility,
   DELIVERY_STATE_LABELS,
   diagnoseBotSetupFallback,
   evaluateExplain,
   extractKnownSecrets,
   getPlatformManifest,
+  getScopePromptExamples,
   getSetupGuides,
+  redactDiagnosticSecrets,
   sanitizeDiagnosticResult,
   type BindingCompatibilityInput,
+  type BuildScopeCapabilityMatrixInput,
   type WorldImCapabilitiesHooks,
 } from "./world-capabilities.js";
 import type {
   WorldAccountRecord,
   WorldAccountTestRequest,
+  WorldActivityEntry,
+  WorldActivityKind,
   WorldApprovalEffect,
   WorldApprovalRecord,
   WorldBindingRecord,
@@ -55,8 +61,10 @@ import type {
   WorldPlatform,
   WorldPlatformManifest,
   WorldPlatformSetupGuide,
+  WorldPromptExample,
   WorldRuntimeReceiverInfo,
   WorldRuntimeStatus,
+  WorldScopeCapabilityItem,
 } from "./world-vocabulary.js";
 
 const REQUIRED_WORLD_FEATURES = [
@@ -71,6 +79,7 @@ const REQUIRED_WORLD_FEATURES = [
 const WORLD_SUBSCRIPTION = "world-live";
 const WORLD_CONSUMER = "world-live";
 const MAX_OUTBOX_ENTRIES = 500;
+const MAX_ACTIVITY_ENTRIES = 100;
 const MAX_DEDUPE_ENTRIES = 5_000;
 const WATCHER_SAFETY_TTL_MS = 10 * 60_000;
 const UNAVAILABLE_SENTINEL = "内容不可用，请勿猜测";
@@ -228,6 +237,38 @@ export interface WorldDeliveryFilter {
   bindingName?: string;
   state?: WorldDeliveryState;
   limit?: number;
+}
+
+export interface WorldActivityFilter {
+  scopeKey?: string;
+  limit?: number;
+}
+
+export interface WorldSplitIndependentResult {
+  binding: WorldBindingRecord;
+  newSessionId: string;
+  previousSessionId: string;
+  summary: string;
+}
+
+export interface WorldRequestCrossGroupShareOptions {
+  targetScopeKey?: string;
+  requestedBy?: string;
+}
+
+export interface WorldRequestCrossGroupShareResult {
+  approval: WorldApprovalRecord;
+}
+
+export class WorldControllerError extends Error {
+  constructor(
+    public readonly statusCode: number,
+    public readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "WorldControllerError";
+  }
 }
 
 export type WorldResolveGuardedOutcome =
@@ -1075,6 +1116,7 @@ export class WorldLiveController {
   private readonly dedupeKeys = new Set<string>();
   private readonly outbox: WorldOutboxReceipt[] = [];
   private readonly deliveries: WorldDeliveryRecord[] = [];
+  private readonly activityLog: WorldActivityEntry[] = [];
   private readonly activeWatchers = new Set<() => void>();
   private readonly botCredentialPresence = new Map<string, boolean>();
   private readonly botDiagnostics = new Map<string, WorldDiagnosticResult>();
@@ -1222,6 +1264,188 @@ export class WorldLiveController {
   /** Returns plain-Chinese setup guides (preferring loaded `world-im` manifests with fallback). */
   getSetupGuides(): Record<WorldPlatform, WorldPlatformSetupGuide> {
     return getSetupGuides(this.worldMod);
+  }
+
+  /** Builds dynamic Capability Discovery matrix for a scope using loaded `world-im` manifests when available. */
+  buildScopeCapabilityMatrix(
+    input: Omit<BuildScopeCapabilityMatrixInput, "worldMod">,
+  ): WorldScopeCapabilityItem[] {
+    return buildScopeCapabilityMatrix({ ...input, worldMod: this.worldMod });
+  }
+
+  /** Returns natural-language prompt examples for a scope, preferring loaded `world-im` manifests. */
+  getScopePromptExamples(platform: WorldPlatform, chatLabel?: string): WorldPromptExample[] {
+    return getScopePromptExamples(platform, chatLabel, this.worldMod);
+  }
+
+  /** Returns recent bounded live runtime activity entries (newest first, strictly secret-redacted). */
+  getRecentActivity(opts: WorldActivityFilter = {}): WorldActivityEntry[] {
+    let items = this.activityLog;
+    if (opts.scopeKey) {
+      items = items.filter((a) => a.scopeKey === opts.scopeKey);
+    }
+    const limit = Math.max(1, Math.min(MAX_ACTIVITY_ENTRIES, Math.floor(opts.limit ?? 50)));
+    return items.slice(0, limit).map((a) => ({ ...a }));
+  }
+
+  /**
+   * Splits a scope into a brand-new isolated Penguin session so it no longer shares
+   * conversation memory with any peer groups. Preserves the previous session intact.
+   */
+  async splitScopeToIndependentSession(scopeKey: string): Promise<WorldSplitIndependentResult> {
+    const scopeBindings = this.deps.worldState
+      .listBindings()
+      .filter((b) => b.scopeKey === scopeKey);
+    if (scopeBindings.length === 0) {
+      throw new WorldControllerError(
+        404,
+        "world_scope_not_bound",
+        "未找到该聊天的挂载记录，请先为它关联对话。",
+      );
+    }
+    const anchor = scopeBindings.find((b) => b.enabled) ?? scopeBindings[0]!;
+    const previousSessionId = anchor.sessionId;
+    const title = `${PLATFORM_LABELS[anchor.platform]} · ${anchor.chatLabel}${anchor.topicLabel ? ` / ${anchor.topicLabel}` : ""}`;
+
+    let newSessionId: string;
+    if (this.deps.createSession) {
+      const created = await this.createRotatedSession(anchor, title, previousSessionId);
+      newSessionId = created.sessionId;
+    } else {
+      newSessionId = `sess_indep_${randomUUID().slice(0, 10)}`;
+    }
+
+    let updatedPrimary: WorldBindingRecord = { ...anchor, sessionId: newSessionId };
+    for (const b of scopeBindings) {
+      const patched = this.deps.worldState.patchBinding(b.name, { sessionId: newSessionId });
+      if (patched && b.name === anchor.name) {
+        updatedPrimary = patched;
+      }
+    }
+    this.sync();
+
+    const summary = `已为「${anchor.chatLabel}」创建全新独立对话，后续发言将与其它群完全隔离（原对话记录已完整保留）。`;
+    this.recordActivity({
+      kind: "isolation",
+      status: "ok",
+      platform: anchor.platform,
+      scopeKey: anchor.scopeKey,
+      chatLabel: anchor.chatLabel,
+      sessionId: newSessionId,
+      summary: `「${anchor.chatLabel}」已拆分为专属独立对话（不串群）`,
+      detail: `新会话 ${newSessionId}（原会话 ${previousSessionId} 已保留）`,
+    });
+
+    return {
+      binding: updatedPrimary,
+      newSessionId,
+      previousSessionId,
+      summary,
+    };
+  }
+
+  /**
+   * Creates a real pending `cross_group_share` local approval for a bound group scope,
+   * optionally paired with an explicit or auto-selected peer group scope.
+   * Strict invariant: NEVER permits private/DM scopes to participate in cross-group sharing.
+   */
+  requestCrossGroupShare(
+    sourceScopeKey: string,
+    opts: WorldRequestCrossGroupShareOptions = {},
+  ): WorldRequestCrossGroupShareResult {
+    const allBindings = this.deps.worldState.listBindings();
+    const sourceBinding =
+      allBindings.find((b) => b.enabled && b.scopeKey === sourceScopeKey) ??
+      allBindings.find((b) => b.scopeKey === sourceScopeKey);
+    if (!sourceBinding) {
+      throw new WorldControllerError(
+        404,
+        "world_scope_not_bound",
+        "未找到该群聊的挂载记录，请先为它关联对话。",
+      );
+    }
+    if (sourceBinding.chatKind !== "group") {
+      throw new WorldControllerError(
+        400,
+        "world_private_share_forbidden",
+        "私聊会话严格隔离，不允许参与跨群共享。",
+      );
+    }
+
+    const explicitTargetKey = opts.targetScopeKey?.trim();
+    let targetBinding: WorldBindingRecord | undefined;
+    if (explicitTargetKey) {
+      if (explicitTargetKey === sourceScopeKey) {
+        throw new WorldControllerError(
+          400,
+          "world_same_scope_share",
+          "源群与目标群不能是同一个群聊。",
+        );
+      }
+      targetBinding =
+        allBindings.find((b) => b.enabled && b.scopeKey === explicitTargetKey) ??
+        allBindings.find((b) => b.scopeKey === explicitTargetKey);
+      if (!targetBinding) {
+        throw new WorldControllerError(
+          404,
+          "world_target_scope_not_found",
+          "未找到目标群聊的挂载记录，请先为目标群关联对话。",
+        );
+      }
+      if (targetBinding.chatKind !== "group") {
+        throw new WorldControllerError(
+          400,
+          "world_private_share_forbidden",
+          "目标聊天为私聊，私聊会话绝不参与跨群共享。",
+        );
+      }
+    } else {
+      const otherGroupBindings = allBindings.filter(
+        (b) => b.enabled && b.chatKind === "group" && b.scopeKey !== sourceScopeKey,
+      );
+      targetBinding =
+        otherGroupBindings.find(
+          (b) => b.platform === sourceBinding.platform && b.botId === sourceBinding.botId,
+        ) ?? otherGroupBindings[0];
+    }
+
+    const approval = this.deps.worldState.createApproval({
+      kind: "cross_group_share",
+      title: targetBinding
+        ? `跨群共享会话授权：${sourceBinding.chatLabel} ↔ ${targetBinding.chatLabel}`
+        : "跨群共享会话授权",
+      summary: targetBinding
+        ? `请求创建全新共享会话，让「${sourceBinding.chatLabel}」与「${targetBinding.chatLabel}」共享同一 AI 对话上下文。`
+        : `请求为「${sourceBinding.chatLabel}」创建独立跨群共享会话。`,
+      impact: targetBinding
+        ? `批准后将创建全新共享会话，并将「${sourceBinding.chatLabel}」与「${targetBinding.chatLabel}」共同挂载至该会话，绝不触碰任何私聊会话。`
+        : "批准后将创建独立跨群共享会话并完成群挂载，绝不触碰任何私聊会话。",
+      sourceScopeKey: sourceBinding.scopeKey,
+      ...(targetBinding ? { targetScopeKey: targetBinding.scopeKey } : {}),
+      sessionId: sourceBinding.sessionId,
+      requestedBy: opts.requestedBy?.trim() || "local_user",
+      payload: {
+        sourceBindingName: sourceBinding.name,
+        ...(targetBinding ? { targetBindingName: targetBinding.name } : {}),
+        platform: sourceBinding.platform,
+        botId: sourceBinding.botId,
+      },
+    });
+
+    this.recordActivity({
+      kind: "approval",
+      status: "warning",
+      platform: sourceBinding.platform,
+      scopeKey: sourceBinding.scopeKey,
+      chatLabel: sourceBinding.chatLabel,
+      sessionId: sourceBinding.sessionId,
+      summary: targetBinding
+        ? `已发起跨群共享审批：「${sourceBinding.chatLabel}」↔「${targetBinding.chatLabel}」`
+        : `已发起跨群共享审批：「${sourceBinding.chatLabel}」`,
+      detail: approval.summary,
+    });
+
+    return { approval };
   }
 
   /** Records in-memory credential presence for a bot without ever persisting raw secrets to World SQLite. */
@@ -1379,6 +1603,16 @@ export class WorldLiveController {
         effect,
       );
     }
+    this.recordActivity({
+      kind: "approval",
+      status: guarded.approval.status === "approved" ? "ok" : "info",
+      ...(guarded.approval.sourceScopeKey ? { scopeKey: guarded.approval.sourceScopeKey } : {}),
+      ...(effect.newSessionId ?? guarded.approval.sessionId
+        ? { sessionId: effect.newSessionId ?? guarded.approval.sessionId }
+        : {}),
+      summary: `审批已${guarded.approval.status === "approved" ? "批准" : "拒绝"}：${guarded.approval.title}`,
+      detail: effect.summary,
+    });
     return {
       status: "accepted",
       approval: guarded.approval,
@@ -1497,6 +1731,15 @@ export class WorldLiveController {
       } else {
         const discovered = this.tryRecordDiscoveredScope(scopeKey, normalized, nowMs);
         if (discovered) {
+          this.recordActivity({
+            kind: "discovered",
+            status: "info",
+            platform: normalized.platform,
+            scopeKey,
+            chatLabel: discovered.chatLabel,
+            summary: `发现新聊天待绑定：${PLATFORM_LABELS[normalized.platform]}「${discovered.chatLabel}」`,
+            ...(discovered.firstMessagePreview ? { detail: discovered.firstMessagePreview } : {}),
+          });
           return {
             outcome: "discovered_unbound",
             reason: "unbound_whitelist_default",
@@ -1506,6 +1749,14 @@ export class WorldLiveController {
             whitelistHint: discovered.whitelistHint,
           };
         }
+        this.recordActivity({
+          kind: "skipped",
+          status: "info",
+          platform: normalized.platform,
+          scopeKey,
+          chatLabel: normalized.chatLabel,
+          summary: `收到未绑定来源消息（${PLATFORM_LABELS[normalized.platform]}），已安全忽略`,
+        });
         return {
           outcome: "ignored",
           reason: "unbound",
@@ -1532,6 +1783,20 @@ export class WorldLiveController {
 
     if (wakingBindings.length === 0) {
       const anyObserve = bindings.some((b) => b.on === "off" || b.observe);
+      this.recordActivity({
+        kind: "skipped",
+        status: "info",
+        platform: normalized.platform,
+        scopeKey,
+        chatLabel: primary.chatLabel,
+        sessionId: primary.sessionId,
+        summary: anyObserve
+          ? `「${primary.chatLabel}」收到消息（仅观察模式，未唤醒 AI）`
+          : `「${primary.chatLabel}」收到未 @ 消息，按规则已跳过`,
+        ...(this.safeActivityPreview(normalized.text)
+          ? { detail: this.safeActivityPreview(normalized.text) }
+          : {}),
+      });
       return {
         outcome: anyObserve ? "observed" : "ignored",
         reason: anyObserve ? "observe_only" : "not_mentioned",
@@ -1723,6 +1988,15 @@ export class WorldLiveController {
     // 8. Build canonical native External IM Envelope and dispatch real Penguin Task(s)!
     const envelopeRecord = this.buildExternalEnvelopeRecord(activePrimary, normalized);
     if (!envelopeRecord) {
+      this.recordActivity({
+        kind: "skipped",
+        status: "info",
+        platform: normalized.platform,
+        scopeKey,
+        chatLabel: activePrimary.chatLabel,
+        sessionId: activePrimary.sessionId,
+        summary: `「${activePrimary.chatLabel}」收到空内容消息，已跳过`,
+      });
       return {
         outcome: "ignored",
         reason: "empty_payload",
@@ -1731,6 +2005,19 @@ export class WorldLiveController {
         viaWorldRuntime,
       };
     }
+
+    this.recordActivity({
+      kind: "inbound",
+      status: "ok",
+      platform: normalized.platform,
+      scopeKey,
+      chatLabel: activePrimary.chatLabel,
+      sessionId: activePrimary.sessionId,
+      summary: `收到 ${PLATFORM_LABELS[normalized.platform]}「${activePrimary.chatLabel}」消息，已转交 AI 对话处理`,
+      ...(this.safeActivityPreview(normalized.text)
+        ? { detail: this.safeActivityPreview(normalized.text) }
+        : {}),
+    });
 
     const replyPromises: Array<Promise<WorldOutboxReceipt[]>> = [];
     const trackedDeliveries: WorldDeliveryRecord[] = [];
@@ -1928,6 +2215,16 @@ export class WorldLiveController {
         });
         lastReceiptId = r.id;
       }
+      this.recordActivity({
+        kind: "isolation",
+        status: "ok",
+        platform: anchor.platform,
+        scopeKey: anchor.scopeKey,
+        chatLabel: `${srcLabel} ↔ ${tgtLabel}`,
+        sessionId: created.sessionId,
+        summary: `已启用跨群共享上下文：「${srcLabel}」↔「${tgtLabel}」`,
+        detail: `共享会话 ${created.sessionId}（绝不触碰任何私聊）`,
+      });
       return {
         applied: true,
         kind: "cross_group_share",
@@ -2773,8 +3070,9 @@ export class WorldLiveController {
     const preview = frame.text.slice(0, 140) || "（控制指令）";
     const requestedBy = frame.senderLabel || frame.senderId;
 
+    let approval: WorldApprovalRecord;
     if (kind === "group_reopen") {
-      return this.deps.worldState.createApproval({
+      approval = this.deps.worldState.createApproval({
         kind: "group_reopen",
         title: "单群重开会话授权",
         summary: `「${binding.chatLabel}」收到重开新会话请求：${preview}`,
@@ -2791,9 +3089,7 @@ export class WorldLiveController {
           eventId: frame.eventId,
         },
       });
-    }
-
-    if (kind === "cross_group_share") {
+    } else if (kind === "cross_group_share") {
       const otherGroupBindings = this.deps.worldState
         .listBindings()
         .filter((b) => b.enabled && b.chatKind === "group" && b.scopeKey !== binding.scopeKey);
@@ -2802,7 +3098,7 @@ export class WorldLiveController {
         otherGroupBindings.find((b) => b.platform === binding.platform && b.botId === binding.botId) ??
         otherGroupBindings[0];
 
-      return this.deps.worldState.createApproval({
+      approval = this.deps.worldState.createApproval({
         kind: "cross_group_share",
         title: "跨群共享会话授权",
         summary: `「${binding.chatLabel}」发起跨群共享请求：${preview}`,
@@ -2823,27 +3119,39 @@ export class WorldLiveController {
           eventId: frame.eventId,
         },
       });
+    } else {
+      approval = this.deps.worldState.createApproval({
+        kind: "file_send",
+        title: "外部群聊文件发送确认",
+        summary: `「${binding.chatLabel}」请求向外部群聊发送文件或资料：${preview}`,
+        impact: `批准后将向「${binding.chatLabel}」投递本次确认的文件或资料摘要；拒绝则不会向外部发送任何内容。`,
+        sourceScopeKey: binding.scopeKey,
+        targetScopeKey: binding.scopeKey,
+        sessionId: binding.sessionId,
+        requestedBy,
+        payload: {
+          bindingName: binding.name,
+          platform: binding.platform,
+          botId: binding.botId,
+          chatId: frame.chatId,
+          ...(frame.threadId ? { threadId: frame.threadId } : {}),
+          eventId: frame.eventId,
+          requestText: preview,
+        },
+      });
     }
 
-    return this.deps.worldState.createApproval({
-      kind: "file_send",
-      title: "外部群聊文件发送确认",
-      summary: `「${binding.chatLabel}」请求向外部群聊发送文件或资料：${preview}`,
-      impact: `批准后将向「${binding.chatLabel}」投递本次确认的文件或资料摘要；拒绝则不会向外部发送任何内容。`,
-      sourceScopeKey: binding.scopeKey,
-      targetScopeKey: binding.scopeKey,
+    this.recordActivity({
+      kind: "approval",
+      status: "warning",
+      platform: binding.platform,
+      scopeKey: binding.scopeKey,
+      chatLabel: binding.chatLabel,
       sessionId: binding.sessionId,
-      requestedBy,
-      payload: {
-        bindingName: binding.name,
-        platform: binding.platform,
-        botId: binding.botId,
-        chatId: frame.chatId,
-        ...(frame.threadId ? { threadId: frame.threadId } : {}),
-        eventId: frame.eventId,
-        requestText: preview,
-      },
+      summary: `触发本机审批：${approval.kindLabel}（${binding.chatLabel}）`,
+      detail: approval.summary,
     });
+    return approval;
   }
 
   // ---- Internal: Canonical External IM Envelope & Real Task Dispatch ----
@@ -2948,6 +3256,63 @@ export class WorldLiveController {
     record.updatedAt = new Date(this.now()).toISOString();
     if (extra?.receiptId) record.receiptId = extra.receiptId;
     if (extra?.chatLabel) record.chatLabel = extra.chatLabel;
+
+    if (
+      state === "blocked_target_changed" ||
+      state === "reply_expired" ||
+      state === "uncertain"
+    ) {
+      this.recordActivity({
+        kind: "delivery",
+        status: state === "uncertain" ? "error" : "warning",
+        platform: record.platform,
+        scopeKey: record.scopeKey,
+        chatLabel: record.chatLabel,
+        sessionId: record.sessionId,
+        summary: `「${record.chatLabel}」投递状态：${DELIVERY_STATE_LABELS[state]}`,
+        detail: reason,
+      });
+    }
+  }
+
+  private safeActivityPreview(text: string): string | undefined {
+    const trimmed = text.trim();
+    if (!trimmed) return undefined;
+    if (isSensitiveOrControlText(trimmed)) return "（已隐藏敏感或控制消息）";
+    return redactDiagnosticSecrets(trimmed.slice(0, 100));
+  }
+
+  private recordActivity(
+    input: {
+      kind: WorldActivityKind;
+      status: WorldActivityEntry["status"];
+      platform?: WorldPlatform;
+      scopeKey?: string;
+      chatLabel?: string;
+      sessionId?: string;
+      summary: string;
+      detail?: string;
+      at?: string;
+    },
+    knownSecrets: readonly string[] = [],
+  ): WorldActivityEntry {
+    const entry: WorldActivityEntry = {
+      id: `act_${this.now().toString(36)}_${randomUUID().slice(0, 6)}`,
+      kind: input.kind,
+      status: input.status,
+      ...(input.platform ? { platform: input.platform } : {}),
+      ...(input.scopeKey ? { scopeKey: input.scopeKey } : {}),
+      ...(input.chatLabel ? { chatLabel: redactDiagnosticSecrets(input.chatLabel, knownSecrets) } : {}),
+      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      summary: redactDiagnosticSecrets(input.summary, knownSecrets),
+      ...(input.detail ? { detail: redactDiagnosticSecrets(input.detail, knownSecrets) } : {}),
+      at: input.at ?? new Date(this.now()).toISOString(),
+    };
+    this.activityLog.unshift(entry);
+    if (this.activityLog.length > MAX_ACTIVITY_ENTRIES) {
+      this.activityLog.length = MAX_ACTIVITY_ENTRIES;
+    }
+    return entry;
   }
 
   private isBindingStillOnSession(bindingName: string, sessionId: string): WorldBindingRecord | null {
@@ -3277,6 +3642,18 @@ export class WorldLiveController {
     }
     this.outboundCount += 1;
     this.lastEventAt = receipt.deliveredAt;
+
+    this.recordActivity({
+      kind: "outbound",
+      status: "ok",
+      platform: binding.platform,
+      scopeKey: binding.scopeKey,
+      chatLabel: binding.chatLabel,
+      sessionId: binding.sessionId,
+      summary: `已向 ${PLATFORM_LABELS[binding.platform]}「${binding.chatLabel}」送达回复`,
+      ...(this.safeActivityPreview(text) ? { detail: this.safeActivityPreview(text) } : {}),
+      at: receipt.deliveredAt,
+    });
 
     // Persist outbound reply into opt-in local message history if retained for this scope.
     if (this.deps.messagingHistory.getPolicy(binding.scopeKey).retain) {
