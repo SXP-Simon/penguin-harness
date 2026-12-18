@@ -53,6 +53,8 @@ export interface TitleGeneratorDeps {
 
 /** Host-side parameters for one title-generation request. */
 export interface TitleRequest {
+  /** A validated local label for a previously untitled Session. Never generate from this input. */
+  initialTitle?: string;
   /** The user input this run started from: its first words become the immediate fallback title. */
   fallbackText: string;
   /** Material override (the main session passes its input text, a subagent the prompt that spawned it — assistant material stays empty either way, so the request never waits on model output); defaults to the material self-collected by the core Session. */
@@ -125,6 +127,14 @@ export class TitleGenerator implements TitleNotifier {
   private prepare(ctx: UsageContext, req: TitleRequest): boolean {
     const row = this.deps.sessions.findById(ctx.sessionId);
     if (!row) return false;
+    if (req.initialTitle !== undefined) {
+      if (row.title === null) {
+        this.deps.sessions.updateTitleIfNull(ctx.sessionId, req.initialTitle);
+        if (this.deps.sessions.findById(ctx.sessionId)?.title === req.initialTitle)
+          this.notify(ctx, req.initialTitle, req.notifyOn);
+      }
+      return false;
+    }
     if (row.title !== null) {
       // Only the fallback this generator wrote is still replaceable; anything else
       // (manual rename, pre-restart title) is final.
@@ -205,6 +215,9 @@ export class TitleGenerator implements TitleNotifier {
    */
   private persist(ctx: UsageContext, title: string, notifyOn: string | undefined): void {
     this.deps.sessions.updateTitle(ctx.sessionId, title);
+    this.notify(ctx, title, notifyOn);
+  }
+  private notify(ctx: UsageContext, title: string, notifyOn: string | undefined) {
     const event: SessionTitleEvent = { type: "session_title", sessionId: ctx.sessionId, title };
     this.deps.channels.get(notifyOn ?? ctx.sessionId).publish(event, "server_event");
     this.deps.notifyProjectUsers?.(ctx.projectId, event);

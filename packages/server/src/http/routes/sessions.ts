@@ -1248,6 +1248,13 @@ export function sessionsRoutes(deps: SessionsRouteDeps): Hono<AppEnv> {
     body.input = staged.value;
     const goal = parseGoalField(body);
     const promptHooks = parsePromptHooks(body);
+    const initialTitle =
+      body.initialTitle === undefined ? undefined : sessionTitle(body.initialTitle);
+    if (
+      initialTitle !== undefined &&
+      (goal || body.interrupt === true || body.steerIfBusy === true || body.queueIfBusy === true)
+    )
+      throw badRequest("initialTitle requires a direct Task.");
     // A goal's round 1 is the goal plugin's protocol; a switch's text behind it would contradict
     // it (and ride none of the later rounds).
     if (goal && promptHooks.length > 0) {
@@ -1330,6 +1337,7 @@ export function sessionsRoutes(deps: SessionsRouteDeps): Hono<AppEnv> {
       if (driver !== null && !steerIfBusy) deps.drivers?.note(row.sessionId, driver);
       // 202: the Task executes on the server, decoupled from the SSE connection; sessionId is the current actual id (the new id after self-heal).
       const { sessionId, queued, steered } = await deps.manager.startTask(row.sessionId, input, {
+        ...(initialTitle === undefined ? {} : { initialTitle }),
         queueIfBusy,
         interrupt,
         steerIfBusy,

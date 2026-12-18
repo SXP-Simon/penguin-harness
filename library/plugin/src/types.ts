@@ -794,6 +794,8 @@ export interface QuickStartItem {
 
 export interface TaskCreateRequest {
   input: TaskInputPart[];
+  /** For direct tasks, use a local title only if unset. No automatic title request for this input. */
+  initialTitle?: string;
   /**
    * Queue instead of 409 when a Task/compaction is already in progress: the input is held
    * server-side and auto-starts as an ordinary next task once the session returns to idle
