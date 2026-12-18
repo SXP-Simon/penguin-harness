@@ -153,6 +153,8 @@ try {
     "delivery.checked",
     "setup.guide",
     "diagnostics",
+    "capability.catalog",
+    "prompt.examples",
   ]) {
     assert.ok(statusRes.json.worldFeatures.includes(feat), `missing world feature: ${feat}`);
   }
@@ -598,6 +600,59 @@ try {
   const boundNode = ovAfterBind.json.scopes.find((s) => s.scopeKey === discoveredScopeKey);
   assert.ok(boundNode && !boundNode.discovered, "Discovered group must transition to bound after POST /bindings");
   console.log("PASS Round 4 setupGuides + 5-stage diagnostic (redacted) + first-message auto-discovery");
+
+  // 3e. Round 5: Capability Discovery matrix + Live Activity Feed + One-Click Cross-Group Share Approval & Split Independent
+  const ovR5 = await api.request("/api/world/overview");
+  assert.equal(ovR5.status, 200);
+  const qqAlphaNode = ovR5.json.scopes.find((s) => s.scopeKey === qqScope);
+  assert.ok(qqAlphaNode?.capabilityMatrix?.length >= 4, "Expected dynamic capabilityMatrix on QQ scope");
+  assert.ok(qqAlphaNode?.promptExamples?.length >= 4, "Expected natural-language promptExamples on QQ scope");
+  assert.ok(qqAlphaNode?.isolation?.mode, "Expected isolation metadata on QQ scope");
+
+  // Request cross-group share between qqScope and qqScopeBeta via one-click API -> approve -> verify both are shared!
+  const reqShare = await api.request(`/api/world/scopes/${encodeURIComponent(qqScope)}/request-share`, {
+    method: "POST",
+    body: { targetScopeKey: qqScopeBeta },
+  });
+  assert.equal(reqShare.status, 201, `request-share failed: ${JSON.stringify(reqShare.json)}`);
+  assert.equal(reqShare.json.approval?.kind, "cross_group_share");
+
+  const shareResolved = await api.request(
+    `/api/world/approvals/${encodeURIComponent(reqShare.json.approval.id)}/resolve`,
+    {
+      method: "POST",
+      body: { decision: "approve", viewVersion: 1, interactionId: "ix_r5_share_001" },
+    },
+  );
+  assert.equal(shareResolved.status, 200, `share approve failed: ${JSON.stringify(shareResolved.json)}`);
+  assert.ok(shareResolved.json.effect?.newSessionId, "Expected new shared session on approve");
+
+  const ovShared = await api.request("/api/world/overview");
+  const alphaShared = ovShared.json.scopes.find((s) => s.scopeKey === qqScope);
+  const betaShared = ovShared.json.scopes.find((s) => s.scopeKey === qqScopeBeta);
+  assert.equal(alphaShared?.isolation?.mode, "shared", `Expected alpha shared: ${JSON.stringify(alphaShared?.isolation)}`);
+  assert.equal(betaShared?.isolation?.mode, "shared", `Expected beta shared: ${JSON.stringify(betaShared?.isolation)}`);
+
+  // Split qqScope back to an independent isolated session via one-click API!
+  const splitRes = await api.request(`/api/world/scopes/${encodeURIComponent(qqScope)}/split-independent`, {
+    method: "POST",
+    body: {},
+  });
+  assert.equal(splitRes.status, 200, `split-independent failed: ${JSON.stringify(splitRes.json)}`);
+  assert.ok(
+    splitRes.json.newSessionId && splitRes.json.newSessionId !== shareResolved.json.effect.newSessionId,
+    "Expected fresh independent sessionId after split",
+  );
+  const ovSplit = await api.request("/api/world/overview");
+  const alphaSplit = ovSplit.json.scopes.find((s) => s.scopeKey === qqScope);
+  assert.equal(alphaSplit?.isolation?.mode, "independent", `Expected alpha independent after split: ${JSON.stringify(alphaSplit?.isolation)}`);
+
+  // Verify live activity feed captured real events with zero secret leakage
+  const actRes = await api.request("/api/world/runtime/activity?limit=30");
+  assert.equal(actRes.status, 200);
+  assert.ok(actRes.json.count >= 5, `Expected >=5 live activity entries, got ${actRes.json.count}`);
+  assert.ok(!JSON.stringify(actRes.json).includes(fakeSecret), "Activity feed MUST NOT leak secret");
+  console.log("PASS Round 5 capabilityMatrix + cross-group share -> split-independent + activity feed:", actRes.json.count, "events");
 
   // Verify the Session trace stored on disk is parseable as a native External IM Envelope!
   const qqHistSession = await api.request(`/api/sessions/${encodeURIComponent(qqSession)}/history`);
