@@ -99,7 +99,11 @@ function createTestHarness(opts: {
     text: string;
     sessionId?: string;
     markdown?: boolean;
+    replyToMessageId?: string;
   }> = [];
+  const handoverCalls: Array<Record<string, unknown>> = [];
+  const onboardCalls: Array<Record<string, unknown>> = [];
+  const claimOwnerCalls: Array<Record<string, unknown>> = [];
 
   const controller: WorldAgentToolsController = {
     status() {
@@ -244,7 +248,7 @@ function createTestHarness(opts: {
           reason: "未找到已启用的挂载规则，无法主动发送消息。",
         };
       }
-      if (binding.back !== "send") {
+      if (binding.back !== "send" && !args.replyToMessageId) {
         return {
           ok: false,
           code: "proactive_send_disabled",
@@ -464,6 +468,114 @@ function createTestHarness(opts: {
         reason: `已执行平台动作「${args.action}」。`,
       };
     },
+    handoverScope(args) {
+      handoverCalls.push(args as unknown as Record<string, unknown>);
+      if (args.action === "release" || args.release) {
+        const existing = worldState.listBindings().find((b) => b.scopeKey === args.scopeKey);
+        if (existing) worldState.deleteBinding(existing.name);
+        return {
+          ok: true,
+          action: "release",
+          scopeKey: args.scopeKey,
+          removedBindingName: existing?.name,
+          fallbackSessionId: "sess_router_default",
+          summary: `已释放直通绑定并回落到 Router`,
+        };
+      }
+      const created = worldState.upsertBinding({
+        name: `pt-${Date.now().toString(36)}`,
+        scopeKey: args.scopeKey,
+        sessionId: args.sessionId ?? "sess_worker_auto",
+        botId: args.scopeKey.split("/")[1] || "default",
+        platform: (args.scopeKey.split("/")[0] || "github") as WorldPlatform,
+        chatKind: "group",
+        chatLabel: args.title ?? "Worker PR",
+        on: args.on ?? "all",
+        back: args.back ?? "reply",
+        retainHistory: args.retainHistory ?? false,
+        enabled: true,
+      });
+      return {
+        ok: true,
+        action: "handover",
+        scopeKey: args.scopeKey,
+        isPassThrough: true,
+        binding: { ...created, isPassThrough: true },
+        summary: `已直通接管至 ${created.sessionId}`,
+      };
+    },
+
+    getAuthStatus() {
+      onboardCalls.push({ action: "status" });
+      return {
+        accounts: worldState.listAccounts().map((a) => ({
+          name: a.name,
+          platform: a.platform,
+          platformLabel: a.platform,
+          botId: a.botId,
+          botLabel: a.botLabel,
+          enabled: a.enabled,
+          hasCredentials: true,
+          connected: a.enabled,
+          transportState: a.enabled ? "connected" : "disconnected",
+          controllerCount: 0,
+          sessionGranularity: a.sessionGranularity ?? "per_channel",
+        })),
+        pendingOwnerClaims: [],
+        securityNotice: "严禁在聊天框或第三方 IM 中粘贴明文 Token、AppSecret 或 PEM 私钥。",
+      };
+    },
+
+    startAuthFlow(platform) {
+      onboardCalls.push({ action: "start", platform });
+      return {
+        platform,
+        platformLabel: platform,
+        kind: platform === "wechat" || platform === "qq" ? "qr_scan" : platform === "github" ? "app_key" : "credential_input",
+        title: `接入 ${platform}`,
+        summary: `按标准安全流程接入 ${platform}`,
+        steps: ["在安全输入卡或本机 CLI 录入凭据"],
+        cliCommand: `penguin world --server http://127.0.0.1:7369 auth set ${platform} --token <BOT_TOKEN>`,
+        qrSupported: platform === "wechat" || platform === "qq",
+        fields: [{ key: "token", label: "Bot Token", required: true, secret: true }],
+        securityNotice: "严禁在聊天框或第三方 IM 粘贴明文密钥。",
+      };
+    },
+
+    listPendingOwnerClaims() {
+      claimOwnerCalls.push({ action: "list" });
+      return [
+        {
+          platform: "telegram",
+          platformLabel: "Telegram",
+          botId: "tg_bot_2",
+          accountName: "acc_tg",
+          botLabel: "Telegram 播报员",
+          senderId: "u_first_hi",
+          senderLabel: "Simon",
+          scopeKey: "telegram/tg_bot_2/private/u_first_hi",
+          chatKind: "private",
+          chatLabel: "Simon 私聊",
+          firstMessagePreview: "你好",
+          messageCount: 1,
+          lastSeenAt: "2026-12-19T10:00:00Z",
+        },
+      ];
+    },
+
+    claimFirstOwner(args) {
+      claimOwnerCalls.push({ action: "claim", ...args });
+      return {
+        ok: true,
+        accountName: "acc_tg",
+        controller: {
+          senderId: args.senderId,
+          ...(args.label ? { label: args.label } : {}),
+          grantedAt: "2026-12-19T10:01:00Z",
+        },
+        summary: `已将 ${args.label ?? args.senderId} 设为可信主人`,
+      };
+    },
   };
 
   const providerId = `test.world.${Math.random().toString(36).slice(2, 10)}`;
@@ -485,7 +597,17 @@ function createTestHarness(opts: {
     void env.dispose();
   });
 
-  return { worldState, messagingHistory, controller, env, unregister, proactiveCalls };
+  return {
+    worldState,
+    messagingHistory,
+    controller,
+    env,
+    unregister,
+    proactiveCalls,
+    handoverCalls,
+    onboardCalls,
+    claimOwnerCalls,
+  };
 }
 
 function seedWorldFixture(
@@ -626,6 +748,11 @@ describe("Host Tools Seam (packages/core) + World Agent Tools", () => {
       "world_send_message",
       "world_manage_binding",
       "world_call_action",
+      "world_guide",
+      "world_cursor",
+      "world_onboard",
+      "world_claim_owner",
+      "world_handover_scope",
     ]);
 
     // Permissions match exact read/write governance
@@ -637,6 +764,11 @@ describe("Host Tools Seam (packages/core) + World Agent Tools", () => {
     expect(env.toolPermission("world_send_message")).toBe("rw");
     expect(env.toolPermission("world_manage_binding")).toBe("rw");
     expect(env.toolPermission("world_call_action")).toBe("rw");
+    expect(env.toolPermission("world_guide")).toBe("r");
+    expect(env.toolPermission("world_cursor")).toBe("rw");
+    expect(env.toolPermission("world_onboard")).toBe("rw");
+    expect(env.toolPermission("world_claim_owner")).toBe("rw");
+    expect(env.toolPermission("world_handover_scope")).toBe("rw");
     expect(env.toolPermission("nonexistent_tool")).toBeUndefined();
 
     // Unregistering removes all tools immediately
@@ -1306,5 +1438,346 @@ describe("Host Tools Seam (packages/core) + World Agent Tools", () => {
     expect(w3.status).toBe("completed");
     expect(bashRuns).toBe(1);
     expect(writeRuns).toBe(1);
+  });
+
+  it("Round 15: world_guide returns all 5 canonical recipes, supports Chinese/English fuzzy topic matching, and is safe for untrusted_member under chat_only", async () => {
+    const activeTrigger = {
+      tier: "untrusted_member" as const,
+      platform: "qq" as WorldPlatform,
+      botId: "bot1",
+      scopeKey: "qq/bot1/group/grp1",
+      senderId: "u_guest",
+      startedAtMs: Date.now(),
+    };
+    const harness = createTestHarness({
+      sessionId: "sess_current",
+      getTriggerOrigin: () => activeTrigger,
+    });
+    cleanups.push(
+      registerHostToolGuard(
+        "test.r15.guide_guard",
+        createWorldHostToolGuard({
+          getActiveTriggerOrigin: () => activeTrigger,
+          getMemberToolPolicy: () => "chat_only",
+        }),
+      ),
+    );
+
+    const allRes = await runTool(harness.env, "world_guide", {});
+    expect(allRes.status).toBe("completed");
+    expect(allRes.parsed.ok).toBe(true);
+    expect(allRes.parsed.modelingDocPath).toBe("docs/world-product-modeling.md");
+    const allRecipes = allRes.parsed.recipes as Array<{ id: string; topic: string; title: string }>;
+    expect(allRecipes.map((r) => r.topic)).toEqual([
+      "onboarding",
+      "multi_group",
+      "group_timing",
+      "router_worker",
+      "cli_atoms",
+    ]);
+
+    // Fuzzy Chinese & English matching
+    const multiRes = await runTool(harness.env, "world_guide", { topic: "多群" });
+    expect((multiRes.parsed.recipes as Array<{ topic: string }>).map((r) => r.topic)).toEqual([
+      "multi_group",
+    ]);
+    const ownerRes = await runTool(harness.env, "world_guide", { topic: "认主" });
+    expect((ownerRes.parsed.recipes as Array<{ topic: string }>).map((r) => r.topic)).toEqual([
+      "onboarding",
+    ]);
+    const silentRes = await runTool(harness.env, "world_guide", { topic: "沉默" });
+    expect((silentRes.parsed.recipes as Array<{ topic: string }>).map((r) => r.topic)).toEqual([
+      "group_timing",
+    ]);
+    const routerRes = await runTool(harness.env, "world_guide", { topic: "router" });
+    expect((routerRes.parsed.recipes as Array<{ topic: string }>).map((r) => r.topic)).toEqual([
+      "router_worker",
+    ]);
+  });
+
+  it("Round 15: world_cursor supports set/get/list/rm and hard-denies set/rm for untrusted_member (tool + HostToolGuard)", async () => {
+    let activeTrigger: {
+      tier: "local_desktop" | "trusted_controller" | "untrusted_member";
+      platform?: WorldPlatform;
+      botId?: string;
+      scopeKey?: string;
+      senderId?: string;
+      startedAtMs: number;
+    } = { tier: "local_desktop", startedAtMs: Date.now() };
+    const harness = createTestHarness({
+      sessionId: "sess_current",
+      getTriggerOrigin: () => activeTrigger,
+    });
+    seedWorldFixture(harness.worldState, harness.messagingHistory);
+
+    const scopeKey = "telegram/tg_bot_2/group/-1001001";
+    const setRes = await runTool(harness.env, "world_cursor", {
+      action: "set",
+      consumer: "digest-worker",
+      scopeKey,
+      cursorSeq: 12,
+      metadata: { note: "checked" },
+    });
+    expect(setRes.parsed.ok).toBe(true);
+    expect((setRes.parsed.cursor as { cursorSeq: number }).cursorSeq).toBe(12);
+
+    const getRes = await runTool(harness.env, "world_cursor", {
+      action: "get",
+      consumer: "digest-worker",
+      scopeKey,
+    });
+    expect(getRes.parsed.ok).toBe(true);
+    expect(getRes.parsed.found).toBe(true);
+    expect((getRes.parsed.cursor as { cursorSeq: number }).cursorSeq).toBe(12);
+
+    const listRes = await runTool(harness.env, "world_cursor", {
+      action: "list",
+      consumer: "digest-worker",
+    });
+    expect(listRes.parsed.ok).toBe(true);
+    expect(listRes.parsed.count).toBe(1);
+
+    // Untrusted member: get & list allowed, set & rm hard-denied!
+    activeTrigger = {
+      tier: "untrusted_member",
+      platform: "telegram",
+      botId: "tg_bot_2",
+      scopeKey,
+      senderId: "u_stranger",
+      startedAtMs: Date.now(),
+    };
+    const guestGet = await runTool(harness.env, "world_cursor", {
+      action: "get",
+      consumer: "digest-worker",
+      scopeKey,
+    });
+    expect(guestGet.parsed.ok).toBe(true);
+
+    const guestSet = await runTool(harness.env, "world_cursor", {
+      action: "set",
+      consumer: "digest-worker",
+      scopeKey,
+      cursorSeq: 999,
+    });
+    expect(guestSet.parsed.ok).toBe(false);
+    expect(guestSet.parsed.code).toBe("untrusted_member_denied");
+    expect(harness.worldState.getCursor("digest-worker", scopeKey)?.cursorSeq).toBe(12);
+
+    const guestRm = await runTool(harness.env, "world_cursor", {
+      action: "rm",
+      consumer: "digest-worker",
+      scopeKey,
+    });
+    expect(guestRm.parsed.ok).toBe(false);
+    expect(guestRm.parsed.code).toBe("untrusted_member_denied");
+
+    // HostToolGuard also allows get/list and blocks set/rm for untrusted_member
+    cleanups.push(
+      registerHostToolGuard(
+        "test.r15.cursor_guard",
+        createWorldHostToolGuard({
+          getActiveTriggerOrigin: () => activeTrigger,
+          getMemberToolPolicy: () => "chat_only",
+        }),
+      ),
+    );
+    const guardedGet = await runTool(harness.env, "world_cursor", {
+      action: "get",
+      consumer: "digest-worker",
+      scopeKey,
+    });
+    expect(guardedGet.status).toBe("completed");
+    expect(guardedGet.parsed.ok).toBe(true);
+
+    const guardedSetRecs: AmspRecord[] = [];
+    for await (const rec of harness.env.executeTool({
+      toolCall: toolCall({
+        name: "world_cursor",
+        arguments: JSON.stringify({ action: "set", consumer: "digest-worker", scopeKey, cursorSeq: 88 }),
+        toolCallId: "tc_cursor_guard_block",
+      }),
+    })) {
+      guardedSetRecs.push(rec);
+    }
+    expect((guardedSetRecs.at(-1)!.payload as { status: string }).status).toBe("fatal");
+
+    // Trusted controller CAN delete cursor
+    activeTrigger = { tier: "trusted_controller", senderId: "u_owner", startedAtMs: Date.now() };
+    const rmRes = await runTool(harness.env, "world_cursor", {
+      action: "rm",
+      consumer: "digest-worker",
+      scopeKey,
+    });
+    expect(rmRes.parsed.ok).toBe(true);
+    expect(rmRes.parsed.removed).toBe(true);
+    expect(harness.worldState.getCursor("digest-worker", scopeKey)).toBeNull();
+  });
+
+  it("Round 15: world_onboard & world_handover_scope allow local_desktop/trusted_controller and hard-deny untrusted_member; world_claim_owner strictly requires local_desktop ONLY", async () => {
+    let activeTrigger: {
+      tier: "local_desktop" | "trusted_controller" | "untrusted_member";
+      platform?: WorldPlatform;
+      botId?: string;
+      scopeKey?: string;
+      senderId?: string;
+      startedAtMs: number;
+    } = { tier: "untrusted_member", senderId: "u_stranger", startedAtMs: Date.now() };
+
+    const harness = createTestHarness({
+      sessionId: "sess_current",
+      getTriggerOrigin: () => activeTrigger,
+    });
+    seedWorldFixture(harness.worldState, harness.messagingHistory);
+
+    // 1. untrusted_member is hard-denied on world_onboard, world_claim_owner, and world_handover_scope
+    const denyOnboard = await runTool(harness.env, "world_onboard", { action: "status" });
+    expect(denyOnboard.parsed.ok).toBe(false);
+    expect(denyOnboard.parsed.code).toBe("untrusted_member_denied");
+
+    const denyClaimGuest = await runTool(harness.env, "world_claim_owner", {
+      action: "claim",
+      platform: "telegram",
+      botId: "tg_bot_2",
+      senderId: "u_stranger",
+    });
+    expect(denyClaimGuest.parsed.ok).toBe(false);
+    expect(denyClaimGuest.parsed.code).toBe("local_desktop_only");
+
+    const denyHandover = await runTool(harness.env, "world_handover_scope", {
+      action: "handover",
+      scopeKey: "github/12345/repo/octocat/penguin/pr/43",
+      sessionId: "sess_worker_43",
+    });
+    expect(denyHandover.parsed.ok).toBe(false);
+    expect(denyHandover.parsed.code).toBe("untrusted_member_denied");
+
+    // 2. trusted_controller CAN use world_onboard & world_handover_scope,
+    //    but is STILL STRICTLY BLOCKED from world_claim_owner (local_desktop ONLY!)
+    activeTrigger = { tier: "trusted_controller", senderId: "u_owner_dm", startedAtMs: Date.now() };
+
+    const onboardStatus = await runTool(harness.env, "world_onboard", { action: "status" });
+    expect(onboardStatus.parsed.ok).toBe(true);
+    expect(String(onboardStatus.parsed.securityNotice)).toContain("严禁");
+    expect(onboardStatus.rawOutput).not.toContain("SUPER_SECRET_FEISHU_99887766");
+    expect(onboardStatus.rawOutput).not.toContain("AAH_TOP_SECRET_BOT_TOKEN_DO_NOT_LEAK");
+
+    const onboardStart = await runTool(harness.env, "world_onboard", {
+      action: "start",
+      platform: "telegram",
+    });
+    expect(onboardStart.parsed.ok).toBe(true);
+    expect((onboardStart.parsed.challenge as { platform: string }).platform).toBe("telegram");
+    expect(String(onboardStart.parsed.securityNotice)).toContain("严禁");
+
+    const handoverOk = await runTool(harness.env, "world_handover_scope", {
+      action: "handover",
+      scopeKey: "github/12345/repo/octocat/penguin/pr/43",
+      sessionId: "sess_worker_43",
+      title: "Fix PR 43",
+    });
+    expect(handoverOk.parsed.ok).toBe(true);
+    expect(handoverOk.parsed.isPassThrough).toBe(true);
+    expect(harness.handoverCalls).toHaveLength(1);
+
+    const releaseOk = await runTool(harness.env, "world_handover_scope", {
+      action: "release",
+      scopeKey: "github/12345/repo/octocat/penguin/pr/43",
+    });
+    expect(releaseOk.parsed.ok).toBe(true);
+    expect(releaseOk.parsed.fallbackSessionId).toBe("sess_router_default");
+
+    // Even a trusted_controller from external DM CANNOT call world_claim_owner!
+    const denyClaimListDm = await runTool(harness.env, "world_claim_owner", { action: "list" });
+    expect(denyClaimListDm.parsed.ok).toBe(false);
+    expect(denyClaimListDm.parsed.code).toBe("local_desktop_only");
+    const denyClaimDm = await runTool(harness.env, "world_claim_owner", {
+      action: "claim",
+      platform: "telegram",
+      botId: "tg_bot_2",
+      senderId: "u_owner_dm",
+    });
+    expect(denyClaimDm.parsed.ok).toBe(false);
+    expect(denyClaimDm.parsed.code).toBe("local_desktop_only");
+    expect(harness.claimOwnerCalls).toHaveLength(0);
+
+    // 3. local_desktop CAN list and claim first owner!
+    activeTrigger = { tier: "local_desktop", startedAtMs: Date.now() };
+    const claimList = await runTool(harness.env, "world_claim_owner", { action: "list" });
+    expect(claimList.parsed.ok).toBe(true);
+    expect(claimList.parsed.count).toBe(1);
+
+    const claimOk = await runTool(harness.env, "world_claim_owner", {
+      action: "claim",
+      platform: "telegram",
+      botId: "tg_bot_2",
+      senderId: "u_first_hi",
+      label: "Simon",
+      bindPrivateChat: true,
+    });
+    expect(claimOk.parsed.ok).toBe(true);
+    expect(harness.claimOwnerCalls).toHaveLength(2);
+  });
+
+  it("Round 15: world_read_history supports sinceSeq/beforeSeq + latestSeq and world_send_message supports replyToMessageId", async () => {
+    const harness = createTestHarness({ sessionId: "sess_current" });
+    seedWorldFixture(harness.worldState, harness.messagingHistory);
+
+    const scopeKey = "telegram/tg_bot_2/group/-1001001";
+    const nowMs = Date.now();
+    harness.messagingHistory.append({
+      scopeKey,
+      eventId: "ev_3",
+      platform: "telegram",
+      senderId: "u_bob",
+      senderLabel: "Bob",
+      direction: "inbound",
+      body: "第三条消息：检查日志",
+      createdAtMs: nowMs,
+    });
+
+    // Full read returns latestSeq
+    const full = await runTool(harness.env, "world_read_history", { scopeKey, limit: 10 });
+    expect(full.parsed.ok).toBe(true);
+    const fullMsgs = full.parsed.messages as Array<{ id: number; eventId: string }>;
+    expect(fullMsgs).toHaveLength(3);
+    const latestSeq = full.parsed.latestSeq as number;
+    expect(latestSeq).toBe(fullMsgs[2]!.id);
+
+    // Incremental read with sinceSeq returns strictly newer messages in ascending order
+    const inc = await runTool(harness.env, "world_read_history", {
+      scopeKey,
+      sinceSeq: fullMsgs[0]!.id,
+      limit: 10,
+    });
+    expect(inc.parsed.ok).toBe(true);
+    expect(inc.parsed.latestSeq).toBe(latestSeq);
+    const incMsgs = inc.parsed.messages as Array<{ eventId: string }>;
+    expect(incMsgs.map((m) => m.eventId)).toEqual(["ev_2", "ev_3"]);
+
+    // Backward read with beforeSeq returns strictly older messages
+    const prev = await runTool(harness.env, "world_read_history", {
+      scopeKey,
+      beforeSeq: fullMsgs[2]!.id,
+      limit: 10,
+    });
+    expect(prev.parsed.ok).toBe(true);
+    const prevMsgs = prev.parsed.messages as Array<{ eventId: string }>;
+    expect(prevMsgs.map((m) => m.eventId)).toEqual(["ev_1", "ev_2"]);
+
+    // world_send_message passes replyToMessageId even on a back="off" / back="reply" scope
+    harness.worldState.patchBinding("bind_feishu_main", { back: "off" });
+    const replyRes = await runTool(harness.env, "world_send_message", {
+      scopeKey: "feishu/cli_bot_1/group/oc_main",
+      text: "针对 3 分钟前问题的显式原路回复",
+      replyToMessageId: "om_q_42",
+    });
+    expect(replyRes.parsed.ok).toBe(true);
+    expect(replyRes.parsed.replyToMessageId).toBe("om_q_42");
+    expect(harness.proactiveCalls.at(-1)).toEqual({
+      scopeKey: "feishu/cli_bot_1/group/oc_main",
+      text: "针对 3 分钟前问题的显式原路回复",
+      sessionId: "sess_current",
+      replyToMessageId: "om_q_42",
+    });
   });
 });

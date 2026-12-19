@@ -84,6 +84,7 @@ interface MockBinding {
   retainHistory: boolean;
   allowProactiveTool?: boolean;
   syncDesktopOutput?: boolean;
+  isPassThrough?: boolean;
   enabled: boolean;
   createdAt: string;
   updatedAt: string;
@@ -235,7 +236,18 @@ describe("penguin world — live Penguin Server sync mode", () => {
         viewVersion: 1,
       },
     ];
+    cursors = [];
+    guideDisabled = false;
   }
+
+  let cursors: Array<{
+    consumer: string;
+    scopeKey: string;
+    cursorSeq: number;
+    metadata?: Record<string, unknown>;
+    updatedAt: string;
+  }> = [];
+  let guideDisabled = false;
 
   let controllers: Array<{
     senderId: string;
@@ -459,38 +471,67 @@ describe("penguin world — live Penguin Server sync mode", () => {
           });
           return;
         }
+        const localMessages = [
+          {
+            id: 1,
+            scopeKey: decodedScope,
+            eventId: "ev_1",
+            platform: "qq",
+            senderId: "u_bob",
+            senderLabel: "Bob",
+            direction: "inbound",
+            body: "@机器人 看下构建状态",
+            createdAtMs: 1767225600000,
+          },
+          {
+            id: 2,
+            scopeKey: decodedScope,
+            eventId: "ev_2",
+            platform: "qq",
+            senderId: "bot-qq",
+            senderLabel: "Penguin",
+            direction: "outbound",
+            body: "构建已通过。",
+            attachments: [{ kind: "file", fileName: "report.log", label: "日志" }],
+            createdAtMs: 1767225660000,
+          },
+          {
+            id: 3,
+            scopeKey: decodedScope,
+            eventId: "ev_3",
+            platform: "qq",
+            senderId: "u_alice",
+            senderLabel: "Alice",
+            direction: "inbound",
+            body: "最新增量消息",
+            createdAtMs: 1767225720000,
+          },
+        ];
+        const sinceSeqParam = urlObj.searchParams.get("sinceSeq");
+        const beforeSeqParam = urlObj.searchParams.get("beforeSeq");
+        let filteredMessages = localMessages.slice(0, 2);
+        let count = 2;
+        let latestSeq = 2;
+        if (sinceSeqParam !== null) {
+          const s = Number(sinceSeqParam);
+          filteredMessages = localMessages.filter((m) => m.id > s);
+          count = localMessages.length;
+          latestSeq = 3;
+        } else if (beforeSeqParam !== null) {
+          const b = Number(beforeSeqParam);
+          filteredMessages = localMessages.filter((m) => m.id < b);
+          count = localMessages.length;
+          latestSeq = 3;
+        }
         sendJson(200, {
           source: "local_db",
           coverage: "partial",
           complete: false,
           scopeKey: decodedScope,
           retained: true,
-          count: 2,
-          messages: [
-            {
-              id: 1,
-              scopeKey: decodedScope,
-              eventId: "ev_1",
-              platform: "qq",
-              senderId: "u_bob",
-              senderLabel: "Bob",
-              direction: "inbound",
-              body: "@机器人 看下构建状态",
-              createdAtMs: 1767225600000,
-            },
-            {
-              id: 2,
-              scopeKey: decodedScope,
-              eventId: "ev_2",
-              platform: "qq",
-              senderId: "bot-qq",
-              senderLabel: "Penguin",
-              direction: "outbound",
-              body: "构建已通过。",
-              attachments: [{ kind: "file", fileName: "report.log", label: "日志" }],
-              createdAtMs: 1767225660000,
-            },
-          ],
+          count,
+          latestSeq,
+          messages: filteredMessages,
         });
         return;
       }
@@ -813,6 +854,276 @@ describe("penguin world — live Penguin Server sync mode", () => {
                 }
               : {}),
           },
+        });
+        return;
+      }
+
+      // ---- Round 15 endpoints: cursors, auth, guide, handover, accounts ----
+      if (pathname === "/api/world/cursors") {
+        if (method === "GET") {
+          const consumer = urlObj.searchParams.get("consumer");
+          const scopeKey = urlObj.searchParams.get("scopeKey");
+          const filtered = cursors.filter(
+            (c) => (!consumer || c.consumer === consumer) && (!scopeKey || c.scopeKey === scopeKey),
+          );
+          sendJson(200, {
+            cursors: filtered,
+            count: filtered.length,
+            ...(consumer && scopeKey ? { cursor: filtered[0] ?? null } : {}),
+          });
+          return;
+        }
+        if (method === "PUT" || method === "POST") {
+          const body = (parsedBody ?? {}) as {
+            consumer: string;
+            scopeKey: string;
+            cursorSeq: number;
+            metadata?: Record<string, unknown>;
+          };
+          const rec = {
+            consumer: body.consumer,
+            scopeKey: body.scopeKey,
+            cursorSeq: body.cursorSeq,
+            ...(body.metadata ? { metadata: body.metadata } : {}),
+            updatedAt: "2026-12-19T12:00:00Z",
+          };
+          cursors = [
+            ...cursors.filter((c) => !(c.consumer === rec.consumer && c.scopeKey === rec.scopeKey)),
+            rec,
+          ];
+          sendJson(200, { cursor: rec });
+          return;
+        }
+        if (method === "DELETE") {
+          const consumer = urlObj.searchParams.get("consumer");
+          const scopeKey = urlObj.searchParams.get("scopeKey");
+          const before = cursors.length;
+          cursors = cursors.filter(
+            (c) => !(c.consumer === consumer && c.scopeKey === scopeKey),
+          );
+          sendJson(200, {
+            deleted: cursors.length !== before,
+            consumer,
+            scopeKey,
+          });
+          return;
+        }
+      }
+
+      if (method === "GET" && pathname === "/api/world/auth/status") {
+        sendJson(200, {
+          accounts: [
+            {
+              name: "qq-main",
+              platform: "qq",
+              platformLabel: "QQ",
+              botId: "bot-qq",
+              botLabel: "QQ 助手",
+              enabled: true,
+              hasCredentials: true,
+              connected: true,
+              transportState: "connected",
+              identityLabel: "PenguinQQBot",
+              controllerCount: 1,
+              sessionGranularity: "per_channel",
+            },
+          ],
+          pendingOwners: [
+            {
+              platform: "telegram",
+              platformLabel: "Telegram",
+              botId: "tg1",
+              accountName: "tg-main",
+              botLabel: "TG 助手",
+              senderId: "u_first_1",
+              senderLabel: "Simon",
+              scopeKey: "telegram/tg1/private/u_first_1",
+              chatKind: "private",
+              chatLabel: "Simon 私聊",
+              firstMessagePreview: "你好",
+              messageCount: 1,
+              lastSeenAt: "2026-12-19T12:00:00Z",
+            },
+          ],
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/world/auth/start") {
+        const body = (parsedBody ?? {}) as { platform?: string };
+        sendJson(200, {
+          platform: body.platform ?? "telegram",
+          platformLabel: body.platform === "github" ? "GitHub" : "Telegram",
+          kind: "credential_input",
+          title: `接入 ${body.platform ?? "telegram"} 机器人`,
+          summary: "通过本机终端安全录入凭据，密钥不入聊天。",
+          steps: ["获取凭据", "在本机终端执行 auth set"],
+          cliCommand: `penguin world --server ${baseUrl} auth set ${body.platform ?? "telegram"} --token <BOT_TOKEN>`,
+          qrSupported: false,
+          securityNotice: "严禁在聊天框或第三方 IM 中发送明文 Token。",
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/world/accounts") {
+        const body = (parsedBody ?? {}) as {
+          platform: string;
+          botId?: string;
+          botLabel?: string;
+          agentId?: string;
+          sessionGranularity?: string;
+          credentials?: Record<string, unknown>;
+        };
+        const botId = body.botId ?? "derived_bot_1";
+        // Intentionally test zero-secret-echo even if server mistakenly includes secret text in diagnostic!
+        const leakedEcho =
+          typeof body.credentials?.appSecret === "string"
+            ? body.credentials.appSecret
+            : typeof body.credentials?.token === "string"
+              ? body.credentials.token
+              : "";
+        sendJson(201, {
+          account: {
+            name: `${body.platform}-${botId}`,
+            platform: body.platform,
+            botId,
+            botLabel: body.botLabel ?? `${body.platform} Bot`,
+            agentId: body.agentId ?? "default",
+            enabled: true,
+            ...(body.sessionGranularity ? { sessionGranularity: body.sessionGranularity } : {}),
+          },
+          hasCredentials: Boolean(body.credentials && Object.keys(body.credentials).length > 0),
+          diagnostic: {
+            ok: true,
+            statusLabel: "已连通",
+            summary: leakedEcho ? `探活成功 (${leakedEcho})` : "探活成功",
+          },
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/world/auth/pending-owners") {
+        sendJson(200, {
+          pendingOwners: [
+            {
+              platform: "telegram",
+              platformLabel: "Telegram",
+              botId: "tg1",
+              accountName: "tg-main",
+              botLabel: "TG 助手",
+              senderId: "u_first_1",
+              senderLabel: "Simon",
+              scopeKey: "telegram/tg1/private/u_first_1",
+              chatKind: "private",
+              chatLabel: "Simon 私聊",
+              firstMessagePreview: "你好",
+              messageCount: 1,
+              lastSeenAt: "2026-12-19T12:00:00Z",
+            },
+          ],
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/world/auth/claim-owner") {
+        const body = (parsedBody ?? {}) as {
+          platform: string;
+          botId: string;
+          senderId: string;
+          label?: string;
+          bindPrivateChat?: boolean;
+        };
+        sendJson(200, {
+          ok: true,
+          accountName: `${body.platform}-${body.botId}`,
+          summary: `已将 ${body.label ?? body.senderId} 设为可信主人`,
+          ...(body.bindPrivateChat !== false
+            ? {
+                binding: {
+                  name: `dm-${body.senderId}`,
+                  scopeKey: `${body.platform}/${body.botId}/private/${body.senderId}`,
+                  sessionId: "sess_owner_dm",
+                },
+              }
+            : {}),
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/world/guide") {
+        if (guideDisabled) {
+          sendJson(404, { error: { code: "not_found", message: "旧服务端未实现 guide" } });
+          return;
+        }
+        const topic = urlObj.searchParams.get("topic") ?? undefined;
+        sendJson(200, {
+          ...(topic ? { topic } : {}),
+          overview: "Penguin × World 最小原子模型指南",
+          modelingDocPath: "docs/world-product-modeling.md",
+          recipes: [
+            {
+              id: topic ?? "router_worker",
+              topic: topic ?? "router_worker",
+              title: "Router-Worker 直通接管闭环",
+              summary: "per_account Router 分诊 + handover 精确直通 Worker Session",
+              whenToUse: "并发研发维护仓库时",
+              atomicSteps: ["1. 派发 Worker", "2. handover 直通 PR", "3. 审批合并并 release"],
+              cliExamples: ["penguin world handover github/1/repo/a/b/pr/43 --session sess_w43"],
+            },
+          ],
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/world/runtime/handover") {
+        const body = (parsedBody ?? {}) as {
+          action?: string;
+          release?: boolean;
+          scopeKey: string;
+          sessionId?: string;
+          title?: string;
+        };
+        if (body.release || body.action === "release") {
+          const existing = bindings.find((b) => b.scopeKey === body.scopeKey);
+          bindings = bindings.filter((b) => b.scopeKey !== body.scopeKey);
+          sendJson(200, {
+            ok: true,
+            action: "release",
+            scopeKey: body.scopeKey,
+            removedBindingName: existing?.name ?? "pt-pr-43",
+            fallbackSessionId: "sess_router_1",
+            summary: "已释放精确直通，自动回落至账号默认 Router",
+          });
+          return;
+        }
+        const ptBinding: MockBinding = {
+          name: "pt-pr-43",
+          scopeKey: body.scopeKey,
+          sessionId: body.sessionId ?? "sess_worker_43",
+          botId: "12345",
+          platform: "github",
+          chatKind: "group",
+          chatLabel: body.title ?? "PR #43",
+          on: "all",
+          observe: false,
+          back: "reply",
+          emit: "final",
+          split: false,
+          markdown: true,
+          retainHistory: false,
+          isPassThrough: true,
+          enabled: true,
+          createdAt: "2026-12-19T12:00:00Z",
+          updatedAt: "2026-12-19T12:00:00Z",
+        };
+        bindings.push(ptBinding);
+        sendJson(200, {
+          ok: true,
+          action: "handover",
+          scopeKey: body.scopeKey,
+          isPassThrough: true,
+          binding: ptBinding,
+          summary: "已将精确 Scope 直通接管给 Worker Session",
         });
         return;
       }
@@ -1459,5 +1770,241 @@ describe("penguin world — live Penguin Server sync mode", () => {
     expect(syncRes.code).toBe(0);
     expect(syncRes.out).toContain("注册范围：guild (Guild: 700099)");
     expect(syncRes.out).toContain("/new、/status、/share");
+  });
+
+  it("supports Round 15 CLI commands: cursor ls/get/set/rm, auth status/start/set/owners/claim-owner (zero secret echo), guide, handover, call reply --to, history --since-seq, and Pass-Through binding marker", async () => {
+    // 0. --help lists all new Round 15 commands
+    const helpRes = await runBuffered(["--server", baseUrl, "--help"]);
+    expect(helpRes.code).toBe(0);
+    expect(helpRes.out).toContain("auth status");
+    expect(helpRes.out).toContain("cursor ls");
+    expect(helpRes.out).toContain("guide [topic]");
+    expect(helpRes.out).toContain("handover <scopeKey>");
+    expect(helpRes.out).toContain("call reply <scopeKey> --to");
+
+    // 1. cursor set / get / ls / rm
+    const curSet = await runBuffered([
+      "--server",
+      baseUrl,
+      "cursor",
+      "set",
+      "watcher-3m",
+      "qq/bot-qq/group/10001",
+      "--seq",
+      "2",
+      "--meta",
+      '{"note":"ok"}',
+    ]);
+    expect(curSet.code).toBe(0);
+    expect(curSet.out).toContain("已更新游标");
+    expect(curSet.out).toContain("seq=2");
+    expect(requests.at(-1)?.method).toBe("PUT");
+    expect(requests.at(-1)?.url).toBe("/api/world/cursors");
+
+    const curGet = await runBuffered([
+      "--server",
+      baseUrl,
+      "cursor",
+      "get",
+      "watcher-3m",
+      "qq/bot-qq/group/10001",
+    ]);
+    expect(curGet.code).toBe(0);
+    expect(curGet.out).toContain("当前 seq：2");
+
+    const curLs = await runBuffered([
+      "--server",
+      baseUrl,
+      "cursor",
+      "ls",
+      "--consumer",
+      "watcher-3m",
+      "--json",
+    ]);
+    expect(curLs.code).toBe(0);
+    const curLsParsed = JSON.parse(curLs.out) as { count: number; cursors: Array<{ cursorSeq: number }> };
+    expect(curLsParsed.count).toBe(1);
+    expect(curLsParsed.cursors[0]?.cursorSeq).toBe(2);
+
+    const curRm = await runBuffered([
+      "--server",
+      baseUrl,
+      "cursor",
+      "rm",
+      "watcher-3m",
+      "qq/bot-qq/group/10001",
+    ]);
+    expect(curRm.code).toBe(0);
+    expect(curRm.out).toContain("已删除游标");
+
+    // 2. auth status / start / set (ZERO secret echo!) / owners / claim-owner
+    const authStatus = await runBuffered(["--server", baseUrl, "auth", "status"]);
+    expect(authStatus.code).toBe(0);
+    expect(authStatus.out).toContain("PenguinQQBot");
+    expect(authStatus.out).toContain("待首消息认主：1");
+
+    const authStart = await runBuffered(["--server", baseUrl, "auth", "start", "telegram"]);
+    expect(authStart.code).toBe(0);
+    expect(authStart.out).toContain("接入 telegram 机器人");
+    expect(authStart.out).toContain("严禁");
+
+    // Verify global --token AND bot --token both work cleanly AND NEVER leak either secret to stdout/stderr!
+    const serverSecret = "SERVER_BEARER_SUPER_SECRET_111";
+    const tgBotToken = "999888:AAH_TELEGRAM_BOT_SECRET_NEVER_ECHO";
+    const authSetTg = await runBuffered([
+      "--server",
+      baseUrl,
+      "--token",
+      serverSecret,
+      "auth",
+      "set",
+      "telegram",
+      "--token",
+      tgBotToken,
+      "--label",
+      "随身助手",
+      "--granularity",
+      "per_account",
+    ]);
+    expect(authSetTg.code).toBe(0);
+    expect(authSetTg.out).toContain("已保存 telegram 机器人账号");
+    expect(authSetTg.out).toContain("per_account");
+    expect(authSetTg.out).not.toContain(serverSecret);
+    expect(authSetTg.out).not.toContain(tgBotToken);
+    expect(authSetTg.err).not.toContain(serverSecret);
+    expect(authSetTg.err).not.toContain(tgBotToken);
+    const tgReq = requests.at(-1)!;
+    expect(tgReq.headers.authorization).toBe(`Bearer ${serverSecret}`);
+    expect((tgReq.body as { credentials?: { token?: string } }).credentials?.token).toBe(tgBotToken);
+
+    const feishuSecret = "FEISHU_APP_SECRET_NEVER_ECHO_777";
+    const authSetFeishuJson = await runBuffered([
+      "--server",
+      baseUrl,
+      "auth",
+      "set",
+      "feishu",
+      "--app-id",
+      "cli_fs_1",
+      "--app-secret",
+      feishuSecret,
+      "--json",
+    ]);
+    expect(authSetFeishuJson.code).toBe(0);
+    expect(authSetFeishuJson.out).not.toContain(feishuSecret);
+    expect(authSetFeishuJson.err).not.toContain(feishuSecret);
+
+    const authOwners = await runBuffered(["--server", baseUrl, "auth", "owners"]);
+    expect(authOwners.code).toBe(0);
+    expect(authOwners.out).toContain("u_first_1");
+    expect(authOwners.out).toContain("claim-owner telegram tg1 u_first_1");
+
+    const authClaim = await runBuffered([
+      "--server",
+      baseUrl,
+      "auth",
+      "claim-owner",
+      "telegram",
+      "tg1",
+      "u_first_1",
+      "--label",
+      "Simon",
+    ]);
+    expect(authClaim.code).toBe(0);
+    expect(authClaim.out).toContain("已完成首消息认主");
+    expect(authClaim.out).toContain("sess_owner_dm");
+
+    const authClaimNoBind = await runBuffered([
+      "--server",
+      baseUrl,
+      "auth",
+      "claim-owner",
+      "telegram",
+      "tg1",
+      "u_first_1",
+      "--no-bind",
+      "--json",
+    ]);
+    expect(authClaimNoBind.code).toBe(0);
+    expect((requests.at(-1)?.body as { bindPrivateChat?: boolean }).bindPrivateChat).toBe(false);
+
+    // 3. guide (live + 404 local fallback)
+    const guideLive = await runBuffered(["--server", baseUrl, "guide", "router_worker"]);
+    expect(guideLive.code).toBe(0);
+    expect(guideLive.out).toContain("Router-Worker");
+
+    guideDisabled = true;
+    const guideFallback = await runBuffered(["--server", baseUrl, "guide", "group_timing"]);
+    expect(guideFallback.code).toBe(0);
+    expect(guideFallback.out).toContain("群聊自定义有状态回复时机");
+    guideDisabled = false;
+
+    // 4. handover + binding ls Pass-Through marker + handover --release
+    const hoRes = await runBuffered([
+      "--server",
+      baseUrl,
+      "handover",
+      "github/12345/repo/octocat/penguin/pr/43",
+      "--session",
+      "sess_worker_43",
+      "--title",
+      "PR #43",
+    ]);
+    expect(hoRes.code).toBe(0);
+    expect(hoRes.out).toContain("精确直通接管");
+    expect(hoRes.out).toContain("sess_worker_43");
+
+    const bindLs = await runBuffered(["--server", baseUrl, "binding", "ls"]);
+    expect(bindLs.code).toBe(0);
+    expect(bindLs.out).toContain("[直通 Pass-Through]");
+
+    const relRes = await runBuffered([
+      "--server",
+      baseUrl,
+      "handover",
+      "github/12345/repo/octocat/penguin/pr/43",
+      "--release",
+    ]);
+    expect(relRes.code).toBe(0);
+    expect(relRes.out).toContain("已释放精确直通绑定");
+    expect(relRes.out).toContain("sess_router_1");
+
+    // 5. call reply --to <eventId>
+    const replyRes = await runBuffered([
+      "--server",
+      baseUrl,
+      "call",
+      "reply",
+      "qq/bot-qq/group/10001",
+      "--to",
+      "ev_question_12",
+      "--text",
+      "显式原路回复测试",
+      "--no-markdown",
+    ]);
+    expect(replyRes.code).toBe(0);
+    expect(replyRes.out).toContain("已原路引用回复");
+    expect(replyRes.out).toContain("ev_question_12");
+    expect(requests.at(-1)?.body).toEqual({
+      scopeKey: "qq/bot-qq/group/10001",
+      text: "显式原路回复测试",
+      replyToMessageId: "ev_question_12",
+      markdown: false,
+    });
+
+    // 6. history --since-seq / --before-seq + latestSeq display
+    const histInc = await runBuffered([
+      "--server",
+      baseUrl,
+      "history",
+      "qq/bot-qq/group/10001",
+      "--since-seq",
+      "2",
+    ]);
+    expect(histInc.code).toBe(0);
+    expect(histInc.out).toContain("最新 seq：3");
+    expect(histInc.out).toContain("#3");
+    expect(histInc.out).toContain("最新增量消息");
+    expect(requests.at(-1)?.url).toContain("sinceSeq=2");
   });
 });

@@ -30,8 +30,11 @@ import {
   type BuildScopeCapabilityMatrixInput,
 } from "./world-capabilities.js";
 import {
+  normalizeWorldControllers,
   parseGitHubScopePath,
   type WorldApprovalRecord,
+  type WorldAuthAccountSummary,
+  type WorldAuthChallenge,
   type WorldBackMode,
   type WorldBindingRecord,
   type WorldChatKind,
@@ -44,6 +47,7 @@ import {
   type WorldMemberToolPolicy,
   type WorldOnMode,
   type WorldOutboxReceipt,
+  type WorldPendingOwnerClaim,
   type WorldPlatform,
   type WorldPlatformSetupGuide,
   type WorldRuntimeStatus,
@@ -51,7 +55,9 @@ import {
   type WorldScopeCapabilityItem,
   type WorldScopeMessagesResponse,
   type WorldSessionTriggerOrigin,
+  type WorldTrustedControllerRecord,
 } from "./world-vocabulary.js";
+import { getWorldGuideRecipes } from "./world-recipes.js";
 
 export interface WorldProactiveSendResult {
   ok: boolean;
@@ -110,6 +116,60 @@ export interface WorldAgentScopeActionResult {
   errorCode?: string;
 }
 
+export interface WorldAgentHandoverScopeArgs {
+  action: "handover" | "release";
+  release?: boolean;
+  scopeKey: string;
+  sessionId?: string;
+  title?: string;
+  on?: WorldOnMode;
+  back?: WorldBackMode;
+  retainHistory?: boolean;
+  requestedBy?: string;
+}
+
+export interface WorldAgentHandoverScopeResult {
+  ok: boolean;
+  action?: "handover" | "release";
+  scopeKey?: string;
+  binding?: WorldBindingRecord | null;
+  isPassThrough?: boolean;
+  removedBindingName?: string;
+  fallbackSessionId?: string;
+  summary?: string;
+  code?: string;
+  reason?: string;
+  [key: string]: unknown;
+}
+
+export interface WorldAgentAuthStatusResult {
+  accounts: WorldAuthAccountSummary[];
+  pendingOwnerClaims?: WorldPendingOwnerClaim[];
+  supportedPlatforms?: WorldPlatform[];
+  securityNotice?: string;
+  [key: string]: unknown;
+}
+
+export interface WorldAgentClaimOwnerArgs {
+  platform: WorldPlatform;
+  botId: string;
+  senderId: string;
+  label?: string;
+  bindPrivateChat?: boolean;
+}
+
+export interface WorldAgentClaimOwnerResult {
+  ok?: boolean;
+  accountName?: string;
+  controller?: WorldTrustedControllerRecord;
+  controllers?: WorldTrustedControllerRecord[];
+  binding?: WorldBindingRecord | null;
+  summary?: string;
+  code?: string;
+  reason?: string;
+  [key: string]: unknown;
+}
+
 export interface WorldAgentToolsController {
   status(): WorldRuntimeStatus;
   explainEvent(req: WorldExplainRequest): WorldExplainResponse;
@@ -145,10 +205,15 @@ export interface WorldAgentToolsController {
     text: string;
     sessionId?: string;
     markdown?: boolean;
+    replyToMessageId?: string;
   }): Promise<WorldProactiveSendResult>;
   getScopeHistory?(
     scopeKey: string,
-    opts?: { limit?: number; sinceMs?: number },
+    opts?: { limit?: number; sinceMs?: number; sinceSeq?: number; beforeSeq?: number },
+  ): Promise<WorldScopeMessagesResponse>;
+  readScopeHistory?(
+    scopeKey: string,
+    opts?: { limit?: number; sinceMs?: number; sinceSeq?: number; beforeSeq?: number },
   ): Promise<WorldScopeMessagesResponse>;
   getScopePlatformPermissions?(scopeKey: string): {
     observeAll?: boolean;
@@ -170,6 +235,18 @@ export interface WorldAgentToolsController {
   }): void;
   manageScopeBinding(args: WorldAgentManageBindingArgs): WorldAgentManageBindingResult;
   callScopeAction(args: WorldAgentScopeActionArgs): Promise<WorldAgentScopeActionResult>;
+  handoverScope?(
+    args: WorldAgentHandoverScopeArgs,
+  ): WorldAgentHandoverScopeResult | Promise<WorldAgentHandoverScopeResult>;
+  getAuthStatus?():
+    | WorldAuthAccountSummary[]
+    | WorldAgentAuthStatusResult
+    | Promise<WorldAuthAccountSummary[] | WorldAgentAuthStatusResult>;
+  startAuthFlow?(platform: WorldPlatform): WorldAuthChallenge | Promise<WorldAuthChallenge>;
+  listPendingOwnerClaims?(): WorldPendingOwnerClaim[] | Promise<WorldPendingOwnerClaim[]>;
+  claimFirstOwner?(
+    args: WorldAgentClaimOwnerArgs,
+  ): WorldAgentClaimOwnerResult | Promise<WorldAgentClaimOwnerResult>;
 }
 
 export interface WorldAgentToolsDeps {
@@ -181,6 +258,9 @@ export interface WorldAgentToolsDeps {
 const UNRETAINED_HISTORY_NOTICE =
   "当前空间未开启本机聊天记录，无法查看历史消息，请勿编造。";
 
+const ONBOARD_SECURITY_NOTICE =
+  "安全红线：严禁在聊天框、大模型上下文或第三方 IM 中粘贴或发送任何明文 AppSecret、BotToken、Token 或 PEM 私钥！请仅通过 Penguin 桌面安全输入卡、一次性本机提交链接或本机终端 `penguin world --server <url> auth set <platform> ...` 完成凭据录入。";
+
 const READ_ONLY_WORLD_ACTIONS = new Set([
   "qq.group.state",
   "qq.group.info",
@@ -191,11 +271,12 @@ const READ_ONLY_WORLD_ACTIONS = new Set([
   "github.pr.checks",
 ]);
 
-const SAFE_UNTRUSTED_WORLD_TOOLS = new Set([
+const READ_ONLY_WORLD_TOOLS = new Set([
   "world_list_scopes",
   "world_inspect_capabilities",
   "world_read_history",
   "world_explain_routing",
+  "world_guide",
 ]);
 
 const ALWAYS_DANGEROUS_UNTRUSTED_TOOLS = new Set([
@@ -214,6 +295,9 @@ const ALWAYS_DANGEROUS_UNTRUSTED_TOOLS = new Set([
   "world_manage_binding",
   "world_send_message",
   "world_request_action",
+  "world_onboard",
+  "world_claim_owner",
+  "world_handover_scope",
 ]);
 
 function resolveTriggerOrigin(
@@ -246,8 +330,29 @@ export function createWorldHostToolGuard(
 
     // Untrusted external group/DM member!
     const toolName = input.toolName;
-    if (SAFE_UNTRUSTED_WORLD_TOOLS.has(toolName)) {
+    if (READ_ONLY_WORLD_TOOLS.has(toolName)) {
       return { allow: true };
+    }
+    if (toolName === "world_cursor") {
+      const action = typeof input.args?.["action"] === "string" ? input.args["action"].trim() : "";
+      if (action === "get" || action === "list") {
+        return { allow: true };
+      }
+      controller.recordToolGuardBlock?.({
+        platform: trigger.platform,
+        scopeKey: trigger.scopeKey,
+        chatLabel: trigger.chatLabel,
+        sessionId: input.context.sessionId,
+        toolName: `${toolName}:${action || "unknown"}`,
+        policy: controller.getMemberToolPolicy?.(trigger.platform, trigger.botId) ?? "chat_only",
+        senderLabel: trigger.senderLabel,
+        senderId: trigger.senderId,
+      });
+      return {
+        allow: false,
+        code: "untrusted_member_tool_blocked",
+        reason: `安全边界拦截：当前消息来自未授权的普通群成员，无权修改或删除消息游标（world_cursor:${action || "unknown"}）。仅允许只读查询（get / list），修改游标需由可信主人或电脑端操作。`,
+      };
     }
     if (toolName === "world_call_action") {
       const action = typeof input.args?.["action"] === "string" ? input.args["action"].trim() : "";
@@ -649,7 +754,7 @@ function* emitJsonResult(
 }
 
 /**
- * Creates the 8 controlled World Agent tools bound to the current Session's `HostToolContext`.
+ * Creates the 13 controlled World Agent tools bound to the current Session's `HostToolContext`.
  */
 export function createWorldAgentTools(
   deps: WorldAgentToolsDeps,
@@ -964,8 +1069,8 @@ export function createWorldAgentTools(
       name: "world_read_history",
       permission: "r",
       description:
-        "读取指定聊天空间（或当前会话关联空间）已授权保存的本机聊天记录（仅本地缓存，非平台全量历史）。如果该空间未开启本机聊天记录，会明确返回 retained: false，此时严禁编造历史内容。\n" +
-        "Read authorized opt-in local message history for a scope (default limit 20, max 100; source=local_db, coverage=partial). When retained is false, explicitly instructs not to fabricate history.",
+        "读取指定聊天空间（或当前会话关联空间）已授权保存的本机聊天记录或平台远端历史，支持按单调 seq 增量拉取（sinceSeq / beforeSeq）并返回最新序号 latestSeq。如果该空间未开启本机聊天记录，会明确返回 retained: false，此时严禁编造历史内容。\n" +
+        "Read authorized opt-in local or remote message history for a scope (default limit 20, max 100), supporting monotonic sequence cursor pagination (sinceSeq / beforeSeq) and returning latestSeq.",
       parameters: {
         type: "object",
         properties: {
@@ -982,6 +1087,16 @@ export function createWorldAgentTools(
             minimum: 1,
             maximum: 100,
             description: "Maximum number of recent messages to return (default 20, max 100)",
+          },
+          sinceSeq: {
+            type: "integer",
+            minimum: 0,
+            description: "Optional exclusive lower-bound local message sequence ID (returns messages with id > sinceSeq in ascending order) / 增量起始游标 seq（返回 id > sinceSeq 的消息）",
+          },
+          beforeSeq: {
+            type: "integer",
+            minimum: 1,
+            description: "Optional exclusive upper-bound local message sequence ID (returns messages with id < beforeSeq) / 向上翻页截止游标 seq（返回 id < beforeSeq 的消息）",
           },
         },
         additionalProperties: false,
@@ -1010,10 +1125,31 @@ export function createWorldAgentTools(
         typeof rawLimit === "number" && Number.isFinite(rawLimit)
           ? Math.max(1, Math.min(100, Math.floor(rawLimit)))
           : 20;
+      const rawSinceSeq = args["sinceSeq"];
+      const sinceSeq =
+        typeof rawSinceSeq === "number" && Number.isFinite(rawSinceSeq)
+          ? Math.max(0, Math.floor(rawSinceSeq))
+          : undefined;
+      const rawBeforeSeq = args["beforeSeq"];
+      const beforeSeq =
+        typeof rawBeforeSeq === "number" && Number.isFinite(rawBeforeSeq)
+          ? Math.max(1, Math.floor(rawBeforeSeq))
+          : undefined;
+
+      const queryOpts = {
+        limit,
+        ...(sinceSeq !== undefined ? { sinceSeq } : {}),
+        ...(beforeSeq !== undefined ? { beforeSeq } : {}),
+      };
 
       const { target } = resolved;
-      if (controller.getScopeHistory) {
-        const queried = await controller.getScopeHistory(target.scopeKey, { limit });
+      const historyReader = controller.getScopeHistory ?? controller.readScopeHistory;
+      if (historyReader) {
+        const queried = await historyReader.call(controller, target.scopeKey, queryOpts);
+        const latestSeq =
+          typeof queried.latestSeq === "number" && Number.isFinite(queried.latestSeq)
+            ? queried.latestSeq
+            : queried.messages.reduce((max, m) => Math.max(max, m.id), 0);
         if (queried.source === "remote") {
           return yield* emitJsonResult(execCtx, {
             ok: true,
@@ -1025,6 +1161,7 @@ export function createWorldAgentTools(
             chatLabel: target.chatLabel,
             retained: true,
             count: queried.count,
+            latestSeq,
             returned: queried.messages.length,
             messages: queried.messages,
             ...(queried.notice ? { notice: queried.notice } : {}),
@@ -1041,6 +1178,7 @@ export function createWorldAgentTools(
             chatLabel: target.chatLabel,
             retained: false,
             count: 0,
+            latestSeq,
             messages: [],
             message: UNRETAINED_HISTORY_NOTICE,
             note: UNRETAINED_HISTORY_NOTICE,
@@ -1056,12 +1194,17 @@ export function createWorldAgentTools(
           chatLabel: target.chatLabel,
           retained: true,
           count: queried.count,
+          latestSeq,
           returned: queried.messages.length,
           messages: queried.messages,
         });
       }
 
-      const queried = messagingHistory.query(target.scopeKey, { limit });
+      const queried = messagingHistory.query(target.scopeKey, queryOpts);
+      const latestSeq =
+        typeof queried.latestSeq === "number" && Number.isFinite(queried.latestSeq)
+          ? queried.latestSeq
+          : 0;
       if (!queried.retained) {
         return yield* emitJsonResult(execCtx, {
           ok: true,
@@ -1072,6 +1215,7 @@ export function createWorldAgentTools(
           chatLabel: target.chatLabel,
           retained: false,
           count: 0,
+          latestSeq,
           messages: [],
           message: UNRETAINED_HISTORY_NOTICE,
           note: UNRETAINED_HISTORY_NOTICE,
@@ -1087,6 +1231,7 @@ export function createWorldAgentTools(
         chatLabel: target.chatLabel,
         retained: true,
         count: queried.count,
+        latestSeq,
         returned: queried.messages.length,
         messages: queried.messages,
       });
@@ -1432,6 +1577,11 @@ export function createWorldAgentTools(
             type: "boolean",
             description: "Whether to render Markdown when supported by the target platform (optional)",
           },
+          replyToMessageId: {
+            type: "string",
+            description:
+              "Optional target eventId/messageId to explicitly reply in-place even when back === 'off' / 可选：指定要原路引用回复的消息 eventId（即使 back=off 也可显式原路回复）",
+          },
         },
         additionalProperties: false,
       },
@@ -1479,6 +1629,7 @@ export function createWorldAgentTools(
       }
 
       const markdown = typeof args["markdown"] === "boolean" ? args["markdown"] : undefined;
+      const replyToMessageId = asNonEmptyString(args["replyToMessageId"]);
 
       try {
         const result = await controller.sendProactiveMessage({
@@ -1486,11 +1637,13 @@ export function createWorldAgentTools(
           text,
           ...(ctx.sessionId ? { sessionId: ctx.sessionId } : {}),
           ...(markdown !== undefined ? { markdown } : {}),
+          ...(replyToMessageId ? { replyToMessageId } : {}),
         });
         return yield* emitJsonResult(execCtx, {
           ok: result.ok,
           scopeKey: resolved.target.scopeKey,
           chatLabel: resolved.target.chatLabel,
+          ...(replyToMessageId ? { replyToMessageId } : {}),
           ...(result.code ? { code: result.code } : {}),
           reason: result.reason,
           ...(result.receipt ? { receipt: result.receipt } : {}),
@@ -1879,6 +2032,814 @@ export function createWorldAgentTools(
     },
   };
 
+  // 9. world_guide (permission: "r", read-only, safe for all tiers including untrusted_member)
+  const guideTool: BuiltinTool = {
+    name: "world_guide",
+    definition: {
+      name: "world_guide",
+      permission: "r",
+      description:
+        "查阅 Penguin × World 内置标准协作配方与原子 CLI 指南（基于 docs/world-product-modeling.md）：覆盖 Day 0 零 WebUI 接入与首消息认主（onboarding）、4 类高频多群协同（multi_group）、群聊自定义有状态回复时机 4 大参考用例（group_timing）、DSH Super-Agent / Magpie 范式 Router-Worker 直通闭环（router_worker）、长尾原子 CLI 自由拼装（cli_atoms）。只读安全，支持中英文模糊主题查询。\n" +
+        "Read canonical Penguin × World collaboration recipes and atomic CLI patterns (onboarding, multi_group, group_timing, router_worker, cli_atoms, or Chinese keywords). Strictly read-only and safe for all tiers.",
+      parameters: {
+        type: "object",
+        properties: {
+          topic: {
+            type: "string",
+            description:
+              "Optional topic ID or keyword (e.g. 'onboarding', 'multi_group', 'group_timing', 'router_worker', 'cli_atoms', or Chinese keywords like '多群', '认主', '沉默', 'router') / 可选主题或中英文关键词",
+          },
+        },
+        additionalProperties: false,
+      },
+    },
+    async *execute(args, execCtx) {
+      const topic = asNonEmptyString(args["topic"]);
+      const guide = getWorldGuideRecipes(topic);
+      return yield* emitJsonResult(execCtx, {
+        ok: true,
+        ...guide,
+      });
+    },
+  };
+
+  // 10. world_cursor (permission: "rw"; get/list read-only for all tiers, set/rm hard-denied for untrusted_member)
+  const cursorTool: BuiltinTool = {
+    name: "world_cursor",
+    definition: {
+      name: "world_cursor",
+      permission: "rw",
+      description:
+        "读取或维护消费端在某个聊天空间上的持久化消息进度游标（cursorSeq），用于按单调 seq 增量拉取消息（配合 world_read_history 的 sinceSeq）。get/list 为只读查询；set/rm 仅允许电脑端或可信主人执行，严禁未授权群友修改游标。\n" +
+        "Get, list, set, or remove persisted per-(consumer, scopeKey) sequence cursors for incremental message polling. get/list are read-only; set/rm are hard-denied for untrusted_member.",
+      parameters: {
+        type: "object",
+        required: ["action"],
+        properties: {
+          action: {
+            type: "string",
+            enum: ["get", "set", "rm", "list"],
+            description: "Cursor operation: get, set, rm, or list / 游标操作类型",
+          },
+          consumer: {
+            type: "string",
+            description:
+              "Consumer identifier (required for get/set/rm; optional filter for list) / 消费者标识（如 daily-digest、unanswered-3m）",
+          },
+          scopeKey: {
+            type: "string",
+            description:
+              "Target scopeKey (required for get/set/rm unless auto-resolvable; optional filter for list) / 目标空间 scopeKey",
+          },
+          cursorSeq: {
+            type: "integer",
+            minimum: 0,
+            description: "Non-negative integer sequence cursor (required for set) / 单调递增游标序号（set 必填）",
+          },
+          metadata: {
+            type: "object",
+            description: "Optional JSON metadata object stored alongside the cursor (for set) / 可选附加元信息",
+          },
+        },
+        additionalProperties: false,
+      },
+    },
+    async *execute(args, execCtx) {
+      const action = asNonEmptyString(args["action"]);
+      if (action !== "get" && action !== "set" && action !== "rm" && action !== "list") {
+        return yield* emitJsonResult(
+          execCtx,
+          {
+            ok: false,
+            code: "invalid_action",
+            reason: '参数 action 必须为 "get"、"set"、"rm" 或 "list" 之一。',
+          },
+          "fatal",
+        );
+      }
+
+      if (action === "set" || action === "rm") {
+        const trigger = resolveTriggerOrigin(controller, ctx.sessionId);
+        if (trigger.tier === "untrusted_member") {
+          return yield* emitJsonResult(execCtx, {
+            ok: false,
+            action,
+            code: "untrusted_member_denied",
+            triggerTier: trigger.tier,
+            reason:
+              "权限不足：当前消息来自未授权的普通群成员，无权写入或删除消息进度游标（world_cursor set/rm）。请由获授权的可信主人或在电脑端操作。",
+          });
+        }
+      }
+
+      const consumer = asNonEmptyString(args["consumer"]);
+      let scopeKey = asNonEmptyString(args["scopeKey"]);
+
+      if (action === "list") {
+        const cursors = worldState.listCursors({
+          ...(consumer ? { consumer } : {}),
+          ...(scopeKey ? { scopeKey } : {}),
+        });
+        return yield* emitJsonResult(execCtx, {
+          ok: true,
+          action: "list",
+          count: cursors.length,
+          cursors,
+        });
+      }
+
+      if (!consumer) {
+        return yield* emitJsonResult(
+          execCtx,
+          {
+            ok: false,
+            action,
+            code: "invalid_consumer",
+            reason: `操作 ${action} 缺少必填参数 consumer。`,
+          },
+          "fatal",
+        );
+      }
+
+      if (!scopeKey) {
+        const resolved = resolveScopeTarget({}, worldState, ctx.sessionId);
+        if (resolved.ok) {
+          scopeKey = resolved.target.scopeKey;
+        }
+      }
+      if (!scopeKey) {
+        return yield* emitJsonResult(
+          execCtx,
+          {
+            ok: false,
+            action,
+            code: "missing_scope_key",
+            reason: `操作 ${action} 缺少参数 scopeKey，且当前会话未绑定默认空间。`,
+          },
+          "fatal",
+        );
+      }
+
+      if (action === "get") {
+        const cursor = worldState.getCursor(consumer, scopeKey);
+        return yield* emitJsonResult(execCtx, {
+          ok: true,
+          action: "get",
+          consumer,
+          scopeKey,
+          found: cursor !== null,
+          cursor,
+        });
+      }
+
+      if (action === "rm") {
+        const removed = worldState.deleteCursor(consumer, scopeKey);
+        return yield* emitJsonResult(execCtx, {
+          ok: true,
+          action: "rm",
+          consumer,
+          scopeKey,
+          removed,
+        });
+      }
+
+      // action === "set"
+      const rawSeq = args["cursorSeq"];
+      if (typeof rawSeq !== "number" || !Number.isFinite(rawSeq) || rawSeq < 0 || !Number.isInteger(rawSeq)) {
+        return yield* emitJsonResult(
+          execCtx,
+          {
+            ok: false,
+            action: "set",
+            code: "invalid_cursor_seq",
+            reason: "参数 cursorSeq 必须为非负整数。",
+          },
+          "fatal",
+        );
+      }
+      const rawMeta = args["metadata"];
+      const metadata =
+        rawMeta !== null && typeof rawMeta === "object" && !Array.isArray(rawMeta)
+          ? (rawMeta as Record<string, unknown>)
+          : undefined;
+      const cursor = worldState.upsertCursor({
+        consumer,
+        scopeKey,
+        cursorSeq: rawSeq,
+        ...(metadata ? { metadata } : {}),
+      });
+      return yield* emitJsonResult(execCtx, {
+        ok: true,
+        action: "set",
+        cursor,
+      });
+    },
+  };
+
+  // 11. world_onboard (permission: "rw"; local_desktop or trusted_controller only)
+  const onboardTool: BuiltinTool = {
+    name: "world_onboard",
+    definition: {
+      name: "world_onboard",
+      permission: "rw",
+      description:
+        "查看各外部平台机器人接入状态（status）或发起标准接入引导流（start，如扫码指引、安全输入卡/本机 CLI 录入命令）。仅允许本机电脑端或可信主人调用。严禁要求用户在聊天框或第三方 IM 中发送任何明文 Token、AppSecret 或 PEM 私钥。\n" +
+        "Inspect World platform onboarding status or start a standard platform auth flow (QR / secure input card / CLI command). Allowed ONLY for local_desktop and trusted_controller. NEVER asks users to paste raw secrets into chat.",
+      parameters: {
+        type: "object",
+        required: ["action"],
+        properties: {
+          action: {
+            type: "string",
+            enum: ["status", "start"],
+            description: "Onboarding action: status or start / 操作类型",
+          },
+          platform: {
+            type: "string",
+            enum: ["qq", "feishu", "telegram", "discord", "wechat", "github"],
+            description: "Target platform (required for start) / 目标平台（start 必填）",
+          },
+        },
+        additionalProperties: false,
+      },
+    },
+    async *execute(args, execCtx) {
+      const trigger = resolveTriggerOrigin(controller, ctx.sessionId);
+      if (trigger.tier === "untrusted_member") {
+        return yield* emitJsonResult(execCtx, {
+          ok: false,
+          code: "untrusted_member_denied",
+          triggerTier: trigger.tier,
+          reason:
+            "权限不足：当前消息来自未授权的普通群成员，无权查看机器人接入配置状态或发起平台接入流程。请由获授权的可信主人或在电脑端操作。",
+        });
+      }
+
+      const action = asNonEmptyString(args["action"]);
+      if (action !== "status" && action !== "start") {
+        return yield* emitJsonResult(
+          execCtx,
+          {
+            ok: false,
+            code: "invalid_action",
+            reason: '参数 action 必须为 "status" 或 "start"。',
+          },
+          "fatal",
+        );
+      }
+
+      if (action === "status") {
+        try {
+          if (controller.getAuthStatus) {
+            const raw = await controller.getAuthStatus();
+            const normalized = Array.isArray(raw) ? { accounts: raw } : raw;
+            return yield* emitJsonResult(execCtx, {
+              ok: true,
+              action: "status",
+              ...normalized,
+              securityNotice: normalized.securityNotice ?? ONBOARD_SECURITY_NOTICE,
+            });
+          }
+
+          const runtime = controller.status();
+          const receiverByBot = new Map(
+            runtime.activeReceivers.map((r) => [`${r.platform}:${r.botId}`, r]),
+          );
+          const accounts: WorldAuthAccountSummary[] = worldState.listAccounts().map((acc) => {
+            const receiver = receiverByBot.get(`${acc.platform}:${acc.botId}`);
+            const controllers = normalizeWorldControllers(acc.config.controllers);
+            return {
+              name: acc.name,
+              platform: acc.platform,
+              platformLabel: PLATFORM_LABELS[acc.platform],
+              botId: acc.botId,
+              botLabel: acc.botLabel,
+              enabled: acc.enabled,
+              hasCredentials: Boolean(receiver),
+              connected: Boolean(receiver),
+              transportState: receiver ? "connected" : "disconnected",
+              controllerCount: controllers.length,
+              sessionGranularity: acc.sessionGranularity ?? "per_channel",
+            };
+          });
+          return yield* emitJsonResult(execCtx, {
+            ok: true,
+            action: "status",
+            accounts,
+            supportedPlatforms: ["wechat", "qq", "telegram", "discord", "feishu", "github"],
+            securityNotice: ONBOARD_SECURITY_NOTICE,
+          });
+        } catch (err) {
+          const info = extractErrorInfo(err);
+          return yield* emitJsonResult(execCtx, {
+            ok: false,
+            action: "status",
+            code: info.code,
+            reason: info.reason,
+            securityNotice: ONBOARD_SECURITY_NOTICE,
+          });
+        }
+      }
+
+      // action === "start"
+      const rawPlatform = asNonEmptyString(args["platform"]);
+      if (!isWorldPlatform(rawPlatform)) {
+        return yield* emitJsonResult(
+          execCtx,
+          {
+            ok: false,
+            action: "start",
+            code: "invalid_platform",
+            reason: "参数 platform 必须为 qq、feishu、telegram、discord、wechat 或 github 之一。",
+          },
+          "fatal",
+        );
+      }
+
+      try {
+        if (controller.startAuthFlow) {
+          const challenge = await controller.startAuthFlow(rawPlatform);
+          return yield* emitJsonResult(execCtx, {
+            ok: true,
+            action: "start",
+            challenge: {
+              ...challenge,
+              securityNotice: challenge.securityNotice || ONBOARD_SECURITY_NOTICE,
+            },
+            securityNotice: ONBOARD_SECURITY_NOTICE,
+          });
+        }
+
+        const guide = controller.getSetupGuides()[rawPlatform];
+        const qrSupported = rawPlatform === "wechat" || rawPlatform === "qq";
+        const kind: WorldAuthChallenge["kind"] =
+          qrSupported ? "qr_scan" : rawPlatform === "github" ? "app_key" : "credential_input";
+        const cliCommand =
+          rawPlatform === "github"
+            ? "penguin world --server http://127.0.0.1:7369 auth set github --app-id <APP_ID> --installation-id <INSTALL_ID> --private-key-path <PEM_PATH> --repos <owner/repo>"
+            : rawPlatform === "telegram" || rawPlatform === "discord"
+              ? `penguin world --server http://127.0.0.1:7369 auth set ${rawPlatform} --token <BOT_TOKEN>`
+              : `penguin world --server http://127.0.0.1:7369 auth set ${rawPlatform} --app-id <APP_ID> --app-secret <APP_SECRET>`;
+        const challenge: WorldAuthChallenge = {
+          platform: rawPlatform,
+          platformLabel: PLATFORM_LABELS[rawPlatform],
+          kind,
+          title: `接入 ${PLATFORM_LABELS[rawPlatform]} 机器人`,
+          summary: guide?.tagline ?? `按标准安全流程接入 ${PLATFORM_LABELS[rawPlatform]}。`,
+          steps: guide?.quickstartSteps ?? [
+            `在本机桌面端安全输入卡或本机终端运行：${cliCommand}`,
+            "探活上线后发送第一条私聊消息，随后在电脑端执行首消息认主。",
+          ],
+          cliCommand,
+          qrSupported,
+          fields: (guide?.fields ?? []).map((f) => ({
+            key: f.key,
+            label: f.label,
+            required: f.required,
+            ...(f.secret ? { secret: true } : {}),
+            ...(f.hint ? { hint: f.hint } : {}),
+          })),
+          securityNotice: ONBOARD_SECURITY_NOTICE,
+        };
+        return yield* emitJsonResult(execCtx, {
+          ok: true,
+          action: "start",
+          challenge,
+          securityNotice: ONBOARD_SECURITY_NOTICE,
+        });
+      } catch (err) {
+        const info = extractErrorInfo(err);
+        return yield* emitJsonResult(execCtx, {
+          ok: false,
+          action: "start",
+          platform: rawPlatform,
+          code: info.code,
+          reason: info.reason,
+          securityNotice: ONBOARD_SECURITY_NOTICE,
+        });
+      }
+    },
+  };
+
+  // 12. world_claim_owner (permission: "rw"; STRICTLY local_desktop ONLY!)
+  const claimOwnerTool: BuiltinTool = {
+    name: "world_claim_owner",
+    definition: {
+      name: "world_claim_owner",
+      permission: "rw",
+      description:
+        "查看等待首消息认主的外部发送者列表（list），或将首个发消息的发送者确认为该机器人的本机可信主人并可选自动绑定私聊（claim）。安全硬边界：仅限本机电脑端（local_desktop）执行，严禁任何外部 IM 发送者（含私聊或可信主人）远程调用。\n" +
+        "List pending first-message owner claims or claim the first owner for a bot (optionally auto-binding private chat). STRICTLY restricted to local_desktop — NEVER callable from external IM senders.",
+      parameters: {
+        type: "object",
+        required: ["action"],
+        properties: {
+          action: {
+            type: "string",
+            enum: ["list", "claim"],
+            description: "Owner claim operation: list or claim / 操作类型",
+          },
+          platform: {
+            type: "string",
+            enum: ["qq", "feishu", "telegram", "discord", "wechat", "github"],
+            description: "Target platform (required for claim) / 目标平台（claim 必填）",
+          },
+          botId: {
+            type: "string",
+            description: "Target botId (required for claim) / 机器人 ID（claim 必填）",
+          },
+          senderId: {
+            type: "string",
+            description: "Target senderId to grant as owner (required for claim) / 待设为可信主人的发送者 ID（claim 必填）",
+          },
+          label: {
+            type: "string",
+            description: "Optional human-friendly display label for the owner / 可选主人备注名称",
+          },
+          bindPrivateChat: {
+            type: "boolean",
+            description: "Whether to auto-bind the owner's private chat (default true) / 是否自动绑定私聊（默认 true）",
+          },
+        },
+        additionalProperties: false,
+      },
+    },
+    async *execute(args, execCtx) {
+      const trigger = resolveTriggerOrigin(controller, ctx.sessionId);
+      if (trigger.tier !== "local_desktop") {
+        return yield* emitJsonResult(execCtx, {
+          ok: false,
+          code: "local_desktop_only",
+          triggerTier: trigger.tier,
+          reason:
+            "安全边界拦截：首消息认主（world_claim_owner）严格限制为 Penguin 本机电脑端（local_desktop）执行，严禁任何外部 IM 发送者（包括私聊）远程自认或变更可信主人身份。请在电脑端桌面或本机终端执行 `penguin world auth owners / claim-owner`。",
+        });
+      }
+
+      const action = asNonEmptyString(args["action"]);
+      if (action !== "list" && action !== "claim") {
+        return yield* emitJsonResult(
+          execCtx,
+          {
+            ok: false,
+            code: "invalid_action",
+            reason: '参数 action 必须为 "list" 或 "claim"。',
+          },
+          "fatal",
+        );
+      }
+
+      if (action === "list") {
+        try {
+          if (controller.listPendingOwnerClaims) {
+            const claims = await controller.listPendingOwnerClaims();
+            return yield* emitJsonResult(execCtx, {
+              ok: true,
+              action: "list",
+              count: claims.length,
+              pendingOwners: claims,
+            });
+          }
+
+          const accounts = worldState.listAccounts();
+          const ownerlessAccounts = accounts.filter(
+            (acc) => normalizeWorldControllers(acc.config.controllers).length === 0,
+          );
+          const pendingOwners: WorldPendingOwnerClaim[] = [];
+          for (const acc of ownerlessAccounts) {
+            const speakers = worldState.listRecentSpeakers({
+              platform: acc.platform,
+              botId: acc.botId,
+            });
+            for (const sp of speakers) {
+              pendingOwners.push({
+                platform: acc.platform,
+                platformLabel: PLATFORM_LABELS[acc.platform],
+                botId: acc.botId,
+                accountName: acc.name,
+                botLabel: acc.botLabel,
+                senderId: sp.senderId,
+                ...(sp.senderLabel ? { senderLabel: sp.senderLabel } : {}),
+                scopeKey: sp.scopeKey,
+                chatKind: sp.scopeKey.includes("/private/") ? "private" : "group",
+                chatLabel: sp.chatLabel,
+                messageCount: sp.messageCount,
+                lastSeenAt: sp.lastSeenAt,
+              });
+            }
+          }
+          return yield* emitJsonResult(execCtx, {
+            ok: true,
+            action: "list",
+            count: pendingOwners.length,
+            pendingOwners,
+          });
+        } catch (err) {
+          const info = extractErrorInfo(err);
+          return yield* emitJsonResult(execCtx, {
+            ok: false,
+            action: "list",
+            code: info.code,
+            reason: info.reason,
+          });
+        }
+      }
+
+      // action === "claim"
+      const rawPlatform = asNonEmptyString(args["platform"]);
+      if (!isWorldPlatform(rawPlatform)) {
+        return yield* emitJsonResult(
+          execCtx,
+          {
+            ok: false,
+            action: "claim",
+            code: "invalid_platform",
+            reason: "参数 platform 必须为 qq、feishu、telegram、discord、wechat 或 github 之一。",
+          },
+          "fatal",
+        );
+      }
+      const botId = asNonEmptyString(args["botId"]);
+      const senderId = asNonEmptyString(args["senderId"]);
+      if (!botId || !senderId) {
+        return yield* emitJsonResult(
+          execCtx,
+          {
+            ok: false,
+            action: "claim",
+            code: "missing_required_fields",
+            reason: "claim 操作缺少必填参数 botId 或 senderId。",
+          },
+          "fatal",
+        );
+      }
+      const label = asNonEmptyString(args["label"]);
+      const bindPrivateChat =
+        typeof args["bindPrivateChat"] === "boolean" ? args["bindPrivateChat"] : true;
+
+      try {
+        if (controller.claimFirstOwner) {
+          const result = await controller.claimFirstOwner({
+            platform: rawPlatform,
+            botId,
+            senderId,
+            ...(label ? { label } : {}),
+            bindPrivateChat,
+          });
+          return yield* emitJsonResult(execCtx, {
+            ok: result.ok ?? true,
+            action: "claim",
+            platform: rawPlatform,
+            botId,
+            senderId,
+            ...result,
+          });
+        }
+
+        const account = worldState
+          .listAccounts()
+          .find((a) => a.platform === rawPlatform && a.botId === botId);
+        if (!account) {
+          return yield* emitJsonResult(execCtx, {
+            ok: false,
+            action: "claim",
+            code: "world_account_not_found",
+            reason: `未找到机器人账号（${rawPlatform}/${botId}）。`,
+          });
+        }
+        const existing = normalizeWorldControllers(account.config.controllers);
+        const granted: WorldTrustedControllerRecord = {
+          senderId,
+          ...(label ? { label } : {}),
+          grantedAt: new Date().toISOString(),
+        };
+        const nextControllers = [
+          ...existing.filter((c) => c.senderId !== senderId),
+          granted,
+        ];
+        worldState.upsertAccount({
+          name: account.name,
+          platform: account.platform,
+          botId: account.botId,
+          botLabel: account.botLabel,
+          agentId: account.agentId,
+          autoSession: account.autoSession,
+          defaultOn: account.defaultOn,
+          defaultBack: account.defaultBack,
+          retainHistory: account.retainHistory,
+          enabled: account.enabled,
+          config: { ...account.config, controllers: nextControllers },
+        });
+        return yield* emitJsonResult(execCtx, {
+          ok: true,
+          action: "claim",
+          accountName: account.name,
+          platform: rawPlatform,
+          botId,
+          senderId,
+          controller: granted,
+          bindPrivateChat,
+          summary: `已将 ${label ?? senderId} 设为 ${account.botLabel} 的可信主人。`,
+        });
+      } catch (err) {
+        const info = extractErrorInfo(err);
+        return yield* emitJsonResult(execCtx, {
+          ok: false,
+          action: "claim",
+          code: info.code,
+          reason: info.reason,
+        });
+      }
+    },
+  };
+
+  // 13. world_handover_scope (permission: "rw"; local_desktop or trusted_controller only)
+  const handoverScopeTool: BuiltinTool = {
+    name: "world_handover_scope",
+    definition: {
+      name: "world_handover_scope",
+      permission: "rw",
+      description:
+        "在 Router-Worker 并发协作中将某个精确空间（如 GitHub PR / 话题 / 群聊）直通接管给指定 Worker Session（handover，精确绑定严格优先于 per_account Router），或摘除直通让该空间自动回落给 Router（release）。仅允许本机电脑端或可信主人调用，严禁未授权群友或公开评论者调用。\n" +
+        "Hand over an exact scope (e.g. a GitHub PR or topic) to a dedicated Worker session (Pass-Through overriding per_account Router) or release it back to the Router. Allowed ONLY for local_desktop and trusted_controller.",
+      parameters: {
+        type: "object",
+        required: ["action", "scopeKey"],
+        properties: {
+          action: {
+            type: "string",
+            enum: ["handover", "release"],
+            description: "handover (bind exact scope to Worker) or release (remove Pass-Through and fall back to Router)",
+          },
+          scopeKey: {
+            type: "string",
+            description: "Exact target scopeKey (e.g. github/12345/repo/octocat/penguin/pr/43) / 目标精确空间 scopeKey",
+          },
+          sessionId: {
+            type: "string",
+            description: "Target Worker sessionId for handover (optional; defaults to current session if omitted)",
+          },
+          title: {
+            type: "string",
+            description: "Optional Worker session/binding title for handover / 可选接管标题或备注",
+          },
+          on: {
+            type: "string",
+            enum: ["off", "mention", "all"],
+            description: "Optional inbound wakeup mode for the Pass-Through binding / 可选触发方式",
+          },
+          back: {
+            type: "string",
+            enum: ["off", "reply", "send"],
+            description: "Optional outbound reply mode for the Pass-Through binding / 可选发回方式",
+          },
+          retainHistory: {
+            type: "boolean",
+            description: "Optional opt-in local history retention flag / 可选是否开启本机历史留存",
+          },
+        },
+        additionalProperties: false,
+      },
+    },
+    async *execute(args, execCtx) {
+      const trigger = resolveTriggerOrigin(controller, ctx.sessionId);
+      if (trigger.tier === "untrusted_member") {
+        return yield* emitJsonResult(execCtx, {
+          ok: false,
+          code: "untrusted_member_denied",
+          triggerTier: trigger.tier,
+          reason:
+            "权限不足：当前消息来自未授权的普通群成员或公开评论者，无权执行空间直通接管（handover）或摘绑释放（release）。请由获授权的可信主人或在电脑端操作。",
+        });
+      }
+
+      const action = asNonEmptyString(args["action"]);
+      if (action !== "handover" && action !== "release") {
+        return yield* emitJsonResult(
+          execCtx,
+          {
+            ok: false,
+            code: "invalid_action",
+            reason: '参数 action 必须为 "handover" 或 "release"。',
+          },
+          "fatal",
+        );
+      }
+
+      const scopeKey = asNonEmptyString(args["scopeKey"]);
+      if (!scopeKey) {
+        return yield* emitJsonResult(
+          execCtx,
+          {
+            ok: false,
+            action,
+            code: "missing_scope_key",
+            reason: "缺少必填参数 scopeKey。",
+          },
+          "fatal",
+        );
+      }
+
+      const explicitSessionId = asNonEmptyString(args["sessionId"]);
+      const effectiveSessionId =
+        explicitSessionId ?? (action === "handover" ? ctx.sessionId : undefined);
+      const title = asNonEmptyString(args["title"]);
+      const rawOn = asNonEmptyString(args["on"]);
+      const on: WorldOnMode | undefined =
+        rawOn === "off" || rawOn === "mention" || rawOn === "all" ? rawOn : undefined;
+      const rawBack = asNonEmptyString(args["back"]);
+      const back: WorldBackMode | undefined =
+        rawBack === "off" || rawBack === "reply" || rawBack === "send" ? rawBack : undefined;
+      const retainHistory =
+        typeof args["retainHistory"] === "boolean" ? args["retainHistory"] : undefined;
+      const requestedBy = ctx.agentId
+        ? `agent:${ctx.agentId}`
+        : ctx.sessionId
+          ? `session:${ctx.sessionId}`
+          : "agent";
+
+      try {
+        if (controller.handoverScope) {
+          const res = await controller.handoverScope({
+            action,
+            release: action === "release",
+            scopeKey,
+            ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
+            ...(title ? { title } : {}),
+            ...(on !== undefined ? { on } : {}),
+            ...(back !== undefined ? { back } : {}),
+            ...(retainHistory !== undefined ? { retainHistory } : {}),
+            requestedBy,
+          });
+          return yield* emitJsonResult(execCtx, {
+            ...res,
+            ok: res.ok,
+            action: res.action ?? action,
+            scopeKey: res.scopeKey ?? scopeKey,
+          });
+        }
+
+        // Graceful fallback when controller.handoverScope is not mounted
+        if (action === "release") {
+          const res = controller.manageScopeBinding({
+            operation: "remove",
+            scopeKey,
+            requestedBy,
+          });
+          return yield* emitJsonResult(execCtx, {
+            ok: res.ok,
+            action: "release",
+            scopeKey,
+            ...(res.binding ? { removedBindingName: res.binding.name } : {}),
+            ...(res.summary ? { summary: res.summary } : {}),
+            ...(res.code ? { code: res.code } : {}),
+            ...(res.reason ? { reason: res.reason } : {}),
+          });
+        }
+
+        if (!effectiveSessionId) {
+          return yield* emitJsonResult(execCtx, {
+            ok: false,
+            action: "handover",
+            scopeKey,
+            code: "missing_session_id",
+            reason: "handover 需要提供目标 Worker 的 sessionId。",
+          });
+        }
+
+        const res = controller.manageScopeBinding({
+          operation: "upsert",
+          scopeKey,
+          sessionId: effectiveSessionId,
+          ...(title ? { chatLabel: title } : {}),
+          on: on ?? "all",
+          back: back ?? "reply",
+          ...(retainHistory !== undefined ? { retainHistory } : {}),
+          requestedBy,
+        });
+        return yield* emitJsonResult(execCtx, {
+          ok: res.ok,
+          action: "handover",
+          scopeKey,
+          isPassThrough: res.ok,
+          ...(res.binding ? { binding: res.binding } : {}),
+          ...(res.summary ? { summary: res.summary } : {}),
+          ...(res.code ? { code: res.code } : {}),
+          ...(res.reason ? { reason: res.reason } : {}),
+        });
+      } catch (err) {
+        const info = extractErrorInfo(err);
+        return yield* emitJsonResult(execCtx, {
+          ok: false,
+          action,
+          scopeKey,
+          code: info.code,
+          reason: info.reason,
+        });
+      }
+    },
+  };
+
   return [
     listScopesTool,
     inspectCapabilitiesTool,
@@ -1888,5 +2849,10 @@ export function createWorldAgentTools(
     sendMessageTool,
     manageBindingTool,
     callActionTool,
+    guideTool,
+    cursorTool,
+    onboardTool,
+    claimOwnerTool,
+    handoverScopeTool,
   ];
 }
