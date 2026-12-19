@@ -8,6 +8,8 @@ import type { WorldAccountRecord } from "../src/world-vocabulary.js";
 import {
   WeChatWorldTransport,
   WorldTransportSupervisor,
+  normalizeQQNativeMarkdown,
+  splitQQMessageChunks,
   type WorldTransportInboundPayload,
 } from "../src/world-transports/index.js";
 import {
@@ -939,5 +941,64 @@ describe("World 5-Platform Live Transports & Supervisor", () => {
       (s) => s.platform === "qq" && s.path.includes("grp_no_markdown"),
     );
     expect(noMdSendsAfter.map((s) => s.body?.msg_type)).toEqual([2, 0, 0]);
+  });
+
+  it("10. QQ native Markdown normalizes pipe tables & unclosed code fences and chunks long replies with strictly incrementing msg_seq", async () => {
+    const mdSample = [
+      "## 每日汇总",
+      "| 群聊 | 状态 |",
+      "| --- | --- |",
+      "| 5人 | 正常 |",
+      "| 4人 | 未开主动发言 |",
+      "---",
+      "```ts",
+      "const ok = true;",
+    ].join("\n");
+    const norm = normalizeQQNativeMarkdown(mdSample);
+    expect(norm).toContain("## 每日汇总");
+    expect(norm).toContain("- **群聊**：5人 · **状态**：正常");
+    expect(norm).toContain("- **群聊**：4人 · **状态**：未开主动发言");
+    expect(norm).toContain("***");
+    expect(norm.trimEnd().endsWith("```")).toBe(true);
+
+    // Chunking preserves balanced fences
+    const longCode = ["```ts", ...Array.from({ length: 80 }, (_, idx) => `const line_${idx} = "${"x".repeat(40)}";`), "```"].join("\n");
+    const chunks = splitQQMessageChunks(longCode, 1600);
+    expect(chunks.length).toBeGreaterThanOrEqual(3);
+    for (const ch of chunks) {
+      expect(ch.length).toBeLessThanOrEqual(1620);
+      expect((ch.match(/```/g) ?? []).length % 2).toBe(0);
+    }
+
+    // End-to-end send through QQPlatformTransport -> MockPlatformGateways increments msg_seq per chunk!
+    await supervisor.startTransport("qq", mock.creds.qq.appId, {
+      credentials: mock.creds.qq,
+      endpoints: { apiBaseUrl: mock.apiBaseUrl("qq") },
+    });
+    await waitFor(() => supervisor.getStatus("qq", mock.creds.qq.appId).state === "connected");
+
+    const longReply = `${mdSample}\n\n${"这是一段很长的总结内容，用于验证自动分段不会截断或报错。".repeat(90)}`;
+    const sendRes = await supervisor.sendMessage("qq", mock.creds.qq.appId, {
+      scopeKey: `qq/${mock.creds.qq.appId}/group/grp_alpha`,
+      chatId: "grp_alpha",
+      chatKind: "group",
+      text: longReply,
+      markdown: true,
+      mode: "reply",
+      replyToMessageId: "qq_long_reply_msg_1",
+    });
+    expect(sendRes.ok).toBe(true);
+
+    const sentChunks = mock.outboundSends.filter(
+      (s) => s.platform === "qq" && s.path.includes("grp_alpha") && s.body?.msg_id === "qq_long_reply_msg_1",
+    );
+    expect(sentChunks.length).toBeGreaterThanOrEqual(2);
+    expect(sentChunks.map((s) => s.body?.msg_seq)).toEqual(
+      sentChunks.map((_, idx) => idx + 1),
+    );
+    expect(sentChunks.every((s) => s.body?.msg_type === 2)).toBe(true);
+    expect(
+      (sentChunks[0]?.body?.markdown as { content?: string } | undefined)?.content,
+    ).toContain("- **群聊**：5人 · **状态**：正常");
   });
 });

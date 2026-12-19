@@ -40,6 +40,159 @@ const QQ_INTENT_GROUP_AND_C2C = 1 << 25;
 const CALL_TIMEOUT_MS = 15_000;
 const DOWNLOAD_TIMEOUT_MS = 60_000;
 const TOKEN_REFRESH_MARGIN_SEC = 60;
+const QQ_MAX_CHUNK_CHARS = 1600;
+
+/**
+ * Normalizes Markdown for QQ native `msg_type: 2` rendering without stripping
+ * constructs QQ actually renders cleanly (headings, bold, lists, inline code, links):
+ * - Converts GFM Markdown pipe tables into readable bullet lines (QQ does not render pipe tables);
+ * - Normalizes `---` / `___` horizontal rules into QQ's documented `***`;
+ * - Auto-closes any dangling unclosed triple-backtick code fence so QQ doesn't swallow text or reject payload.
+ */
+export function normalizeQQNativeMarkdown(raw: string): string {
+  const lines = raw.replace(/\r\n/g, "\n").split("\n");
+  const out: string[] = [];
+  let inFence = false;
+  let i = 0;
+
+  const isTableSeparator = (line: string): boolean =>
+    /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(line);
+
+  const splitTableCells = (line: string): string[] =>
+    line
+      .trim()
+      .replace(/^\|/, "")
+      .replace(/\|$/, "")
+      .split("|")
+      .map((c) => c.trim());
+
+  while (i < lines.length) {
+    const line = lines[i]!;
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+      out.push(line);
+      i += 1;
+      continue;
+    }
+
+    if (!inFence) {
+      if (line.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1]!)) {
+        const headers = splitTableCells(line);
+        i += 2;
+        while (i < lines.length && lines[i]!.includes("|") && lines[i]!.trim() !== "") {
+          const cells = splitTableCells(lines[i]!);
+          const pairs: string[] = [];
+          for (let c = 0; c < Math.max(headers.length, cells.length); c++) {
+            const h = headers[c] ?? "";
+            const v = cells[c] ?? "";
+            if (!h && !v) continue;
+            pairs.push(h ? `**${h}**：${v || "—"}` : v);
+          }
+          if (pairs.length > 0) {
+            out.push(`- ${pairs.join(" · ")}`);
+          }
+          i += 1;
+        }
+        continue;
+      }
+
+      if (/^\s*([-_])\1{2,}\s*$/.test(line)) {
+        out.push("***");
+        i += 1;
+        continue;
+      }
+    }
+
+    out.push(line);
+    i += 1;
+  }
+
+  if (inFence) {
+    out.push("```");
+  }
+
+  return out.join("\n");
+}
+
+/**
+ * Splits long QQ messages safely under Tencent's single-message limit while preserving
+ * paragraph, line, and fenced code-block boundaries. Each chunk stays balanced so
+ * sequential sends with incrementing `msg_seq` render cleanly in QQ.
+ */
+export function splitQQMessageChunks(text: string, maxChars = QQ_MAX_CHUNK_CHARS): string[] {
+  const limit = Math.max(120, Math.floor(maxChars));
+  const normalized = text.replace(/\r\n/g, "\n").trim();
+  if (!normalized) return [];
+  if (normalized.length <= limit) return [normalized];
+
+  const lines = normalized.split("\n");
+  const chunks: string[] = [];
+  let bufLines: string[] = [];
+  let bufLen = 0;
+  let openFenceHeader: string | null = null;
+
+  const flush = (carryFence: boolean) => {
+    if (bufLines.length === 0) return;
+    const toEmit = [...bufLines];
+    if (carryFence && openFenceHeader) {
+      toEmit.push("```");
+    }
+    const piece = toEmit.join("\n").trim();
+    if (piece) chunks.push(piece);
+    bufLines = [];
+    bufLen = 0;
+    if (carryFence && openFenceHeader) {
+      bufLines.push(openFenceHeader);
+      bufLen = openFenceHeader.length + 1;
+    }
+  };
+
+  for (const line of lines) {
+    const fenceMatch = /^(\s*```.*)$/.exec(line);
+    const reserve = openFenceHeader ? 5 : 0;
+
+    if (line.length + reserve > limit) {
+      flush(Boolean(openFenceHeader));
+      let rest = line;
+      while (rest.length > limit - reserve) {
+        const sliceLimit = limit - reserve;
+        let cut = rest.lastIndexOf(" ", sliceLimit);
+        if (cut < Math.floor(sliceLimit * 0.5)) {
+          cut = rest.lastIndexOf("。", sliceLimit);
+          if (cut >= Math.floor(sliceLimit * 0.4)) cut += 1;
+        }
+        if (cut < Math.floor(sliceLimit * 0.4)) {
+          cut = sliceLimit;
+        }
+        bufLines.push(rest.slice(0, cut));
+        bufLen += cut + 1;
+        flush(Boolean(openFenceHeader));
+        rest = rest.slice(cut).trimStart();
+      }
+      if (rest) {
+        bufLines.push(rest);
+        bufLen += rest.length + 1;
+      }
+      if (fenceMatch) {
+        openFenceHeader = openFenceHeader ? null : fenceMatch[1]!.trim();
+      }
+      continue;
+    }
+
+    if (bufLen > 0 && bufLen + line.length + 1 + reserve > limit) {
+      flush(Boolean(openFenceHeader));
+    }
+    bufLines.push(line);
+    bufLen += line.length + 1;
+
+    if (fenceMatch) {
+      openFenceHeader = openFenceHeader ? null : fenceMatch[1]!.trim();
+    }
+  }
+
+  flush(false);
+  return chunks;
+}
 
 const OP = {
   DISPATCH: 0,
@@ -834,66 +987,72 @@ export class QQWorldTransport implements WorldPlatformTransport {
       }
 
       if (req.text.trim() !== "") {
-        const useMarkdown = req.markdown === true && !this.markdownRejectedByPlatform;
-        const buildTextPayload = (asMarkdown: boolean): Record<string, unknown> => ({
-          content: asMarkdown ? "" : req.text,
-          msg_type: asMarkdown ? 2 : 0,
-          ...(asMarkdown ? { markdown: { content: req.text } } : {}),
-          ...(req.mode === "reply" && req.replyToMessageId
-            ? { msg_id: req.replyToMessageId, msg_seq: this.nextReplySeq(req.replyToMessageId) }
-            : {}),
-        });
-        let res = await this.apiRequest<{
-          id?: string;
-          message?: string;
-          code?: number;
-          err_code?: number;
-        }>("POST", `${scenePrefix}/messages`, buildTextPayload(useMarkdown));
+        const wantMarkdown = req.markdown === true && !this.markdownRejectedByPlatform;
+        const preparedText = wantMarkdown ? normalizeQQNativeMarkdown(req.text) : req.text;
+        const chunks = splitQQMessageChunks(preparedText);
 
-        // Only fall back to msg_type:0 plain text when the 4xx error is NOT an unrelated group/business
-        // error (e.g. proactive send disabled on a specific group, rate limit, or expired msg_id), and
-        // ONLY cache `markdownRejectedByPlatform = true` if the plain-text retry actually SUCCEEDS (or
-        // the platform error explicitly cites markdown/msg_type permission denial).
-        if (useMarkdown && !res.ok && res.status >= 400 && res.status < 500) {
-          const errMsg = String(res.data?.message ?? "");
-          const errCode = res.data?.code ?? res.data?.err_code;
-          const isClearlyNonMarkdownError =
-            /主动消息|主动在群聊内发言|proactive|频率|限流|rate\s*limit|too\s*many|msg_id|msg_seq|过期|expired/i.test(
-              errMsg,
-            ) ||
-            errCode === 22009 ||
-            errCode === 304023 ||
-            errCode === 304024 ||
-            errCode === 40054005;
-          const isExplicitMarkdownError = /markdown|msg_type|富文本|模板消息/i.test(errMsg);
+        for (const chunkText of chunks) {
+          const useMarkdown = req.markdown === true && !this.markdownRejectedByPlatform;
+          const buildTextPayload = (asMarkdown: boolean): Record<string, unknown> => ({
+            content: asMarkdown ? "" : chunkText,
+            msg_type: asMarkdown ? 2 : 0,
+            ...(asMarkdown ? { markdown: { content: chunkText } } : {}),
+            ...(req.mode === "reply" && req.replyToMessageId
+              ? { msg_id: req.replyToMessageId, msg_seq: this.nextReplySeq(req.replyToMessageId) }
+              : {}),
+          });
+          let res = await this.apiRequest<{
+            id?: string;
+            message?: string;
+            code?: number;
+            err_code?: number;
+          }>("POST", `${scenePrefix}/messages`, buildTextPayload(useMarkdown));
 
-          if (!isClearlyNonMarkdownError) {
-            const plainRetry = await this.apiRequest<{
-              id?: string;
-              message?: string;
-              code?: number;
-              err_code?: number;
-            }>("POST", `${scenePrefix}/messages`, buildTextPayload(false));
-            if (plainRetry.ok) {
-              this.markdownRejectedByPlatform = true;
-              res = plainRetry;
-            } else if (isExplicitMarkdownError) {
-              this.markdownRejectedByPlatform = true;
-              res = plainRetry;
+          // Only fall back to msg_type:0 plain text when the 4xx error is NOT an unrelated group/business
+          // error (e.g. proactive send disabled on a specific group, rate limit, or expired msg_id), and
+          // ONLY cache `markdownRejectedByPlatform = true` if the plain-text retry actually SUCCEEDS (or
+          // the platform error explicitly cites markdown/msg_type permission denial).
+          if (useMarkdown && !res.ok && res.status >= 400 && res.status < 500) {
+            const errMsg = String(res.data?.message ?? "");
+            const errCode = res.data?.code ?? res.data?.err_code;
+            const isClearlyNonMarkdownError =
+              /主动消息|主动在群聊内发言|proactive|频率|限流|rate\s*limit|too\s*many|msg_id|msg_seq|过期|expired/i.test(
+                errMsg,
+              ) ||
+              errCode === 22009 ||
+              errCode === 304023 ||
+              errCode === 304024 ||
+              errCode === 40054005;
+            const isExplicitMarkdownError = /markdown|msg_type|富文本|模板消息/i.test(errMsg);
+
+            if (!isClearlyNonMarkdownError) {
+              const plainRetry = await this.apiRequest<{
+                id?: string;
+                message?: string;
+                code?: number;
+                err_code?: number;
+              }>("POST", `${scenePrefix}/messages`, buildTextPayload(false));
+              if (plainRetry.ok) {
+                this.markdownRejectedByPlatform = true;
+                res = plainRetry;
+              } else if (isExplicitMarkdownError) {
+                this.markdownRejectedByPlatform = true;
+                res = plainRetry;
+              }
             }
           }
+          if (!res.ok) {
+            return {
+              ok: false,
+              errorCode: `qq_send_${res.status}`,
+              errorMessage: redactSecrets(
+                res.data?.message ?? `QQ 消息发送失败 (HTTP ${res.status})`,
+                this.secrets,
+              ),
+            };
+          }
+          if (typeof res.data?.id === "string") lastMessageId = res.data.id;
         }
-        if (!res.ok) {
-          return {
-            ok: false,
-            errorCode: `qq_send_${res.status}`,
-            errorMessage: redactSecrets(
-              res.data?.message ?? `QQ 消息发送失败 (HTTP ${res.status})`,
-              this.secrets,
-            ),
-          };
-        }
-        if (typeof res.data?.id === "string") lastMessageId = res.data.id;
       }
 
       return {
