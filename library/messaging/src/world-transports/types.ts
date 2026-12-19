@@ -10,9 +10,12 @@ import type {
   WorldHistoryMessage,
   WorldOutboundButton,
   WorldPlatform,
+  WorldQuotedMessage,
   WorldTransportState,
   WorldTransportStatusInfo,
 } from "../world-vocabulary.js";
+
+export type { WorldQuotedMessage };
 
 /** Official REST API base URLs (production defaults — zero mock branches). */
 export const OFFICIAL_API_BASE_URLS: Readonly<Record<WorldPlatform, string>> = {
@@ -51,14 +54,22 @@ export interface WorldTransportEndpointConfig {
   liveTransport?: boolean;
 }
 
+/** Normalized inbound frame carried by any live platform transport toward WorldLiveController. */
+export interface WorldTransportNormalizedFrame extends Record<string, unknown> {
+  /** Optional reply-quote context (Telegram `reply_to_message` / Discord `referenced_message`). */
+  quotedMessage?: WorldQuotedMessage;
+}
+
 /** Normalized inbound event emitted by any live platform transport toward WorldLiveController. */
 export interface WorldTransportInboundPayload {
   platform: WorldPlatform;
   botId: string;
-  frame: Record<string, unknown>;
+  frame: WorldTransportNormalizedFrame;
   scopeKey?: string;
   /** Optional human-readable chat/group name resolved from platform metadata (e.g. QQ `group_name`). */
   chatLabel?: string;
+  /** Optional reply-quote context forwarded alongside the frame. */
+  quotedMessage?: WorldQuotedMessage;
   /** Live platform-reported group permissions (e.g. QQ `bot_state` or `GROUP_MESSAGE_CREATE` full-message proof). */
   platformPermissions?: {
     observeAll?: boolean;
@@ -90,6 +101,8 @@ export interface WorldTransportOutboundRequest {
   }>;
   /** Optional native interactive button rows (Telegram inline_keyboard / Discord Action Row components). */
   buttons?: WorldOutboundButton[][];
+  /** Optional platform-specific delivery metadata (e.g. GitHub PR review comment reply ID or Discussion node ID). */
+  metadata?: Record<string, unknown>;
   contextToken?: string;
 }
 

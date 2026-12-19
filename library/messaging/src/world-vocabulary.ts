@@ -17,6 +17,75 @@ export interface WorldOutboundButton {
   style?: "primary" | "success" | "danger" | "secondary";
 }
 
+export interface WorldQuotedMessage {
+  id?: string;
+  senderName?: string;
+  text: string;
+}
+
+export type WorldGitHubResourceKind = "issue" | "pr" | "discussion";
+
+export interface ParsedGitHubScopePath {
+  botId: string;
+  owner: string;
+  repo: string;
+  resourceKind: WorldGitHubResourceKind;
+  number: number;
+}
+
+/**
+ * Parses canonical GitHub 3-resource World scope keys:
+ * - `github/<botId>/repo/<owner>/<repo>/issue/<num>`
+ * - `github/<botId>/repo/<owner>/<repo>/pr/<num>`
+ * - `github/<botId>/repo/<owner>/<repo>/discussion/<num>`
+ * Backwards-compatible with `github/<botId>/group/<owner>/<repo>#<num>` or legacy `issue/<num>`.
+ */
+export function parseGitHubScopePath(scopeKey: string): ParsedGitHubScopePath | null {
+  const trimmed = scopeKey.trim();
+  if (!trimmed) return null;
+  const canonical =
+    /^github\/([^/]+)\/repo\/([^/]+)\/([^/]+)\/(issue|pr|discussion)\/(\d+)(?:\/|$)/i.exec(
+      trimmed,
+    );
+  if (canonical) {
+    const num = Number(canonical[5]);
+    if (!Number.isInteger(num) || num <= 0) return null;
+    const rawKind = canonical[4]!.toLowerCase();
+    const resourceKind: WorldGitHubResourceKind =
+      rawKind === "pr" ? "pr" : rawKind === "discussion" ? "discussion" : "issue";
+    return {
+      botId: canonical[1]!,
+      owner: canonical[2]!,
+      repo: canonical[3]!,
+      resourceKind,
+      number: num,
+    };
+  }
+  const legacyGroup = /^github\/([^/]+)\/group\/([^/#]+)\/([^/#]+)#(\d+)$/i.exec(trimmed);
+  if (legacyGroup) {
+    const num = Number(legacyGroup[4]);
+    if (!Number.isInteger(num) || num <= 0) return null;
+    return {
+      botId: legacyGroup[1]!,
+      owner: legacyGroup[2]!,
+      repo: legacyGroup[3]!,
+      resourceKind: "issue",
+      number: num,
+    };
+  }
+  return null;
+}
+
+export function buildGitHubScopeKey(input: {
+  botId: string;
+  owner: string;
+  repo: string;
+  resourceKind: WorldGitHubResourceKind;
+  number: number;
+}): string {
+  return `github/${input.botId}/repo/${input.owner}/${input.repo}/${input.resourceKind}/${input.number}`;
+}
+
 export interface WorldAccountCredentialsInput {
   appId?: string;
   appSecret?: string;
@@ -367,7 +436,11 @@ export type WorldBackMode = "off" | "reply" | "send";
 /** Outbound emit cadence: final reply only or each assistant message. */
 export type WorldEmitMode = "final" | "each";
 
-export type WorldApprovalKind = "cross_group_share" | "group_reopen" | "file_send";
+export type WorldApprovalKind =
+  | "cross_group_share"
+  | "group_reopen"
+  | "file_send"
+  | "github_pr_merge";
 export type WorldApprovalStatus = "pending" | "approved" | "rejected";
 
 export interface WorldHistoryPolicy {
