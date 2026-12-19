@@ -602,6 +602,10 @@ function buildOverview(
 
   for (const scope of scopes) {
     const primaryBinding = primaryBindingByScope.get(scope.scopeKey);
+    const livePerms = deps.controller?.getScopePlatformPermissions(scope.scopeKey);
+    if (livePerms) {
+      scope.platformPermissions = livePerms;
+    }
     scope.capabilityMatrix = deps.controller
       ? deps.controller.buildScopeCapabilityMatrix({
           platform: scope.platform,
@@ -609,6 +613,7 @@ function buildOverview(
           ...(scope.topicLabel ? { topicLabel: scope.topicLabel } : {}),
           capabilities: scope.capabilities,
           ...(primaryBinding ? { binding: primaryBinding } : {}),
+          ...(livePerms ? { platformPermissions: livePerms } : {}),
         })
       : buildScopeCapabilityMatrix({
           platform: scope.platform,
@@ -1118,6 +1123,8 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
     const split = optionalBoolean(body, "split") ?? false;
     const markdown = optionalBoolean(body, "markdown") ?? true;
     const retainHistory = optionalBoolean(body, "retainHistory") ?? false;
+    const allowProactiveTool = optionalBoolean(body, "allowProactiveTool");
+    const syncDesktopOutput = optionalBoolean(body, "syncDesktopOutput");
     const enabled = optionalBoolean(body, "enabled") ?? true;
 
     // Platform / Consumer Manifest Compatibility Check (Contract 1 & 2)
@@ -1164,6 +1171,8 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
       split,
       markdown,
       retainHistory,
+      ...(allowProactiveTool !== undefined ? { allowProactiveTool } : {}),
+      ...(syncDesktopOutput !== undefined ? { syncDesktopOutput } : {}),
       enabled,
     });
 
@@ -1211,6 +1220,8 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
     const split = optionalBoolean(body, "split");
     const markdown = optionalBoolean(body, "markdown");
     const retainHistory = optionalBoolean(body, "retainHistory");
+    const allowProactiveTool = optionalBoolean(body, "allowProactiveTool");
+    const syncDesktopOutput = optionalBoolean(body, "syncDesktopOutput");
     const enabled = optionalBoolean(body, "enabled");
 
     const binding = deps.worldState.patchBinding(name, {
@@ -1224,6 +1235,8 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
       ...(split !== undefined ? { split } : {}),
       ...(markdown !== undefined ? { markdown } : {}),
       ...(retainHistory !== undefined ? { retainHistory } : {}),
+      ...(allowProactiveTool !== undefined ? { allowProactiveTool } : {}),
+      ...(syncDesktopOutput !== undefined ? { syncDesktopOutput } : {}),
       ...(enabled !== undefined ? { enabled } : {}),
     });
 

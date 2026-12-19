@@ -420,6 +420,13 @@ export interface WorldBotInfo {
   lastTransportError?: string;
 }
 
+export interface WorldScopePlatformPermissions {
+  observeAll?: boolean;
+  proactiveSend?: boolean;
+  receiveScope?: string;
+  adminPermissions?: Record<string, boolean>;
+}
+
 export interface WorldScopeNode {
   scopeKey: string;
   botId: string;
@@ -431,6 +438,8 @@ export interface WorldScopeNode {
   statusLabel: string;
   hint: string;
   capabilities: WorldScopeCapabilities;
+  /** Live platform-reported permissions (e.g. QQ `bot_state` `recv_msg_setting` / `allow_proactive_msg` / `admin_permissions`). */
+  platformPermissions?: WorldScopePlatformPermissions;
   boundSessionIds: string[];
   bindingNames: string[];
   compatibility?: WorldCompatibilityResult;
@@ -463,6 +472,10 @@ export interface WorldBindingRecord {
   split: boolean;
   markdown: boolean;
   retainHistory: boolean;
+  /** Whether the Agent is allowed to explicitly send messages via `world_send_message` (independent of auto-reply Hook). */
+  allowProactiveTool?: boolean;
+  /** Whether desktop-initiated replies in this session auto-broadcast to this scope (Output Hook broadcast mode; default false). */
+  syncDesktopOutput?: boolean;
   enabled: boolean;
   compatibility?: WorldCompatibilityResult;
   isolation?: WorldScopeIsolationInfo;

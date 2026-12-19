@@ -693,9 +693,28 @@ describe("Host Tools Seam (packages/core) + World Agent Tools", () => {
     }>;
     expect(matrix.length).toBeGreaterThan(3);
     expect(matrix.find((m) => m.key === "receive")?.status).toBe("allowed");
-    expect(matrix.find((m) => m.key === "send")?.status).toBe("locked");
-    expect(matrix.find((m) => m.key === "send")?.unlockHint).toBeTruthy();
+    // Feishu supports proactive send & allowProactiveTool defaults true even when inbound back="reply"
+    expect(matrix.find((m) => m.key === "send")?.status).toBe("allowed");
     expect(matrix.find((m) => m.key === "local_history")?.status).toBe("locked");
+    const localRules = autoRes.parsed.localRules as {
+      allowProactiveTool: boolean;
+      syncDesktopOutput: boolean;
+      inboundReplyRule: string;
+    };
+    expect(localRules.allowProactiveTool).toBe(true);
+    expect(localRules.syncDesktopOutput).toBe(false);
+    expect(localRules.inboundReplyRule).toContain("引用原消息回复");
+
+    // Explicitly turning off allowProactiveTool locks `send` with an unlockHint
+    worldState.patchBinding("bind_feishu_main", { allowProactiveTool: false });
+    const lockedRes = await runTool(env, "world_inspect_capabilities", {});
+    const lockedMatrix = lockedRes.parsed.capabilityMatrix as Array<{
+      key: string;
+      status: string;
+      unlockHint?: string;
+    }>;
+    expect(lockedMatrix.find((m) => m.key === "send")?.status).toBe("locked");
+    expect(lockedMatrix.find((m) => m.key === "send")?.unlockHint).toBeTruthy();
 
     // Resolve by chatLabel for Telegram proactive-send group
     const labelRes = await runTool(env, "world_inspect_capabilities", {

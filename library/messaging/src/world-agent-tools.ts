@@ -66,6 +66,8 @@ export interface WorldAgentManageBindingArgs {
   split?: boolean;
   markdown?: boolean;
   retainHistory?: boolean;
+  allowProactiveTool?: boolean;
+  syncDesktopOutput?: boolean;
   sessionId?: string;
   chatLabel?: string;
   topicLabel?: string;
@@ -131,6 +133,12 @@ export interface WorldAgentToolsController {
     scopeKey: string,
     opts?: { limit?: number; sinceMs?: number },
   ): Promise<WorldScopeMessagesResponse>;
+  getScopePlatformPermissions?(scopeKey: string): {
+    observeAll?: boolean;
+    proactiveSend?: boolean;
+    receiveScope?: string;
+    adminPermissions?: Record<string, boolean>;
+  } | undefined;
   manageScopeBinding(args: WorldAgentManageBindingArgs): WorldAgentManageBindingResult;
   callScopeAction(args: WorldAgentScopeActionArgs): Promise<WorldAgentScopeActionResult>;
 }
@@ -637,13 +645,35 @@ export function createWorldAgentTools(
         localHistoryCount,
       };
 
+      const livePerms = controller.getScopePlatformPermissions?.(target.scopeKey);
       const capabilityMatrix = controller.buildScopeCapabilityMatrix({
         platform: target.platform,
         chatKind: target.chatKind,
         ...(target.topicLabel ? { topicLabel: target.topicLabel } : {}),
         capabilities,
         ...(binding ? { binding } : {}),
+        ...(livePerms ? { platformPermissions: livePerms } : {}),
       });
+
+      const localRules = binding
+        ? {
+            wakeupRule:
+              binding.on === "all"
+                ? "每句都回"
+                : binding.on === "off" || binding.observe
+                  ? "仅旁听（不插嘴）"
+                  : "被 @ 才回复",
+            inboundReplyRule:
+              binding.back === "off"
+                ? "不自动发回"
+                : binding.back === "send"
+                  ? "发新消息到群里"
+                  : "引用原消息回复",
+            allowProactiveTool: binding.allowProactiveTool !== false,
+            syncDesktopOutput: binding.syncDesktopOutput === true,
+            retainHistory: binding.retainHistory,
+          }
+        : null;
 
       const isolation = computeScopeIsolation(target.scopeKey, allBindings);
       const guides = controller.getSetupGuides();
@@ -673,8 +703,12 @@ export function createWorldAgentTools(
               split: binding.split,
               markdown: binding.markdown,
               retainHistory: binding.retainHistory,
+              allowProactiveTool: binding.allowProactiveTool !== false,
+              syncDesktopOutput: binding.syncDesktopOutput === true,
             }
           : null,
+        ...(livePerms ? { platformPermissions: livePerms } : {}),
+        localRules,
         isolation,
         capabilities,
         capabilityMatrix,
@@ -1093,8 +1127,8 @@ export function createWorldAgentTools(
       name: "world_send_message",
       permission: "rw",
       description:
-        "向已关联的外部群聊/私聊主动发送一条消息（受规则 back=send 及 sendChecked 目标指纹核验保护）。若该空间未开启主动发送，将返回结构化拒绝原因而不会静默发送。\n" +
-        "Send a proactive message to a bound World chat scope via controller.sendProactiveMessage (gated by back === 'send' and sendChecked). Returns structured refusal without sending if disabled or blocked.",
+        "向已关联的外部群聊/私聊按用户指令主动发送一条指定消息（受「允许 AI 按指令主动发群消息」开关、平台主动消息权限及 sendChecked 目标指纹核验保护；与日常自动回复规则和电脑端同步播报相互独立）。\n" +
+        "Send a single explicit proactive message to a bound World chat scope via controller.sendProactiveMessage (gated by allowProactiveTool, platform proactive permissions, and sendChecked; independent of auto-reply back mode and desktop output sync).",
       parameters: {
         type: "object",
         required: ["text"],
@@ -1242,6 +1276,16 @@ export function createWorldAgentTools(
             type: "boolean",
             description: "Opt-in local history retention / 是否开启本机记录",
           },
+          allowProactiveTool: {
+            type: "boolean",
+            description:
+              "Allow explicit Agent proactive send via world_send_message (independent of auto-reply) / 是否允许 AI 按指令主动发群消息",
+          },
+          syncDesktopOutput: {
+            type: "boolean",
+            description:
+              "Auto-broadcast desktop-initiated session replies to this chat (default false to prevent leaks) / 是否将电脑端对话自动同步进群（播报模式，默认关闭）",
+          },
           sessionId: {
             type: "string",
             description: "Target sessionId (optional; defaults to current session for upsert)",
@@ -1305,6 +1349,10 @@ export function createWorldAgentTools(
       const markdown = typeof args["markdown"] === "boolean" ? args["markdown"] : undefined;
       const retainHistory =
         typeof args["retainHistory"] === "boolean" ? args["retainHistory"] : undefined;
+      const allowProactiveTool =
+        typeof args["allowProactiveTool"] === "boolean" ? args["allowProactiveTool"] : undefined;
+      const syncDesktopOutput =
+        typeof args["syncDesktopOutput"] === "boolean" ? args["syncDesktopOutput"] : undefined;
       const explicitSessionId = asNonEmptyString(args["sessionId"]);
       const effectiveSessionId =
         explicitSessionId ?? (op === "upsert" ? ctx.sessionId : undefined);
@@ -1326,6 +1374,8 @@ export function createWorldAgentTools(
           ...(split !== undefined ? { split } : {}),
           ...(markdown !== undefined ? { markdown } : {}),
           ...(retainHistory !== undefined ? { retainHistory } : {}),
+          ...(allowProactiveTool !== undefined ? { allowProactiveTool } : {}),
+          ...(syncDesktopOutput !== undefined ? { syncDesktopOutput } : {}),
           ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
           ...(chatLabel ? { chatLabel } : {}),
           requestedBy,

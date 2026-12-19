@@ -66,6 +66,7 @@ export interface WorldTransportInboundPayload {
     observeAll?: boolean;
     proactiveSend?: boolean;
     receiveScope?: string;
+    adminPermissions?: Record<string, boolean>;
   };
   interactionId?: string;
   attachments?: WorldHistoryAttachment[];

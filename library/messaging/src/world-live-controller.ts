@@ -312,6 +312,8 @@ export interface WorldManageBindingArgs {
   split?: boolean;
   markdown?: boolean;
   retainHistory?: boolean;
+  allowProactiveTool?: boolean;
+  syncDesktopOutput?: boolean;
   sessionId?: string;
   chatLabel?: string;
   topicLabel?: string;
@@ -1295,7 +1297,12 @@ export class WorldLiveController {
   private readonly botDiagnostics = new Map<string, WorldDiagnosticResult>();
   private readonly scopePlatformPermissions = new Map<
     string,
-    { observeAll?: boolean; proactiveSend?: boolean; receiveScope?: string }
+    {
+      observeAll?: boolean;
+      proactiveSend?: boolean;
+      receiveScope?: string;
+      adminPermissions?: Record<string, boolean>;
+    }
   >();
   private readonly lastTransportStatusSig = new Map<string, string>();
   private readonly liveTransportSeenBots = new Set<string>();
@@ -1395,15 +1402,26 @@ export class WorldLiveController {
   }
 
   /**
+   * Determines whether desktop-initiated replies on a Session should be auto-broadcast to `b`.
+   * Explicit `syncDesktopOutput` wins; for legacy pure-output bindings (`on === "off" && !observe && back === "send"`),
+   * defaults to true. Interactive bindings (`on === "mention" | "all"`) default to false so private desktop chats
+   * NEVER accidentally leak into live IM groups!
+   */
+  private isDesktopOutputSyncEnabled(b: WorldBindingRecord): boolean {
+    if (typeof b.syncDesktopOutput === "boolean") return b.syncDesktopOutput;
+    return b.on === "off" && !b.observe && b.back === "send";
+  }
+
+  /**
    * Synchronizes persistent Session channel output hooks so desktop-initiated turns
-   * on any `sessionId` with an enabled `back === "send"` binding (including pure-output
+   * on any `sessionId` with `syncDesktopOutput` explicitly enabled (or pure-output
    * `on === "off" && back === "send"` bindings) are automatically mirrored outward.
    */
   syncOutputHooks(): void {
     const desiredSessions = new Set<string>();
     if (this.online) {
       for (const b of this.deps.worldState.listBindings()) {
-        if (b.enabled && b.back === "send" && b.sessionId) {
+        if (b.enabled && this.isDesktopOutputSyncEnabled(b) && b.sessionId) {
           desiredSessions.add(b.sessionId);
         }
       }
@@ -1572,9 +1590,12 @@ export class WorldLiveController {
     });
   }
 
-  getScopePlatformPermissions(
-    scopeKey: string,
-  ): { observeAll?: boolean; proactiveSend?: boolean; receiveScope?: string } | undefined {
+  getScopePlatformPermissions(scopeKey: string): {
+    observeAll?: boolean;
+    proactiveSend?: boolean;
+    receiveScope?: string;
+    adminPermissions?: Record<string, boolean>;
+  } | undefined {
     return this.scopePlatformPermissions.get(scopeKey);
   }
 
@@ -1915,11 +1936,33 @@ export class WorldLiveController {
       };
     }
 
-    if (binding.back !== "send") {
+    if (binding.allowProactiveTool === false) {
+      return {
+        ok: false,
+        code: "proactive_tool_disabled",
+        reason: "本机规则已关闭「允许 AI 按指令主动发群消息」，请在「回复规则」中打开后再试。",
+      };
+    }
+
+    const platformPerms = this.scopePlatformPermissions.get(binding.scopeKey);
+    if (platformPerms?.proactiveSend === false) {
+      return {
+        ok: false,
+        code: "platform_proactive_denied",
+        reason: "平台侧未对该群开通主动发消息权限（allow_proactive_msg = false），请在群机器人设置中开启。",
+      };
+    }
+
+    const canSendProactive =
+      binding.back === "send" ||
+      platformPerms?.proactiveSend === true ||
+      (binding.platform !== "qq" && binding.platform !== "wechat" && binding.allowProactiveTool === true);
+
+    if (!canSendProactive) {
       return {
         ok: false,
         code: "proactive_send_disabled",
-        reason: "当前空间未开启主动发送（独立输出）权限，无法主动发消息。",
+        reason: "当前空间未确认平台主动发送权限且未开启独立发送模式，无法主动发消息。",
       };
     }
 
@@ -1941,7 +1984,18 @@ export class WorldLiveController {
     );
 
     const fresh = this.deps.worldState.findBinding(binding.name);
-    if (!fresh || !fresh.enabled || fresh.back !== "send") {
+    const freshPlatformPerms = fresh
+      ? this.scopePlatformPermissions.get(fresh.scopeKey)
+      : undefined;
+    const freshCanSend =
+      fresh != null &&
+      fresh.enabled &&
+      fresh.allowProactiveTool !== false &&
+      freshPlatformPerms?.proactiveSend !== false &&
+      (fresh.back === "send" ||
+        freshPlatformPerms?.proactiveSend === true ||
+        (fresh.platform !== "qq" && fresh.platform !== "wechat"));
+    if (!fresh || !freshCanSend) {
       const reason = "目标挂载规则已停用或主动发送权限已关闭，已拦截本次主动发送。";
       this.transitionDelivery(deliveryRecord, "blocked_target_changed", reason);
       return {
@@ -2130,10 +2184,102 @@ export class WorldLiveController {
     }
   }
 
+  private recordQQBotStatePermissions(scopeKey: string, d: Record<string, unknown>): void {
+    const receiveScope =
+      typeof d.recv_msg_setting === "string"
+        ? d.recv_msg_setting
+        : typeof d.receive_mode === "string"
+          ? d.receive_mode
+          : typeof d.recv_scope === "string"
+            ? d.recv_scope
+            : typeof d.receive_scope === "string"
+              ? d.receive_scope
+              : undefined;
+    const observeAll =
+      receiveScope === "all" ||
+      receiveScope === "mention_and_context" ||
+      d.receive_all === true ||
+      d.all_messages === true
+        ? true
+        : receiveScope === "only_mention" || receiveScope === "mention"
+          ? false
+          : undefined;
+    const proactiveSend =
+      d.allow_proactive_msg === true ||
+      d.allow_proactive_msg === 1 ||
+      d.push_enabled === true ||
+      d.proactive_msg === true ||
+      d.proactive_enabled === true ||
+      d.active_msg_enabled === true
+        ? true
+        : d.allow_proactive_msg === false ||
+            d.allow_proactive_msg === 0 ||
+            d.push_enabled === false ||
+            d.proactive_msg === false
+          ? false
+          : undefined;
+    const rawAdmin = isRecord(d.admin_permissions) ? d.admin_permissions : null;
+    const adminPermissions = rawAdmin
+      ? Object.fromEntries(
+          Object.entries(rawAdmin).filter(([, v]) => typeof v === "boolean") as Array<[string, boolean]>,
+        )
+      : undefined;
+    if (
+      observeAll === undefined &&
+      proactiveSend === undefined &&
+      !receiveScope &&
+      (!adminPermissions || Object.keys(adminPermissions).length === 0)
+    ) {
+      return;
+    }
+    const prev = this.scopePlatformPermissions.get(scopeKey) ?? {};
+    this.scopePlatformPermissions.set(scopeKey, {
+      ...prev,
+      ...(observeAll !== undefined ? { observeAll } : {}),
+      ...(proactiveSend !== undefined ? { proactiveSend } : {}),
+      ...(receiveScope ? { receiveScope } : {}),
+      ...(adminPermissions && Object.keys(adminPermissions).length > 0 ? { adminPermissions } : {}),
+    });
+  }
+
+  private async refreshLiveQQGroupPermissions(botId: string): Promise<void> {
+    const groupScopes = new Set<string>();
+    for (const b of this.deps.worldState.listBindings()) {
+      if (b.platform === "qq" && b.botId === botId && b.chatKind === "group") {
+        groupScopes.add(b.scopeKey);
+      }
+    }
+    for (const d of this.deps.worldState.listDiscoveredScopes()) {
+      if (d.platform === "qq" && d.botId === botId && d.chatKind === "group") {
+        groupScopes.add(d.scopeKey);
+      }
+    }
+    for (const scopeKey of groupScopes) {
+      const chatId = scopeKey.split("/")[3]?.trim();
+      if (!chatId) continue;
+      try {
+        const res = await this.transportSupervisor.callAction("qq", botId, {
+          scopeKey,
+          chatId,
+          chatKind: "group",
+          action: "qq.group.state",
+        });
+        if (res.ok && res.result) {
+          this.recordQQBotStatePermissions(scopeKey, res.result);
+        }
+      } catch {
+        // Best-effort background refresh
+      }
+    }
+  }
+
   private handleTransportStatusChange(status: WorldTransportStatusInfo): void {
     const key = `${status.platform}:${status.botId}`;
     if (status.mode === "live") {
       this.liveTransportSeenBots.add(key);
+      if (status.platform === "qq" && status.state === "connected") {
+        void this.refreshLiveQQGroupPermissions(status.botId);
+      }
     } else if (!this.liveTransportSeenBots.has(key)) {
       // Avoid noisy initial standby entries for demo/offline accounts
       return;
@@ -2846,6 +2992,12 @@ export class WorldLiveController {
         ...(args.split !== undefined ? { split: args.split } : {}),
         ...(args.markdown !== undefined ? { markdown: args.markdown } : {}),
         ...(args.retainHistory !== undefined ? { retainHistory: args.retainHistory } : {}),
+        ...(args.allowProactiveTool !== undefined
+          ? { allowProactiveTool: args.allowProactiveTool }
+          : {}),
+        ...(args.syncDesktopOutput !== undefined
+          ? { syncDesktopOutput: args.syncDesktopOutput }
+          : {}),
       });
       if (args.retainHistory !== undefined) {
         this.deps.messagingHistory.setPolicy(existing.scopeKey, { retain: args.retainHistory });
@@ -2948,6 +3100,12 @@ export class WorldLiveController {
       split,
       markdown,
       retainHistory,
+      ...(args.allowProactiveTool !== undefined
+        ? { allowProactiveTool: args.allowProactiveTool }
+        : {}),
+      ...(args.syncDesktopOutput !== undefined
+        ? { syncDesktopOutput: args.syncDesktopOutput }
+        : {}),
       enabled: true,
     });
     this.deps.worldState.deleteDiscoveredScope(explicitScope);
@@ -3088,6 +3246,9 @@ export class WorldLiveController {
         ...(args.args ? { args: args.args } : {}),
         ...(args.eventId ? { eventId: args.eventId } : {}),
       });
+      if (res.ok && res.result && platform === "qq" && action === "qq.group.state") {
+        this.recordQQBotStatePermissions(scopeKey, res.result);
+      }
       this.recordActivity({
         kind: "action",
         status: res.ok ? "ok" : "error",
@@ -4998,7 +5159,12 @@ export class WorldLiveController {
           snapshot.scopeKey,
         );
 
-        if (!fresh || !fresh.enabled || fresh.sessionId !== sessionId || fresh.back !== "send") {
+        if (
+          !fresh ||
+          !fresh.enabled ||
+          fresh.sessionId !== sessionId ||
+          !this.isDesktopOutputSyncEnabled(fresh)
+        ) {
           this.transitionDelivery(
             deliveryRecord,
             "blocked_target_changed",
@@ -5126,7 +5292,7 @@ export class WorldLiveController {
 
       const targetBindings = this.deps.worldState
         .listBindings()
-        .filter((b) => b.enabled && b.sessionId === sessionId && b.back === "send");
+        .filter((b) => b.enabled && b.sessionId === sessionId && this.isDesktopOutputSyncEnabled(b));
       if (targetBindings.length === 0) return;
 
       for (const binding of targetBindings) {

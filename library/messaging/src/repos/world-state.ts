@@ -64,6 +64,8 @@ function mapBindingRow(r: Record<string, unknown>): WorldBindingRecord {
     split: Number(r.split_lines) === 1,
     markdown: Number(r.render_markdown) === 1,
     retainHistory: Number(r.retain_history) === 1,
+    allowProactiveTool: r.allow_proactive_tool === undefined ? true : Number(r.allow_proactive_tool) === 1,
+    syncDesktopOutput: r.sync_desktop_output === undefined ? false : Number(r.sync_desktop_output) === 1,
     enabled: Number(r.enabled) === 1,
     createdAt: r.created_at as string,
     updatedAt: r.updated_at as string,
@@ -171,6 +173,8 @@ export interface UpsertWorldBindingInput {
   split?: boolean;
   markdown?: boolean;
   retainHistory?: boolean;
+  allowProactiveTool?: boolean;
+  syncDesktopOutput?: boolean;
   enabled?: boolean;
 }
 
@@ -185,6 +189,8 @@ export interface PatchWorldBindingInput {
   split?: boolean;
   markdown?: boolean;
   retainHistory?: boolean;
+  allowProactiveTool?: boolean;
+  syncDesktopOutput?: boolean;
   enabled?: boolean;
 }
 
@@ -283,6 +289,8 @@ export class WorldStateRepo implements WorldState {
         split_lines     INTEGER NOT NULL DEFAULT 0,
         render_markdown INTEGER NOT NULL DEFAULT 1,
         retain_history  INTEGER NOT NULL DEFAULT 0,
+        allow_proactive_tool INTEGER NOT NULL DEFAULT 1,
+        sync_desktop_output  INTEGER NOT NULL DEFAULT 0,
         enabled         INTEGER NOT NULL DEFAULT 1,
         created_at      TEXT NOT NULL,
         updated_at      TEXT NOT NULL
@@ -352,7 +360,7 @@ export class WorldStateRepo implements WorldState {
       );
       CREATE INDEX IF NOT EXISTS idx_world_discovered_scopes_seen ON world_discovered_scopes(last_seen_at DESC);
     `);
-    // Non-breaking additive migration for existing SQLite databases created before Round 3.
+    // Non-breaking additive migration for existing SQLite databases created before Round 3 / Round 7.1.
     try {
       const cols = this.db.prepare("PRAGMA table_info(world_approvals)").all() as Array<{ name?: string }>;
       if (!cols.some((c) => c.name === "view_version")) {
@@ -360,6 +368,17 @@ export class WorldStateRepo implements WorldState {
       }
     } catch {
       // Ignore if column already exists or database engine does not require migration.
+    }
+    try {
+      const bcols = this.db.prepare("PRAGMA table_info(world_bindings)").all() as Array<{ name?: string }>;
+      if (!bcols.some((c) => c.name === "allow_proactive_tool")) {
+        this.db.exec("ALTER TABLE world_bindings ADD COLUMN allow_proactive_tool INTEGER NOT NULL DEFAULT 1");
+      }
+      if (!bcols.some((c) => c.name === "sync_desktop_output")) {
+        this.db.exec("ALTER TABLE world_bindings ADD COLUMN sync_desktop_output INTEGER NOT NULL DEFAULT 0");
+      }
+    } catch {
+      // Ignore if columns already exist.
     }
     this.initialized = true;
   }
@@ -387,13 +406,34 @@ export class WorldStateRepo implements WorldState {
     const now = new Date().toISOString();
     const existing = this.findBinding(input.name);
     if (!existing) {
+      const resolvedOn = input.on ?? "mention";
+      const resolvedObserve = input.observe === true;
+      const resolvedBack = input.back ?? "reply";
+      const resolvedAllowProactiveTool =
+        input.allowProactiveTool !== undefined
+          ? input.allowProactiveTool === true
+            ? 1
+            : 0
+          : resolvedBack === "off"
+            ? 0
+            : 1;
+      // Only pure-output broadcast bindings (`on: "off", back: "send"`) default syncDesktopOutput=true.
+      // Normal interactive groups ALWAYS default syncDesktopOutput=false so private desktop chats never leak!
+      const resolvedSyncDesktopOutput =
+        input.syncDesktopOutput !== undefined
+          ? input.syncDesktopOutput === true
+            ? 1
+            : 0
+          : resolvedOn === "off" && !resolvedObserve && resolvedBack === "send"
+            ? 1
+            : 0;
       this.db
         .prepare(
           `INSERT INTO world_bindings
              (name, scope_key, session_id, bot_id, platform, chat_kind, chat_label, topic_label,
               on_mode, observe, back_mode, emit_mode, split_lines, render_markdown, retain_history,
-              enabled, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              allow_proactive_tool, sync_desktop_output, enabled, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           input.name,
@@ -404,25 +444,35 @@ export class WorldStateRepo implements WorldState {
           input.chatKind ?? "group",
           input.chatLabel,
           input.topicLabel ?? null,
-          input.on ?? "mention",
-          input.observe === true ? 1 : 0,
-          input.back ?? "reply",
+          resolvedOn,
+          resolvedObserve ? 1 : 0,
+          resolvedBack,
           input.emit ?? "final",
           input.split === true ? 1 : 0,
           input.markdown === false ? 0 : 1,
           input.retainHistory === true ? 1 : 0,
+          resolvedAllowProactiveTool,
+          resolvedSyncDesktopOutput,
           input.enabled === false ? 0 : 1,
           now,
           now,
         );
     } else {
+      const nextAllowProactiveTool =
+        input.allowProactiveTool !== undefined
+          ? input.allowProactiveTool
+          : (existing.allowProactiveTool ?? true);
+      const nextSyncDesktopOutput =
+        input.syncDesktopOutput !== undefined
+          ? input.syncDesktopOutput
+          : (existing.syncDesktopOutput ?? false);
       this.db
         .prepare(
           `UPDATE world_bindings
              SET scope_key = ?, session_id = ?, bot_id = ?, platform = ?, chat_kind = ?,
                  chat_label = ?, topic_label = ?, on_mode = ?, observe = ?, back_mode = ?,
                  emit_mode = ?, split_lines = ?, render_markdown = ?, retain_history = ?,
-                 enabled = ?, updated_at = ?
+                 allow_proactive_tool = ?, sync_desktop_output = ?, enabled = ?, updated_at = ?
            WHERE name = ?`,
         )
         .run(
@@ -440,6 +490,8 @@ export class WorldStateRepo implements WorldState {
           (input.split ?? existing.split) ? 1 : 0,
           (input.markdown ?? existing.markdown) ? 1 : 0,
           (input.retainHistory ?? existing.retainHistory) ? 1 : 0,
+          nextAllowProactiveTool ? 1 : 0,
+          nextSyncDesktopOutput ? 1 : 0,
           (input.enabled ?? existing.enabled) ? 1 : 0,
           now,
           input.name,
@@ -453,12 +505,21 @@ export class WorldStateRepo implements WorldState {
     const existing = this.findBinding(name);
     if (!existing) return null;
     const now = new Date().toISOString();
+    const nextAllowProactiveTool =
+      patch.allowProactiveTool !== undefined
+        ? patch.allowProactiveTool
+        : (existing.allowProactiveTool ?? true);
+    const nextSyncDesktopOutput =
+      patch.syncDesktopOutput !== undefined
+        ? patch.syncDesktopOutput
+        : (existing.syncDesktopOutput ?? false);
     this.db
       .prepare(
         `UPDATE world_bindings
            SET session_id = ?, chat_label = ?, topic_label = ?, on_mode = ?, observe = ?,
                back_mode = ?, emit_mode = ?, split_lines = ?, render_markdown = ?,
-               retain_history = ?, enabled = ?, updated_at = ?
+               retain_history = ?, allow_proactive_tool = ?, sync_desktop_output = ?,
+               enabled = ?, updated_at = ?
          WHERE name = ?`,
       )
       .run(
@@ -472,6 +533,8 @@ export class WorldStateRepo implements WorldState {
         (patch.split ?? existing.split) ? 1 : 0,
         (patch.markdown ?? existing.markdown) ? 1 : 0,
         (patch.retainHistory ?? existing.retainHistory) ? 1 : 0,
+        nextAllowProactiveTool ? 1 : 0,
+        nextSyncDesktopOutput ? 1 : 0,
         (patch.enabled ?? existing.enabled) ? 1 : 0,
         now,
         name,

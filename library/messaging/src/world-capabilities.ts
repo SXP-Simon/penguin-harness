@@ -2411,16 +2411,17 @@ export interface BuildScopeCapabilityMatrixInput {
     observeAll?: boolean;
     proactiveSend?: boolean;
     receiveScope?: string;
+    adminPermissions?: Record<string, boolean>;
   };
   worldMod?: WorldImCapabilitiesHooks | null;
 }
 
 function makeCapabilityItem(
-  item: Omit<WorldScopeCapabilityItem, "statusLabel">,
+  item: Omit<WorldScopeCapabilityItem, "statusLabel"> & { statusLabel?: string },
 ): WorldScopeCapabilityItem {
   return {
     ...item,
-    statusLabel: CAPABILITY_STATUS_LABELS[item.status],
+    statusLabel: item.statusLabel ?? CAPABILITY_STATUS_LABELS[item.status],
   };
 }
 
@@ -2552,9 +2553,15 @@ export function buildScopeCapabilityMatrix(
       }),
     );
   } else if (platform === "qq") {
-    const qqProactiveOn = binding ? binding.enabled && binding.back === "send" : capabilities.proactiveSend;
     const qqPlatformProactiveConfirmed = platformPermissions?.proactiveSend === true;
-    if (qqProactiveOn) {
+    const qqPlatformProactiveDenied = platformPermissions?.proactiveSend === false;
+    const toolAllowed = binding ? binding.allowProactiveTool !== false : true;
+    const qqProactiveAvailable =
+      !qqPlatformProactiveDenied &&
+      toolAllowed &&
+      (qqPlatformProactiveConfirmed ||
+        (binding ? binding.enabled && binding.back === "send" : capabilities.proactiveSend));
+    if (qqProactiveAvailable) {
       items.push(
         makeCapabilityItem({
           key: "send",
@@ -2562,8 +2569,32 @@ export function buildScopeCapabilityMatrix(
           category: "optional",
           status: "allowed",
           reason: qqPlatformProactiveConfirmed
-            ? "QQ 平台已开通主动消息权限，且本地规则已开启主动发送模式。"
-            : "已开启 QQ 主动发送模式（投递前仍会核验平台主动消息权限与目标指纹）。",
+            ? "QQ 平台已开通主动发消息（allow_proactive_msg = true），且已允许 AI 按你的明确指令主动发群消息（平时电脑端聊天不会自动发进群）。"
+            : "已开启 QQ 主动发送能力（投递前仍会核验平台主动消息权限与目标指纹）。",
+        }),
+      );
+    } else if (qqPlatformProactiveConfirmed && !toolAllowed) {
+      items.push(
+        makeCapabilityItem({
+          key: "send",
+          label: "主动发消息",
+          category: "optional",
+          status: "locked",
+          statusLabel: "本机已关闭",
+          reason: "QQ 平台已开通主动发消息（allow_proactive_msg = true），但你在本机规则关闭了「允许 AI 按指令主动发群消息」。",
+          unlockHint: "在「回复规则」中打开「允许 AI 按指令主动发群消息」开关即可启用，不会把电脑私聊同步进群。",
+        }),
+      );
+    } else if (qqPlatformProactiveDenied) {
+      items.push(
+        makeCapabilityItem({
+          key: "send",
+          label: "主动发消息",
+          category: "optional",
+          status: "locked",
+          statusLabel: "平台未开通",
+          reason: "QQ 平台当前未对该群开放主动消息权限（allow_proactive_msg = false）。",
+          unlockHint: "请在手机 QQ 群资料 → 群机器人设置中开启允许主动发消息。",
         }),
       );
     } else {
@@ -2573,25 +2604,24 @@ export function buildScopeCapabilityMatrix(
           label: "主动发消息",
           category: "optional",
           status: "locked",
-          reason: qqPlatformProactiveConfirmed
-            ? "QQ 平台已确认开通主动消息权限；当前本地规则暂设为「回复原处」以防误发。"
-            : "QQ 群聊受平台主动推送额度与权限限制，默认关闭主动发送以防打扰群成员。",
-          unlockHint: qqPlatformProactiveConfirmed
-            ? "在「回复规则」中将发回方式切换为「直接发群里（主动发送）」即可立即启用。"
-            : "确认 QQ 开放平台已开通主动消息权限后，在「回复规则」切换为「独立主动发送」。",
+          reason: "QQ 群聊受平台主动推送额度与权限限制，默认等待平台实网权限确认或手动开启主动发送。",
+          unlockHint: "确认 QQ 开放平台已开通主动消息权限后，在「回复规则」确认打开「允许 AI 按指令主动发群消息」。",
         }),
       );
     }
   } else {
-    const proactiveOn = binding ? binding.enabled && binding.back === "send" : capabilities.proactiveSend;
-    if (proactiveOn) {
+    const toolAllowed = binding
+      ? binding.enabled && binding.allowProactiveTool !== false
+      : capabilities.proactiveSend;
+    if (toolAllowed) {
       items.push(
         makeCapabilityItem({
           key: "send",
           label: "主动发消息",
           category: "optional",
           status: "allowed",
-          reason: "已开启独立主动发送，AI 可在核对账号指纹与目标路径后主动向本聊天发送提醒或总结。",
+          reason:
+            "平台支持主动发消息，且已允许 AI 按你的明确指令向本聊天发送提醒或总结（平时电脑端聊天不会自动同步进群）。",
         }),
       );
     } else {
@@ -2601,18 +2631,37 @@ export function buildScopeCapabilityMatrix(
           label: "主动发消息",
           category: "optional",
           status: "locked",
+          statusLabel: binding ? "本机已关闭" : "未开通",
           reason: binding
-            ? "平台支持主动发送，但当前规则仅开启了「回复原处」以保持克制。"
+            ? "平台支持主动发送，但你在本机规则关闭了「允许 AI 按指令主动发群消息」。"
             : "平台支持主动发送，请先关联对话并按需开启。",
-          unlockHint: "在「回复规则」中将发回方式切换为「独立主动发送」即可开启。",
+          unlockHint: "在「回复规则」中打开「允许 AI 按你的指令主动发群消息」开关即可启用。",
         }),
       );
     }
   }
 
-  // 4. Optional: Observe All Group Messages
+  // 4. Optional: Observe All Group Messages (Platform Capability — decoupled from local @ wakeup rule!)
   if (isGroup) {
-    if (observeAll) {
+    const qqPlatformObserveConfirmed = platform === "qq" && platformPermissions?.observeAll === true;
+    if (qqPlatformObserveConfirmed) {
+      const localWakeupDesc =
+        binding?.on === "all"
+          ? "本机触发规矩已设为「每句都回」"
+          : binding?.on === "off" || binding?.observe
+            ? "本机触发规矩当前为「仅旁听（不插嘴）」"
+            : "本机触发规矩当前为「被 @ 才回复」（开启本机记录后普通消息仍会静默留存）";
+      items.push(
+        makeCapabilityItem({
+          key: "observe_all",
+          label: "全量看群消息",
+          category: "optional",
+          status: "allowed",
+          statusLabel: "平台已开通",
+          reason: `QQ 平台已开通全量群消息权限（recv_msg_setting = ${platformPermissions?.receiveScope ?? "all"}）；${localWakeupDesc}。`,
+        }),
+      );
+    } else if (observeAll) {
       items.push(
         makeCapabilityItem({
           key: "observe_all",
@@ -2628,26 +2677,54 @@ export function buildScopeCapabilityMatrix(
         }),
       );
     } else {
-      const qqPlatformObserveConfirmed = platform === "qq" && platformPermissions?.observeAll === true;
       items.push(
         makeCapabilityItem({
           key: "observe_all",
           label: "全量看群消息",
           category: "optional",
           status: "locked",
-          reason: qqPlatformObserveConfirmed
-            ? "QQ 平台已确认开通全量群消息权限；当前本地规则暂为「仅被 @ 时唤醒」。"
-            : "当前默认仅在被 @ 时响应，不会读取群里与机器人无关的普通闲聊。",
+          reason: "当前默认仅在被 @ 时响应，不会读取群里与机器人无关的普通闲聊。",
           unlockHint:
             platform === "telegram"
-              ? "先给 @BotFather 发送 /setprivacy 设为 Disable，再在「回复规则」开启「全部消息」或「仅观察」。"
+              ? "先给 @BotFather 发送 /setprivacy 设为 Disable，再在「回复规则」开启「每句都回」或「仅旁听」。"
               : platform === "discord"
-                ? "在 Discord 开发者后台开启 Message Content Intent，再在「回复规则」开启「全部消息」或「仅观察」。"
+                ? "在 Discord 开发者后台开启 Message Content Intent，再在「回复规则」开启「每句都回」或「仅旁听」。"
                 : platform === "qq"
-                  ? qqPlatformObserveConfirmed
-                    ? "平台权限已就绪，直接在「回复规则」切换为「每句都看」或「仅旁听」（并开启本机记录）即可。"
-                    : "确认 QQ 开放平台已开通全量群消息权限后，在「回复规则」切换为「全部消息」或「仅观察」。"
-                  : "在「回复规则」中将触发方式切换为「全部消息」或勾选「仅观察不回复」。",
+                  ? "确认 QQ 开放平台已开通全量群消息权限后，在「回复规则」切换为「每句都回」或「仅旁听」。"
+                  : "在「回复规则」中将触发方式切换为「每句都回」或「仅旁听」。",
+        }),
+      );
+    }
+  }
+
+  // Optional QQ live group admin permissions discovered via qq.group.state
+  if (platform === "qq" && isGroup && platformPermissions?.adminPermissions) {
+    const perms = platformPermissions.adminPermissions;
+    if (typeof perms.at_all_members === "boolean") {
+      items.push(
+        makeCapabilityItem({
+          key: "qq.at_all_members",
+          label: "群内 @全体成员",
+          category: "platform",
+          status: perms.at_all_members ? "allowed" : "locked",
+          statusLabel: perms.at_all_members ? "平台已授权" : "平台未授权",
+          reason: perms.at_all_members
+            ? "QQ 平台已授予本机器人在该群 @全体成员 的权限。"
+            : "QQ 平台暂未授予本机器人在该群 @全体成员 的权限。",
+        }),
+      );
+    }
+    if (typeof perms.recall_others_message === "boolean") {
+      items.push(
+        makeCapabilityItem({
+          key: "qq.recall_others_message",
+          label: "撤回他人群消息",
+          category: "platform",
+          status: perms.recall_others_message ? "allowed" : "locked",
+          statusLabel: perms.recall_others_message ? "平台已授权" : "平台未授权",
+          reason: perms.recall_others_message
+            ? "QQ 平台已授予本机器人在该群撤回他人消息的权限。"
+            : "QQ 平台暂未授予本机器人在该群撤回他人消息的权限。",
         }),
       );
     }

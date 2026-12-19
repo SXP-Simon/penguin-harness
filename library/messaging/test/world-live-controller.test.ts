@@ -1939,7 +1939,7 @@ describe("WorldLiveController end-to-end closed loop", () => {
     expect(finalOutbox.map((r) => r.text)).toEqual(["第一行进度", "第二行进度", "第三行完成"]);
   });
 
-  it("prevents double-send during inbound IM tasks on back=send sessions while still forwarding later desktop turns", async () => {
+  it("never leaks desktop private chat on interactive back=send bindings unless syncDesktopOutput=true, and prevents double-send when opted in", async () => {
     const { client, controller, channels } = await createLiveHarness();
     const scopeKey = "telegram/777901/group/-1009922";
 
@@ -1956,6 +1956,11 @@ describe("WorldLiveController end-to-end closed loop", () => {
       emit: "final",
     });
     expect(bindRes.status).toBe(201);
+    const created = (await bindRes.json()) as {
+      binding: { syncDesktopOutput?: boolean; allowProactiveTool?: boolean };
+    };
+    expect(created.binding.syncDesktopOutput).toBe(false);
+    expect(created.binding.allowProactiveTool).toBe(true);
 
     // 1. Inbound IM message triggers Task on `sess-main` -> MUST deliver ONCE, NOT twice!
     const ingestRes = await client.post("/api/world/runtime/ingest", {
@@ -1980,20 +1985,26 @@ describe("WorldLiveController end-to-end closed loop", () => {
     expect(ingestOut.outcome).toBe("dispatched");
     expect(ingestOut.receipts).toHaveLength(1);
 
-    // Wait a tick to ensure persistent output hook did NOT enqueue a duplicate send.
+    // 2. Desktop-initiated private chat on the SAME session MUST NOT leak into the group while syncDesktopOutput=false!
+    channels.emitAssistantTurn("sess-main", ["这是桌面私密对话，绝不能自动发进群里"]);
     await new Promise((r) => setTimeout(r, 40));
     expect(controller.getOutbox({ scopeKey })).toHaveLength(1);
 
-    // 2. Subsequent desktop-initiated turn on the SAME session IS automatically forwarded once!
-    channels.emitAssistantTurn("sess-main", ["这是后来在桌面端发起的对话回复"]);
+    // 3. Explicitly opt in to broadcast mode (`syncDesktopOutput: true`) -> later desktop turns DO forward once!
+    const optInRes = await client.patch("/api/world/bindings/tg-bidi-send", {
+      syncDesktopOutput: true,
+    });
+    expect(optInRes.status).toBe(200);
+
+    channels.emitAssistantTurn("sess-main", ["这是开启播报模式后的桌面同步消息"]);
     await new Promise((r) => setTimeout(r, 40));
 
     const outbox = controller.getOutbox({ scopeKey });
     expect(outbox).toHaveLength(2);
-    expect(outbox[1]!.text).toBe("这是后来在桌面端发起的对话回复");
+    expect(outbox[1]!.text).toBe("这是开启播报模式后的桌面同步消息");
   });
 
-  it("supports sendProactiveMessage when back=send, rejects back=reply/off/missing, and enforces sendChecked", async () => {
+  it("decouples sendProactiveMessage from inbound back mode via allowProactiveTool & live platform permissions, and enforces sendChecked", async () => {
     const { client, controller, messagingHistory } = await createLiveHarness();
     const sendScope = "telegram/777902/group/-1009933";
     const replyScope = "telegram/777902/group/-1009934";
@@ -2044,22 +2055,33 @@ describe("WorldLiveController end-to-end closed loop", () => {
     expect(missing.ok).toBe(false);
     expect(missing.code).toBe("binding_not_found");
 
-    // 2. back === "reply" -> proactive_send_disabled
-    const deniedReply = await controller.sendProactiveMessage({
+    // 2. back === "reply" with allowProactiveTool=true (default) on Telegram -> ALLOWED without forcing back="send"!
+    const allowedOnReply = await controller.sendProactiveMessage({
       scopeKey: replyScope,
-      text: "不应该发出去",
+      text: "保持原处回复规则也能按指令主动发消息",
     });
-    expect(deniedReply.ok).toBe(false);
-    expect(deniedReply.code).toBe("proactive_send_disabled");
-    expect(controller.getOutbox({ scopeKey: replyScope })).toHaveLength(0);
+    expect(allowedOnReply.ok).toBe(true);
+    expect(controller.getOutbox({ scopeKey: replyScope })).toHaveLength(1);
 
-    // 3. back === "off" -> proactive_send_disabled
+    // 2b. Turning off allowProactiveTool explicitly -> rejected with proactive_tool_disabled
+    await client.patch("/api/world/bindings/proactive-reply-only", {
+      allowProactiveTool: false,
+    });
+    const deniedToolOff = await controller.sendProactiveMessage({
+      scopeKey: replyScope,
+      text: "关掉主动发送开关后不应发出去",
+    });
+    expect(deniedToolOff.ok).toBe(false);
+    expect(deniedToolOff.code).toBe("proactive_tool_disabled");
+    expect(controller.getOutbox({ scopeKey: replyScope })).toHaveLength(1);
+
+    // 3. back === "off" defaults allowProactiveTool=false -> rejected with proactive_tool_disabled
     const deniedOff = await controller.sendProactiveMessage({
       scopeKey: offScope,
       text: "也不应该发出去",
     });
     expect(deniedOff.ok).toBe(false);
-    expect(deniedOff.code).toBe("proactive_send_disabled");
+    expect(deniedOff.code).toBe("proactive_tool_disabled");
     expect(controller.getOutbox({ scopeKey: offScope })).toHaveLength(0);
 
     // 4. back === "send" -> succeeds, respects split=true, records outbox/delivery/history/activity!
@@ -2561,5 +2583,133 @@ describe("Round 7: WorldLiveController real 5-platform transport integration (Mo
     expect(blockedShare.requiresApproval).toBe(true);
     expect(blockedShare.approval?.kind).toBe("cross_group_share");
     expect(blockedShare.approval?.viewVersion).toBe(1);
+  });
+
+  it("syncs live QQ bot_state permissions (recv_msg_setting/allow_proactive_msg/admin_permissions) into capabilityMatrix and allows proactive send on back=reply without leaking desktop chat", async () => {
+    const gateways = new MockPlatformGateways();
+    await gateways.start();
+    closers.push(() => gateways.stop());
+
+    const { client, controller, channels } = await createLiveHarness();
+    const qqBotId = DEFAULT_MOCK_CREDENTIALS.qq.appId;
+    const fullScope = `qq/${qqBotId}/group/grp_full_perm`;
+    const deniedScope = `qq/${qqBotId}/group/grp_denied_proactive`;
+
+    // Connect live QQ transport pointing at our mock gateway
+    const accRes = await client.post("/api/world/accounts", {
+      name: "qq-live-cap-sync",
+      platform: "qq",
+      botId: qqBotId,
+      botLabel: "阿卡林酱",
+      agentId: "agent-default",
+      autoSession: false,
+      enabled: true,
+      credentials: {
+        appId: DEFAULT_MOCK_CREDENTIALS.qq.appId,
+        appSecret: DEFAULT_MOCK_CREDENTIALS.qq.appSecret,
+      },
+      config: {
+        liveTransport: true,
+        apiBaseUrl: gateways.apiBaseUrl("qq"),
+        tokenUrl: `${gateways.apiBaseUrl("qq")}/app/getAppAccessToken`,
+      },
+    });
+    expect(accRes.status).toBe(201);
+
+    // Bind two QQ groups, BOTH keeping back="reply" and on="mention" (safe defaults!)
+    const b1 = await client.post("/api/world/bindings", {
+      name: "qq-full-perm-group",
+      scopeKey: fullScope,
+      sessionId: "sess-main",
+      botId: qqBotId,
+      platform: "qq",
+      chatKind: "group",
+      chatLabel: "5人",
+      on: "mention",
+      back: "reply",
+      retainHistory: true,
+    });
+    expect(b1.status).toBe(201);
+
+    const b2 = await client.post("/api/world/bindings", {
+      name: "qq-denied-proactive-group",
+      scopeKey: deniedScope,
+      sessionId: "sess-secondary",
+      botId: qqBotId,
+      platform: "qq",
+      chatKind: "group",
+      chatLabel: "普通限权群",
+      on: "mention",
+      back: "reply",
+    });
+    expect(b2.status).toBe(201);
+
+    await waitForCondition(
+      () =>
+        controller.getTransportStatus("qq", qqBotId).state === "connected" &&
+        controller.getScopePlatformPermissions(fullScope)?.proactiveSend === true,
+    );
+
+    // 1. Overview capabilityMatrix reflects real Tencent bot_state even though local rules stay on="mention", back="reply"!
+    const overviewRes = await client.get("/api/world/overview");
+    expect(overviewRes.status).toBe(200);
+    const overview = (await overviewRes.json()) as {
+      scopes: Array<{
+        scopeKey: string;
+        platformPermissions?: {
+          observeAll?: boolean;
+          proactiveSend?: boolean;
+          adminPermissions?: Record<string, boolean>;
+        };
+        capabilityMatrix?: Array<{ key: string; status: string; statusLabel: string }>;
+      }>;
+    };
+
+    const fullNode = overview.scopes.find((s) => s.scopeKey === fullScope);
+    expect(fullNode?.platformPermissions?.observeAll).toBe(true);
+    expect(fullNode?.platformPermissions?.proactiveSend).toBe(true);
+    expect(fullNode?.platformPermissions?.adminPermissions?.at_all_members).toBe(true);
+    expect(fullNode?.platformPermissions?.adminPermissions?.recall_others_message).toBe(true);
+
+    const observeCap = fullNode?.capabilityMatrix?.find((c) => c.key === "observe_all");
+    const sendCap = fullNode?.capabilityMatrix?.find((c) => c.key === "send");
+    const atAllCap = fullNode?.capabilityMatrix?.find((c) => c.key === "qq.at_all_members");
+    const recallCap = fullNode?.capabilityMatrix?.find((c) => c.key === "qq.recall_others_message");
+    expect(observeCap?.status).toBe("allowed");
+    expect(observeCap?.statusLabel).toBe("平台已开通");
+    expect(sendCap?.status).toBe("allowed");
+    expect(sendCap?.statusLabel).toBe("可用");
+    expect(atAllCap?.status).toBe("allowed");
+    expect(atAllCap?.statusLabel).toBe("平台已授权");
+    expect(recallCap?.status).toBe("allowed");
+    expect(recallCap?.statusLabel).toBe("平台已授权");
+
+    // 2. Explicit proactive send works on `fullScope` while keeping `back="reply"`!
+    const proactiveOk = await controller.sendProactiveMessage({
+      scopeKey: fullScope,
+      text: "按主人要求主动发进 5 人群的通知",
+      sessionId: "sess-main",
+    });
+    expect(proactiveOk.ok).toBe(true);
+    expect(
+      gateways.outboundSends.some(
+        (s) => s.platform === "qq" && s.path.includes("grp_full_perm") && s.rawText.includes("按主人要求主动发进 5 人群的通知"),
+      ),
+    ).toBe(true);
+
+    // 3. Private desktop chat on `sess-main` MUST NOT leak to QQ group `fullScope`!
+    const sendCountBefore = gateways.outboundSends.length;
+    channels.emitAssistantTurn("sess-main", ["我在电脑上私下问 AI 的内容绝不能发到 QQ 群"]);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(gateways.outboundSends.length).toBe(sendCountBefore);
+
+    // 4. `deniedScope` (allow_proactive_msg=false) rejects proactive send with platform_proactive_denied!
+    await controller.callScopeAction({ scopeKey: deniedScope, action: "qq.group.state" });
+    const proactiveDenied = await controller.sendProactiveMessage({
+      scopeKey: deniedScope,
+      text: "这个群没开平台主动消息权限",
+    });
+    expect(proactiveDenied.ok).toBe(false);
+    expect(proactiveDenied.code).toBe("platform_proactive_denied");
   });
 });

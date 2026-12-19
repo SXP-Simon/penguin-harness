@@ -696,6 +696,29 @@ export class MockPlatformGateways {
     if (method === "GET" && stateMatch) {
       const groupId = decodeURIComponent(stateMatch[1]!);
       this.actions.push({ platform: "qq", action: "qq.group.state", method, path: subpath, body: null });
+      if (groupId === "grp_full_perm") {
+        sendJson(res, 200, {
+          group_openid: groupId,
+          member_openid: "MOCK_MEMBER_OPENID",
+          member_role: "member",
+          recv_msg_setting: "all",
+          allow_proactive_msg: true,
+          admin_permissions: {
+            at_all_members: true,
+            recall_others_message: true,
+            remove_member: false,
+          },
+        });
+        return;
+      }
+      if (groupId === "grp_denied_proactive") {
+        sendJson(res, 200, {
+          group_openid: groupId,
+          recv_msg_setting: "at",
+          allow_proactive_msg: false,
+        });
+        return;
+      }
       sendJson(res, 200, {
         group_openid: groupId,
         push_enabled: true,

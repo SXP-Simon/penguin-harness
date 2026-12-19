@@ -95,7 +95,13 @@ export class QQWorldTransport implements WorldPlatformTransport {
   private readonly groupNameCache = new Map<string, { name: string | null; expiresAtMs: number }>();
   private readonly groupBotStateCache = new Map<
     string,
-    { observeAll?: boolean; proactiveSend?: boolean; receiveScope?: string; expiresAtMs: number }
+    {
+      observeAll?: boolean;
+      proactiveSend?: boolean;
+      receiveScope?: string;
+      adminPermissions?: Record<string, boolean>;
+      expiresAtMs: number;
+    }
   >();
   private markdownRejectedByPlatform = false;
 
@@ -554,6 +560,7 @@ export class QQWorldTransport implements WorldPlatformTransport {
                 ? { proactiveSend: botState.proactiveSend }
                 : {}),
               ...(botState?.receiveScope ? { receiveScope: botState.receiveScope } : {}),
+              ...(botState?.adminPermissions ? { adminPermissions: botState.adminPermissions } : {}),
             }
           : undefined;
 
@@ -621,9 +628,12 @@ export class QQWorldTransport implements WorldPlatformTransport {
    * Queries `GET /v2/groups/{group_openid}/bot_state` with a 10-minute TTL cache
    * to discover real QQ platform permissions (full-message receive scope & proactive push).
    */
-  async fetchGroupBotState(
-    groupOpenid: string,
-  ): Promise<{ observeAll?: boolean; proactiveSend?: boolean; receiveScope?: string } | null> {
+  async fetchGroupBotState(groupOpenid: string): Promise<{
+    observeAll?: boolean;
+    proactiveSend?: boolean;
+    receiveScope?: string;
+    adminPermissions?: Record<string, boolean>;
+  } | null> {
     const key = groupOpenid.trim();
     if (!key) return null;
     const now = Date.now();
@@ -633,6 +643,7 @@ export class QQWorldTransport implements WorldPlatformTransport {
         ...(cached.observeAll !== undefined ? { observeAll: cached.observeAll } : {}),
         ...(cached.proactiveSend !== undefined ? { proactiveSend: cached.proactiveSend } : {}),
         ...(cached.receiveScope ? { receiveScope: cached.receiveScope } : {}),
+        ...(cached.adminPermissions ? { adminPermissions: cached.adminPermissions } : {}),
       };
     }
     try {
@@ -646,13 +657,15 @@ export class QQWorldTransport implements WorldPlatformTransport {
       }
       const d = res.data;
       const receiveScope =
-        typeof d.receive_mode === "string"
-          ? d.receive_mode
-          : typeof d.recv_scope === "string"
-            ? d.recv_scope
-            : typeof d.receive_scope === "string"
-              ? d.receive_scope
-              : undefined;
+        typeof d.recv_msg_setting === "string"
+          ? d.recv_msg_setting
+          : typeof d.receive_mode === "string"
+            ? d.receive_mode
+            : typeof d.recv_scope === "string"
+              ? d.recv_scope
+              : typeof d.receive_scope === "string"
+                ? d.receive_scope
+                : undefined;
       const observeAll =
         receiveScope === "all" ||
         receiveScope === "mention_and_context" ||
@@ -663,18 +676,30 @@ export class QQWorldTransport implements WorldPlatformTransport {
             ? false
             : undefined;
       const proactiveSend =
+        d.allow_proactive_msg === true ||
+        d.allow_proactive_msg === 1 ||
         d.push_enabled === true ||
         d.proactive_msg === true ||
         d.proactive_enabled === true ||
         d.active_msg_enabled === true
           ? true
-          : d.push_enabled === false || d.proactive_msg === false
+          : d.allow_proactive_msg === false ||
+              d.allow_proactive_msg === 0 ||
+              d.push_enabled === false ||
+              d.proactive_msg === false
             ? false
             : undefined;
+      const rawAdmin = isRecord(d.admin_permissions) ? d.admin_permissions : null;
+      const adminPermissions = rawAdmin
+        ? Object.fromEntries(
+            Object.entries(rawAdmin).filter(([, v]) => typeof v === "boolean") as Array<[string, boolean]>,
+          )
+        : undefined;
       this.groupBotStateCache.set(key, {
         ...(observeAll !== undefined ? { observeAll } : {}),
         ...(proactiveSend !== undefined ? { proactiveSend } : {}),
         ...(receiveScope ? { receiveScope } : {}),
+        ...(adminPermissions && Object.keys(adminPermissions).length > 0 ? { adminPermissions } : {}),
         expiresAtMs: now + GROUP_INFO_NEGATIVE_TTL_MS,
       });
       if (this.groupBotStateCache.size > 500) {
@@ -685,6 +710,7 @@ export class QQWorldTransport implements WorldPlatformTransport {
         ...(observeAll !== undefined ? { observeAll } : {}),
         ...(proactiveSend !== undefined ? { proactiveSend } : {}),
         ...(receiveScope ? { receiveScope } : {}),
+        ...(adminPermissions && Object.keys(adminPermissions).length > 0 ? { adminPermissions } : {}),
       };
     } catch {
       this.groupBotStateCache.set(key, { expiresAtMs: now + GROUP_INFO_NEGATIVE_TTL_MS });
