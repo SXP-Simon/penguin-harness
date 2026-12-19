@@ -73,6 +73,11 @@ function stubWorldServer(
   opts: {
     conflictOnResolve?: boolean;
     approvalNewSessionId?: string;
+    approvalsOverride?: Array<Record<string, unknown>>;
+    approvalResolveHandler?: (
+      id: string,
+      body: Record<string, unknown>,
+    ) => { status?: number; payload: Record<string, unknown> };
     sharedIsolation?: boolean;
     botsOverride?: Array<Record<string, unknown>>;
     scopesOverride?: Array<Record<string, unknown>>;
@@ -430,40 +435,45 @@ function stubWorldServer(
             updatedAt: "2026-12-18T10:00:00Z",
           },
         ],
-        approvals: [
-          {
-            id: "apr_001",
-            kind: "cross_group_share",
-            kindLabel: "跨群信息共享",
-            status: approvalResolved ? "approved" : "pending",
-            title: "同步发布摘要到测试群",
-            summary: "将研发群的发布摘要转发到测试群",
-            impact: "仅转发 3 行脱敏摘要，不共享成员身份。",
-            sourceScopeKey: "telegram/bot42/group/-10088/topic/7",
-            targetScopeKey: "telegram/bot42/group/-10099",
-            payload: {},
-            viewVersion: approvalResolved ? 2 : 1,
-            createdAt: "2026-12-18T10:05:00Z",
-          },
-          ...(shareApprovalCreated
-            ? [
-                {
-                  id: "apr_share_new",
-                  kind: "cross_group_share",
-                  kindLabel: "跨群信息共享",
-                  status: "pending",
-                  title: "申请合并跨群共享对话",
-                  summary: "让核心研发群与 4 人测试群共享同一个 AI 上下文",
-                  impact: "批准后两个群将共用同一段 AI 记忆。",
-                  sourceScopeKey: "telegram/bot42/group/-10088/topic/7",
-                  targetScopeKey: lastShareTarget ?? "telegram/bot42/group/-10099",
-                  payload: {},
-                  viewVersion: 1,
-                  createdAt: "2026-12-18T10:12:00Z",
-                },
-              ]
-            : []),
-        ],
+        approvals: opts.approvalsOverride
+          ? opts.approvalsOverride.map((item) => ({
+              ...item,
+              status: approvalResolved ? "approved" : item.status,
+            }))
+          : [
+              {
+                id: "apr_001",
+                kind: "cross_group_share",
+                kindLabel: "跨群信息共享",
+                status: approvalResolved ? "approved" : "pending",
+                title: "同步发布摘要到测试群",
+                summary: "将研发群的发布摘要转发到测试群",
+                impact: "仅转发 3 行脱敏摘要，不共享成员身份。",
+                sourceScopeKey: "telegram/bot42/group/-10088/topic/7",
+                targetScopeKey: "telegram/bot42/group/-10099",
+                payload: {},
+                viewVersion: approvalResolved ? 2 : 1,
+                createdAt: "2026-12-18T10:05:00Z",
+              },
+              ...(shareApprovalCreated
+                ? [
+                    {
+                      id: "apr_share_new",
+                      kind: "cross_group_share",
+                      kindLabel: "跨群信息共享",
+                      status: "pending",
+                      title: "申请合并跨群共享对话",
+                      summary: "让核心研发群与 4 人测试群共享同一个 AI 上下文",
+                      impact: "批准后两个群将共用同一段 AI 记忆。",
+                      sourceScopeKey: "telegram/bot42/group/-10088/topic/7",
+                      targetScopeKey: lastShareTarget ?? "telegram/bot42/group/-10099",
+                      payload: {},
+                      viewVersion: 1,
+                      createdAt: "2026-12-18T10:12:00Z",
+                    },
+                  ]
+                : []),
+            ],
         recentActivity: [
           {
             id: "act_1",
@@ -735,7 +745,18 @@ function stubWorldServer(
               ],
       });
     }
-    if (path === "/api/world/approvals/apr_001/resolve" && method === "POST") {
+    if (path.startsWith("/api/world/approvals/") && path.endsWith("/resolve") && method === "POST") {
+      const approvalId = decodeURIComponent(
+        path.slice("/api/world/approvals/".length, -"/resolve".length),
+      );
+      if (opts.approvalResolveHandler) {
+        approvalResolved = true;
+        const custom = opts.approvalResolveHandler(
+          approvalId,
+          ((body ?? {}) as Record<string, unknown>),
+        );
+        return json(custom.payload, custom.status ?? 200);
+      }
       if (conflictMode) {
         conflictMode = false;
         approvalResolved = true;
@@ -1420,5 +1441,350 @@ describe("World Workspace Panel inside MessagingPanel (Round 4)", () => {
       installationId: "194791610",
       repos: ["SXP-Simon/world-sandbox-test"],
     });
+  });
+
+  it("Round 14: renders GitHub Issue/PR/Discussion badges, maintainer capability matrix, PR playbook cards, and Round 14 CLI shortcuts (GitHub PR + Discord commands sync)", async () => {
+    const prefillComposer = vi.fn();
+    stubWorldServer({
+      botsOverride: [
+        {
+          botId: "6296498",
+          accountName: "github-6296498",
+          platform: "github",
+          platformLabel: "GitHub",
+          label: "沙箱仓库维护助手",
+          state: "connected",
+          statusLabel: "已就绪",
+          hint: "监听 SXP-Simon/world-sandbox-test 的 Issue / PR / Discussion",
+          autoSession: true,
+          agentId: "agent-ops",
+          scopeCount: 3,
+          hasCredentials: true,
+          transportMode: "live",
+          transportState: "connected",
+          identityLabel: "penguin-sandbox-bot[bot]",
+        },
+        {
+          botId: "1380578081592442992",
+          accountName: "discord-1380578081592442992",
+          platform: "discord",
+          platformLabel: "Discord",
+          label: "Discord 运维助手",
+          state: "connected",
+          statusLabel: "已就绪",
+          hint: "支持 Slash 斜杠指令与频道回复",
+          autoSession: true,
+          agentId: "agent-ops",
+          scopeCount: 1,
+          hasCredentials: true,
+          transportMode: "live",
+          transportState: "connected",
+        },
+      ],
+      scopesOverride: [
+        {
+          scopeKey: "github/6296498/repo/SXP-Simon/world-sandbox-test/pr/2",
+          botId: "6296498",
+          platform: "github",
+          platformLabel: "GitHub",
+          chatKind: "group",
+          chatLabel: "SXP-Simon/world-sandbox-test",
+          topicLabel: "#2 新增自动化审查流水线",
+          statusLabel: "已挂载",
+          hint: "GitHub PR 代码审查空间",
+          capabilities: {
+            mentionOnly: true,
+            observeAll: false,
+            proactiveSend: true,
+            localHistoryEnabled: false,
+            localHistoryCount: 0,
+          },
+          capabilityMatrix: [
+            {
+              key: "github.pr.files",
+              label: "查看 PR 改动文件列表",
+              category: "platform",
+              status: "allowed",
+              statusLabel: "✅ 可用",
+              reason: "支持拉取 PR 变更文件与 patch 摘要。",
+            },
+            {
+              key: "github.pr.checks",
+              label: "查询 PR CI 检查状态",
+              category: "platform",
+              status: "allowed",
+              statusLabel: "✅ 可用",
+              reason: "支持读取 Checks 与可合并状态。",
+            },
+            {
+              key: "github.pr.review",
+              label: "提交 PR 代码审查意见",
+              category: "platform",
+              status: "allowed",
+              statusLabel: "✅ 可用",
+              reason: "支持发布 Review 评审结论。",
+            },
+            {
+              key: "github.pr.merge",
+              label: "合并 GitHub PR",
+              category: "platform",
+              status: "locked",
+              statusLabel: "🔒 未开通",
+              reason: "需要 GitHub App 开启仓库写入权限并通过本机审批。",
+              unlockHint: "在 GitHub App 设置开启 Contents: Read and write 权限后即可发起合并审批。",
+            },
+          ],
+          boundSessionIds: ["s1"],
+          bindingNames: ["gh-pr-2"],
+        },
+        {
+          scopeKey: "github/6296498/repo/SXP-Simon/world-sandbox-test/issue/1",
+          botId: "6296498",
+          platform: "github",
+          platformLabel: "GitHub",
+          chatKind: "group",
+          chatLabel: "SXP-Simon/world-sandbox-test",
+          topicLabel: "#1 登录异常反馈",
+          statusLabel: "已挂载",
+          hint: "GitHub Issue 讨论",
+          capabilities: {
+            mentionOnly: true,
+            observeAll: false,
+            proactiveSend: true,
+            localHistoryEnabled: false,
+            localHistoryCount: 0,
+          },
+          boundSessionIds: ["s1"],
+          bindingNames: ["gh-issue-1"],
+        },
+        {
+          scopeKey: "github/6296498/repo/SXP-Simon/world-sandbox-test/discussion/3",
+          botId: "6296498",
+          platform: "github",
+          platformLabel: "GitHub",
+          chatKind: "group",
+          chatLabel: "SXP-Simon/world-sandbox-test",
+          topicLabel: "#3 架构路线讨论",
+          statusLabel: "已挂载",
+          hint: "GitHub Discussion 社区讨论区",
+          capabilities: {
+            mentionOnly: true,
+            observeAll: false,
+            proactiveSend: true,
+            localHistoryEnabled: false,
+            localHistoryCount: 0,
+          },
+          boundSessionIds: ["s1"],
+          bindingNames: ["gh-disc-3"],
+        },
+        {
+          scopeKey: "discord/1380578081592442992/group/149000111222333",
+          botId: "1380578081592442992",
+          platform: "discord",
+          platformLabel: "Discord",
+          chatKind: "group",
+          chatLabel: "发布协同频道",
+          statusLabel: "已挂载",
+          hint: "Discord 频道",
+          capabilities: {
+            mentionOnly: true,
+            observeAll: false,
+            proactiveSend: true,
+            localHistoryEnabled: false,
+            localHistoryCount: 0,
+          },
+          boundSessionIds: ["s1"],
+          bindingNames: ["dc-release"],
+        },
+      ],
+    });
+
+    await mount(
+      inProjectWithChatSession(
+        prefillComposer,
+        h(MessagingPanel, { sessionId: "s1", active: false }),
+      ),
+    );
+    await waitFor(() => document.body.textContent?.includes("PR #2 · 代码审查") === true);
+
+    // 1. All three GitHub resource type badges render distinctly in the tree
+    expect(document.body.textContent).toContain("Issue #1");
+    expect(document.body.textContent).toContain("PR #2 · 代码审查");
+    expect(document.body.textContent).toContain("Discussion #3 · 讨论区");
+
+    // 2. GitHub maintainer capability matrix + approval badge + unlock hint render clearly
+    expect(document.body.textContent).toContain("查看 PR 改动文件列表");
+    expect(document.body.textContent).toContain("查询 PR CI 检查状态");
+    expect(document.body.textContent).toContain("提交 PR 代码审查意见");
+    expect(document.body.textContent).toContain("合并 GitHub PR");
+    expect(document.body.textContent).toContain("需本机审批");
+    expect(document.body.textContent).toContain("Contents: Read and write");
+
+    // 3. GitHub PR playbook cards prefill composer on click
+    const reviewCard = [...document.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("审查这个 PR 的代码改动并给出建议"),
+    );
+    expect(reviewCard).toBeDefined();
+    await click(reviewCard!);
+    expect(prefillComposer).toHaveBeenCalledWith(
+      expect.stringContaining("SXP-Simon/world-sandbox-test / #2 新增自动化审查流水线"),
+    );
+
+    const checksCard = [...document.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("检查这个 PR 的 CI 状态和可合并情况"),
+    );
+    expect(checksCard).toBeDefined();
+    await click(checksCard!);
+    expect(prefillComposer).toHaveBeenCalledWith(expect.stringContaining("CI 检查状态"));
+
+    // 4. Technical Details CLI shortcuts include github.pr.files & github.pr.checks for GitHub PR scope
+    await click(button("技术详情"));
+    expect(document.body.textContent).toContain(
+      "call github.pr.files github/6296498/repo/SXP-Simon/world-sandbox-test/pr/2",
+    );
+    expect(document.body.textContent).toContain(
+      "call github.pr.checks github/6296498/repo/SXP-Simon/world-sandbox-test/pr/2",
+    );
+
+    // 5. Selecting the Discord scope switches CLI shortcut to include discord.commands.sync
+    const discordScopeBtn = [...document.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("发布协同频道"),
+    );
+    expect(discordScopeBtn).toBeDefined();
+    await click(discordScopeBtn!);
+    await waitFor(
+      () =>
+        document.body.textContent?.includes(
+          "call discord.commands.sync discord/1380578081592442992/group/149000111222333",
+        ) === true,
+    );
+  });
+
+  it("Round 14: renders github_pr_merge high-risk approval modal with structured metadata and success/failure receipts", async () => {
+    // Case A: Successful merge with SHA receipt
+    stubWorldServer({
+      approvalsOverride: [
+        {
+          id: "apr_gh_merge_1",
+          kind: "github_pr_merge",
+          kindLabel: "合并 GitHub PR",
+          status: "pending",
+          title: "合并 SXP-Simon/world-sandbox-test PR #2",
+          summary: "所有 CI 检查已通过，申请将 PR #2 以 squash 方式合入 main 分支。",
+          impact: "将向目标仓库 main 分支写入合并提交并关闭 PR #2。",
+          sourceScopeKey: "github/6296498/repo/SXP-Simon/world-sandbox-test/pr/2",
+          requestedBy: "SXP-Simon",
+          payload: {
+            owner: "SXP-Simon",
+            repo: "world-sandbox-test",
+            prNumber: 2,
+            mergeMethod: "squash",
+            commitTitle: "feat: add round 14 checks (#2)",
+          },
+          viewVersion: 1,
+          createdAt: "2026-12-19T09:30:00Z",
+        },
+      ],
+      approvalResolveHandler: (id) => ({
+        payload: {
+          approval: {
+            id,
+            kind: "github_pr_merge",
+            kindLabel: "合并 GitHub PR",
+            status: "approved",
+            title: "合并 SXP-Simon/world-sandbox-test PR #2",
+            summary: "所有 CI 检查已通过，申请将 PR #2 以 squash 方式合入 main 分支。",
+            impact: "将向目标仓库 main 分支写入合并提交并关闭 PR #2。",
+            payload: {},
+            viewVersion: 2,
+            createdAt: "2026-12-19T09:30:00Z",
+          },
+          effect: {
+            applied: true,
+            kind: "github_pr_merge",
+            summary: "已成功合并 PR #2 到 main 分支（sha: abc1234def5678）。",
+            receiptId: "abc1234def5678",
+          },
+          duplicate: false,
+        },
+      }),
+    });
+
+    await mount(inProject(h(MessagingPanel, { sessionId: "s1", active: false })));
+    await waitFor(() => document.body.textContent?.includes("立即审核") === true);
+    expect(document.body.textContent).toContain("合并 GitHub PR");
+
+    await click(button("立即审核"));
+    await waitFor(() => document.body.textContent?.includes("高风险代码合并") === true);
+    expect(document.body.textContent).toContain("改动仓库目标分支的提交历史");
+    expect(document.body.textContent).toContain("SXP-Simon/world-sandbox-test");
+    expect(document.body.textContent).toContain("#2");
+    expect(document.body.textContent).toContain("squash（压缩合并");
+    expect(document.body.textContent).toContain("SXP-Simon");
+
+    await click(button("批准执行"));
+    await waitFor(() => document.body.textContent?.includes("✅ 操作已批准生效") === true);
+    expect(document.body.textContent).toContain("已成功合并 PR #2 到 main 分支");
+    expect(document.body.textContent).toContain("合并提交 SHA");
+    expect(document.body.textContent).toContain("abc1234def5678");
+
+    await unmountAll();
+
+    // Case B: Merge failed due to missing GitHub App Contents: Read and write permission
+    stubWorldServer({
+      approvalsOverride: [
+        {
+          id: "apr_gh_merge_403",
+          kind: "github_pr_merge",
+          kindLabel: "合并 GitHub PR",
+          status: "pending",
+          title: "合并 SXP-Simon/world-sandbox-test PR #5",
+          summary: "申请将 PR #5 以 rebase 方式合入 main 分支。",
+          impact: "将把 PR #5 的提交线性合入目标分支。",
+          sourceScopeKey: "github/6296498/repo/SXP-Simon/world-sandbox-test/pr/5",
+          requestedBy: "maintainer-bot",
+          payload: {
+            repo: "SXP-Simon/world-sandbox-test",
+            pull_number: 5,
+            merge_method: "rebase",
+          },
+          viewVersion: 1,
+          createdAt: "2026-12-19T09:35:00Z",
+        },
+      ],
+      approvalResolveHandler: (id) => ({
+        payload: {
+          approval: {
+            id,
+            kind: "github_pr_merge",
+            kindLabel: "合并 GitHub PR",
+            status: "approved",
+            title: "合并 SXP-Simon/world-sandbox-test PR #5",
+            summary: "申请将 PR #5 以 rebase 方式合入 main 分支。",
+            impact: "将把 PR #5 的提交线性合入目标分支。",
+            payload: {},
+            viewVersion: 2,
+            createdAt: "2026-12-19T09:35:00Z",
+          },
+          effect: {
+            applied: false,
+            kind: "github_pr_merge",
+            summary: "合并 PR #5 失败：GitHub 返回 403 Resource not accessible by integration。",
+          },
+          duplicate: false,
+        },
+      }),
+    });
+
+    await mount(inProject(h(MessagingPanel, { sessionId: "s1", active: false })));
+    await waitFor(() => document.body.textContent?.includes("立即审核") === true);
+    await click(button("立即审核"));
+    await waitFor(() => document.body.textContent?.includes("rebase（变基合并") === true);
+
+    await click(button("批准执行"));
+    await waitFor(() => document.body.textContent?.includes("❌ 已批准，但执行失败") === true);
+    expect(document.body.textContent).toContain("403 Resource not accessible by integration");
+    expect(document.body.textContent).toContain("Contents");
+    expect(document.body.textContent).toContain("Read and write");
   });
 });

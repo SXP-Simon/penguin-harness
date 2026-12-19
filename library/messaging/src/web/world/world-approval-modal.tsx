@@ -1,22 +1,38 @@
 /**
  * Local visual approval modal for World actions:
- * cross-group sharing, group reopen authorization, and external file send approval.
+ * cross-group sharing, group reopen authorization, external file send approval,
+ * and high-risk GitHub PR merge confirmation.
  * Presents human-readable impact scope, versioned concurrency protection, and a
- * prominent post-approval confirmation banner with one-click jump to the new session.
+ * prominent post-approval confirmation/receipt banner with one-click jump to the new session.
  */
 import { useState } from "react";
 import { Badge, Button, EmptyState, Input, Modal, Notice } from "@prismshadow/penguin-ui";
 import type {
   WorldApprovalDeliveryResult,
+  WorldApprovalKind,
   WorldApprovalRecord,
 } from "../../world-vocabulary";
 import { parseGitHubScopeKey } from "./world-api";
 
-const KIND_TONE = {
+const KIND_TONE: Readonly<Record<WorldApprovalKind, "attention" | "info" | "danger">> = {
   cross_group_share: "attention",
   group_reopen: "info",
   file_send: "danger",
-} as const;
+  github_pr_merge: "danger",
+};
+
+const KIND_FALLBACK_LABEL: Readonly<Record<WorldApprovalKind, string>> = {
+  cross_group_share: "跨群信息共享",
+  group_reopen: "单群重开对话",
+  file_send: "外部文件发送",
+  github_pr_merge: "合并 GitHub PR",
+};
+
+const MERGE_METHOD_LABELS: Readonly<Record<string, string>> = {
+  squash: "squash（压缩合并 · 将多条提交压缩为 1 条提交合入目标分支）",
+  merge: "merge（标准合并 · 保留全部提交历史并生成合并节点）",
+  rebase: "rebase（变基合并 · 将提交线性重放到目标分支顶部）",
+};
 
 const STATUS_META = {
   pending: { label: "待你确认", tone: "attention" },
@@ -37,7 +53,9 @@ function formatFriendlyScope(scopeKey?: string): string {
   if (!scopeKey) return "";
   const gh = parseGitHubScopeKey(scopeKey);
   if (gh) {
-    const item = gh.itemNumber ? ` / #${gh.itemNumber}` : "";
+    const item = gh.itemNumber
+      ? ` / ${gh.itemKind ? `${gh.itemKind} ` : ""}#${gh.itemNumber}`
+      : "";
     return `GitHub 代码仓 · 仓库 ${gh.repo}${item}`;
   }
   const parts = scopeKey.split("/").filter(Boolean);
@@ -49,6 +67,81 @@ function formatFriendlyScope(scopeKey?: string): string {
   return `${platform} · ${kind} ${chat}${topic}`;
 }
 
+function readNonEmptyString(val: unknown): string | undefined {
+  if (typeof val !== "string") return undefined;
+  const trimmed = val.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function readPositiveIntString(val: unknown): string | undefined {
+  if (typeof val === "number" && Number.isInteger(val) && val > 0) return String(val);
+  if (typeof val === "string") {
+    const cleaned = val.trim().replace(/^#/, "");
+    if (/^\d+$/.test(cleaned) && Number(cleaned) > 0) return cleaned;
+  }
+  return undefined;
+}
+
+interface GitHubPrMergeMeta {
+  repo?: string;
+  prNumber?: string;
+  mergeMethodRaw?: string;
+  mergeMethodLabel: string;
+  requestedBy?: string;
+  commitTitle?: string;
+}
+
+function extractGitHubPrMergeMeta(item: WorldApprovalRecord): GitHubPrMergeMeta {
+  const payload = item.payload ?? {};
+  const parsedScope = parseGitHubScopeKey(item.sourceScopeKey || item.targetScopeKey);
+
+  const rawOwner = readNonEmptyString(payload.owner);
+  const rawRepo = readNonEmptyString(payload.repo);
+  const rawRepository = readNonEmptyString(payload.repository);
+  const repo =
+    (rawRepo && rawRepo.includes("/") ? rawRepo : undefined) ??
+    (rawOwner && rawRepo ? `${rawOwner}/${rawRepo}` : undefined) ??
+    rawRepository ??
+    parsedScope?.repo;
+
+  const prNumber =
+    readPositiveIntString(payload.prNumber) ??
+    readPositiveIntString(payload.pullNumber) ??
+    readPositiveIntString(payload.pull_number) ??
+    readPositiveIntString(payload.number) ??
+    readPositiveIntString(payload.issueNumber) ??
+    parsedScope?.itemNumber;
+
+  const mergeMethodRaw = (
+    readNonEmptyString(payload.mergeMethod) ??
+    readNonEmptyString(payload.merge_method) ??
+    readNonEmptyString(payload.method)
+  )?.toLowerCase();
+
+  const mergeMethodLabel = mergeMethodRaw
+    ? (MERGE_METHOD_LABELS[mergeMethodRaw] ?? mergeMethodRaw)
+    : "按仓库默认合并方式";
+
+  const requestedBy =
+    readNonEmptyString(item.requestedBy) ??
+    readNonEmptyString(payload.requestedBy) ??
+    readNonEmptyString(payload.requested_by) ??
+    readNonEmptyString(payload.senderLabel) ??
+    readNonEmptyString(payload.senderId);
+
+  const commitTitle =
+    readNonEmptyString(payload.commitTitle) ?? readNonEmptyString(payload.commit_title);
+
+  return {
+    ...(repo ? { repo } : {}),
+    ...(prNumber ? { prNumber } : {}),
+    ...(mergeMethodRaw ? { mergeMethodRaw } : {}),
+    mergeMethodLabel,
+    ...(requestedBy ? { requestedBy } : {}),
+    ...(commitTitle ? { commitTitle } : {}),
+  };
+}
+
 export interface ApprovalResolveMeta {
   note?: string;
   viewVersion: number;
@@ -56,8 +149,12 @@ export interface ApprovalResolveMeta {
 }
 
 export interface ApprovedResultNotice {
+  kind?: WorldApprovalKind;
+  applied?: boolean;
   title: string;
   summary: string;
+  mergedSha?: string;
+  permissionHint?: string;
   newSessionId?: string;
   deliveryResults?: WorldApprovalDeliveryResult[];
 }
@@ -139,65 +236,98 @@ export function WorldApprovalModal({
       }
     >
       <div className="space-y-3">
-        {lastApprovedResult && (
-          <div className="space-y-2.5 rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-3">
-            <div className="flex items-start justify-between gap-2">
-              <div className="min-w-0 space-y-1">
-                <div className="text-sm font-semibold text-emerald-700 dark:text-emerald-300">
-                  ✅ 操作已批准生效
-                </div>
-                <div className="text-xs font-medium text-fg">{lastApprovedResult.title}</div>
-                <div className="text-xs leading-relaxed text-fg-subtle">
-                  {lastApprovedResult.summary}
-                </div>
-                {lastApprovedResult.deliveryResults &&
-                  lastApprovedResult.deliveryResults.length > 0 && (
-                    <div className="mt-1.5 space-y-1">
-                      {lastApprovedResult.deliveryResults.map((item) => (
-                        <div
-                          key={item.scopeKey}
-                          className="flex flex-wrap items-start gap-1.5 rounded-md border border-line/60 bg-surface/80 px-2 py-1 text-[11px]"
-                        >
-                          <Badge tone={item.delivered ? "success" : "attention"} size="sm">
-                            {item.delivered ? "✅ 已通知进群" : "⚠️ 未发进群通知"}
-                          </Badge>
-                          <span className="font-medium text-fg">「{item.chatLabel}」</span>
-                          {!item.delivered && item.reason && (
-                            <span className="text-fg-muted">{item.reason}</span>
-                          )}
-                        </div>
-                      ))}
+        {lastApprovedResult && (() => {
+          const isFailure = lastApprovedResult.applied === false;
+          return (
+            <div
+              className={`space-y-2.5 rounded-xl border p-3 ${
+                isFailure
+                  ? "border-red-500/40 bg-red-500/10"
+                  : "border-emerald-500/40 bg-emerald-500/10"
+              }`}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0 space-y-1">
+                  <div
+                    className={`text-sm font-semibold ${
+                      isFailure
+                        ? "text-red-700 dark:text-red-300"
+                        : "text-emerald-700 dark:text-emerald-300"
+                    }`}
+                  >
+                    {isFailure ? "❌ 已批准，但执行失败" : "✅ 操作已批准生效"}
+                  </div>
+                  <div className="text-xs font-medium text-fg">{lastApprovedResult.title}</div>
+                  <div className="break-words text-xs leading-relaxed text-fg-subtle">
+                    {lastApprovedResult.summary}
+                  </div>
+                  {lastApprovedResult.mergedSha && (
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-fg">
+                      <Badge tone="success" size="sm">
+                        合并提交 SHA
+                      </Badge>
+                      <code className="rounded bg-surface px-1.5 py-0.5 font-mono text-[11px] text-fg">
+                        {lastApprovedResult.mergedSha}
+                      </code>
                     </div>
                   )}
+                  {lastApprovedResult.permissionHint && (
+                    <div className="mt-1.5 rounded-lg border border-amber-500/40 bg-surface/90 px-2.5 py-1.5 text-[11px] leading-relaxed text-fg">
+                      <span className="font-medium text-amber-700 dark:text-amber-300">
+                        GitHub App 权限提示：
+                      </span>
+                      {lastApprovedResult.permissionHint}
+                    </div>
+                  )}
+                  {lastApprovedResult.deliveryResults &&
+                    lastApprovedResult.deliveryResults.length > 0 && (
+                      <div className="mt-1.5 space-y-1">
+                        {lastApprovedResult.deliveryResults.map((item) => (
+                          <div
+                            key={item.scopeKey}
+                            className="flex flex-wrap items-start gap-1.5 rounded-md border border-line/60 bg-surface/80 px-2 py-1 text-[11px]"
+                          >
+                            <Badge tone={item.delivered ? "success" : "attention"} size="sm">
+                              {item.delivered ? "✅ 已通知进群" : "⚠️ 未发进群通知"}
+                            </Badge>
+                            <span className="font-medium text-fg">「{item.chatLabel}」</span>
+                            {!item.delivered && item.reason && (
+                              <span className="text-fg-muted">{item.reason}</span>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => onDismissApprovedResult?.()}
+                >
+                  继续留在这里
+                </Button>
+                {lastApprovedResult.newSessionId && onOpenSession && (
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    onClick={() => {
+                      onOpenSession(lastApprovedResult.newSessionId!);
+                      onDismissApprovedResult?.();
+                      onClose();
+                    }}
+                  >
+                    打开新会话 →
+                  </Button>
+                )}
               </div>
             </div>
-            <div className="flex flex-wrap items-center justify-end gap-2">
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() => onDismissApprovedResult?.()}
-              >
-                继续留在这里
-              </Button>
-              {lastApprovedResult.newSessionId && onOpenSession && (
-                <Button
-                  variant="primary"
-                  size="sm"
-                  onClick={() => {
-                    onOpenSession(lastApprovedResult.newSessionId!);
-                    onDismissApprovedResult?.();
-                    onClose();
-                  }}
-                >
-                  打开新会话 →
-                </Button>
-              )}
-            </div>
-          </div>
-        )}
+          );
+        })()}
 
         <Notice tone="info">
-          遇到跨群转发消息、给群重新开新对话或向外发送文件时，系统会先停下来请你点一下确认，不会擅自执行。
+          遇到跨群转发消息、给群重新开新对话、向外发送文件或合并 GitHub PR 时，系统会先停下来请你点一下确认，不会擅自执行。
         </Notice>
 
         {conflictBanner && (
@@ -221,7 +351,7 @@ export function WorldApprovalModal({
         {pending.length === 0 ? (
           <EmptyState
             title="当前没有待确认项"
-            description="当有跨群共享、重开群授权或外部文件发送请求时，会在这里高亮提醒。"
+            description="当有跨群共享、重开群授权、外部文件发送或合并 GitHub PR 请求时，会在这里高亮提醒。"
           />
         ) : (
           <div className="space-y-2.5">
@@ -229,17 +359,29 @@ export function WorldApprovalModal({
               const acting = busyId === item.id;
               const note = notes[item.id] ?? "";
               const viewVersion = item.viewVersion ?? 1;
+              const isGitHubPrMerge = item.kind === "github_pr_merge";
+              const prMergeMeta = isGitHubPrMerge ? extractGitHubPrMergeMeta(item) : null;
+              const kindLabel = item.kindLabel || KIND_FALLBACK_LABEL[item.kind];
               return (
                 <div
                   key={item.id}
-                  className="space-y-2.5 rounded-xl border border-line bg-surface-subtle/60 p-3"
+                  className={`space-y-2.5 rounded-xl border p-3 ${
+                    isGitHubPrMerge
+                      ? "border-red-500/45 bg-red-500/5"
+                      : "border-line bg-surface-subtle/60"
+                  }`}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <Badge tone={KIND_TONE[item.kind]} size="sm">
-                        {item.kindLabel}
+                    <div className="flex min-w-0 flex-wrap items-center gap-2">
+                      <Badge tone={KIND_TONE[item.kind] ?? "attention"} size="sm">
+                        {kindLabel}
                       </Badge>
-                      <span className="text-sm font-medium text-fg">{item.title}</span>
+                      {isGitHubPrMerge && (
+                        <Badge tone="danger" variant="solid" size="sm">
+                          高风险代码合并
+                        </Badge>
+                      )}
+                      <span className="break-words text-sm font-medium text-fg">{item.title}</span>
                     </div>
                     <div className="flex items-center gap-1.5">
                       <Badge tone="neutral" size="sm">
@@ -251,11 +393,62 @@ export function WorldApprovalModal({
                     </div>
                   </div>
 
-                  <p className="text-xs leading-relaxed text-fg">{item.summary}</p>
+                  {isGitHubPrMerge && (
+                    <Notice tone="danger">
+                      <span className="text-xs leading-relaxed">
+                        高风险提醒：批准后将直接合并该 PR 并改动仓库目标分支的提交历史，操作通常难以撤回，请务必核对下方仓库、PR 编号与合并方式。
+                      </span>
+                    </Notice>
+                  )}
+
+                  <p className="break-words text-xs leading-relaxed text-fg">{item.summary}</p>
+
+                  {prMergeMeta && (
+                    <div className="grid grid-cols-1 gap-1.5 rounded-lg border border-red-500/25 bg-surface px-2.5 py-2 text-xs sm:grid-cols-2">
+                      {prMergeMeta.repo && (
+                        <div className="min-w-0">
+                          <span className="text-[11px] text-fg-muted">目标仓库：</span>
+                          <span className="break-all font-mono text-[11px] font-medium text-fg">
+                            {prMergeMeta.repo}
+                          </span>
+                        </div>
+                      )}
+                      {prMergeMeta.prNumber && (
+                        <div className="min-w-0">
+                          <span className="text-[11px] text-fg-muted">PR 编号：</span>
+                          <span className="font-mono text-[11px] font-semibold text-fg">
+                            #{prMergeMeta.prNumber}
+                          </span>
+                        </div>
+                      )}
+                      <div className="min-w-0 sm:col-span-2">
+                        <span className="text-[11px] text-fg-muted">合并方式：</span>
+                        <span className="break-words text-[11px] font-medium text-fg">
+                          {prMergeMeta.mergeMethodLabel}
+                        </span>
+                      </div>
+                      {prMergeMeta.requestedBy && (
+                        <div className="min-w-0 sm:col-span-2">
+                          <span className="text-[11px] text-fg-muted">发起人：</span>
+                          <span className="break-words text-[11px] font-medium text-fg">
+                            {prMergeMeta.requestedBy}
+                          </span>
+                        </div>
+                      )}
+                      {prMergeMeta.commitTitle && (
+                        <div className="min-w-0 sm:col-span-2">
+                          <span className="text-[11px] text-fg-muted">提交标题：</span>
+                          <span className="break-words text-[11px] text-fg">
+                            {prMergeMeta.commitTitle}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   <div className="rounded-lg border border-line/80 bg-surface px-2.5 py-2 text-xs">
                     <div className="font-medium text-fg-subtle">批准后会发生什么</div>
-                    <div className="mt-1 leading-relaxed text-fg">{item.impact}</div>
+                    <div className="mt-1 break-words leading-relaxed text-fg">{item.impact}</div>
                     {(item.sourceScopeKey || item.targetScopeKey) && (
                       <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-fg-muted">
                         <span>涉及空间：</span>

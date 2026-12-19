@@ -12,7 +12,7 @@ import type {
   WorldPromptExample,
   WorldScopeNode,
 } from "../../world-vocabulary";
-import { copyWorldText } from "./world-api";
+import { copyWorldText, parseGitHubScopeKey } from "./world-api";
 
 const CATEGORY_META: Readonly<
   Record<WorldPromptExample["category"], { icon: string; label: string }>
@@ -40,10 +40,137 @@ function resolveChatLabel(
   platform?: WorldPlatform,
 ): string {
   if (scope) {
+    if (scope.platform === "github") {
+      const parsed = parseGitHubScopeKey(scope.scopeKey);
+      const repo = parsed?.repo || scope.chatLabel;
+      if (scope.topicLabel) return `${repo} / ${scope.topicLabel}`;
+      if (parsed?.itemKind && parsed.itemNumber) {
+        return `${repo} / ${parsed.itemKind} #${parsed.itemNumber}`;
+      }
+      return repo;
+    }
     return `${scope.chatLabel}${scope.topicLabel ? ` / ${scope.topicLabel}` : ""}`;
   }
-  if (platform === "github") return "这个 GitHub 仓库 / Issue";
+  if (platform === "github") return "这个 GitHub 仓库 / PR";
   return platform ? `这个 ${PLATFORM_NAMES[platform]} 群` : "这个群";
+}
+
+function buildGitHubExamples(scope?: WorldScopeNode | null): WorldPromptExample[] {
+  const targetLabel = resolveChatLabel(scope, "github");
+  const parsed = parseGitHubScopeKey(scope?.scopeKey);
+  const kind = parsed?.resourceKind;
+
+  if (kind === "issue") {
+    return [
+      {
+        id: "gh-issue-analyze",
+        title: "分析这个 Issue 并给出排查思路",
+        subtitle: "读取 Issue 详情与历史评论，梳理复现路径与修复建议",
+        prompt: `请帮我查看「${targetLabel}」的 Issue 详情和最新讨论，整理核心问题、排查思路和修复建议。`,
+        category: "history",
+      },
+      {
+        id: "gh-issue-reply",
+        title: "起草一条清晰的 Issue 回复",
+        subtitle: "结合上下文生成专业回复，并建议合适的仓库标签",
+        prompt: `请根据「${targetLabel}」的讨论进展，帮我起草一条清晰的回复，并建议可以打哪些标签。`,
+        category: "send",
+      },
+      {
+        id: "gh-capabilities",
+        title: "看看当前代码仓能用哪些维护能力",
+        subtitle: "检查 GitHub App 权限状态、PR 审查与合并审批能力",
+        prompt: `请帮我查看「${targetLabel}」当前可用的 GitHub 维护能力、哪些权限未开通以及怎么开启。`,
+        category: "capabilities",
+      },
+      {
+        id: "gh-binding",
+        title: "调整回复方式",
+        subtitle: "改成只在有人 @ 时回复，并开启本机记录留存上下文",
+        prompt: `请帮我把「${targetLabel}」改成只在有人 @ 我时才回复，并保存本机记录。`,
+        category: "binding",
+      },
+    ];
+  }
+
+  if (kind === "discussion") {
+    return [
+      {
+        id: "gh-discussion-summary",
+        title: "总结这个讨论区的核心观点",
+        subtitle: "提炼 Discussion 的主要诉求、争议点与可行结论",
+        prompt: `请帮我总结「${targetLabel}」这个 Discussion 讨论区的核心观点和目前达成的结论。`,
+        category: "history",
+      },
+      {
+        id: "gh-discussion-reply",
+        title: "起草一条讨论区回复",
+        subtitle: "整理结构化观点，方便直接回复社区成员",
+        prompt: `请根据「${targetLabel}」的讨论内容，帮我起草一条清晰友好的回复。`,
+        category: "send",
+      },
+      {
+        id: "gh-capabilities",
+        title: "看看当前代码仓能用哪些维护能力",
+        subtitle: "检查 Discussions 读写与仓库维护能力状态",
+        prompt: `请帮我查看「${targetLabel}」当前可用的 GitHub 维护能力以及还缺哪些 App 权限。`,
+        category: "capabilities",
+      },
+      {
+        id: "gh-binding",
+        title: "调整回复方式",
+        subtitle: "改成只在有人 @ 时回复，并开启本机记录留存上下文",
+        prompt: `请帮我把「${targetLabel}」改成只在有人 @ 我时才回复，并保存本机记录。`,
+        category: "binding",
+      },
+    ];
+  }
+
+  // PR scope or generic GitHub repo scope: highlight Round 14 PR review / checks / merge workflow
+  return [
+    {
+      id: "gh-pr-review",
+      title: "审查这个 PR 的代码改动并给出建议",
+      subtitle: "拉取 PR 改动文件与 diff，检查风险点、边界条件和可维护性",
+      prompt: `请帮我查看「${targetLabel}」的 PR 代码改动文件，做一次细致的代码审查并给出具体的修改建议。`,
+      category: "action",
+    },
+    {
+      id: "gh-pr-checks",
+      title: "检查这个 PR 的 CI 状态和可合并情况",
+      subtitle: "核对 Checks / 状态检查、冲突情况与是否满足合并要求",
+      prompt: `请帮我检查「${targetLabel}」的 CI 检查状态和当前可合并情况，告诉我是否还有失败项或阻塞条件。`,
+      category: "capabilities",
+    },
+    {
+      id: "gh-pr-merge-approval",
+      title: "发起合并这个 PR 的本机审批",
+      subtitle: "先核对 CI 与可合并状态，再提交本机确认（绝不擅自合并）",
+      prompt: `请先确认「${targetLabel}」的 CI 检查与可合并状态；如果一切正常，请帮我发起合并这个 PR 的本机审批请求（等我点确认后再执行）。`,
+      category: "action",
+    },
+    {
+      id: "gh-pr-summary",
+      title: "总结这个 PR 的讨论进展",
+      subtitle: "快速梳理评审意见与待修复项，不错过关键反馈",
+      prompt: `请帮我总结「${targetLabel}」最近的评审讨论进展，用 3 条要点列出当前结论和待处理问题。`,
+      category: "history",
+    },
+    {
+      id: "gh-capabilities",
+      title: "看看当前代码仓能用哪些维护能力",
+      subtitle: "检查 PR 审查、Checks 查询与 Contents 写入权限状态",
+      prompt: `请帮我查看「${targetLabel}」当前可用的 GitHub 维护能力、哪些权限未开通以及怎么开启。`,
+      category: "capabilities",
+    },
+    {
+      id: "gh-binding",
+      title: "调整回复方式",
+      subtitle: "改成只在有人 @ 时回复，并开启本机记录留存上下文",
+      prompt: `请帮我把「${targetLabel}」改成只在有人 @ 我时才回复，并保存本机记录。`,
+      category: "binding",
+    },
+  ];
 }
 
 function buildRound7ToolExamples(chatLabel: string): WorldPromptExample[] {
@@ -69,7 +196,11 @@ function buildDefaultExamples(
   scope?: WorldScopeNode | null,
   platform?: WorldPlatform,
 ): WorldPromptExample[] {
-  const targetLabel = resolveChatLabel(scope, platform);
+  const effectivePlatform = platform ?? scope?.platform;
+  if (effectivePlatform === "github") {
+    return buildGitHubExamples(scope);
+  }
+  const targetLabel = resolveChatLabel(scope, effectivePlatform);
 
   return [
     {
@@ -122,15 +253,22 @@ export function WorldPlaybookCards({
 
   const items = useMemo<readonly WorldPromptExample[]>(() => {
     if (examples && examples.length > 0) return examples.slice(0, 6);
+    const effectivePlatform = platform ?? scope?.platform;
     if (scope?.promptExamples && scope.promptExamples.length > 0) {
       const existing = scope.promptExamples.slice(0, 4);
-      const chatLabel = resolveChatLabel(scope, platform ?? scope.platform);
+      if (effectivePlatform === "github") {
+        const extraGitHubCards = buildGitHubExamples(scope).filter(
+          (card) => !existing.some((item) => item.id === card.id || item.title === card.title),
+        );
+        return [...existing, ...extraGitHubCards].slice(0, 6);
+      }
+      const chatLabel = resolveChatLabel(scope, effectivePlatform);
       const round7Cards = buildRound7ToolExamples(chatLabel).filter(
         (card) => !existing.some((item) => item.category === card.category),
       );
       return [...existing, ...round7Cards].slice(0, 6);
     }
-    return buildDefaultExamples(scope, platform ?? scope?.platform);
+    return buildDefaultExamples(scope, effectivePlatform);
   }, [examples, platform, scope]);
 
   const handleCardClick = async (example: WorldPromptExample) => {

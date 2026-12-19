@@ -38,6 +38,7 @@ import {
   COMPATIBILITY_BADGE_META,
   DELIVERY_BADGE_META,
   friendlyWorldError,
+  getGitHubResourceBadgeMeta,
   getScopeMessages,
   getTransportBadgeMeta,
   HISTORY_SOURCE_BADGE_META,
@@ -48,6 +49,7 @@ import {
   WORLD_PLATFORM_META,
   type CreateWorldAccountPayload,
   type CreateWorldBindingPayload,
+  type GitHubResourceBadgeMeta,
 } from "./world-api";
 import { WorldDiagnosticCard } from "./world-diagnostic-card";
 import { WorldPlaybookCards } from "./world-playbook-cards";
@@ -76,8 +78,10 @@ function formatGitHubScopeDisplay(scope: WorldScopeNode): {
   repoName: string;
   repoDisplay: string;
   itemLabel?: string;
+  resourceBadge: GitHubResourceBadgeMeta | null;
 } {
   const parsed = parseGitHubScopeKey(scope.scopeKey);
+  const resourceBadge = getGitHubResourceBadgeMeta(scope.scopeKey);
   const rawChat = scope.chatLabel.replace(/^仓库\s+/, "").trim();
   const repoName = parsed?.repo || rawChat || scope.chatLabel;
   const repoDisplay = `仓库 ${repoName}`;
@@ -92,9 +96,19 @@ function formatGitHubScopeDisplay(scope: WorldScopeNode): {
       itemLabel = rawTopic;
     }
   } else if (parsed?.itemNumber) {
-    itemLabel = `#${parsed.itemNumber}${parsed.itemKind === "PR" ? " PR" : " Issue"}`;
+    itemLabel =
+      parsed.resourceKind === "pr"
+        ? `PR #${parsed.itemNumber}`
+        : parsed.resourceKind === "discussion"
+          ? `Discussion #${parsed.itemNumber}`
+          : `Issue #${parsed.itemNumber}`;
   }
-  return { repoName, repoDisplay, ...(itemLabel ? { itemLabel } : {}) };
+  return {
+    repoName,
+    repoDisplay,
+    ...(itemLabel ? { itemLabel } : {}),
+    resourceBadge,
+  };
 }
 
 function formatScopeHeaderTitle(scope: WorldScopeNode): string {
@@ -578,13 +592,17 @@ export function WorldTreeView({
                 onChange={(e) => setSelectedScopeKey(e.target.value)}
                 className="h-7 min-w-[10rem] flex-1 rounded-control border border-line bg-surface px-2 text-xs text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
               >
-                {overview.scopes.map((s) => (
-                  <option key={s.scopeKey} value={s.scopeKey}>
-                    [{getPlatformBadgeMeta(s.platform, s.platformLabel).label}]{" "}
-                    {formatScopeHeaderTitle(s)}
-                    {s.discovered ? "（刚发现 · 待绑定）" : ""}
-                  </option>
-                ))}
+                {overview.scopes.map((s) => {
+                  const ghBadge = s.platform === "github" ? getGitHubResourceBadgeMeta(s.scopeKey) : null;
+                  return (
+                    <option key={s.scopeKey} value={s.scopeKey}>
+                      [{getPlatformBadgeMeta(s.platform, s.platformLabel).label}]{" "}
+                      {ghBadge ? `[${ghBadge.label}] ` : ""}
+                      {formatScopeHeaderTitle(s)}
+                      {s.discovered ? "（刚发现 · 待绑定）" : ""}
+                    </option>
+                  );
+                })}
               </select>
             ) : (
               <select
@@ -845,13 +863,24 @@ export function WorldTreeView({
                     selectedScope.platform,
                     selectedScope.platformLabel,
                   );
+                  const ghBadge =
+                    selectedScope.platform === "github"
+                      ? getGitHubResourceBadgeMeta(selectedScope.scopeKey)
+                      : null;
                   return (
-                    <Badge tone={scopePlatformBadge.tone} size="sm">
-                      {scopePlatformBadge.label}
-                    </Badge>
+                    <>
+                      <Badge tone={scopePlatformBadge.tone} size="sm">
+                        {scopePlatformBadge.label}
+                      </Badge>
+                      {ghBadge && (
+                        <Badge tone={ghBadge.tone} size="sm">
+                          {ghBadge.label}
+                        </Badge>
+                      )}
+                    </>
                   );
                 })()}
-                <span className="text-sm font-medium text-fg">
+                <span className="min-w-0 break-words text-sm font-medium text-fg">
                   {formatScopeHeaderTitle(selectedScope)}
                 </span>
                 {selectedScope.discovered && (
@@ -1049,10 +1078,12 @@ export function WorldTreeView({
 
               {/* Capability Discovery Matrix: 这个群现在能做什么 / 不能做什么 */}
               {selectedScope.capabilityMatrix && selectedScope.capabilityMatrix.length > 0 && (
-                <div className="space-y-2 rounded-xl border border-line/80 bg-surface-subtle/40 p-2.5">
+                <div className="space-y-2 overflow-hidden rounded-xl border border-line/80 bg-surface-subtle/40 p-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-1.5">
                     <span className="text-xs font-semibold text-fg">
-                      这个群现在能做什么 / 不能做什么
+                      {selectedScope.platform === "github"
+                        ? "当前代码仓讨论能做什么 / 不能做什么"
+                        : "这个群现在能做什么 / 不能做什么"}
                     </span>
                     <span className="text-[11px] text-fg-muted">
                       {
@@ -1071,17 +1102,23 @@ export function WorldTreeView({
                     {selectedScope.capabilityMatrix.map((item) => {
                       const meta = CAPABILITY_STATUS_META[item.status];
                       const ttlLabel = formatCapabilityTtl(item.ttlMs);
+                      const isApprovalGatedMerge = item.key === "github.pr.merge";
                       return (
                         <div
                           key={item.key}
-                          className="rounded-lg border border-line/60 bg-surface px-2.5 py-2 text-xs"
+                          className="min-w-0 overflow-hidden rounded-lg border border-line/60 bg-surface px-2.5 py-2 text-xs"
                         >
                           <div className="flex flex-wrap items-center justify-between gap-1.5">
                             <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                              <span className="font-medium text-fg">{item.label}</span>
+                              <span className="break-words font-medium text-fg">{item.label}</span>
                               {item.category === "platform" && (
                                 <Badge tone="info" size="sm">
                                   平台专属
+                                </Badge>
+                              )}
+                              {isApprovalGatedMerge && (
+                                <Badge tone="attention" size="sm">
+                                  需本机审批
                                 </Badge>
                               )}
                               {ttlLabel && (
@@ -1090,28 +1127,32 @@ export function WorldTreeView({
                                 </Badge>
                               )}
                             </div>
-                            <Badge tone={meta.tone} size="sm">
-                              {item.statusLabel
-                                ? /^[✅🔒⛔]/.test(item.statusLabel)
-                                  ? item.statusLabel
-                                  : item.status === "allowed"
-                                    ? `✅ ${item.statusLabel}`
-                                    : item.status === "locked"
-                                      ? `🔒 ${item.statusLabel}`
-                                      : `⛔ ${item.statusLabel}`
-                                : meta.badge}
-                            </Badge>
+                            <span className="shrink-0">
+                              <Badge tone={meta.tone} size="sm">
+                                {item.statusLabel
+                                  ? /^[✅🔒⛔]/.test(item.statusLabel)
+                                    ? item.statusLabel
+                                    : item.status === "allowed"
+                                      ? `✅ ${item.statusLabel}`
+                                      : item.status === "locked"
+                                        ? `🔒 ${item.statusLabel}`
+                                        : `⛔ ${item.statusLabel}`
+                                  : meta.badge}
+                              </Badge>
+                            </span>
                           </div>
                           {item.reason && (
-                            <div className="mt-1 text-[11px] leading-relaxed text-fg-muted">
+                            <div className="mt-1 break-words text-[11px] leading-relaxed text-fg-muted">
                               {item.reason}
                             </div>
                           )}
-                          {item.status === "locked" && item.unlockHint && (
-                            <div className="mt-1 text-[11px] leading-relaxed text-accent">
-                              怎么开启：{item.unlockHint}
-                            </div>
-                          )}
+                          {item.unlockHint &&
+                            (item.status === "locked" || item.status === "unsupported") && (
+                              <div className="mt-1 break-words text-[11px] leading-relaxed text-accent">
+                                {item.status === "locked" ? "怎么开启：" : "提示："}
+                                {item.unlockHint}
+                              </div>
+                            )}
                         </div>
                       );
                     })}
@@ -1549,11 +1590,14 @@ function ScopeTreeRow({
   const deliveryMeta = latestDelivery ? DELIVERY_BADGE_META[latestDelivery.state] : null;
   const compat = scope.compatibility;
   const isoBadge = formatIsolationBadge(isolation);
+  const ghDisplay = scope.platform === "github" ? formatGitHubScopeDisplay(scope) : null;
+  const ghBadge = ghDisplay?.resourceBadge ?? null;
   const rowTitle = (() => {
-    if (scope.platform === "github") {
-      const gh = formatGitHubScopeDisplay(scope);
-      if (nestedTopic) return gh.itemLabel || gh.repoDisplay;
-      return gh.itemLabel ? `${gh.repoDisplay} → ${gh.itemLabel}` : gh.repoDisplay;
+    if (ghDisplay) {
+      if (nestedTopic) return ghDisplay.itemLabel || ghDisplay.repoDisplay;
+      return ghDisplay.itemLabel
+        ? `${ghDisplay.repoDisplay} → ${ghDisplay.itemLabel}`
+        : ghDisplay.repoDisplay;
     }
     if (nestedTopic) return `# ${scope.topicLabel || "默认话题"}`;
     return `${scope.chatKind === "private" ? "私聊" : "群聊"} · ${scope.chatLabel}`;
@@ -1571,13 +1615,20 @@ function ScopeTreeRow({
       }`}
     >
       <div className="flex flex-wrap items-center justify-between gap-1.5">
-        <span className="truncate text-xs font-medium text-fg">{rowTitle}</span>
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          {ghBadge && (
+            <Badge tone={ghBadge.tone} size="sm">
+              {ghBadge.label}
+            </Badge>
+          )}
+          <span className="truncate text-xs font-medium text-fg">{rowTitle}</span>
+        </div>
         {scope.discovered ? (
           <Badge tone="attention" variant="solid" size="sm">
             刚发现 · 待绑定
           </Badge>
         ) : (
-          <span className="text-[11px] text-fg-muted">{scope.statusLabel}</span>
+          <span className="shrink-0 text-[11px] text-fg-muted">{scope.statusLabel}</span>
         )}
       </div>
 

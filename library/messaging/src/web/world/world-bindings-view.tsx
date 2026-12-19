@@ -30,6 +30,7 @@ import type {
 import {
   COMPATIBILITY_BADGE_META,
   DELIVERY_BADGE_META,
+  getGitHubResourceBadgeMeta,
   type CreateWorldAccountPayload,
   type CreateWorldBindingPayload,
   type PatchWorldBindingPayload,
@@ -574,9 +575,22 @@ export function WorldBindingsView({
                           </button>
                         </>
                       )}
-                      <Badge tone="neutral" size="sm">
-                        {b.chatKind === "private" ? "私聊" : "群聊"}
-                      </Badge>
+                      {(() => {
+                        const ghBadge =
+                          b.platform === "github" ? getGitHubResourceBadgeMeta(b.scopeKey) : null;
+                        if (ghBadge) {
+                          return (
+                            <Badge tone={ghBadge.tone} size="sm">
+                              {ghBadge.label}
+                            </Badge>
+                          );
+                        }
+                        return (
+                          <Badge tone="neutral" size="sm">
+                            {b.chatKind === "private" ? "私聊" : "群聊"}
+                          </Badge>
+                        );
+                      })()}
                       <Badge
                         tone={isolation.mode === "shared" ? "attention" : "success"}
                         size="sm"

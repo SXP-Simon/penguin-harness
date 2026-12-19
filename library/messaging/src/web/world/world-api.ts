@@ -3,36 +3,38 @@
  * Uses Penguin's shared `apiFetch` transport so auth cookies, error wrapping,
  * and machine routing behave identically to every other panel.
  */
-import type {
-  WorldAccountCredentialsInput,
-  WorldAccountRecord,
-  WorldAccountTestRequest,
-  WorldActivityEntry,
-  WorldApprovalRecord,
-  WorldBackMode,
-  WorldBindingRecord,
-  WorldBotInfo,
-  WorldChatKind,
-  WorldCompatibilityResult,
-  WorldCompatibilityStatus,
-  WorldDeliveryRecord,
-  WorldDeliveryState,
-  WorldDiagnosticResult,
-  WorldEmitMode,
-  WorldExplainRequest,
-  WorldExplainResponse,
-  WorldHistoryPolicy,
-  WorldHistorySource,
-  WorldMemberToolPolicy,
-  WorldOnMode,
-  WorldOverviewResponse,
-  WorldPlatform,
-  WorldRecentSpeakerRecord,
-  WorldResolveApprovalResponse,
-  WorldRuntimeStatus,
-  WorldScopeMessagesResponse,
-  WorldSessionGranularity,
-  WorldTrustedControllerRecord,
+import {
+  parseGitHubScopePath,
+  type WorldAccountCredentialsInput,
+  type WorldAccountRecord,
+  type WorldAccountTestRequest,
+  type WorldActivityEntry,
+  type WorldApprovalRecord,
+  type WorldBackMode,
+  type WorldBindingRecord,
+  type WorldBotInfo,
+  type WorldChatKind,
+  type WorldCompatibilityResult,
+  type WorldCompatibilityStatus,
+  type WorldDeliveryRecord,
+  type WorldDeliveryState,
+  type WorldDiagnosticResult,
+  type WorldEmitMode,
+  type WorldExplainRequest,
+  type WorldExplainResponse,
+  type WorldGitHubResourceKind,
+  type WorldHistoryPolicy,
+  type WorldHistorySource,
+  type WorldMemberToolPolicy,
+  type WorldOnMode,
+  type WorldOverviewResponse,
+  type WorldPlatform,
+  type WorldRecentSpeakerRecord,
+  type WorldResolveApprovalResponse,
+  type WorldRuntimeStatus,
+  type WorldScopeMessagesResponse,
+  type WorldSessionGranularity,
+  type WorldTrustedControllerRecord,
 } from "../../world-vocabulary";
 import { apiFetch } from "@prismshadow/penguin-web/internal";
 
@@ -63,29 +65,106 @@ export const WORLD_PLATFORM_META: Readonly<
 };
 
 export interface ParsedGitHubScope {
+  botId?: string;
+  owner?: string;
+  repoName?: string;
   repo: string;
-  itemKind?: "Issue" | "PR";
+  resourceKind?: WorldGitHubResourceKind;
+  itemKind?: "Issue" | "PR" | "Discussion";
   itemNumber?: string;
 }
 
+export interface GitHubResourceBadgeMeta {
+  resourceKind: WorldGitHubResourceKind;
+  label: string;
+  shortLabel: "Issue" | "PR" | "Discussion";
+  tone: "success" | "info" | "attention";
+}
+
 /**
- * Extracts structured repository + optional issue/PR info from a GitHub World scopeKey
- * such as `github/6296498/repo/SXP-Simon/world-sandbox-test/issue/1`.
+ * Extracts structured repository + optional Issue / PR / Discussion info from a
+ * GitHub World scopeKey such as:
+ * - `github/6296498/repo/SXP-Simon/world-sandbox-test/issue/1`
+ * - `github/6296498/repo/SXP-Simon/world-sandbox-test/pr/2`
+ * - `github/6296498/repo/SXP-Simon/world-sandbox-test/discussion/3`
  */
 export function parseGitHubScopeKey(scopeKey?: string): ParsedGitHubScope | null {
   if (!scopeKey) return null;
+  const canonical = parseGitHubScopePath(scopeKey);
+  if (canonical) {
+    const itemKind =
+      canonical.resourceKind === "pr"
+        ? "PR"
+        : canonical.resourceKind === "discussion"
+          ? "Discussion"
+          : "Issue";
+    return {
+      botId: canonical.botId,
+      owner: canonical.owner,
+      repoName: canonical.repo,
+      repo: `${canonical.owner}/${canonical.repo}`,
+      resourceKind: canonical.resourceKind,
+      itemKind,
+      itemNumber: String(canonical.number),
+    };
+  }
   const parts = scopeKey.split("/").filter(Boolean);
   if (parts[0] !== "github" || parts[2] !== "repo" || parts.length < 5) return null;
-  const repo = `${parts[3]}/${parts[4]}`;
+  const botId = parts[1];
+  const owner = parts[3]!;
+  const repoName = parts[4]!;
+  const repo = `${owner}/${repoName}`;
   const kindRaw = parts[5]?.toLowerCase();
   const num = parts[6];
   if ((kindRaw === "issue" || kindRaw === "issues") && num) {
-    return { repo, itemKind: "Issue", itemNumber: num };
+    return { botId, owner, repoName, repo, resourceKind: "issue", itemKind: "Issue", itemNumber: num };
   }
   if ((kindRaw === "pr" || kindRaw === "pull" || kindRaw === "pulls") && num) {
-    return { repo, itemKind: "PR", itemNumber: num };
+    return { botId, owner, repoName, repo, resourceKind: "pr", itemKind: "PR", itemNumber: num };
   }
-  return { repo };
+  if ((kindRaw === "discussion" || kindRaw === "discussions") && num) {
+    return {
+      botId,
+      owner,
+      repoName,
+      repo,
+      resourceKind: "discussion",
+      itemKind: "Discussion",
+      itemNumber: num,
+    };
+  }
+  return { botId, owner, repoName, repo };
+}
+
+/**
+ * Returns distinct, plain-Chinese visual badge metadata for GitHub 3-resource scopes
+ * (`Issue #N`, `PR #N · 代码审查`, `Discussion #N · 讨论区`).
+ */
+export function getGitHubResourceBadgeMeta(scopeKey?: string): GitHubResourceBadgeMeta | null {
+  const parsed = parseGitHubScopeKey(scopeKey);
+  if (!parsed?.resourceKind || !parsed.itemNumber) return null;
+  if (parsed.resourceKind === "pr") {
+    return {
+      resourceKind: "pr",
+      label: `PR #${parsed.itemNumber} · 代码审查`,
+      shortLabel: "PR",
+      tone: "info",
+    };
+  }
+  if (parsed.resourceKind === "discussion") {
+    return {
+      resourceKind: "discussion",
+      label: `Discussion #${parsed.itemNumber} · 讨论区`,
+      shortLabel: "Discussion",
+      tone: "attention",
+    };
+  }
+  return {
+    resourceKind: "issue",
+    label: `Issue #${parsed.itemNumber}`,
+    shortLabel: "Issue",
+    tone: "success",
+  };
 }
 
 export const DELIVERY_BADGE_META: Readonly<

@@ -22,6 +22,8 @@ import * as api from "@prismshadow/penguin-web/internal";
 import { useProject } from "@prismshadow/penguin-web/internal";
 import type {
   WorldActivityEntry,
+  WorldApprovalEffect,
+  WorldApprovalKind,
   WorldOverviewResponse,
   WorldScopeNode,
 } from "../../world-vocabulary";
@@ -61,6 +63,46 @@ const ACTIVITY_DOT_CLASS: Readonly<Record<WorldActivityEntry["status"], string>>
   warning: "bg-amber-500",
   error: "bg-red-500",
 };
+
+const GITHUB_MERGE_PERMISSION_HINT =
+  "请前往 GitHub App 设置 → Permissions & events → Repository permissions，将「Contents」设为「Read and write」（并确保「Pull requests」为「Read and write」），保存并在安装页面同意新权限后再试。";
+
+function extractMergedSha(effect?: WorldApprovalEffect): string | undefined {
+  if (!effect) return undefined;
+  const raw = effect as unknown as Record<string, unknown>;
+  for (const key of ["sha", "mergedSha", "commitSha"]) {
+    const val = raw[key];
+    if (typeof val === "string" && /^[0-9a-f]{7,40}$/i.test(val.trim())) {
+      return val.trim();
+    }
+  }
+  if (
+    effect.kind === "github_pr_merge" &&
+    typeof effect.receiptId === "string" &&
+    /^[0-9a-f]{7,40}$/i.test(effect.receiptId.trim())
+  ) {
+    return effect.receiptId.trim();
+  }
+  if (typeof effect.summary === "string") {
+    const labeled = /\b(?:sha|commit)\s*[:=：]?\s*`?([0-9a-f]{7,40})`?/i.exec(effect.summary);
+    if (labeled?.[1]) return labeled[1];
+    const ticked = /`([0-9a-f]{7,40})`/i.exec(effect.summary);
+    if (ticked?.[1]) return ticked[1];
+  }
+  return undefined;
+}
+
+function resolveGitHubMergePermissionHint(
+  kind: WorldApprovalKind | undefined,
+  applied: boolean,
+  summary: string,
+): string | undefined {
+  if (kind !== "github_pr_merge" || applied) return undefined;
+  if (/403|forbidden|not accessible|contents|permission|权限/i.test(summary)) {
+    return GITHUB_MERGE_PERMISSION_HINT;
+  }
+  return undefined;
+}
 
 const GUIDE_STORAGE_KEY = "penguin.world.guide.dismissed";
 
@@ -374,21 +416,33 @@ export function WorldWorkspacePanel({
       if (duplicate) {
         toastSuccess("该操作已经处理过，无需重复执行");
       } else if (decision === "approve") {
+        const effectiveKind = effect?.kind ?? approval?.kind ?? matchingApproval?.kind;
+        const applied = effect ? effect.applied !== false : true;
         const title = approval?.title ?? matchingApproval?.title ?? "本机审批操作";
         const summary =
           effect?.summary ||
           (effect?.newSessionId
             ? "已为该群切换至全新对话，原聊天记录已安全保留。"
             : "已按你的确认执行完成。");
+        const mergedSha = applied ? extractMergedSha(effect) : undefined;
+        const permissionHint = resolveGitHubMergePermissionHint(effectiveKind, applied, summary);
         setLastApprovedResult({
+          ...(effectiveKind ? { kind: effectiveKind } : {}),
+          applied,
           title,
           summary,
+          ...(mergedSha ? { mergedSha } : {}),
+          ...(permissionHint ? { permissionHint } : {}),
           ...(effect?.newSessionId ? { newSessionId: effect.newSessionId } : {}),
           ...(effect?.deliveryResults && effect.deliveryResults.length > 0
             ? { deliveryResults: effect.deliveryResults }
             : {}),
         });
-        toastSuccess(effect?.newSessionId ? "已批准并生成新对话" : summary);
+        if (!applied) {
+          toastError(summary);
+        } else {
+          toastSuccess(effect?.newSessionId ? "已批准并生成新对话" : summary);
+        }
       } else {
         toastSuccess("已拒绝该操作");
       }
@@ -405,7 +459,23 @@ export function WorldWorkspacePanel({
         );
         setApprovalConflict(msg);
       } else {
-        toastError(friendlyWorldError(err, "处理审批失败，请稍后重试。"));
+        const errMsg = friendlyWorldError(err, "处理审批失败，请稍后重试。");
+        if (decision === "approve" && matchingApproval?.kind === "github_pr_merge") {
+          const rawMessage = err instanceof Error && err.message ? err.message : errMsg;
+          const permissionHint = resolveGitHubMergePermissionHint(
+            "github_pr_merge",
+            false,
+            rawMessage,
+          );
+          setLastApprovedResult({
+            kind: "github_pr_merge",
+            applied: false,
+            title: matchingApproval.title || "合并 GitHub PR",
+            summary: rawMessage,
+            ...(permissionHint ? { permissionHint } : {}),
+          });
+        }
+        toastError(errMsg);
       }
     } finally {
       setResolvingApprovalId(null);
@@ -443,6 +513,53 @@ export function WorldWorkspacePanel({
       ? window.location.origin
       : "http://localhost:7378";
   const cliPrefix = `penguin world --server ${serverOrigin}`;
+  const platformCliCommands =
+    sampleScope?.platform === "qq"
+      ? [
+          {
+            id: "action",
+            label: "实网核验当前 QQ 群权限状态",
+            cmd: `${cliPrefix} call qq.group.state ${sampleScopeKey}`,
+          },
+        ]
+      : sampleScope?.platform === "github"
+        ? [
+            {
+              id: "action",
+              label: "查看当前 GitHub Issue / PR 详情",
+              cmd: `${cliPrefix} call github.issue.info ${sampleScopeKey}`,
+            },
+            {
+              id: "gh-pr-files",
+              label: "查看当前 PR 的改动文件列表",
+              cmd: `${cliPrefix} call github.pr.files ${sampleScopeKey}`,
+            },
+            {
+              id: "gh-pr-checks",
+              label: "查看当前 PR 的 CI 检查与可合并状态",
+              cmd: `${cliPrefix} call github.pr.checks ${sampleScopeKey}`,
+            },
+          ]
+        : sampleScope?.platform === "discord"
+          ? [
+              {
+                id: "discord-commands-sync",
+                label: "同步当前 Discord Slash 斜杠指令",
+                cmd: `${cliPrefix} call discord.commands.sync ${sampleScopeKey}`,
+              },
+              {
+                id: "explain",
+                label: "无副作用演练当前频道路由规则",
+                cmd: `${cliPrefix} explain --scope ${sampleScopeKey} --mention`,
+              },
+            ]
+          : [
+              {
+                id: "explain",
+                label: "无副作用演练当前群路由规则",
+                cmd: `${cliPrefix} explain --scope ${sampleScopeKey} --mention`,
+              },
+            ];
   const cliCommands = [
     { id: "ls", label: "查看所有群与机器人", cmd: `${cliPrefix} ls` },
     {
@@ -450,23 +567,7 @@ export function WorldWorkspacePanel({
       label: "查看最近 20 条记录",
       cmd: `${cliPrefix} history ${sampleScopeKey} --limit 20`,
     },
-    sampleScope?.platform === "qq"
-      ? {
-          id: "action",
-          label: "实网核验当前 QQ 群权限状态",
-          cmd: `${cliPrefix} call qq.group.state ${sampleScopeKey}`,
-        }
-      : sampleScope?.platform === "github"
-        ? {
-            id: "action",
-            label: "查看当前 GitHub Issue / PR 详情",
-            cmd: `${cliPrefix} call github.issue.info ${sampleScopeKey}`,
-          }
-        : {
-            id: "explain",
-            label: "无副作用演练当前群路由规则",
-            cmd: `${cliPrefix} explain --scope ${sampleScopeKey} --mention`,
-          },
+    ...platformCliCommands,
     {
       id: "controllers",
       label: "查看可信主人与最近发言成员",
@@ -711,9 +812,16 @@ export function WorldWorkspacePanel({
       {pendingApprovals.length > 0 && (
         <Notice tone="attention">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span>
-              有 {pendingApprovals.length} 项敏感操作（跨群共享 / 重开对话 / 发送文件）正等待你点确认。
-            </span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span>
+                有 {pendingApprovals.length} 项敏感操作（跨群共享 / 重开对话 / 发送文件 / 合并 GitHub PR）正等待你点确认。
+              </span>
+              {pendingApprovals.some((a) => a.kind === "github_pr_merge") && (
+                <Badge tone="danger" size="sm">
+                  合并 GitHub PR
+                </Badge>
+              )}
+            </div>
             <Button variant="primary" size="sm" onClick={() => setApprovalOpen(true)}>
               立即审核
             </Button>
