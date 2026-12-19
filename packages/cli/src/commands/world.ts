@@ -720,9 +720,15 @@ export function deriveScopeParts(scopeKey: string): DerivedScopeParts {
     if (parts[2] === "repo" && parts[3] && parts[4]) {
       const repoLabel = `${parts[3]}/${parts[4]}`;
       const topicLabel =
-        (parts[5] === "issue" || parts[5] === "pr" || parts[5] === "thread" || parts[5] === "topic") &&
+        (parts[5] === "issue" ||
+          parts[5] === "pr" ||
+          parts[5] === "discussion" ||
+          parts[5] === "thread" ||
+          parts[5] === "topic") &&
         parts[6]
-          ? `#${parts[6]}`
+          ? parts[5] === "discussion"
+            ? `Discussion #${parts[6]}`
+            : `#${parts[6]}`
           : undefined;
       return {
         platform: "github",
@@ -900,7 +906,7 @@ function formatServerHelp(): string {
     "          [--text <text>] [--mention] [--json]",
     "  call send <scopeKey> [--text <msg>]              向已授权或在线账号空间主动发送消息/图片/文件（走 sendChecked 复核）",
     "       [--image <path>] [--file <path>] [--markdown | --no-markdown] [--session <id>] [--json]",
-    "  call <action> <scopeKey>                         调用平台动作（如 qq.group.state、reaction.add）",
+    "  call <action> <scopeKey>                         调用平台动作（如 qq.group.state、github.pr.files、github.pr.checks、github.issue.create、discord.commands.sync）",
     "       [--args '<json>'] [--event <id>] [--json]",
     "  controllers ls <accountName> [--json]            查看机器人可信主人与最近发言成员",
     "  controllers grant <accountName> <senderId>       授予可信主人权限（立即生效并持久化）",
@@ -1572,6 +1578,12 @@ async function runCallSubcommand(
         "  penguin world --server <url> call send <scopeKey> [--text <msg>] [--image <path>] [--file <path>] [--markdown|--no-markdown] [--session <id>] [--json]",
         "  penguin world --server <url> call <action> <scopeKey> [--args '<json>'] [--event <id>] [--json]",
         "",
+        "示例：",
+        "  penguin world --server <url> call github.pr.files github/<botId>/repo/<owner>/<repo>/pr/12",
+        "  penguin world --server <url> call github.pr.checks github/<botId>/repo/<owner>/<repo>/pr/12",
+        "  penguin world --server <url> call github.issue.create github/<botId>/repo/<owner>/<repo> --args '{\"title\":\"Bug\",\"body\":\"...\"}'",
+        "  penguin world --server <url> call discord.commands.sync discord/<botId>/group/<channelId>",
+        "",
       ].join("\n"),
     );
     return 0;
@@ -1735,7 +1747,7 @@ async function runCallSubcommand(
       `  说明：${res.data.reason}`,
     ];
     if (res.data.result && Object.keys(res.data.result).length > 0) {
-      lines.push(`  返回结果：${JSON.stringify(res.data.result, null, 2)}`);
+      lines.push(...formatCallActionResultLines(res.data.action, res.data.result));
     }
     io.stdout.write(`${lines.join("\n")}\n`);
   } else {
@@ -1748,6 +1760,81 @@ async function runCallSubcommand(
     io.stderr.write(`${lines.join("\n")}\n`);
   }
   return res.data.ok ? 0 : 1;
+}
+
+function formatCallActionResultLines(action: string, result: Record<string, unknown>): string[] {
+  if (action === "github.pr.files" && Array.isArray(result.files)) {
+    const files = result.files.filter(
+      (f): f is Record<string, unknown> => f !== null && typeof f === "object" && !Array.isArray(f),
+    );
+    const out = [`  变更文件（${files.length} 个）：`];
+    for (const f of files.slice(0, 30)) {
+      const name = typeof f.filename === "string" ? f.filename : "(unknown)";
+      const status = typeof f.status === "string" ? f.status : "modified";
+      const add = typeof f.additions === "number" ? f.additions : 0;
+      const del = typeof f.deletions === "number" ? f.deletions : 0;
+      out.push(`    - ${name} [${status}] (+${add}/-${del})`);
+    }
+    if (files.length > 30) {
+      out.push(`    ... 其余 ${files.length - 30} 个文件已省略（加 --json 查看完整输出）`);
+    }
+    return out;
+  }
+
+  if (action === "github.pr.checks") {
+    const out: string[] = [];
+    const summaryState =
+      typeof result.state === "string"
+        ? result.state
+        : typeof result.conclusion === "string"
+          ? result.conclusion
+          : undefined;
+    if (summaryState) {
+      out.push(`  总体检查状态：${summaryState}`);
+    }
+    const checks = Array.isArray(result.checkRuns)
+      ? result.checkRuns
+      : Array.isArray(result.checks)
+        ? result.checks
+        : [];
+    const validChecks = checks.filter(
+      (c): c is Record<string, unknown> => c !== null && typeof c === "object" && !Array.isArray(c),
+    );
+    if (validChecks.length > 0) {
+      out.push(`  检查项（${validChecks.length} 个）：`);
+      for (const c of validChecks.slice(0, 20)) {
+        const name = typeof c.name === "string" ? c.name : "(check)";
+        const status = typeof c.status === "string" ? c.status : "";
+        const conclusion = typeof c.conclusion === "string" ? c.conclusion : "";
+        out.push(`    - ${name}: ${conclusion || status || "unknown"}`);
+      }
+      return out;
+    }
+  }
+
+  if (action === "discord.commands.sync") {
+    const scope = typeof result.scope === "string" ? result.scope : "global";
+    const guildPart = typeof result.guildId === "string" ? ` (Guild: ${result.guildId})` : "";
+    const cmds = Array.isArray(result.commands)
+      ? result.commands.filter((c): c is string => typeof c === "string")
+      : [];
+    return [
+      `  注册范围：${scope}${guildPart}`,
+      `  已同步斜杠命令（${cmds.length}）：${cmds.map((c) => `/${c}`).join("、") || "无"}`,
+    ];
+  }
+
+  if (action === "github.issue.create") {
+    const out: string[] = [];
+    if (result.number !== undefined) out.push(`  新 Issue 编号：#${String(result.number)}`);
+    if (typeof result.htmlUrl === "string" || typeof result.url === "string") {
+      out.push(`  链接：${String(result.htmlUrl ?? result.url)}`);
+    }
+    if (typeof result.scopeKey === "string") out.push(`  空间标识：${result.scopeKey}`);
+    if (out.length > 0) return out;
+  }
+
+  return [`  返回结果：${JSON.stringify(result, null, 2)}`];
 }
 
 async function runControllersSubcommand(

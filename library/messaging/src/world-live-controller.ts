@@ -55,9 +55,11 @@ import {
   type WorldTransportProbeResult,
 } from "./world-transports/index.js";
 import {
+  buildGitHubScopeKey,
   normalizeWorldControllers,
   normalizeWorldMemberToolPolicy,
   normalizeWorldSessionGranularity,
+  parseGitHubScopePath,
   type WorldAccountRecord,
   type WorldAccountTestRequest,
   type WorldActivityEntry,
@@ -73,8 +75,10 @@ import {
   type WorldDeliveryState,
   type WorldDiagnosticResult,
   type WorldDiagnosticStage,
+  type WorldGitHubResourceKind,
   type WorldMemberToolPolicy,
   type WorldOutboundButton,
+  type WorldQuotedMessage,
   type WorldRecentSpeakerRecord,
   type WorldSenderTrustTier,
   type WorldSessionGranularity,
@@ -237,6 +241,12 @@ export interface WorldIngestRequest {
   simulateDelayMs?: number;
   /** Controlled local staged inbound attachments downloaded by a live transport. */
   stagedAttachments?: WorldHistoryAttachment[];
+  /** Optional human-readable chat label forwarded from platform transport metadata. */
+  chatLabel?: string;
+  /** Optional reply-quote context forwarded from platform transport (Telegram / Discord). */
+  quotedMessage?: WorldQuotedMessage;
+  /** Optional platform-specific inbound metadata (e.g. GitHub PR inline reviewCommentId). */
+  metadata?: Record<string, unknown>;
   /** WeChat iLink per-peer context token for reply window tracking. */
   contextToken?: string;
 }
@@ -321,6 +331,15 @@ export interface WorldRequestFileSendOptions {
   fileName?: string;
   mimeType?: string;
   fileKind?: "image" | "file" | "voice";
+}
+
+export interface WorldRequestGitHubPrMergeOptions {
+  mergeMethod?: "merge" | "squash" | "rebase";
+  commitTitle?: string;
+  commitMessage?: string;
+  sha?: string;
+  reason?: string;
+  requestedBy?: string;
 }
 
 export interface WorldManageBindingArgs {
@@ -471,6 +490,10 @@ interface NormalizedFrame {
   senderLabel?: string;
   mentioned: boolean;
   text: string;
+  quotedMessage?: WorldQuotedMessage;
+  replyToMessageId?: string;
+  metadata?: Record<string, unknown>;
+  githubResourceKind?: WorldGitHubResourceKind;
   parts?: WorldMessagePart[];
   attachments: EnvelopeAttachment[];
   historyAttachments: WorldHistoryAttachment[];
@@ -493,6 +516,7 @@ interface ParsedScopeKey {
   chatKind: WorldChatKind;
   chatId: string;
   threadId?: string;
+  githubResourceKind?: WorldGitHubResourceKind;
 }
 
 interface MountedReceiverEntry {
@@ -603,26 +627,54 @@ function parseScopeKey(
   const platform = isWorldPlatform(parts[0]) ? parts[0] : fallbackPlatform;
   const botId = parts[1] || fallbackBotId;
   if (platform === "github") {
+    const ghParsed = parseGitHubScopePath(scopeKey);
+    if (ghParsed) {
+      return {
+        platform: "github",
+        botId: ghParsed.botId,
+        chatKind: "group",
+        chatId: `${ghParsed.owner}/${ghParsed.repo}`,
+        threadId: String(ghParsed.number),
+        githubResourceKind: ghParsed.resourceKind,
+      };
+    }
     if (parts[2] === "repo" && parts[3] && parts[4]) {
       const chatId = `${parts[3]}/${parts[4]}`;
       const threadId =
-        (parts[5] === "issue" || parts[5] === "pr" || parts[5] === "thread" || parts[5] === "topic") &&
+        (parts[5] === "issue" ||
+          parts[5] === "pr" ||
+          parts[5] === "discussion" ||
+          parts[5] === "thread" ||
+          parts[5] === "topic") &&
         parts[6]
           ? parts[6]
           : undefined;
+      const githubResourceKind: WorldGitHubResourceKind | undefined =
+        parts[5] === "pr"
+          ? "pr"
+          : parts[5] === "discussion"
+            ? "discussion"
+            : parts[5] === "issue"
+              ? "issue"
+              : undefined;
       return {
         platform: "github",
         botId,
         chatKind: "group",
         chatId,
         ...(threadId ? { threadId } : {}),
+        ...(githubResourceKind ? { githubResourceKind } : {}),
       };
     }
     if (
       (parts[2] === "group" || parts[2] === "private" || parts[2] === "dm") &&
       parts[3] &&
       parts[4] &&
-      (parts[5] === "thread" || parts[5] === "topic" || parts[5] === "issue" || parts[5] === "pr") &&
+      (parts[5] === "thread" ||
+        parts[5] === "topic" ||
+        parts[5] === "issue" ||
+        parts[5] === "pr" ||
+        parts[5] === "discussion") &&
       parts[6]
     ) {
       return {
@@ -631,6 +683,9 @@ function parseScopeKey(
         chatKind: parts[2] === "private" || parts[2] === "dm" ? "private" : "group",
         chatId: `${parts[3]}/${parts[4]}`,
         threadId: parts[6],
+        ...(parts[5] === "pr" || parts[5] === "discussion" || parts[5] === "issue"
+          ? { githubResourceKind: parts[5] }
+          : {}),
       };
     }
     if ((parts[2] === "group" || parts[2] === "repo") && parts[3] && parts[4] && !parts[5]) {
@@ -993,6 +1048,127 @@ function extractApprovalInteraction(req: WorldIngestRequest): ParsedApprovalInte
   return null;
 }
 
+interface ParsedDiscordSlashCommand {
+  interactionId: string;
+  interactionToken?: string;
+  applicationId?: string;
+  commandName: string;
+  options: Record<string, unknown>;
+  senderId: string;
+  senderLabel?: string;
+  botId: string;
+  chatKind: WorldChatKind;
+  chatId: string;
+  threadId?: string;
+  guildId?: string;
+  scopeKey: string;
+  chatLabel: string;
+  topicLabel?: string;
+}
+
+function extractDiscordSlashCommand(req: WorldIngestRequest): ParsedDiscordSlashCommand | null {
+  if (req.platform !== "discord") return null;
+  const { frame } = req;
+  if (asNonEmptyString(frame.t) !== "INTERACTION_CREATE") return null;
+  const d = isRecord(frame.d) ? frame.d : frame;
+  if (d.type !== 2 && !asNonEmptyString(frame.commandName)) return null;
+  const data = isRecord(d.data) ? d.data : {};
+  const commandName = (
+    asNonEmptyString(frame.commandName) ??
+    asNonEmptyString(data.name) ??
+    ""
+  ).toLowerCase();
+  if (!commandName) return null;
+
+  const options: Record<string, unknown> = isRecord(frame.options) ? { ...frame.options } : {};
+  if (Array.isArray(data.options)) {
+    for (const opt of data.options) {
+      if (!isRecord(opt) || typeof opt.name !== "string") continue;
+      if (!(opt.name in options)) {
+        options[opt.name] = opt.value;
+      }
+    }
+  }
+
+  const actor =
+    isRecord(d.member) && isRecord(d.member.user)
+      ? d.member.user
+      : isRecord(d.user)
+        ? d.user
+        : {};
+  const senderId =
+    asNonEmptyString(frame.senderId) ??
+    (actor.id !== undefined && actor.id !== null ? String(actor.id) : "dc_user");
+  const senderLabel = asNonEmptyString(actor.global_name ?? actor.username);
+  const interactionId =
+    asNonEmptyString(d.id) ??
+    asNonEmptyString(req.interactionId) ??
+    `dc_cmd_${randomUUID().slice(0, 10)}`;
+  const interactionToken = asNonEmptyString(frame.interactionToken ?? d.token);
+  const applicationId = asNonEmptyString(frame.applicationId ?? d.application_id);
+  const isGroup =
+    (d.guild_id !== undefined && d.guild_id !== null) ||
+    (frame.guildId !== undefined && frame.guildId !== null);
+  const guildId =
+    asNonEmptyString(frame.guildId) ??
+    (d.guild_id !== undefined && d.guild_id !== null ? String(d.guild_id) : undefined);
+  const chatKind: WorldChatKind = isGroup ? "group" : "private";
+  const chatId =
+    asNonEmptyString(frame.channelId) ??
+    (d.channel_id !== undefined && d.channel_id !== null ? String(d.channel_id) : "dc_channel");
+  const threadRaw = d.thread_id ?? d.threadId;
+  const threadId = threadRaw !== undefined && threadRaw !== null ? String(threadRaw) : undefined;
+  const botId =
+    req.botId?.trim() || (req.scopeKey ? req.scopeKey.split("/")[1] : undefined) || "default";
+  const scopeKey =
+    req.scopeKey?.trim() ||
+    (threadId
+      ? `discord/${botId}/${chatKind}/${chatId}/thread/${threadId}`
+      : `discord/${botId}/${chatKind}/${chatId}`);
+  const rawChannelName = asNonEmptyString(d.channel_name);
+  const chatLabel = rawChannelName
+    ? isGroup && !rawChannelName.startsWith("#")
+      ? `#${rawChannelName}`
+      : rawChannelName
+    : isGroup
+      ? `Discord 频道 ${chatId.slice(-6)}`
+      : "Discord 私聊";
+  const topicLabel = threadId
+    ? (asNonEmptyString(d.thread_name) ?? `子区 ${threadId.slice(-6)}`)
+    : undefined;
+
+  return {
+    interactionId,
+    ...(interactionToken ? { interactionToken } : {}),
+    ...(applicationId ? { applicationId } : {}),
+    commandName,
+    options,
+    senderId,
+    ...(senderLabel ? { senderLabel } : {}),
+    botId,
+    chatKind,
+    chatId,
+    ...(threadId ? { threadId } : {}),
+    ...(guildId ? { guildId } : {}),
+    scopeKey,
+    chatLabel,
+    ...(topicLabel ? { topicLabel } : {}),
+  };
+}
+
+function normalizeQuotedMessage(raw: unknown): WorldQuotedMessage | undefined {
+  if (!isRecord(raw)) return undefined;
+  const text = typeof raw.text === "string" ? raw.text.trim() : "";
+  if (!text) return undefined;
+  const id = raw.id !== undefined && raw.id !== null ? String(raw.id).trim() : undefined;
+  const senderName = asNonEmptyString(raw.senderName);
+  return {
+    ...(id ? { id } : {}),
+    ...(senderName ? { senderName: senderName.slice(0, 80) } : {}),
+    text: text.length > 400 ? `${text.slice(0, 400)}…` : text,
+  };
+}
+
 function defaultPlatformReplyTtlMs(platform: WorldPlatform): number {
   if (platform === "qq") return 5 * 60_000;
   if (platform === "wechat") return 10 * 60_000;
@@ -1284,6 +1460,34 @@ function normalizePlatformFrame(
       asNonEmptyString(replyCreatedTopic?.name);
     const att = normalizeAttachments(extraAttachments);
     const parts = normalizeMessageParts(msg.parts ?? frame.parts);
+    const rawReplyQuoted: WorldQuotedMessage | undefined = (() => {
+      const explicit = normalizeQuotedMessage(req.quotedMessage ?? frame.quotedMessage);
+      if (explicit) return explicit;
+      if (!replyMsg) return undefined;
+      const rText =
+        typeof replyMsg.text === "string" && replyMsg.text.trim() !== ""
+          ? replyMsg.text.trim()
+          : typeof replyMsg.caption === "string" && replyMsg.caption.trim() !== ""
+            ? replyMsg.caption.trim()
+            : "";
+      if (replyMsg.forum_topic_created && !rText) return undefined;
+      const rHasMedia = Boolean(
+        (Array.isArray(replyMsg.photo) && replyMsg.photo.length > 0) ||
+          isRecord(replyMsg.document) ||
+          isRecord(replyMsg.voice) ||
+          isRecord(replyMsg.audio),
+      );
+      const textVal = rText || (rHasMedia ? "[附件]" : "");
+      if (!textVal) return undefined;
+      const rFrom = isRecord(replyMsg.from) ? replyMsg.from : null;
+      const rName =
+        asNonEmptyString(rFrom?.first_name) ?? asNonEmptyString(rFrom?.username);
+      const rId =
+        replyMsg.message_id !== undefined && replyMsg.message_id !== null
+          ? String(replyMsg.message_id)
+          : undefined;
+      return normalizeQuotedMessage({ id: rId, senderName: rName, text: textVal });
+    })();
     return {
       platform: "telegram",
       botId: fallbackBotId,
@@ -1297,6 +1501,7 @@ function normalizePlatformFrame(
       ...(senderLabel ? { senderLabel } : {}),
       mentioned,
       text: cleanText,
+      ...(rawReplyQuoted ? { quotedMessage: rawReplyQuoted } : {}),
       ...(parts ? { parts } : {}),
       attachments: att.envelope,
       historyAttachments: att.history,
@@ -1377,6 +1582,20 @@ function normalizePlatformFrame(
         ? `Discord 频道 ${chatId.slice(-6)}`
         : "Discord 私聊";
     const rawThreadName = asNonEmptyString(d.thread_name);
+    const discordQuoted: WorldQuotedMessage | undefined = (() => {
+      const explicit = normalizeQuotedMessage(req.quotedMessage ?? frame.quotedMessage);
+      if (explicit) return explicit;
+      const refMsg = isRecord(d.referenced_message) ? d.referenced_message : null;
+      if (!refMsg) return undefined;
+      const rContent = typeof refMsg.content === "string" ? refMsg.content.trim() : "";
+      const rHasAtts = Array.isArray(refMsg.attachments) && refMsg.attachments.length > 0;
+      const rText = rContent || (rHasAtts ? "[附件]" : "");
+      if (!rText) return undefined;
+      const rAuthor = isRecord(refMsg.author) ? refMsg.author : null;
+      const rName = asNonEmptyString(rAuthor?.global_name ?? rAuthor?.username);
+      const rId = refMsg.id !== undefined && refMsg.id !== null ? String(refMsg.id) : undefined;
+      return normalizeQuotedMessage({ id: rId, senderName: rName, text: rText });
+    })();
     return {
       platform: "discord",
       botId: fallbackBotId,
@@ -1390,6 +1609,7 @@ function normalizePlatformFrame(
       ...(senderLabel ? { senderLabel } : {}),
       mentioned,
       text,
+      ...(discordQuoted ? { quotedMessage: discordQuoted } : {}),
       ...(parts ? { parts } : {}),
       attachments: att.envelope,
       historyAttachments: att.history,
@@ -1400,24 +1620,47 @@ function normalizePlatformFrame(
 
   if (platform === "github") {
     if (frame.isBot === true) return null;
-    const owner = asNonEmptyString(frame.owner);
-    const repo = asNonEmptyString(frame.repo);
+    const scopeParsed = req.scopeKey ? parseGitHubScopePath(req.scopeKey) : null;
+    const owner = asNonEmptyString(frame.owner) ?? scopeParsed?.owner;
+    const repo = asNonEmptyString(frame.repo) ?? scopeParsed?.repo;
     const fullRepo =
       owner && repo
         ? `${owner}/${repo}`
         : (asNonEmptyString(frame.repoFullName ?? frame.repository) ?? "github/repo");
-    const numRaw = frame.number ?? frame.issueNumber ?? frame.prNumber;
+    const numRaw =
+      frame.number ?? frame.issueNumber ?? frame.prNumber ?? frame.discussionNumber ?? scopeParsed?.number;
     const threadId =
       numRaw !== undefined && numRaw !== null && String(numRaw).trim() !== ""
         ? String(numRaw).trim()
         : undefined;
-    const issueTitle = asNonEmptyString(frame.issueTitle ?? frame.title);
+    const rawKind = asNonEmptyString(frame.resourceKind ?? frame.kind)?.toLowerCase();
+    const resourceKind: WorldGitHubResourceKind =
+      rawKind === "discussion"
+        ? "discussion"
+        : rawKind === "pr" || frame.isPullRequest === true
+          ? "pr"
+          : scopeParsed?.resourceKind ?? "issue";
+    const issueTitle = asNonEmptyString(frame.issueTitle ?? frame.discussionTitle ?? frame.title);
     const topicLabel = threadId
-      ? issueTitle
-        ? `#${threadId} ${issueTitle}`
-        : `#${threadId}`
+      ? resourceKind === "discussion"
+        ? issueTitle
+          ? `Discussion #${threadId} ${issueTitle}`
+          : `Discussion #${threadId}`
+        : issueTitle
+          ? `#${threadId} ${issueTitle}`
+          : `#${threadId}`
       : issueTitle;
-    const commentIdRaw = frame.commentId ?? frame.id;
+    const defaultChatLabel =
+      resourceKind === "discussion" && threadId
+        ? `${fullRepo} Discussion #${threadId}`
+        : resourceKind === "pr" && threadId
+          ? `${fullRepo} #${threadId} (PR)`
+          : fullRepo;
+    const chatLabel =
+      asNonEmptyString(req.chatLabel) ??
+      asNonEmptyString(frame.chatLabel) ??
+      defaultChatLabel;
+    const commentIdRaw = frame.commentId ?? frame.reviewCommentId ?? frame.id;
     const eventId =
       commentIdRaw !== undefined && commentIdRaw !== null && String(commentIdRaw).trim() !== ""
         ? String(commentIdRaw).trim()
@@ -1438,19 +1681,53 @@ function normalizePlatformFrame(
     const mentioned = frame.mentioned === true;
     const att = normalizeAttachments(frame.attachments);
     const parts = normalizeMessageParts(frame.parts);
+    const quotedMessage = normalizeQuotedMessage(req.quotedMessage ?? frame.quotedMessage);
+    const frameMeta = isRecord(frame.metadata) ? frame.metadata : {};
+    const mergedMeta: Record<string, unknown> = {
+      ...frameMeta,
+      ...(req.metadata ?? {}),
+      resourceKind,
+    };
+    const reviewCommentIdRaw =
+      frame.reviewCommentId ??
+      frame.inReplyToId ??
+      frameMeta.reviewCommentId ??
+      req.metadata?.reviewCommentId;
+    if (reviewCommentIdRaw !== undefined && reviewCommentIdRaw !== null && String(reviewCommentIdRaw).trim() !== "") {
+      mergedMeta.reviewCommentId = String(reviewCommentIdRaw).trim();
+    }
+    const discussionNodeId = asNonEmptyString(
+      frame.discussionNodeId ?? frameMeta.discussionNodeId ?? req.metadata?.discussionNodeId,
+    );
+    if (discussionNodeId) {
+      mergedMeta.discussionNodeId = discussionNodeId;
+    }
+    const commentKind = asNonEmptyString(frame.commentKind ?? frameMeta.commentKind);
+    if (commentKind) {
+      mergedMeta.commentKind = commentKind;
+    }
+    const diffPath = asNonEmptyString(frame.path ?? frameMeta.path);
+    if (diffPath) mergedMeta.path = diffPath;
+    if (typeof frame.line === "number") mergedMeta.line = frame.line;
+    const replyToMessageId =
+      asNonEmptyString(mergedMeta.reviewCommentId) ?? eventId;
     return {
       platform: "github",
       botId: fallbackBotId,
       chatKind: "group",
       chatId: fullRepo,
       ...(threadId ? { threadId } : {}),
-      chatLabel: fullRepo,
+      chatLabel,
       ...(topicLabel ? { topicLabel } : {}),
       eventId,
       senderId,
       ...(authorLogin ? { senderLabel: authorLogin } : {}),
       mentioned,
       text,
+      ...(quotedMessage ? { quotedMessage } : {}),
+      replyToMessageId,
+      metadata: mergedMeta,
+      githubResourceKind: resourceKind,
       ...(parts ? { parts } : {}),
       attachments: att.envelope,
       historyAttachments: att.history,
@@ -2631,6 +2908,78 @@ export class WorldLiveController {
   }
 
   /**
+   * Creates a real pending `github_pr_merge` local approval (`viewVersion: 1`) for a GitHub PR scope.
+   * PR merge is ALWAYS approval-gated and never executed directly from `world_call_action`.
+   */
+  requestGitHubPrMerge(
+    scopeKey: string,
+    opts: WorldRequestGitHubPrMergeOptions = {},
+  ): WorldApprovalRequestResult {
+    const trimmedScope = scopeKey.trim();
+    const ghParsed = parseGitHubScopePath(trimmedScope);
+    if (!ghParsed || ghParsed.resourceKind === "discussion") {
+      throw new WorldControllerError(
+        400,
+        "invalid_github_pr_scope",
+        "合并 GitHub PR 审批需要有效的 GitHub PR 空间路径（例如 github/<botId>/repo/<owner>/<repo>/pr/<num>）。",
+      );
+    }
+
+    const allBindings = this.deps.worldState.listBindings();
+    const binding =
+      allBindings.find((b) => b.enabled && b.scopeKey === trimmedScope) ??
+      allBindings.find((b) => b.scopeKey === trimmedScope);
+
+    const mergeMethod: "merge" | "squash" | "rebase" =
+      opts.mergeMethod === "squash" || opts.mergeMethod === "rebase" ? opts.mergeMethod : "merge";
+    const commitTitle = opts.commitTitle?.trim();
+    const commitMessage = opts.commitMessage?.trim();
+    const sha = opts.sha?.trim();
+    const reason = opts.reason?.trim();
+    const prLabel = `${ghParsed.owner}/${ghParsed.repo} #${ghParsed.number}`;
+
+    const approval = this.deps.worldState.createApproval({
+      kind: "github_pr_merge",
+      title: `合并 GitHub PR：${prLabel}`,
+      summary: reason
+        ? `请求使用 ${mergeMethod} 方式合并 PR ${prLabel}：${reason}`
+        : `请求使用 ${mergeMethod} 方式合并 PR ${prLabel}。`,
+      impact: `批准后将调用 GitHub API（${mergeMethod}）将 ${prLabel} 合并至目标分支；若 GitHub App 未开通 Contents: Read & Write 权限，将返回明确权限提示。`,
+      sourceScopeKey: trimmedScope,
+      targetScopeKey: trimmedScope,
+      ...(binding?.sessionId ? { sessionId: binding.sessionId } : {}),
+      requestedBy: opts.requestedBy?.trim() || "local_user",
+      payload: {
+        platform: "github",
+        botId: ghParsed.botId,
+        owner: ghParsed.owner,
+        repo: ghParsed.repo,
+        prNumber: ghParsed.number,
+        mergeMethod,
+        ...(commitTitle ? { commitTitle } : {}),
+        ...(commitMessage ? { commitMessage } : {}),
+        ...(sha ? { sha } : {}),
+        ...(reason ? { reason } : {}),
+        ...(binding ? { bindingName: binding.name } : {}),
+      },
+    });
+
+    this.recordActivity({
+      kind: "approval",
+      status: "warning",
+      platform: "github",
+      scopeKey: trimmedScope,
+      chatLabel: binding?.chatLabel ?? `${prLabel} (PR)`,
+      ...(binding?.sessionId ? { sessionId: binding.sessionId } : {}),
+      summary: `已发起 GitHub PR 合并审批：${prLabel}（${mergeMethod}）`,
+      detail: approval.summary,
+    });
+
+    void this.maybeAutoDispatchApprovalCard(approval);
+    return { approval };
+  }
+
+  /**
    * Sends a controlled proactive message (with optional image/file attachments) to a bound scope,
    * or — for local desktop/CLI calls (`triggerOrigin.tier === "local_desktop"`, `allowUnbound !== false`) —
    * directly to an unbound scope whose bot account is enabled or has an active live transport.
@@ -3005,6 +3354,8 @@ export class WorldLiveController {
         platform: payload.platform,
         botId: payload.botId,
         ...(payload.scopeKey ? { scopeKey: payload.scopeKey } : {}),
+        ...(payload.chatLabel ? { chatLabel: payload.chatLabel } : {}),
+        ...(payload.quotedMessage ? { quotedMessage: payload.quotedMessage } : {}),
         frame: payload.frame,
         ...(payload.interactionId ? { interactionId: payload.interactionId } : {}),
         ...(payload.attachments && payload.attachments.length > 0
@@ -4037,6 +4388,20 @@ export class WorldLiveController {
       ...(primaryBinding ? { binding: primaryBinding } : {}),
     });
 
+    if (action === "github.pr.merge") {
+      return {
+        ok: false,
+        status: "locked",
+        action,
+        scopeKey,
+        errorCode: "approval_required",
+        reason:
+          "安全保护：合并 GitHub PR（github.pr.merge）必须经过本机审批确认，禁止直接调用。请通过 POST /api/world/approvals/github-pr-merge 或 world_request_action 提交审批。",
+        unlockHint:
+          '调用 world_request_action（action: "github_pr_merge"）或 POST /api/world/approvals/github-pr-merge 发起本机审批，由主人确认后再执行合并。',
+      };
+    }
+
     const manifest = this.getManifest(platform);
     const isBound = Boolean(primaryBinding && primaryBinding.enabled);
     const activeTransport = this.transportSupervisor.getTransport(platform, botId);
@@ -4044,6 +4409,20 @@ export class WorldLiveController {
       ...manifest.requiredActions,
       ...manifest.optionalActions,
       ...manifest.platformSpecificActions,
+      ...(platform === "discord" ? ["discord.commands.sync"] : []),
+      ...(platform === "github"
+        ? [
+            "github.pr.files",
+            "github.pr.checks",
+            "github.pr.review",
+            "github.pr.reviewers.request",
+            "github.issue.create",
+            "github.issue.state",
+            "github.label.remove",
+            "github.assignees.set",
+            "github.discussion.answer",
+          ]
+        : []),
     ]);
     const matrixItem = matrix.find((item) => item.key === action);
 
@@ -4162,6 +4541,28 @@ export class WorldLiveController {
       });
       if (res.ok && res.result && platform === "qq" && action === "qq.group.state") {
         this.recordQQBotStatePermissions(scopeKey, res.result);
+      }
+      if (
+        res.ok &&
+        res.result &&
+        (action === "telegram.topic.create" || action === "discord.thread.create")
+      ) {
+        const createdScopeKey = asNonEmptyString(res.result.scopeKey);
+        if (createdScopeKey) {
+          const createdTopicLabel =
+            asNonEmptyString(res.result.name) ??
+            asNonEmptyString(args.args?.name ?? args.args?.title);
+          this.deps.worldState.upsertDiscoveredScope({
+            scopeKey: createdScopeKey,
+            platform,
+            botId,
+            chatKind: "group",
+            chatLabel,
+            ...(createdTopicLabel ? { topicLabel: createdTopicLabel } : {}),
+            whitelistHint: DEFAULT_WHITELIST_HINT,
+            seenAt: new Date(this.now()).toISOString(),
+          });
+        }
       }
       this.recordActivity({
         kind: "action",
@@ -4757,6 +5158,17 @@ export class WorldLiveController {
       };
     }
 
+    // 0b. Discord Slash Commands (`INTERACTION_CREATE` type=2: `/status`, `/new`, `/share`)
+    const slashCmd = extractDiscordSlashCommand(req);
+    if (
+      slashCmd &&
+      (slashCmd.commandName === "status" ||
+        slashCmd.commandName === "new" ||
+        slashCmd.commandName === "share")
+    ) {
+      return await this.handleDiscordSlashCommand(slashCmd, req, nowMs);
+    }
+
     const preEntry = req.botId ? this.mounted.get(`${req.platform}:${req.botId}`) : undefined;
     const preAccount = req.botId
       ? this.deps.worldState
@@ -5318,6 +5730,277 @@ export class WorldLiveController {
     };
   }
 
+  private async handleDiscordSlashCommand(
+    cmd: ParsedDiscordSlashCommand,
+    req: WorldIngestRequest,
+    nowMs: number,
+  ): Promise<WorldIngestResult> {
+    this.inboundCount += 1;
+    this.lastEventAt = new Date(nowMs).toISOString();
+
+    const allBindings = this.deps.worldState.listBindings();
+    const enabledBindings = allBindings.filter((b) => b.enabled && b.scopeKey === cmd.scopeKey);
+    const primary = enabledBindings[0] ?? allBindings.find((b) => b.scopeKey === cmd.scopeKey);
+
+    const sendSlashReply = async (text: string, sessionIdOverride?: string): Promise<WorldOutboxReceipt> => {
+      const hasLiveTransport = Boolean(this.transportSupervisor.getTransport("discord", cmd.botId));
+      if (hasLiveTransport && cmd.interactionToken) {
+        const followup = await this.transportSupervisor.callAction("discord", cmd.botId, {
+          scopeKey: cmd.scopeKey,
+          chatId: cmd.chatId,
+          chatKind: cmd.chatKind,
+          ...(cmd.threadId ? { threadId: cmd.threadId } : {}),
+          action: "discord.interaction.followup",
+          args: {
+            ...(cmd.applicationId ? { applicationId: cmd.applicationId } : {}),
+            interactionToken: cmd.interactionToken,
+            content: text,
+          },
+          eventId: cmd.interactionId,
+        });
+        const receipt: WorldOutboxReceipt = {
+          id: `out_${randomUUID().slice(0, 12)}`,
+          scopeKey: cmd.scopeKey,
+          platform: "discord",
+          botId: cmd.botId,
+          chatId: cmd.chatId,
+          ...(cmd.threadId ? { threadId: cmd.threadId } : {}),
+          replyToMessageId: cmd.interactionId,
+          sessionId: sessionIdOverride ?? primary?.sessionId ?? "discord_slash",
+          text,
+          markdown: true,
+          deliveredAt: new Date(this.now()).toISOString(),
+          viaWorldRuntime: false,
+          transportDelivered: followup.ok,
+          ...(followup.ok ? {} : { transportError: followup.errorMessage ?? followup.errorCode }),
+        };
+        this.outbox.push(receipt);
+        while (this.outbox.length > MAX_OUTBOX_ENTRIES) this.outbox.shift();
+        this.outboundCount += 1;
+        this.lastEventAt = receipt.deliveredAt;
+        return receipt;
+      }
+
+      const nowIso = new Date(nowMs).toISOString();
+      const syntheticBinding: WorldBindingRecord = primary ?? {
+        name: `discord-slash:${cmd.botId}`,
+        scopeKey: cmd.scopeKey,
+        sessionId: sessionIdOverride ?? "discord_slash",
+        botId: cmd.botId,
+        platform: "discord",
+        chatKind: cmd.chatKind,
+        chatLabel: cmd.chatLabel,
+        ...(cmd.topicLabel ? { topicLabel: cmd.topicLabel } : {}),
+        on: "mention",
+        observe: false,
+        back: "reply",
+        emit: "final",
+        split: false,
+        markdown: true,
+        retainHistory: false,
+        enabled: true,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      return await this.deliverOutbound({
+        binding: sessionIdOverride ? { ...syntheticBinding, sessionId: sessionIdOverride } : syntheticBinding,
+        chatId: cmd.chatId,
+        ...(cmd.threadId ? { threadId: cmd.threadId } : {}),
+        replyToMessageId: cmd.interactionId,
+        text,
+        markdown: true,
+        lease: null,
+        activitySummary: `已响应 Discord 斜杠命令 /${cmd.commandName}（${syntheticBinding.chatLabel}）`,
+      });
+    };
+
+    if (cmd.commandName === "status") {
+      const historyPolicy = this.deps.messagingHistory.getPolicy(cmd.scopeKey);
+      const localHistoryCount = this.deps.messagingHistory.countScope(cmd.scopeKey);
+      const matrix = this.buildScopeCapabilityMatrix({
+        platform: "discord",
+        chatKind: cmd.chatKind,
+        ...(primary?.topicLabel ?? cmd.topicLabel
+          ? { topicLabel: primary?.topicLabel ?? cmd.topicLabel }
+          : {}),
+        capabilities: {
+          mentionOnly: primary ? primary.on === "mention" : true,
+          observeAll: primary ? primary.on === "all" || primary.observe : false,
+          proactiveSend: primary ? primary.enabled && primary.back === "send" : false,
+          localHistoryEnabled: historyPolicy.retain || primary?.retainHistory === true,
+          localHistoryCount,
+        },
+        ...(primary ? { binding: primary } : {}),
+      });
+      const allowedCaps = matrix
+        .filter((c) => c.status === "allowed")
+        .map((c) => c.label)
+        .slice(0, 6);
+      const lockedCaps = matrix
+        .filter((c) => c.status === "locked")
+        .map((c) => c.label)
+        .slice(0, 4);
+      const lines = [
+        `📊 **频道状态：${primary?.chatLabel ?? cmd.chatLabel}${primary?.topicLabel ?? cmd.topicLabel ? ` / ${primary?.topicLabel ?? cmd.topicLabel}` : ""}**`,
+        `• 空间标识：\`${cmd.scopeKey}\``,
+        primary
+          ? `• 绑定状态：${primary.enabled ? "✅ 已绑定" : "⏸️ 已暂停"}（会话 \`${primary.sessionId}\`，唤醒=${primary.on}，回发=${primary.back}）`
+          : "• 绑定状态：未绑定 AI 对话（请在「我的机器人与群」中关联）",
+        `• 本机记录：${historyPolicy.retain || primary?.retainHistory ? `已开启（${localHistoryCount} 条）` : "未开启"}`,
+        ...(allowedCaps.length > 0 ? [`• 可用能力：${allowedCaps.join("、")}`] : []),
+        ...(lockedCaps.length > 0 ? [`• 未开通能力：${lockedCaps.join("、")}`] : []),
+      ];
+      const receipt = await sendSlashReply(lines.join("\n"));
+      return {
+        outcome: "observed",
+        reason: "discord_slash_status",
+        scopeKey: cmd.scopeKey,
+        eventId: cmd.interactionId,
+        ...(primary ? { sessionId: primary.sessionId, bindingNames: enabledBindings.map((b) => b.name) } : {}),
+        receipts: [receipt],
+      };
+    }
+
+    if (cmd.commandName === "new") {
+      const isAuthorized =
+        cmd.chatKind === "private" ||
+        req.authorizedReopen === true ||
+        this.isTrustedController("discord", cmd.botId, cmd.senderId);
+      if (!isAuthorized) {
+        const denyMsg =
+          "权限不足：仅获授权的可信主人可在频道中使用 /new 重开 AI 对话。请由可信主人操作，或前往电脑端「本机审批」处理。";
+        this.recordActivity({
+          kind: "approval",
+          status: "warning",
+          platform: "discord",
+          scopeKey: cmd.scopeKey,
+          chatLabel: primary?.chatLabel ?? cmd.chatLabel,
+          ...(primary ? { sessionId: primary.sessionId } : {}),
+          summary: `已拦截未授权的 Discord /new 指令（${cmd.senderLabel || cmd.senderId}）`,
+          detail: denyMsg,
+        });
+        const receipt = await sendSlashReply(denyMsg);
+        return {
+          outcome: "denied",
+          reason: "slash_new_untrusted_member",
+          scopeKey: cmd.scopeKey,
+          eventId: cmd.interactionId,
+          ...(primary ? { sessionId: primary.sessionId } : {}),
+          receipts: [receipt],
+        };
+      }
+
+      if (!primary || enabledBindings.length === 0) {
+        const receipt = await sendSlashReply(
+          "当前频道尚未绑定已启用的 AI 对话，请先在「我的机器人与群」中关联对话后再使用 /new。",
+        );
+        return {
+          outcome: "ignored",
+          reason: "unbound",
+          scopeKey: cmd.scopeKey,
+          eventId: cmd.interactionId,
+          receipts: [receipt],
+        };
+      }
+
+      const oldSessionId = primary.sessionId;
+      const created = await this.createRotatedSession(
+        primary,
+        `${PLATFORM_LABELS[primary.platform]} · ${primary.chatLabel}${primary.topicLabel ? ` / ${primary.topicLabel}` : ""}`,
+      );
+      for (const b of enabledBindings) {
+        this.deps.worldState.patchBinding(b.name, { sessionId: created.sessionId });
+      }
+      this.sync();
+      const receipt = await sendSlashReply(
+        `✅ 已开启全新 AI 对话（新会话：\`${created.sessionId}\`），后续消息将进入新会话继续对话。`,
+        created.sessionId,
+      );
+      return {
+        outcome: "rotated",
+        scopeKey: cmd.scopeKey,
+        eventId: cmd.interactionId,
+        oldSessionId,
+        newSessionId: created.sessionId,
+        sessionId: created.sessionId,
+        bindingNames: enabledBindings.map((b) => b.name),
+        receipts: [receipt],
+      };
+    }
+
+    // `/share` — NEVER bypasses approval! Always creates a real `cross_group_share` approval.
+    if (!primary) {
+      const receipt = await sendSlashReply(
+        "当前频道尚未绑定 AI 对话，无法发起跨群共享审批。请先在「我的机器人与群」中关联对话。",
+      );
+      return {
+        outcome: "ignored",
+        reason: "unbound",
+        scopeKey: cmd.scopeKey,
+        eventId: cmd.interactionId,
+        receipts: [receipt],
+      };
+    }
+    if (primary.chatKind !== "group") {
+      const receipt = await sendSlashReply("私聊会话严格隔离，不允许参与跨群共享。");
+      return {
+        outcome: "denied",
+        reason: "world_private_share_forbidden",
+        scopeKey: cmd.scopeKey,
+        eventId: cmd.interactionId,
+        sessionId: primary.sessionId,
+        receipts: [receipt],
+      };
+    }
+
+    const rawTarget = asNonEmptyString(cmd.options.target);
+    let resolvedTargetScopeKey: string | undefined;
+    if (rawTarget) {
+      const lowerTarget = rawTarget.toLowerCase();
+      const otherGroups = allBindings.filter(
+        (b) => b.enabled && b.chatKind === "group" && b.scopeKey !== cmd.scopeKey,
+      );
+      const matchedTarget =
+        otherGroups.find((b) => b.scopeKey === rawTarget) ??
+        otherGroups.find(
+          (b) =>
+            b.chatLabel.toLowerCase() === lowerTarget ||
+            b.chatLabel.toLowerCase().includes(lowerTarget),
+        );
+      resolvedTargetScopeKey = matchedTarget?.scopeKey ?? rawTarget;
+    }
+
+    try {
+      const { approval } = this.requestCrossGroupShare(cmd.scopeKey, {
+        ...(resolvedTargetScopeKey ? { targetScopeKey: resolvedTargetScopeKey } : {}),
+        requestedBy: cmd.senderLabel || cmd.senderId,
+      });
+      const receipt = await sendSlashReply(
+        `🔐 已提交跨群共享本机审批（审批编号：\`${approval.id}\`，v${approval.viewVersion ?? 1}），绝不会自动跳过审批。请由获授权的主人在 Penguin「本机审批」或私聊审批卡片中确认。`,
+      );
+      return {
+        outcome: "approval_requested",
+        scopeKey: cmd.scopeKey,
+        eventId: cmd.interactionId,
+        sessionId: primary.sessionId,
+        bindingNames: enabledBindings.map((b) => b.name),
+        approval,
+        receipts: [receipt],
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const receipt = await sendSlashReply(`无法发起跨群共享审批：${msg}`);
+      return {
+        outcome: "denied",
+        reason: err instanceof WorldControllerError ? err.code : "share_request_failed",
+        scopeKey: cmd.scopeKey,
+        eventId: cmd.interactionId,
+        sessionId: primary.sessionId,
+        receipts: [receipt],
+      };
+    }
+  }
+
   /**
    * Executes real side effects when a local approval is resolved via `/api/world/approvals/:id/resolve`.
    */
@@ -5496,6 +6179,118 @@ export class WorldLiveController {
         updatedBindings,
         ...(lastReceiptId ? { receiptId: lastReceiptId } : {}),
         deliveryResults,
+      };
+    }
+
+    if (approval.kind === "github_pr_merge") {
+      const scopeKey = approval.sourceScopeKey ?? approval.targetScopeKey ?? "";
+      const ghParsed = parseGitHubScopePath(scopeKey);
+      const botId = asNonEmptyString(approval.payload.botId) ?? ghParsed?.botId ?? "default";
+      const owner = asNonEmptyString(approval.payload.owner) ?? ghParsed?.owner ?? "";
+      const repo = asNonEmptyString(approval.payload.repo) ?? ghParsed?.repo ?? "";
+      const prNumberRaw = approval.payload.prNumber ?? approval.payload.number ?? ghParsed?.number;
+      const prNumber =
+        typeof prNumberRaw === "number" && Number.isInteger(prNumberRaw) && prNumberRaw > 0
+          ? prNumberRaw
+          : typeof prNumberRaw === "string" && /^\d+$/.test(prNumberRaw.trim())
+            ? Number(prNumberRaw.trim())
+            : null;
+      if (!owner || !repo || !prNumber) {
+        return {
+          applied: false,
+          kind: "github_pr_merge",
+          summary: "已批准，但缺少有效的 GitHub 仓库或 PR 编号，未能执行合并。",
+        };
+      }
+      const mergeMethodRaw = asNonEmptyString(approval.payload.mergeMethod ?? approval.payload.merge_method);
+      const mergeMethod: "merge" | "squash" | "rebase" =
+        mergeMethodRaw === "squash" || mergeMethodRaw === "rebase" ? mergeMethodRaw : "merge";
+      const commitTitle = asNonEmptyString(approval.payload.commitTitle ?? approval.payload.commit_title);
+      const commitMessage = asNonEmptyString(approval.payload.commitMessage ?? approval.payload.commit_message);
+      const sha = asNonEmptyString(approval.payload.sha);
+
+      const transport = this.transportSupervisor.getTransport("github", botId);
+      if (!transport) {
+        return {
+          applied: false,
+          kind: "github_pr_merge",
+          summary: `未找到在线的 GitHub App 实时通道（botId=${botId}），无法执行 ${owner}/${repo} #${prNumber} 合并。请先确保 GitHub 机器人在线后再试。`,
+        };
+      }
+
+      const mergeRes = await this.transportSupervisor.callAction("github", botId, {
+        scopeKey: scopeKey || buildGitHubScopeKey({ botId, owner, repo, resourceKind: "pr", number: prNumber }),
+        chatId: `${owner}/${repo}`,
+        chatKind: "group",
+        threadId: String(prNumber),
+        action: "github.pr.merge",
+        args: {
+          owner,
+          repo,
+          pullNumber: prNumber,
+          prNumber,
+          number: prNumber,
+          merge_method: mergeMethod,
+          ...(commitTitle ? { commit_title: commitTitle } : {}),
+          ...(commitMessage ? { commit_message: commitMessage } : {}),
+          ...(sha ? { sha } : {}),
+        },
+      });
+
+      if (!mergeRes.ok) {
+        const rawErr = mergeRes.errorMessage || mergeRes.errorCode || "merge_failed";
+        const isPermissionErr = /403|forbidden|resource not accessible|permission|contents/i.test(
+          `${mergeRes.errorCode ?? ""} ${rawErr}`,
+        );
+        const failSummary = isPermissionErr
+          ? `合并 GitHub PR ${owner}/${repo} #${prNumber} 失败（权限不足）：${rawErr}。请在 GitHub App 设置中确认已开通「Contents: Read & Write」与「Pull requests: Read & Write」权限。`
+          : `合并 GitHub PR ${owner}/${repo} #${prNumber} 失败（${mergeRes.errorCode ?? "merge_failed"}）：${rawErr}。`;
+        return {
+          applied: false,
+          kind: "github_pr_merge",
+          summary: failSummary,
+        };
+      }
+
+      const mergeSha = asNonEmptyString(mergeRes.result?.sha);
+      const effectiveScopeKey =
+        scopeKey || buildGitHubScopeKey({ botId, owner, repo, resourceKind: "pr", number: prNumber });
+      const prBinding =
+        allBindings.find((b) => b.scopeKey === effectiveScopeKey) ??
+        allBindings.find((b) => b.name === approval.payload.bindingName);
+      let receiptId: string | undefined;
+      let deliveryResults: WorldApprovalDeliveryResult[] | undefined;
+      if (prBinding) {
+        try {
+          const r = await this.deliverOutbound({
+            binding: prBinding,
+            chatId: `${owner}/${repo}`,
+            threadId: String(prNumber),
+            text: `主人已批准合并请求，已通过 ${mergeMethod} 方式完成 PR #${prNumber} 合并${mergeSha ? `（Commit SHA: \`${mergeSha.slice(0, 12)}\`）` : ""}。`,
+            markdown: true,
+            lease: null,
+            activitySummary: `已批准并合并 GitHub PR ${owner}/${repo} #${prNumber}`,
+          });
+          receiptId = r.id;
+          deliveryResults = [
+            {
+              scopeKey: prBinding.scopeKey,
+              chatLabel: prBinding.chatLabel,
+              delivered: r.transportDelivered !== false,
+              ...(r.transportDelivered === false && r.transportError ? { reason: r.transportError } : {}),
+              receiptId: r.id,
+            },
+          ];
+        } catch {
+          // Best-effort PR notification
+        }
+      }
+      return {
+        applied: true,
+        kind: "github_pr_merge",
+        summary: `已批准并成功合并 GitHub PR ${owner}/${repo} #${prNumber}（方式：${mergeMethod}${mergeSha ? `，SHA: ${mergeSha.slice(0, 12)}` : ""}）。`,
+        ...(receiptId ? { receiptId } : {}),
+        ...(deliveryResults ? { deliveryResults } : {}),
       };
     }
 
@@ -6126,7 +6921,27 @@ export class WorldLiveController {
 
     const canonical =
       frame.platform === "github" && frame.threadId
-        ? `${frame.platform}/${frame.botId}/repo/${frame.chatId}/${frame.rawFrame.isPullRequest === true ? "pr" : "issue"}/${frame.threadId}`
+        ? (() => {
+            const num = Number(frame.threadId);
+            const [owner, repo] = frame.chatId.split("/");
+            const resourceKind: WorldGitHubResourceKind =
+              frame.githubResourceKind ??
+              (frame.rawFrame.resourceKind === "discussion"
+                ? "discussion"
+                : frame.rawFrame.resourceKind === "pr" || frame.rawFrame.isPullRequest === true
+                  ? "pr"
+                  : "issue");
+            if (owner && repo && Number.isInteger(num) && num > 0) {
+              return buildGitHubScopeKey({
+                botId: frame.botId,
+                owner,
+                repo,
+                resourceKind,
+                number: num,
+              });
+            }
+            return `${frame.platform}/${frame.botId}/repo/${frame.chatId}/${resourceKind}/${frame.threadId}`;
+          })()
         : frame.threadId
           ? `${frame.platform}/${frame.botId}/${frame.chatKind}/${frame.chatId}/topic/${frame.threadId}`
           : `${frame.platform}/${frame.botId}/${frame.chatKind}/${frame.chatId}`;
@@ -6522,7 +7337,13 @@ export class WorldLiveController {
     binding: WorldBindingRecord,
     frame: NormalizedFrame,
   ): Promise<AmspRecord[] | null> {
-    const text = frame.text.slice(0, 4_000);
+    const rawText = frame.text.slice(0, 4_000);
+    const quotePrefix = frame.quotedMessage
+      ? `[引用回复 ${frame.quotedMessage.senderName || "原消息"}: ${frame.quotedMessage.text}]`
+      : "";
+    const text = quotePrefix
+      ? (rawText ? `${quotePrefix}\n${rawText}` : quotePrefix).slice(0, 4_000)
+      : rawText;
     const envelopeAttachments: EnvelopeAttachment[] = frame.attachments
       .slice(0, 4)
       .map((a) => ({ ...a }));
@@ -6605,6 +7426,7 @@ export class WorldLiveController {
       sender: toSafeOpaqueId(frame.senderId),
       ...(frame.senderLabel ? { senderLabel: frame.senderLabel } : {}),
       text,
+      ...(frame.quotedMessage ? { quotedMessage: frame.quotedMessage } : {}),
       ...(frame.parts && frame.parts.length > 0 ? { parts: frame.parts } : {}),
       ...(envelopeAttachments.length > 0 ? { attachments: envelopeAttachments.slice(0, 4) } : {}),
     };
@@ -7113,11 +7935,16 @@ export class WorldLiveController {
             if (req.simulateUncertainError === true) {
               throw new Error("ETIMEDOUT: uncertain transport outcome");
             }
+            const replyId =
+              fresh.back === "reply" || Boolean(frame.metadata?.reviewCommentId)
+                ? (frame.replyToMessageId ?? frame.eventId)
+                : undefined;
             const r = await this.deliverOutbound({
               binding: fresh,
               chatId: frame.chatId,
               threadId: frame.threadId,
-              replyToMessageId: fresh.back === "reply" ? frame.eventId : undefined,
+              ...(replyId ? { replyToMessageId: replyId } : {}),
+              ...(frame.metadata ? { metadata: frame.metadata } : {}),
               text: piece,
               markdown: fresh.markdown,
               lease,
@@ -7263,6 +8090,7 @@ export class WorldLiveController {
     activitySummary?: string;
     attachments?: WorldTransportOutboundRequest["attachments"];
     buttons?: WorldOutboundButton[][];
+    metadata?: Record<string, unknown>;
   }): Promise<WorldOutboxReceipt> {
     const {
       binding,
@@ -7276,6 +8104,7 @@ export class WorldLiveController {
       activitySummary,
       attachments,
       buttons,
+      metadata,
     } = args;
     const nowMs = this.now();
     const id = `out_${randomUUID().slice(0, 12)}`;
@@ -7300,6 +8129,7 @@ export class WorldLiveController {
         mode: replyToMessageId ? "reply" : "send",
         ...(attachments && attachments.length > 0 ? { attachments } : {}),
         ...(buttons && buttons.length > 0 ? { buttons } : {}),
+        ...(metadata && Object.keys(metadata).length > 0 ? { metadata } : {}),
         ...(contextToken ? { contextToken } : {}),
       });
       if (sendRes.uncertain) {

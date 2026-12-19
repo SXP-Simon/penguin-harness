@@ -11,11 +11,13 @@
  * - Stop + fresh restart on the same SQLite DB proving restart self-healing
  */
 import fs from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { Hono } from "hono";
-import type { AmspRecord } from "@prismshadow/penguin-core";
+import type { AmspRecord, BuiltinTool, ToolExecutionContext } from "@prismshadow/penguin-core";
 import { wire } from "@prismshadow/penguin-core/kernel";
 import type { AppEnv } from "@prismshadow/penguin-library-http/app-env";
 import { handleError } from "@prismshadow/penguin-library-http/errors";
@@ -25,6 +27,10 @@ import type { MessagingTaskRunnerShape } from "../src/bridge.js";
 import type { MessagingChannels } from "../src/ports.js";
 import { MessagingHistoryRepo } from "../src/repos/messaging-history.js";
 import { WorldStateRepo } from "../src/repos/world-state.js";
+import {
+  createWorldAgentTools,
+  createWorldHostToolGuard,
+} from "../src/world-agent-tools.js";
 import {
   WorldControllerError,
   WorldLiveController,
@@ -3529,5 +3535,542 @@ describe("Round 7: WorldLiveController real 5-platform transport integration (Mo
     expect(env.origin.chatLabel).toBe("octocat/penguin");
     expect(env.origin.topicLabel).toBe("#42 Fix auth flow");
     expect(env.senderLabel).toBe("octo-dev");
+  });
+
+  it("Round 14: enforces GitHub public-repo untrusted commenter sandbox, approval-gated github.pr.merge (200 & 403), and native approval card dispatch", async () => {
+    const execTool = async (
+      tools: BuiltinTool[],
+      name: string,
+      args: Record<string, unknown>,
+    ): Promise<Record<string, unknown>> => {
+      const tool = tools.find((t) => t.name === name);
+      if (!tool) throw new Error(`Missing tool ${name}`);
+      const chunks: string[] = [];
+      const ctx: ToolExecutionContext = {
+        toolCallId: `tc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        workspaceDir: "/tmp/ws",
+        signal: new AbortController().signal,
+      };
+      for await (const rec of tool.execute(args, ctx)) {
+        const payload = rec.payload as { output?: string } | undefined;
+        if (payload?.output) chunks.push(payload.output);
+      }
+      return JSON.parse(chunks.join("")) as Record<string, unknown>;
+    };
+
+    const mergeRequests: Array<{ path: string; body: Record<string, unknown> }> = [];
+    const ghMockServer = http.createServer(async (req, res) => {
+      const bufs: Buffer[] = [];
+      for await (const c of req) bufs.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+      const raw = Buffer.concat(bufs).toString("utf8");
+      const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+      const urlPath = (req.url ?? "/").split("?")[0]!;
+
+      if (req.method === "GET" && urlPath === "/user") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ id: 100, login: "penguin-bot" }));
+        return;
+      }
+      if (req.method === "GET" && urlPath.includes("/issues")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify([]));
+        return;
+      }
+      if (req.method === "PUT" && urlPath === "/repos/octocat/penguin/pulls/42/merge") {
+        mergeRequests.push({ path: urlPath, body });
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ sha: "abc123def4567890fedcba", merged: true, message: "Pull Request successfully merged" }));
+        return;
+      }
+      if (req.method === "PUT" && urlPath === "/repos/octocat/penguin/pulls/43/merge") {
+        mergeRequests.push({ path: urlPath, body });
+        res.writeHead(403, { "content-type": "application/json" });
+        res.end(JSON.stringify({ message: "Resource not accessible by integration" }));
+        return;
+      }
+      if (req.method === "POST" && urlPath === "/repos/octocat/penguin/issues/42/comments") {
+        res.writeHead(201, { "content-type": "application/json" });
+        res.end(JSON.stringify({ id: 888999, body: body.body }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise<void>((resolve) => ghMockServer.listen(0, "127.0.0.1", () => resolve()));
+    closers.push(() => new Promise<void>((resolve) => ghMockServer.close(() => resolve())));
+    const ghBaseUrl = `http://127.0.0.1:${(ghMockServer.address() as AddressInfo).port}`;
+
+    const tgMock = new MockPlatformGateways();
+    await tgMock.start();
+    closers.push(() => tgMock.stop());
+
+    const { client, controller, worldState, messagingHistory } = await createLiveHarness();
+    const pr42Scope = "github/gh-sec/repo/octocat/penguin/pr/42";
+    const pr43Scope = "github/gh-sec/repo/octocat/penguin/pr/43";
+
+    // Register live GitHub account + Telegram owner account (for native approval card push)
+    controller.saveBotCredentials("github", "gh-sec", {
+      token: "ghp_mock_test_token_1234567890",
+      repos: ["octocat/penguin"],
+    });
+    worldState.upsertAccount({
+      name: "acc-gh-sec",
+      platform: "github",
+      botId: "gh-sec",
+      botLabel: "GitHub Bot",
+      agentId: "default_agent",
+      autoSession: false,
+      defaultOn: "mention",
+      defaultBack: "reply",
+      retainHistory: false,
+      enabled: true,
+      config: {
+        liveTransport: true,
+        apiBaseUrl: ghBaseUrl,
+        pollIntervalMs: 60_000,
+        repos: ["octocat/penguin"],
+        controllers: [{ senderId: "maintainer-1", label: "Maintainer", grantedAt: "" }],
+      },
+    });
+    controller.saveBotCredentials("telegram", "tg-owner", {
+      botToken: tgMock.creds.telegram.botToken,
+    });
+    worldState.upsertAccount({
+      name: "acc-tg-owner",
+      platform: "telegram",
+      botId: "tg-owner",
+      botLabel: "Owner TG Bot",
+      agentId: "default_agent",
+      autoSession: false,
+      defaultOn: "mention",
+      defaultBack: "reply",
+      retainHistory: false,
+      enabled: true,
+      config: {
+        liveTransport: true,
+        apiBaseUrl: tgMock.apiBaseUrl("telegram"),
+        pollIntervalMs: 60_000,
+        controllers: [{ senderId: "555111", label: "Owner", grantedAt: "" }],
+      },
+    });
+    await controller.syncAsync();
+
+    worldState.upsertBinding({
+      name: "gh-pr-42-bind",
+      scopeKey: pr42Scope,
+      sessionId: "sess-main",
+      botId: "gh-sec",
+      platform: "github",
+      chatKind: "group",
+      chatLabel: "octocat/penguin #42 (PR)",
+      topicLabel: "#42 Fix auth",
+      on: "mention",
+      back: "reply",
+      enabled: true,
+    });
+
+    // 1. Untrusted GitHub public commenter sandbox via HostToolGuard + world_call_action
+    const untrustedTriggerController = Object.assign(Object.create(controller), {
+      getActiveTriggerOrigin: () => ({
+        tier: "untrusted_member" as const,
+        platform: "github" as const,
+        botId: "gh-sec",
+        scopeKey: pr42Scope,
+        chatKind: "group" as const,
+        chatLabel: "octocat/penguin #42 (PR)",
+        senderId: "random-public-user",
+        senderLabel: "random-public-user",
+        startedAtMs: Date.now(),
+      }),
+    });
+    const guard = createWorldHostToolGuard(untrustedTriggerController);
+    const untrustedTools = createWorldAgentTools(
+      { worldState, messagingHistory, controller: untrustedTriggerController },
+      { sessionId: "sess-main", agentId: "default_agent", workspaceDir: "/tmp/ws" },
+    );
+
+    // Read-only actions MUST be allowed for untrusted commenters
+    for (const roAction of ["github.issue.info", "github.pr.files", "github.pr.checks"]) {
+      const dec = await guard({
+        toolName: "world_call_action",
+        permission: "rw",
+        args: { action: roAction, scopeKey: pr42Scope },
+        context: { sessionId: "sess-main", workspaceDir: "/tmp/ws" },
+      });
+      expect(dec.allow).toBe(true);
+    }
+
+    // Maintainer write actions MUST be hard-denied for untrusted commenters
+    for (const writeAction of [
+      "github.issue.create",
+      "github.issue.state",
+      "github.label.add",
+      "github.label.remove",
+      "github.assignees.set",
+      "github.pr.review",
+      "github.pr.reviewers.request",
+      "github.pr.merge",
+      "github.discussion.answer",
+      "reaction.add",
+      "discord.commands.sync",
+    ]) {
+      const dec = await guard({
+        toolName: "world_call_action",
+        permission: "rw",
+        args: { action: writeAction, scopeKey: pr42Scope },
+        context: { sessionId: "sess-main", workspaceDir: "/tmp/ws" },
+      });
+      expect(dec.allow).toBe(false);
+      if (!dec.allow) {
+        expect(dec.reason).toContain("安全边界拦截");
+      }
+
+      const toolOut = await execTool(untrustedTools, "world_call_action", {
+        action: writeAction,
+        scopeKey: pr42Scope,
+      });
+      expect(toolOut.ok).toBe(false);
+      expect(toolOut.code).toBe("untrusted_member_denied");
+    }
+
+    // 2. Even for local_desktop / trusted_controller, direct `github.pr.merge` via world_call_action & callScopeAction is BLOCKED!
+    const trustedTools = createWorldAgentTools(
+      { worldState, messagingHistory, controller },
+      { sessionId: "sess-main", agentId: "default_agent", workspaceDir: "/tmp/ws" },
+    );
+    const directMergeTool = await execTool(trustedTools, "world_call_action", {
+      action: "github.pr.merge",
+      scopeKey: pr42Scope,
+    });
+    expect(directMergeTool.ok).toBe(false);
+    expect(directMergeTool.requiresApproval).toBe(true);
+    expect(directMergeTool.code).toBe("approval_required");
+
+    const directMergeCtrl = await controller.callScopeAction({
+      scopeKey: pr42Scope,
+      action: "github.pr.merge",
+    });
+    expect(directMergeCtrl.ok).toBe(false);
+    expect(directMergeCtrl.errorCode).toBe("approval_required");
+    expect(mergeRequests).toHaveLength(0);
+
+    // 3. Submit approval via world_request_action (`github_pr_merge`) -> auto-pushes Telegram card -> approve -> executes real merge!
+    const reqMergeRes = await execTool(trustedTools, "world_request_action", {
+      action: "github_pr_merge",
+      scopeKey: pr42Scope,
+      mergeMethod: "squash",
+      commitTitle: "feat: merge PR #42",
+      reason: "CI 全部通过，请主人确认合并",
+    });
+    expect(reqMergeRes.ok).toBe(true);
+    expect(reqMergeRes.kind).toBe("github_pr_merge");
+    const approvalId = String(reqMergeRes.approvalId);
+
+    // Wait for auto-dispatched Telegram approval card to the owner's DM
+    await waitForCondition(() =>
+      tgMock.outboundSends.some(
+        (s) => s.platform === "telegram" && JSON.stringify(s.body).includes(approvalId),
+      ),
+    );
+
+    // Resolve approval -> executes github.pr.merge via transport
+    const resolveRes = await client.post(`/api/world/approvals/${approvalId}/resolve`, {
+      decision: "approve",
+      viewVersion: 1,
+    });
+    expect(resolveRes.status).toBe(200);
+    const resolvedBody = (await resolveRes.json()) as WorldResolveApprovalResponse;
+    expect(resolvedBody.approval.status).toBe("approved");
+    expect(resolvedBody.effect?.applied).toBe(true);
+    expect(resolvedBody.effect?.kind).toBe("github_pr_merge");
+    expect(resolvedBody.effect?.summary).toContain("abc123def456");
+    expect(mergeRequests).toHaveLength(1);
+    expect(mergeRequests[0]?.body.merge_method).toBe("squash");
+
+    // 4. 403 Permission Denied on PR #43 returns honest `applied: false` with Contents: R/W hint
+    const { approval: apr43 } = controller.requestGitHubPrMerge(pr43Scope, {
+      mergeMethod: "merge",
+    });
+    const res43 = await controller.resolveApprovalWithGuard(apr43.id, {
+      decision: "approved",
+      resolvedBy: "owner",
+      viewVersion: 1,
+    });
+    expect(res43.status).toBe("accepted");
+    if (res43.status === "accepted") {
+      expect(res43.effect.applied).toBe(false);
+      expect(res43.effect.summary).toContain("Contents: Read & Write");
+    }
+  });
+
+  it("Round 14: parses GitHub discussion/<num> scopes, preserves chatLabel & PR reviewCommentId metadata, injects quotedMessage into envelope, auto-discovers topics/threads, and handles Discord slash commands", async () => {
+    const { controller, worldState, taskCalls } = await createLiveHarness();
+
+    // A) GitHub Discussion scope + PR inline reviewCommentId metadata pass-through
+    const discScope = "github/gh-bot/repo/octocat/penguin/discussion/7";
+    const discIngest = await controller.ingestFrame({
+      platform: "github",
+      botId: "gh-bot",
+      frame: {
+        owner: "octocat",
+        repo: "penguin",
+        number: 7,
+        resourceKind: "discussion",
+        title: "Architecture RFC",
+        commentId: "DC_kwDO123",
+        authorLogin: "alice",
+        body: "@penguin-bot 请总结 RFC 讨论",
+        mentioned: true,
+      },
+    });
+    expect(discIngest.scopeKey).toBe(discScope);
+
+    // B) Telegram quotedMessage injection into external envelope (still parseExternalMessage-compatible!)
+    const tgScope = "telegram/tg-quote/group/-100777";
+    worldState.upsertBinding({
+      name: "tg-quote-bind",
+      scopeKey: tgScope,
+      sessionId: "sess-main",
+      botId: "tg-quote",
+      platform: "telegram",
+      chatKind: "group",
+      chatLabel: "核心研发群",
+      on: "all",
+      back: "reply",
+      enabled: true,
+    });
+    const qIngest = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-quote",
+      scopeKey: tgScope,
+      waitForReplyMs: 3_000,
+      quotedMessage: { id: "8801", senderName: "Bob", text: "部署时间定在今晚 8 点" },
+      frame: {
+        message: {
+          message_id: 8805,
+          chat: { id: -100777, type: "supergroup", title: "核心研发群" },
+          from: { id: 901, is_bot: false, first_name: "Alice" },
+          text: "收到，我来提前备份数据库",
+        },
+      },
+    });
+    expect(qIngest.outcome).toBe("dispatched");
+    const lastTask = taskCalls[taskCalls.length - 1]!;
+    const rawEnvelopeText = (lastTask.input[0]!.payload as { text: string }).text;
+    const parsedJson = JSON.parse(rawEnvelopeText) as {
+      text: string;
+      quotedMessage?: { id?: string; senderName?: string; text: string };
+    };
+    expect(parsedJson.quotedMessage).toEqual({
+      id: "8801",
+      senderName: "Bob",
+      text: "部署时间定在今晚 8 点",
+    });
+    expect(parsedJson.text).toContain("[引用回复 Bob: 部署时间定在今晚 8 点]");
+    expect(parsedJson.text).toContain("收到，我来提前备份数据库");
+    // Must remain 100% compatible with Web UI `parseExternalMessage`
+    const uiMeta = parseExternalMessage(
+      { nested: false },
+      { role: "user", type: "text", text: rawEnvelopeText },
+    );
+    expect(uiMeta).toBeDefined();
+    expect(uiMeta?.platform).toBe("telegram");
+    expect(uiMeta?.body).toContain("[引用回复 Bob: 部署时间定在今晚 8 点]");
+
+    // C) Auto-discovery of newly created Telegram Forum topic & Discord Thread via callScopeAction
+    const gwMock = new MockPlatformGateways();
+    await gwMock.start();
+    closers.push(() => gwMock.stop());
+
+    controller.saveBotCredentials("telegram", "tg-auto", { botToken: gwMock.creds.telegram.botToken });
+    worldState.upsertAccount({
+      name: "acc-tg-auto",
+      platform: "telegram",
+      botId: "tg-auto",
+      botLabel: "TG Auto",
+      agentId: "default_agent",
+      autoSession: false,
+      defaultOn: "mention",
+      defaultBack: "reply",
+      retainHistory: false,
+      enabled: true,
+      config: { liveTransport: true, apiBaseUrl: gwMock.apiBaseUrl("telegram"), pollIntervalMs: 60_000 },
+    });
+    controller.saveBotCredentials("discord", "dc-auto", { botToken: gwMock.creds.discord.botToken });
+    worldState.upsertAccount({
+      name: "acc-dc-auto",
+      platform: "discord",
+      botId: "dc-auto",
+      botLabel: "DC Auto",
+      agentId: "default_agent",
+      autoSession: false,
+      defaultOn: "mention",
+      defaultBack: "reply",
+      retainHistory: false,
+      enabled: true,
+      config: {
+        liveTransport: true,
+        apiBaseUrl: gwMock.apiBaseUrl("discord"),
+        gatewayUrl: gwMock.gatewayUrl("discord"),
+        heartbeatMs: 5_000,
+      },
+    });
+    await controller.syncAsync();
+
+    const tgTopicRes = await controller.callScopeAction({
+      scopeKey: "telegram/tg-auto/group/-100888",
+      action: "telegram.topic.create",
+      args: { name: "发布评审话题" },
+    });
+    expect(tgTopicRes.ok).toBe(true);
+    const createdTgScope = String(tgTopicRes.result?.scopeKey);
+    expect(createdTgScope).toContain("telegram/tg-auto/group/-100888/topic/");
+    const discoveredTg = worldState.listDiscoveredScopes().find((d) => d.scopeKey === createdTgScope);
+    expect(discoveredTg).toBeDefined();
+    expect(discoveredTg?.topicLabel).toBe("发布评审话题");
+
+    const dcThreadRes = await controller.callScopeAction({
+      scopeKey: "discord/dc-auto/group/800001",
+      action: "discord.thread.create",
+      args: { name: "故障排查子帖" },
+    });
+    expect(dcThreadRes.ok).toBe(true);
+    const createdDcScope = String(dcThreadRes.result?.scopeKey);
+    expect(createdDcScope).toContain("discord/dc-auto/group/800001/thread/");
+    const discoveredDc = worldState.listDiscoveredScopes().find((d) => d.scopeKey === createdDcScope);
+    expect(discoveredDc).toBeDefined();
+    expect(discoveredDc?.topicLabel).toBe("故障排查子帖");
+
+    // D) Discord Slash Commands (`/status`, `/new` trust check, `/share` approval)
+    const dcScope = "discord/dc-slash/group/90001";
+    const dcPeerScope = "discord/dc-slash/group/90002";
+    worldState.upsertAccount({
+      name: "acc-dc-slash",
+      platform: "discord",
+      botId: "dc-slash",
+      botLabel: "Discord Slash Bot",
+      agentId: "default_agent",
+      autoSession: false,
+      defaultOn: "mention",
+      defaultBack: "reply",
+      retainHistory: false,
+      enabled: true,
+      config: {
+        liveTransport: false,
+        controllers: [{ senderId: "owner-dc-1", label: "Owner", grantedAt: "" }],
+      },
+    });
+    worldState.upsertBinding({
+      name: "dc-slash-bind",
+      scopeKey: dcScope,
+      sessionId: "sess-main",
+      botId: "dc-slash",
+      platform: "discord",
+      chatKind: "group",
+      chatLabel: "#general",
+      on: "mention",
+      back: "reply",
+      enabled: true,
+    });
+    worldState.upsertBinding({
+      name: "dc-slash-peer",
+      scopeKey: dcPeerScope,
+      sessionId: "sess-main",
+      botId: "dc-slash",
+      platform: "discord",
+      chatKind: "group",
+      chatLabel: "#dev-ops",
+      on: "mention",
+      back: "reply",
+      enabled: true,
+    });
+
+    // 1. `/status` returns real binding & capability summary
+    const statusRes = await controller.ingestFrame({
+      platform: "discord",
+      botId: "dc-slash",
+      scopeKey: dcScope,
+      frame: {
+        t: "INTERACTION_CREATE",
+        d: {
+          id: "int_cmd_status_1",
+          type: 2,
+          guild_id: "g_1",
+          channel_id: "90001",
+          member: { user: { id: "random-member-99", username: "guest" } },
+          data: { name: "status" },
+        },
+      },
+    });
+    expect(statusRes.outcome).toBe("observed");
+    expect(statusRes.receipts?.[0]?.text).toContain("#general");
+    expect(statusRes.receipts?.[0]?.text).toContain("sess-main");
+
+    // 2. `/new` by untrusted member is cleanly denied and does NOT rotate session
+    const newDenied = await controller.ingestFrame({
+      platform: "discord",
+      botId: "dc-slash",
+      scopeKey: dcScope,
+      frame: {
+        t: "INTERACTION_CREATE",
+        d: {
+          id: "int_cmd_new_denied",
+          type: 2,
+          guild_id: "g_1",
+          channel_id: "90001",
+          member: { user: { id: "random-member-99", username: "guest" } },
+          data: { name: "new" },
+        },
+      },
+    });
+    expect(newDenied.outcome).toBe("denied");
+    expect(worldState.findBinding("dc-slash-bind")?.sessionId).toBe("sess-main");
+
+    // 3. `/new` by trusted controller rotates session cleanly
+    const newAllowed = await controller.ingestFrame({
+      platform: "discord",
+      botId: "dc-slash",
+      scopeKey: dcScope,
+      frame: {
+        t: "INTERACTION_CREATE",
+        d: {
+          id: "int_cmd_new_ok",
+          type: 2,
+          guild_id: "g_1",
+          channel_id: "90001",
+          member: { user: { id: "owner-dc-1", username: "owner" } },
+          data: { name: "new" },
+        },
+      },
+    });
+    expect(newAllowed.outcome).toBe("rotated");
+    expect(newAllowed.newSessionId).toBeTruthy();
+    expect(newAllowed.newSessionId).not.toBe("sess-main");
+    expect(worldState.findBinding("dc-slash-bind")?.sessionId).toBe(newAllowed.newSessionId);
+
+    // 4. `/share` creates a real `cross_group_share` approval (never bypassing approval)
+    const shareRes = await controller.ingestFrame({
+      platform: "discord",
+      botId: "dc-slash",
+      scopeKey: dcScope,
+      frame: {
+        t: "INTERACTION_CREATE",
+        d: {
+          id: "int_cmd_share_1",
+          type: 2,
+          guild_id: "g_1",
+          channel_id: "90001",
+          member: { user: { id: "owner-dc-1", username: "owner" } },
+          data: {
+            name: "share",
+            options: [{ name: "target", type: 3, value: "#dev-ops" }],
+          },
+        },
+      },
+    });
+    expect(shareRes.outcome).toBe("approval_requested");
+    expect(shareRes.approval?.kind).toBe("cross_group_share");
+    expect(shareRes.approval?.status).toBe("pending");
+    expect(shareRes.approval?.targetScopeKey).toBe(dcPeerScope);
   });
 });

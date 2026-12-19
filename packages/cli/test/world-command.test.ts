@@ -629,6 +629,74 @@ describe("penguin world — live Penguin Server sync mode", () => {
           });
           return;
         }
+        if (body.action === "github.pr.files") {
+          sendJson(200, {
+            ok: true,
+            status: "allowed",
+            action: "github.pr.files",
+            scopeKey: body.scopeKey,
+            viaTransport: true,
+            reason: "已拉取 PR 变更文件列表。",
+            result: {
+              files: [
+                { filename: "src/auth.ts", status: "modified", additions: 24, deletions: 6 },
+                { filename: "test/auth.test.ts", status: "added", additions: 80, deletions: 0 },
+              ],
+            },
+          });
+          return;
+        }
+        if (body.action === "github.pr.checks") {
+          sendJson(200, {
+            ok: true,
+            status: "allowed",
+            action: "github.pr.checks",
+            scopeKey: body.scopeKey,
+            viaTransport: true,
+            reason: "已拉取 PR CI 检查结果。",
+            result: {
+              state: "success",
+              checkRuns: [
+                { name: "vitest", status: "completed", conclusion: "success" },
+                { name: "typecheck", status: "completed", conclusion: "success" },
+              ],
+            },
+          });
+          return;
+        }
+        if (body.action === "github.issue.create") {
+          sendJson(200, {
+            ok: true,
+            status: "allowed",
+            action: "github.issue.create",
+            scopeKey: body.scopeKey,
+            viaTransport: true,
+            reason: "已创建新 GitHub Issue。",
+            result: {
+              number: 108,
+              htmlUrl: "https://github.com/octocat/penguin/issues/108",
+              scopeKey: "github/12345/repo/octocat/penguin/issue/108",
+            },
+          });
+          return;
+        }
+        if (body.action === "discord.commands.sync") {
+          sendJson(200, {
+            ok: true,
+            status: "allowed",
+            action: "discord.commands.sync",
+            scopeKey: body.scopeKey,
+            viaTransport: true,
+            reason: "已同步 Discord 斜杠命令。",
+            result: {
+              scope: "guild",
+              guildId: "700099",
+              commands: ["new", "status", "share"],
+              count: 3,
+            },
+          });
+          return;
+        }
         sendJson(200, {
           ok: false,
           status: "unsupported",
@@ -1322,5 +1390,74 @@ describe("penguin world — live Penguin Server sync mode", () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("supports Round 14 GitHub/Discord actions in `call`, repo-level issue creation, discussion scope derivation, and updated --help examples", async () => {
+    expect(deriveScopeParts("github/12345/repo/octocat/penguin/discussion/9")).toEqual({
+      platform: "github",
+      botId: "12345",
+      chatKind: "group",
+      chatLabel: "octocat/penguin",
+      topicLabel: "Discussion #9",
+    });
+
+    const helpRes = await runBuffered(["--server", baseUrl, "--help"]);
+    expect(helpRes.code).toBe(0);
+    expect(helpRes.out).toContain("github.pr.files");
+    expect(helpRes.out).toContain("github.pr.checks");
+    expect(helpRes.out).toContain("discord.commands.sync");
+
+    const callHelp = await runBuffered(["--server", baseUrl, "call", "--help"]);
+    expect(callHelp.code).toBe(0);
+    expect(callHelp.out).toContain("github.pr.files");
+    expect(callHelp.out).toContain("github.pr.checks");
+    expect(callHelp.out).toContain("github.issue.create");
+    expect(callHelp.out).toContain("discord.commands.sync");
+
+    const filesRes = await runBuffered([
+      "--server",
+      baseUrl,
+      "call",
+      "github.pr.files",
+      "github/12345/repo/octocat/penguin/pr/42",
+    ]);
+    expect(filesRes.code).toBe(0);
+    expect(filesRes.out).toContain("变更文件（2 个）");
+    expect(filesRes.out).toContain("src/auth.ts [modified] (+24/-6)");
+
+    const checksRes = await runBuffered([
+      "--server",
+      baseUrl,
+      "call",
+      "github.pr.checks",
+      "github/12345/repo/octocat/penguin/pr/42",
+    ]);
+    expect(checksRes.code).toBe(0);
+    expect(checksRes.out).toContain("总体检查状态：success");
+    expect(checksRes.out).toContain("vitest: success");
+
+    const issueRes = await runBuffered([
+      "--server",
+      baseUrl,
+      "call",
+      "github.issue.create",
+      "github/12345/repo/octocat/penguin",
+      "--args",
+      '{"title":"Fix bug","body":"Details"}',
+    ]);
+    expect(issueRes.code).toBe(0);
+    expect(issueRes.out).toContain("新 Issue 编号：#108");
+    expect(issueRes.out).toContain("github/12345/repo/octocat/penguin/issue/108");
+
+    const syncRes = await runBuffered([
+      "--server",
+      baseUrl,
+      "call",
+      "discord.commands.sync",
+      "discord/dc1/group/800099",
+    ]);
+    expect(syncRes.code).toBe(0);
+    expect(syncRes.out).toContain("注册范围：guild (Guild: 700099)");
+    expect(syncRes.out).toContain("/new、/status、/share");
   });
 });

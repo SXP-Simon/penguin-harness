@@ -1054,5 +1054,40 @@ describe("World Management HTTP API (/api/world/...)", () => {
     const ghBot = ovAfterGh.bots.find((b) => b.platform === "github" && b.botId === "789012");
     expect(ghBot?.sessionGranularity).toBe("per_account");
     expect(ghBot?.platformLabel).toBe("GitHub");
+
+    // 8. Round 14: POST /api/world/approvals/github-pr-merge & POST /api/world/approvals (github_pr_merge)
+    const prMergeRes = await client.post("/api/world/approvals/github-pr-merge", {
+      scopeKey: "github/789012/repo/octocat/penguin/pr/55",
+      mergeMethod: "squash",
+      commitTitle: "feat: ship round 14",
+      reason: "所有 CI 均通过",
+    });
+    expect(prMergeRes.status).toBe(201);
+    const prMergeBody = (await prMergeRes.json()) as { approval: WorldApprovalRecord };
+    expect(prMergeBody.approval.kind).toBe("github_pr_merge");
+    expect(prMergeBody.approval.kindLabel).toBe("合并 GitHub PR");
+    expect(prMergeBody.approval.status).toBe("pending");
+    expect(prMergeBody.approval.payload.mergeMethod).toBe("squash");
+    expect(prMergeBody.approval.payload.prNumber).toBe(55);
+
+    const badScopeRes = await client.post("/api/world/approvals/github-pr-merge", {
+      scopeKey: "github/789012/repo/octocat/penguin/discussion/9",
+    });
+    expect(badScopeRes.status).toBe(400);
+
+    const badMethodRes = await client.post("/api/world/approvals/github-pr-merge", {
+      scopeKey: "github/789012/repo/octocat/penguin/pr/55",
+      mergeMethod: "fast-forward",
+    });
+    expect(badMethodRes.status).toBe(400);
+
+    const genericPrApproval = await client.post("/api/world/approvals", {
+      kind: "github_pr_merge",
+      title: "合并 PR #56",
+      summary: "合并测试 PR",
+      impact: "合并到 main 分支",
+      sourceScopeKey: "github/789012/repo/octocat/penguin/pr/56",
+    });
+    expect(genericPrApproval.status).toBe(201);
   });
 });

@@ -1,6 +1,8 @@
 import { createCipheriv, createVerify, generateKeyPairSync, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -14,6 +16,8 @@ import {
 } from "../src/world-capabilities.js";
 import type { WorldAccountRecord } from "../src/world-vocabulary.js";
 import {
+  DiscordWorldTransport,
+  TelegramWorldTransport,
   WeChatWorldTransport,
   WorldTransportSupervisor,
   normalizeDiscordEmojiForUrl,
@@ -1615,7 +1619,7 @@ describe("World 5-Platform Live Transports & Supervisor", () => {
     expect(PLATFORM_SETUP_GUIDES.github.capabilityCatalog?.length).toBeGreaterThanOrEqual(6);
     expect(PLATFORM_SETUP_GUIDES.github.promptExamples?.length).toBeGreaterThanOrEqual(4);
     expect(BUILTIN_PLATFORM_MANIFESTS.github?.supportedResources).toEqual([
-      { kind: "repo", maxDepth: 2, segmentKinds: ["issue", "pr"] },
+      { kind: "repo", maxDepth: 2, segmentKinds: ["issue", "pr", "discussion"] },
     ]);
     expect(BUILTIN_PLATFORM_MANIFESTS.github?.platformSpecificActions).toEqual(
       expect.arrayContaining(["github.issue.info", "github.label.add", "reaction.add"]),
@@ -1665,5 +1669,313 @@ describe("World 5-Platform Live Transports & Supervisor", () => {
     expect(diagOk.ok).toBe(true);
     expect(JSON.stringify(diagOk)).not.toContain("BEGIN PRIVATE KEY");
     expect(JSON.stringify(diagOk)).not.toContain(privateKeyPem.slice(28, 60));
+  });
+
+  it("14. Round 14: Telegram reply-quote & media_group_id album aggregation + Discord reply-quote, channel.info permissions, commands.sync & APPLICATION_COMMAND <3s ACK", async () => {
+    // A) Telegram reply-quote pass-through + media_group_id album aggregation
+    const tgEvents: WorldTransportInboundPayload[] = [];
+    const tgTransport = new TelegramWorldTransport({
+      botId: "tg-r14",
+      credentials: { botToken: mock.creds.telegram.botToken },
+      endpoints: {
+        apiBaseUrl: mock.apiBaseUrl("telegram"),
+        pollIntervalMs: 30,
+        // Configurable album debounce override for deterministic fast tests
+        ...({ mediaGroupDebounceMs: 80 } as Record<string, unknown>),
+      },
+      callbacks: {
+        onInbound: (payload) => {
+          tgEvents.push(payload);
+        },
+      },
+    });
+
+    await tgTransport.start();
+    try {
+      // 1. Reply-quote message with >400 chars gets capped and attached to both payload & frame
+      const longOrig = "原始需求说明：".repeat(80);
+      mock.enqueueTelegramUpdate({
+        message_id: 5001,
+        chat: { id: -100555, type: "supergroup", title: "测试群" },
+        from: { id: 42001, is_bot: false, first_name: "Alice" },
+        text: "我同意这个方案",
+        reply_to_message: {
+          message_id: 4999,
+          from: { id: 42002, is_bot: false, first_name: "Bob" },
+          text: longOrig,
+        },
+      });
+      await waitFor(() => tgEvents.length >= 1);
+      expect(tgEvents[0]?.quotedMessage?.id).toBe("4999");
+      expect(tgEvents[0]?.quotedMessage?.senderName).toBe("Bob");
+      expect(tgEvents[0]?.quotedMessage?.text.length).toBeLessThanOrEqual(401);
+      expect(tgEvents[0]?.frame.quotedMessage).toEqual(tgEvents[0]?.quotedMessage);
+
+      // 2. Non-text reply falls back to "[附件]"
+      mock.enqueueTelegramUpdate({
+        message_id: 5002,
+        chat: { id: -100555, type: "supergroup", title: "测试群" },
+        from: { id: 42001, is_bot: false, first_name: "Alice" },
+        text: "看这张图",
+        reply_to_message: {
+          message_id: 4998,
+          from: { id: 42002, is_bot: false, username: "bob_dev" },
+          photo: [{ file_id: "img_orig_1", width: 800, height: 600 }],
+        },
+      });
+      await waitFor(() => tgEvents.length >= 2);
+      expect(tgEvents[1]?.quotedMessage).toEqual({
+        id: "4998",
+        senderName: "bob_dev",
+        text: "[附件]",
+      });
+
+      // 3. Multi-photo album sharing media_group_id aggregates into ONE inbound payload with all 3 attachments
+      const photoBytes1 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x01]);
+      const photoBytes2 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x02]);
+      const photoBytes3 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x03]);
+      mock.registerMedia("tg_album_1", photoBytes1, "image/jpeg");
+      mock.registerMedia("tg_album_2", photoBytes2, "image/jpeg");
+      mock.registerMedia("tg_album_3", photoBytes3, "image/jpeg");
+
+      const beforeAlbumCount = tgEvents.length;
+      mock.enqueueTelegramUpdate({
+        message_id: 6001,
+        media_group_id: "album_xyz_99",
+        chat: { id: -100555, type: "supergroup", title: "测试群" },
+        from: { id: 42001, is_bot: false, first_name: "Alice" },
+        caption: "这三张截图请一起帮我分析",
+        photo: [{ file_id: "tg_album_1", file_size: 1200, width: 640, height: 480 }],
+      });
+      mock.enqueueTelegramUpdate({
+        message_id: 6002,
+        media_group_id: "album_xyz_99",
+        chat: { id: -100555, type: "supergroup", title: "测试群" },
+        from: { id: 42001, is_bot: false, first_name: "Alice" },
+        photo: [{ file_id: "tg_album_2", file_size: 1300, width: 640, height: 480 }],
+      });
+      mock.enqueueTelegramUpdate({
+        message_id: 6003,
+        media_group_id: "album_xyz_99",
+        chat: { id: -100555, type: "supergroup", title: "测试群" },
+        from: { id: 42001, is_bot: false, first_name: "Alice" },
+        photo: [{ file_id: "tg_album_3", file_size: 1400, width: 640, height: 480 }],
+      });
+
+      await waitFor(() => tgEvents.length >= beforeAlbumCount + 1);
+      // Wait briefly to confirm no duplicate extra frames fire
+      await new Promise((r) => setTimeout(r, 120));
+      expect(tgEvents.length).toBe(beforeAlbumCount + 1);
+      const albumPayload = tgEvents[beforeAlbumCount]!;
+      expect(albumPayload.attachments?.length).toBe(3);
+      expect((albumPayload.frame.message as Record<string, unknown>).caption).toBe(
+        "这三张截图请一起帮我分析",
+      );
+    } finally {
+      await tgTransport.stop();
+    }
+
+    // B) Discord reply-quote pass-through + APPLICATION_COMMAND <3s ACK via MockPlatformGateways
+    const dcEvents: WorldTransportInboundPayload[] = [];
+    const dcLive = new DiscordWorldTransport({
+      botId: "990011223344556677",
+      credentials: { botToken: mock.creds.discord.botToken },
+      endpoints: {
+        apiBaseUrl: mock.apiBaseUrl("discord"),
+        gatewayUrl: mock.gatewayUrl("discord"),
+        heartbeatMs: 5_000,
+      },
+      callbacks: {
+        onInbound: (payload) => {
+          dcEvents.push(payload);
+        },
+      },
+    });
+    await dcLive.start();
+    try {
+      await waitFor(() => dcLive.getStatus().state === "connected");
+      mock.pushDiscordEvent("MESSAGE_CREATE", {
+        id: "dc_msg_reply_1",
+        guild_id: "700001",
+        channel_id: "800001",
+        author: { id: "u_dc_1", username: "carol", bot: false },
+        content: "按这个配置来",
+        mentions: [],
+        referenced_message: {
+          id: "dc_msg_orig_1",
+          author: { id: "u_dc_2", global_name: "Dave", username: "dave" },
+          content: "上次我们讨论的缓存策略",
+        },
+      });
+      await waitFor(() => dcEvents.some((e) => (e.frame.d as Record<string, unknown>)?.id === "dc_msg_reply_1"));
+      const replyEv = dcEvents.find((e) => (e.frame.d as Record<string, unknown>)?.id === "dc_msg_reply_1")!;
+      expect(replyEv.quotedMessage).toEqual({
+        id: "dc_msg_orig_1",
+        senderName: "Dave",
+        text: "上次我们讨论的缓存策略",
+      });
+      expect(replyEv.frame.quotedMessage).toEqual(replyEv.quotedMessage);
+
+      // Push APPLICATION_COMMAND (`type: 2`) -> must ACK <3s with type:5 AND emit commandName/options
+      const ackCountBefore = mock.discordInteractionAcks.length;
+      mock.pushDiscordEvent("INTERACTION_CREATE", {
+        id: "int_slash_101",
+        type: 2,
+        application_id: "990011223344556677",
+        token: "tok_slash_101",
+        guild_id: "700001",
+        channel_id: "800001",
+        member: { user: { id: "u_dc_owner", username: "owner" } },
+        data: {
+          name: "share",
+          options: [{ name: "target", type: 3, value: "研发群" }],
+        },
+      });
+      await waitFor(() => mock.discordInteractionAcks.length > ackCountBefore);
+      const ack = mock.discordInteractionAcks[mock.discordInteractionAcks.length - 1]!;
+      expect(ack.interactionId).toBe("int_slash_101");
+      expect(ack.body.type).toBe(5);
+      await waitFor(() => dcEvents.some((e) => e.interactionId === "int_slash_101"));
+      const slashEv = dcEvents.find((e) => e.interactionId === "int_slash_101")!;
+      expect(slashEv.frame.commandName).toBe("share");
+      expect(slashEv.frame.options).toEqual({ target: "研发群" });
+      expect(slashEv.frame.interactionToken).toBe("tok_slash_101");
+      expect(slashEv.frame.applicationId).toBe("990011223344556677");
+      expect(slashEv.frame.senderId).toBe("u_dc_owner");
+      expect(slashEv.frame.guildId).toBe("700001");
+    } finally {
+      await dcLive.stop();
+    }
+
+    // C) Discord channel.info permissions computation + discord.commands.sync + interaction followup against real local HTTP server
+    const recordedRest: Array<{ method: string; path: string; body: unknown }> = [];
+    const customServer = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+      const raw = Buffer.concat(chunks).toString("utf8");
+      let parsed: unknown = null;
+      try {
+        parsed = raw ? JSON.parse(raw) : null;
+      } catch {
+        parsed = raw;
+      }
+      const reqPath = (req.url ?? "/").split("?")[0]!;
+      recordedRest.push({ method: req.method ?? "GET", path: reqPath, body: parsed });
+
+      if (req.method === "GET" && reqPath === "/users/@me") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ id: "990011223344556677", username: "PenguinBot" }));
+        return;
+      }
+      if (req.method === "GET" && reqPath === "/channels/800099") {
+        // Deny SEND_MESSAGES (1<<11 = 2048) and CREATE_PUBLIC_THREADS (1<<35 = 34359738368) for bot member overwrite
+        const denyBits = String((1n << 11n) | (1n << 35n));
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "800099",
+            name: "readonly-announcements",
+            type: 0,
+            guild_id: "700099",
+            permission_overwrites: [
+              { id: "990011223344556677", type: 1, allow: "0", deny: denyBits },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.method === "PUT" && reqPath === "/applications/990011223344556677/guilds/700099/commands") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(parsed));
+        return;
+      }
+      if (req.method === "PUT" && reqPath === "/applications/990011223344556677/commands") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(parsed));
+        return;
+      }
+      if (req.method === "PATCH" && reqPath === "/webhooks/990011223344556677/tok_followup/messages/@original") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ id: "msg_followup_1", content: (parsed as Record<string, unknown>)?.content }));
+        return;
+      }
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end(JSON.stringify({ message: "Not found" }));
+    });
+    await new Promise<void>((resolve) => customServer.listen(0, "127.0.0.1", () => resolve()));
+    const port = (customServer.address() as AddressInfo).port;
+    const customBase = `http://127.0.0.1:${port}`;
+    try {
+      const dcRest = new DiscordWorldTransport({
+        botId: "990011223344556677",
+        credentials: { botToken: mock.creds.discord.botToken },
+        endpoints: { apiBaseUrl: customBase },
+        callbacks: { onInbound: () => {} },
+      });
+
+      // 1. channel.info computes permissions accurately from permission_overwrites even when guild cache is partial
+      const chInfo = await dcRest.callAction({
+        scopeKey: "discord/990011223344556677/group/800099",
+        chatId: "800099",
+        chatKind: "group",
+        action: "discord.channel.info",
+      });
+      expect(chInfo.ok).toBe(true);
+      const perms = chInfo.result?.permissions as Record<string, unknown>;
+      expect(perms.sendMessages).toBe(false);
+      expect(perms.createPublicThreads).toBe(false);
+      expect(perms.addReactions).toBe(true);
+      expect(perms.readMessageHistory).toBe(true);
+      expect(perms.embedLinks).toBe(true);
+      expect(perms.attachFiles).toBe(true);
+      expect(perms.source).toBe("channel_overwrites_partial");
+
+      // 2. discord.commands.sync registers /new, /status, /share to the resolved guild endpoint
+      const syncGuild = await dcRest.callAction({
+        scopeKey: "discord/990011223344556677/group/800099",
+        chatId: "800099",
+        chatKind: "group",
+        action: "discord.commands.sync",
+      });
+      expect(syncGuild.ok).toBe(true);
+      expect(syncGuild.result?.scope).toBe("guild");
+      expect(syncGuild.result?.guildId).toBe("700099");
+      expect(syncGuild.result?.commands).toEqual(["new", "status", "share"]);
+      expect(syncGuild.result?.count).toBe(3);
+
+      // 3. discord.commands.sync with global:true hits global endpoint
+      const syncGlobal = await dcRest.callAction({
+        scopeKey: "discord/990011223344556677/group/800099",
+        chatId: "800099",
+        chatKind: "group",
+        action: "discord.commands.sync",
+        args: { global: true },
+      });
+      expect(syncGlobal.ok).toBe(true);
+      expect(syncGlobal.result?.scope).toBe("global");
+
+      // 4. discord.interaction.followup edits @original response cleanly
+      const followup = await dcRest.callAction({
+        scopeKey: "discord/990011223344556677/group/800099",
+        chatId: "800099",
+        chatKind: "group",
+        action: "discord.interaction.followup",
+        args: {
+          applicationId: "990011223344556677",
+          interactionToken: "tok_followup",
+          content: "频道状态正常",
+        },
+      });
+      expect(followup.ok).toBe(true);
+      expect(
+        recordedRest.some(
+          (r) =>
+            r.method === "PATCH" &&
+            r.path === "/webhooks/990011223344556677/tok_followup/messages/@original",
+        ),
+      ).toBe(true);
+    } finally {
+      await new Promise<void>((resolve) => customServer.close(() => resolve()));
+    }
   });
 });

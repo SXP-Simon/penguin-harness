@@ -13,6 +13,7 @@ import type {
   WorldChatKind,
   WorldHistoryAttachment,
   WorldOutboundButton,
+  WorldQuotedMessage,
   WorldTransportStatusInfo,
 } from "../world-vocabulary.js";
 import {
@@ -41,6 +42,63 @@ const CALL_TIMEOUT_MS = 15_000;
 const TRANSFER_TIMEOUT_MS = 60_000;
 const TELEGRAM_MAX_TEXT_CHARS = 4_096;
 const TELEGRAM_DEFAULT_CHUNK_LIMIT = 3_800;
+const DEFAULT_MEDIA_GROUP_DEBOUNCE_MS = 800;
+const MAX_QUOTED_TEXT_CHARS = 400;
+
+interface PendingMediaGroup {
+  key: string;
+  scopeKey: string;
+  firstUpdate: Record<string, unknown>;
+  firstMessage: Record<string, unknown>;
+  topicName?: string;
+  quotedMessage?: WorldQuotedMessage;
+  attachments: WorldHistoryAttachment[];
+  caption?: string;
+  captionEntities?: unknown[];
+  messageIds: string[];
+  timer: ReturnType<typeof setTimeout>;
+}
+
+function extractTelegramQuotedMessage(message: Record<string, unknown>): WorldQuotedMessage | undefined {
+  const reply = isRecord(message.reply_to_message) ? message.reply_to_message : null;
+  if (!reply) return undefined;
+  const rawText =
+    typeof reply.text === "string" && reply.text.trim() !== ""
+      ? reply.text.trim()
+      : typeof reply.caption === "string" && reply.caption.trim() !== ""
+        ? reply.caption.trim()
+        : "";
+  // Telegram forum topic messages carry a synthetic reply_to_message pointing at forum_topic_created.
+  if (reply.forum_topic_created && !rawText) return undefined;
+  const hasMedia = Boolean(
+    (Array.isArray(reply.photo) && reply.photo.length > 0) ||
+      isRecord(reply.document) ||
+      isRecord(reply.voice) ||
+      isRecord(reply.audio) ||
+      isRecord(reply.video) ||
+      isRecord(reply.sticker) ||
+      isRecord(reply.animation),
+  );
+  const resolvedText = rawText || (hasMedia ? "[附件]" : "");
+  if (!resolvedText) return undefined;
+  const id =
+    reply.message_id !== undefined && reply.message_id !== null ? String(reply.message_id) : undefined;
+  const replyFrom = isRecord(reply.from) ? reply.from : null;
+  const firstName = typeof replyFrom?.first_name === "string" ? replyFrom.first_name.trim() : "";
+  const lastName = typeof replyFrom?.last_name === "string" ? replyFrom.last_name.trim() : "";
+  const username = typeof replyFrom?.username === "string" ? replyFrom.username.trim() : "";
+  const fullName = [firstName, lastName].filter(Boolean).join(" ").trim();
+  const senderName = fullName || username || undefined;
+  const clipped =
+    resolvedText.length > MAX_QUOTED_TEXT_CHARS
+      ? `${resolvedText.slice(0, MAX_QUOTED_TEXT_CHARS)}…`
+      : resolvedText;
+  return {
+    ...(id ? { id } : {}),
+    ...(senderName ? { senderName } : {}),
+    text: clipped,
+  };
+}
 
 /**
  * Splits a Telegram outbound message safely under Telegram's 4096-character limit
@@ -138,10 +196,12 @@ export class TelegramWorldTransport implements WorldPlatformTransport {
   private readonly explicitPollInterval: boolean;
   private readonly reconnectBaseMs: number;
   private readonly reconnectMaxMs: number;
+  private readonly mediaGroupDebounceMs: number;
 
   private selfId: string | null = null;
   private selfUsername: string | null = null;
   private readonly topicNameCache = new Map<string, string>();
+  private readonly mediaGroupBuffers = new Map<string, PendingMediaGroup>();
 
   private stopped = true;
   private pollAbort: AbortController | null = null;
@@ -160,6 +220,12 @@ export class TelegramWorldTransport implements WorldPlatformTransport {
     this.pollIntervalMs = Math.max(20, opts.endpoints?.pollIntervalMs ?? 150);
     this.reconnectBaseMs = opts.endpoints?.reconnectBaseMs ?? 200;
     this.reconnectMaxMs = opts.endpoints?.reconnectMaxMs ?? 30_000;
+    const rawDebounce = (opts.endpoints as { mediaGroupDebounceMs?: unknown } | undefined)
+      ?.mediaGroupDebounceMs;
+    this.mediaGroupDebounceMs =
+      typeof rawDebounce === "number" && Number.isFinite(rawDebounce) && rawDebounce >= 10
+        ? Math.floor(rawDebounce)
+        : DEFAULT_MEDIA_GROUP_DEBOUNCE_MS;
 
     this.status = {
       platform: "telegram",
@@ -339,6 +405,10 @@ export class TelegramWorldTransport implements WorldPlatformTransport {
 
   async stop(): Promise<void> {
     this.stopped = true;
+    for (const pending of this.mediaGroupBuffers.values()) {
+      clearTimeout(pending.timer);
+    }
+    this.mediaGroupBuffers.clear();
     this.pollAbort?.abort();
     this.pollAbort = null;
     if (this.pollLoopPromise) {
@@ -549,23 +619,127 @@ export class TelegramWorldTransport implements WorldPlatformTransport {
       if (staged) attachments.push(staged);
     }
 
-    const enrichedUpdate: Record<string, unknown> = topicName
-      ? {
-          ...update,
-          message: {
-            ...message,
-            _world_topic_name: topicName,
-          },
+    const quotedMessage = extractTelegramQuotedMessage(message);
+    const mediaGroupId =
+      typeof message.media_group_id === "string" && message.media_group_id.trim() !== ""
+        ? message.media_group_id.trim()
+        : "";
+
+    if (mediaGroupId) {
+      const groupKey = `${chatId}:${threadId ?? ""}:${mediaGroupId}`;
+      const msgCaption =
+        typeof message.caption === "string" && message.caption.trim() !== ""
+          ? message.caption
+          : typeof message.text === "string" && message.text.trim() !== ""
+            ? message.text
+            : undefined;
+      const msgCaptionEntities = Array.isArray(message.caption_entities)
+        ? message.caption_entities
+        : Array.isArray(message.entities)
+          ? message.entities
+          : undefined;
+      const msgId =
+        message.message_id !== undefined && message.message_id !== null
+          ? String(message.message_id)
+          : "";
+
+      const existing = this.mediaGroupBuffers.get(groupKey);
+      if (existing) {
+        clearTimeout(existing.timer);
+        if (attachments.length > 0) {
+          existing.attachments.push(...attachments);
         }
-      : update;
+        if (!existing.caption && msgCaption) {
+          existing.caption = msgCaption;
+          if (msgCaptionEntities) existing.captionEntities = msgCaptionEntities;
+        }
+        if (!existing.quotedMessage && quotedMessage) {
+          existing.quotedMessage = quotedMessage;
+        }
+        if (!existing.topicName && topicName) {
+          existing.topicName = topicName;
+        }
+        if (msgId) existing.messageIds.push(msgId);
+        existing.timer = setTimeout(() => {
+          void this.flushMediaGroup(groupKey);
+        }, this.mediaGroupDebounceMs);
+      } else {
+        const timer = setTimeout(() => {
+          void this.flushMediaGroup(groupKey);
+        }, this.mediaGroupDebounceMs);
+        this.mediaGroupBuffers.set(groupKey, {
+          key: groupKey,
+          scopeKey,
+          firstUpdate: update,
+          firstMessage: message,
+          ...(topicName ? { topicName } : {}),
+          ...(quotedMessage ? { quotedMessage } : {}),
+          attachments: [...attachments],
+          ...(msgCaption ? { caption: msgCaption } : {}),
+          ...(msgCaptionEntities ? { captionEntities: msgCaptionEntities } : {}),
+          messageIds: msgId ? [msgId] : [],
+          timer,
+        });
+      }
+      return;
+    }
+
+    const enrichedUpdate: Record<string, unknown> = {
+      ...update,
+      ...(topicName
+        ? {
+            message: {
+              ...message,
+              _world_topic_name: topicName,
+            },
+          }
+        : {}),
+      ...(quotedMessage ? { quotedMessage } : {}),
+    };
 
     await this.opts.callbacks.onInbound({
       platform: "telegram",
       botId: this.botId,
       scopeKey,
       frame: enrichedUpdate,
+      ...(quotedMessage ? { quotedMessage } : {}),
       ...(attachments.length > 0 ? { attachments } : {}),
     });
+  }
+
+  private async flushMediaGroup(groupKey: string): Promise<void> {
+    const entry = this.mediaGroupBuffers.get(groupKey);
+    if (!entry) return;
+    this.mediaGroupBuffers.delete(groupKey);
+    if (this.stopped) return;
+
+    const mergedMessage: Record<string, unknown> = {
+      ...entry.firstMessage,
+      ...(entry.caption !== undefined ? { caption: entry.caption } : {}),
+      ...(entry.captionEntities ? { caption_entities: entry.captionEntities } : {}),
+      ...(entry.topicName ? { _world_topic_name: entry.topicName } : {}),
+      ...(entry.messageIds.length > 0 ? { _world_media_group_ids: entry.messageIds } : {}),
+    };
+    const mergedFrame: Record<string, unknown> = {
+      ...entry.firstUpdate,
+      message: mergedMessage,
+      ...(entry.quotedMessage ? { quotedMessage: entry.quotedMessage } : {}),
+    };
+
+    try {
+      await this.opts.callbacks.onInbound({
+        platform: "telegram",
+        botId: this.botId,
+        scopeKey: entry.scopeKey,
+        frame: mergedFrame,
+        ...(entry.quotedMessage ? { quotedMessage: entry.quotedMessage } : {}),
+        ...(entry.attachments.length > 0 ? { attachments: entry.attachments } : {}),
+      });
+    } catch (err) {
+      this.opts.callbacks.log?.(
+        `[world-transport:telegram:${this.botId}] media_group flush error: ${sanitizeErrorText(err, this.secrets)}`,
+      );
+    }
   }
 
   async downloadAttachment(req: {

@@ -44,6 +44,7 @@ import {
   normalizeWorldControllers,
   normalizeWorldMemberToolPolicy,
   normalizeWorldSessionGranularity,
+  parseGitHubScopePath,
   type WorldAccountTestRequest,
   type WorldApprovalKind,
   type WorldApprovalStatus,
@@ -252,7 +253,12 @@ function isWorldChatKind(v: unknown): v is WorldChatKind {
 }
 
 function isWorldApprovalKind(v: unknown): v is WorldApprovalKind {
-  return v === "cross_group_share" || v === "group_reopen" || v === "file_send";
+  return (
+    v === "cross_group_share" ||
+    v === "group_reopen" ||
+    v === "file_send" ||
+    v === "github_pr_merge"
+  );
 }
 
 function isWorldExplainPreset(v: unknown): v is WorldExplainPreset {
@@ -595,9 +601,15 @@ function buildOverview(
       ? `${parts[3]}/${parts[4]}`
       : parts[3] || (chatKind === "private" ? "私聊" : "群聊");
     const topicLabel = isGithubRepoScope
-      ? (parts[5] === "issue" || parts[5] === "pr" || parts[5] === "thread" || parts[5] === "topic") &&
+      ? (parts[5] === "issue" ||
+          parts[5] === "pr" ||
+          parts[5] === "discussion" ||
+          parts[5] === "thread" ||
+          parts[5] === "topic") &&
         parts[6]
-        ? `#${parts[6]}`
+        ? parts[5] === "discussion"
+          ? `Discussion #${parts[6]}`
+          : `#${parts[6]}`
         : undefined
       : (parts[4] === "topic" || parts[4] === "thread") && parts[5]
         ? parts[5]
@@ -2035,7 +2047,7 @@ function deriveBotIdFromCredentials(
     const body = await readJson(c);
     const kindRaw = (body as { kind?: unknown }).kind;
     if (!isWorldApprovalKind(kindRaw)) {
-      throw badRequest("kind 必须为 cross_group_share、group_reopen 或 file_send。");
+      throw badRequest("kind 必须为 cross_group_share、group_reopen、file_send 或 github_pr_merge。");
     }
     const title = requireString(body, "title", { minLen: 1, maxLen: 200 }).trim();
     const summary = requireString(body, "summary", { minLen: 1, maxLen: 500 }).trim();
@@ -2060,6 +2072,80 @@ function deriveBotIdFromCredentials(
       ...(sessionId ? { sessionId } : {}),
       ...(requestedBy ? { requestedBy } : {}),
       payload,
+    });
+    return c.json({ approval }, 201);
+  });
+
+  app.post("/approvals/github-pr-merge", async (c) => {
+    const body = await readJson(c);
+    const scopeKey = requireString(body, "scopeKey", { minLen: 1, maxLen: 240 }).trim();
+    const rawMethod = optionalString(body, "mergeMethod", { maxLen: 20 })?.trim();
+    if (
+      rawMethod !== undefined &&
+      rawMethod !== "merge" &&
+      rawMethod !== "squash" &&
+      rawMethod !== "rebase"
+    ) {
+      throw badRequest('mergeMethod 必须为 "merge"、"squash" 或 "rebase"。');
+    }
+    const mergeMethod: "merge" | "squash" | "rebase" | undefined = rawMethod;
+    const commitTitle = optionalString(body, "commitTitle", { maxLen: 256 })?.trim();
+    const commitMessage = optionalString(body, "commitMessage", { maxLen: 4_000 })?.trim();
+    const sha = optionalString(body, "sha", { maxLen: 80 })?.trim();
+    const reason = optionalString(body, "reason", { maxLen: 500 })?.trim();
+    const requestedBy =
+      optionalString(body, "requestedBy", { maxLen: 120 })?.trim() ??
+      c.var.user?.userId ??
+      "local_user";
+
+    if (deps.controller) {
+      try {
+        const result = deps.controller.requestGitHubPrMerge(scopeKey, {
+          ...(mergeMethod ? { mergeMethod } : {}),
+          ...(commitTitle ? { commitTitle } : {}),
+          ...(commitMessage ? { commitMessage } : {}),
+          ...(sha ? { sha } : {}),
+          ...(reason ? { reason } : {}),
+          requestedBy,
+        });
+        return c.json(result, 201);
+      } catch (err) {
+        rethrowControllerError(err);
+      }
+    }
+
+    const ghParsed = parseGitHubScopePath(scopeKey);
+    if (!ghParsed || ghParsed.resourceKind === "discussion") {
+      throw new HttpError(
+        400,
+        "invalid_github_pr_scope",
+        "合并 GitHub PR 审批需要有效的 GitHub PR 空间路径（例如 github/<botId>/repo/<owner>/<repo>/pr/<num>）。",
+      );
+    }
+    const effectiveMethod = mergeMethod ?? "merge";
+    const prLabel = `${ghParsed.owner}/${ghParsed.repo} #${ghParsed.number}`;
+    const approval = deps.worldState.createApproval({
+      kind: "github_pr_merge",
+      title: `合并 GitHub PR：${prLabel}`,
+      summary: reason
+        ? `请求使用 ${effectiveMethod} 方式合并 PR ${prLabel}：${reason}`
+        : `请求使用 ${effectiveMethod} 方式合并 PR ${prLabel}。`,
+      impact: `批准后将调用 GitHub API（${effectiveMethod}）将 ${prLabel} 合并至目标分支；若 GitHub App 未开通 Contents: Read & Write 权限，将返回明确权限提示。`,
+      sourceScopeKey: scopeKey,
+      targetScopeKey: scopeKey,
+      requestedBy,
+      payload: {
+        platform: "github",
+        botId: ghParsed.botId,
+        owner: ghParsed.owner,
+        repo: ghParsed.repo,
+        prNumber: ghParsed.number,
+        mergeMethod: effectiveMethod,
+        ...(commitTitle ? { commitTitle } : {}),
+        ...(commitMessage ? { commitMessage } : {}),
+        ...(sha ? { sha } : {}),
+        ...(reason ? { reason } : {}),
+      },
     });
     return c.json({ approval }, 201);
   });

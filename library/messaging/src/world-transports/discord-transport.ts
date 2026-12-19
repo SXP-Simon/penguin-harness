@@ -16,6 +16,7 @@ import type {
   WorldChatKind,
   WorldHistoryAttachment,
   WorldHistoryMessage,
+  WorldQuotedMessage,
   WorldTransportStatusInfo,
 } from "../world-vocabulary.js";
 import {
@@ -46,9 +47,64 @@ const TRANSFER_TIMEOUT_MS = 60_000;
 const CHANNEL_FETCH_ERROR_BACKOFF_MS = 60_000;
 const DISCORD_MAX_MESSAGE_CHARS = 2_000;
 const DISCORD_DEFAULT_CHUNK_LIMIT = 1_950;
+const MAX_QUOTED_TEXT_CHARS = 400;
 
 // Discord Thread channel types (Announcement Thread, Public Thread, Private Thread)
 const DISCORD_THREAD_TYPES = new Set([10, 11, 12]);
+
+// Discord 64-bit permission bitflags
+const DISCORD_PERM = {
+  ADMINISTRATOR: 1n << 3n,
+  ADD_REACTIONS: 1n << 6n,
+  SEND_MESSAGES: 1n << 11n,
+  EMBED_LINKS: 1n << 14n,
+  ATTACH_FILES: 1n << 15n,
+  READ_MESSAGE_HISTORY: 1n << 16n,
+  CREATE_PUBLIC_THREADS: 1n << 35n,
+  SEND_MESSAGES_IN_THREADS: 1n << 38n,
+} as const;
+
+const DISCORD_BASELINE_TEXT_PERMS =
+  DISCORD_PERM.ADD_REACTIONS |
+  DISCORD_PERM.SEND_MESSAGES |
+  DISCORD_PERM.EMBED_LINKS |
+  DISCORD_PERM.ATTACH_FILES |
+  DISCORD_PERM.READ_MESSAGE_HISTORY |
+  DISCORD_PERM.CREATE_PUBLIC_THREADS |
+  DISCORD_PERM.SEND_MESSAGES_IN_THREADS;
+
+const DEFAULT_DISCORD_SLASH_COMMANDS = [
+  {
+    name: "new",
+    type: 1,
+    description: "为当前频道开启全新 AI 对话",
+  },
+  {
+    name: "status",
+    type: 1,
+    description: "查看当前频道绑定状态与能力",
+  },
+  {
+    name: "share",
+    type: 1,
+    description: "申请将当前频道与另一个群/频道共享上下文",
+    options: [
+      {
+        type: 3,
+        name: "target",
+        description: "目标群或频道名称 / scopeKey（可选）",
+        required: false,
+      },
+    ],
+  },
+] as const;
+
+interface DiscordPermissionOverwrite {
+  id: string;
+  type: number;
+  allow: string;
+  deny: string;
+}
 
 interface DiscordChannelMeta {
   id: string;
@@ -56,6 +112,62 @@ interface DiscordChannelMeta {
   type?: number;
   parentId?: string;
   guildId?: string;
+  permissionOverwrites?: DiscordPermissionOverwrite[];
+}
+
+function parsePermissionBits(raw: unknown): bigint {
+  if (typeof raw === "bigint") return raw;
+  if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) {
+    return BigInt(Math.floor(raw));
+  }
+  if (typeof raw === "string" && /^\d+$/.test(raw.trim())) {
+    try {
+      return BigInt(raw.trim());
+    } catch {
+      return 0n;
+    }
+  }
+  return 0n;
+}
+
+function parsePermissionOverwrites(raw: unknown): DiscordPermissionOverwrite[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: DiscordPermissionOverwrite[] = [];
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    const id = item.id !== undefined && item.id !== null ? String(item.id).trim() : "";
+    if (!id) continue;
+    const type = typeof item.type === "number" ? item.type : 0;
+    const allow = item.allow !== undefined && item.allow !== null ? String(item.allow) : "0";
+    const deny = item.deny !== undefined && item.deny !== null ? String(item.deny) : "0";
+    out.push({ id, type, allow, deny });
+  }
+  return out;
+}
+
+function extractDiscordQuotedMessage(d: Record<string, unknown>): WorldQuotedMessage | undefined {
+  const ref = isRecord(d.referenced_message) ? d.referenced_message : null;
+  if (!ref) return undefined;
+  const rawContent = typeof ref.content === "string" ? ref.content.trim() : "";
+  const hasAttachments = Array.isArray(ref.attachments) && ref.attachments.length > 0;
+  const hasEmbeds = Array.isArray(ref.embeds) && ref.embeds.length > 0;
+  const resolvedText = rawContent || (hasAttachments ? "[附件]" : hasEmbeds ? "[嵌入卡片]" : "");
+  if (!resolvedText) return undefined;
+  const id = ref.id !== undefined && ref.id !== null ? String(ref.id) : undefined;
+  const author = isRecord(ref.author) ? ref.author : null;
+  const senderName =
+    (typeof author?.global_name === "string" && author.global_name.trim()) ||
+    (typeof author?.username === "string" && author.username.trim()) ||
+    undefined;
+  const clipped =
+    resolvedText.length > MAX_QUOTED_TEXT_CHARS
+      ? `${resolvedText.slice(0, MAX_QUOTED_TEXT_CHARS)}…`
+      : resolvedText;
+  return {
+    ...(id ? { id } : {}),
+    ...(senderName ? { senderName } : {}),
+    text: clipped,
+  };
 }
 
 /**
@@ -178,12 +290,15 @@ export class DiscordWorldTransport implements WorldPlatformTransport {
 
   private resolvedGatewayUrl: string | null = null;
   private selfId: string | null = null;
+  private applicationId: string | null = null;
   private sessionId: string | null = null;
   private seq: number | null = null;
 
   private readonly channelCache = new Map<string, DiscordChannelMeta>();
   private readonly channelFetchInflight = new Map<string, Promise<DiscordChannelMeta | null>>();
   private readonly channelFetchFailedUntil = new Map<string, number>();
+  private readonly guildRolesCache = new Map<string, Map<string, bigint>>();
+  private readonly guildBotRolesCache = new Map<string, string[]>();
 
   private ws: WebSocket | null = null;
   private stopped = true;
@@ -300,6 +415,7 @@ export class DiscordWorldTransport implements WorldPlatformTransport {
         };
       }
       this.selfId = body.id;
+      if (!this.applicationId) this.applicationId = body.id;
       const username = typeof body.username === "string" ? body.username.trim() : "";
       const disc = typeof body.discriminator === "string" && body.discriminator !== "0" ? `#${body.discriminator}` : "";
       const identityLabel = username ? `${username}${disc} (${body.id})` : `Discord Bot (${body.id})`;
@@ -462,13 +578,188 @@ export class DiscordWorldTransport implements WorldPlatformTransport {
       raw.guild_id !== undefined && raw.guild_id !== null && String(raw.guild_id).trim() !== ""
         ? String(raw.guild_id).trim()
         : (fallbackGuildId ?? prev?.guildId);
+    const permissionOverwrites =
+      parsePermissionOverwrites(raw.permission_overwrites) ?? prev?.permissionOverwrites;
     this.channelCache.set(id, {
       id,
       ...(name ? { name } : {}),
       ...(type !== undefined ? { type } : {}),
       ...(parentId ? { parentId } : {}),
       ...(guildId ? { guildId } : {}),
+      ...(permissionOverwrites ? { permissionOverwrites } : {}),
     });
+  }
+
+  private computeChannelPermissions(args: {
+    channelBody: Record<string, unknown>;
+    chatKind: WorldChatKind;
+    isThread: boolean;
+  }): {
+    sendMessages: boolean;
+    createPublicThreads: boolean;
+    addReactions: boolean;
+    readMessageHistory: boolean;
+    embedLinks: boolean;
+    attachFiles: boolean;
+    source: string;
+  } {
+    const { channelBody, chatKind, isThread } = args;
+    const typeNum = typeof channelBody.type === "number" ? channelBody.type : undefined;
+    if (chatKind === "private" || typeNum === 1 || typeNum === 3) {
+      return {
+        sendMessages: true,
+        createPublicThreads: false,
+        addReactions: true,
+        readMessageHistory: true,
+        embedLinks: true,
+        attachFiles: true,
+        source: "dm_default",
+      };
+    }
+
+    const parentId =
+      channelBody.parent_id !== undefined && channelBody.parent_id !== null
+        ? String(channelBody.parent_id).trim()
+        : undefined;
+    const parentCached = parentId ? this.channelCache.get(parentId) : undefined;
+    const guildId =
+      channelBody.guild_id !== undefined && channelBody.guild_id !== null
+        ? String(channelBody.guild_id).trim()
+        : parentCached?.guildId;
+    const overwrites =
+      parsePermissionOverwrites(channelBody.permission_overwrites) ??
+      parentCached?.permissionOverwrites ??
+      [];
+
+    const rolesMap = guildId ? this.guildRolesCache.get(guildId) : undefined;
+    const botRoleIds = guildId ? (this.guildBotRolesCache.get(guildId) ?? []) : [];
+    const botMemberId = this.selfId ?? this.applicationId ?? this.botId;
+
+    const toFlags = (bits: bigint, source: string) => {
+      const has = (bit: bigint) => (bits & bit) === bit;
+      return {
+        sendMessages: isThread
+          ? has(DISCORD_PERM.SEND_MESSAGES_IN_THREADS) || has(DISCORD_PERM.SEND_MESSAGES)
+          : has(DISCORD_PERM.SEND_MESSAGES),
+        createPublicThreads: has(DISCORD_PERM.CREATE_PUBLIC_THREADS),
+        addReactions: has(DISCORD_PERM.ADD_REACTIONS),
+        readMessageHistory: has(DISCORD_PERM.READ_MESSAGE_HISTORY),
+        embedLinks: has(DISCORD_PERM.EMBED_LINKS),
+        attachFiles: has(DISCORD_PERM.ATTACH_FILES),
+        source,
+      };
+    };
+
+    if (rolesMap && guildId) {
+      let base = rolesMap.get(guildId) ?? 0n;
+      for (const roleId of botRoleIds) {
+        base |= rolesMap.get(roleId) ?? 0n;
+      }
+      if ((base & DISCORD_PERM.ADMINISTRATOR) === DISCORD_PERM.ADMINISTRATOR) {
+        return {
+          sendMessages: true,
+          createPublicThreads: true,
+          addReactions: true,
+          readMessageHistory: true,
+          embedLinks: true,
+          attachFiles: true,
+          source: "guild_roles_administrator",
+        };
+      }
+      let perms = base;
+      const everyoneOw = overwrites.find((o) => o.id === guildId);
+      if (everyoneOw) {
+        perms = (perms & ~parsePermissionBits(everyoneOw.deny)) | parsePermissionBits(everyoneOw.allow);
+      }
+      let roleAllow = 0n;
+      let roleDeny = 0n;
+      for (const ow of overwrites) {
+        if (ow.type === 0 && botRoleIds.includes(ow.id)) {
+          roleAllow |= parsePermissionBits(ow.allow);
+          roleDeny |= parsePermissionBits(ow.deny);
+        }
+      }
+      perms = (perms & ~roleDeny) | roleAllow;
+      const memberOw = overwrites.find((o) => o.type === 1 && o.id === botMemberId);
+      if (memberOw) {
+        perms = (perms & ~parsePermissionBits(memberOw.deny)) | parsePermissionBits(memberOw.allow);
+      }
+      return toFlags(
+        perms,
+        overwrites.length > 0 ? "guild_roles_and_overwrites" : "guild_roles",
+      );
+    }
+
+    if (overwrites.length > 0) {
+      let perms = DISCORD_BASELINE_TEXT_PERMS;
+      const everyoneOw = guildId ? overwrites.find((o) => o.id === guildId) : undefined;
+      if (everyoneOw) {
+        perms = (perms & ~parsePermissionBits(everyoneOw.deny)) | parsePermissionBits(everyoneOw.allow);
+      }
+      const memberOw = overwrites.find(
+        (o) => (o.type === 1 && (o.id === botMemberId || o.id === this.botId)),
+      );
+      if (memberOw) {
+        perms = (perms & ~parsePermissionBits(memberOw.deny)) | parsePermissionBits(memberOw.allow);
+      }
+      return toFlags(perms, "channel_overwrites_partial");
+    }
+
+    return toFlags(DISCORD_BASELINE_TEXT_PERMS, "channel_metadata_only");
+  }
+
+  private async resolveApplicationId(): Promise<string> {
+    if (this.applicationId) return this.applicationId;
+    if (this.selfId) return this.selfId;
+    if (this.botToken) {
+      try {
+        const res = await fetch(`${this.apiBaseUrl}/users/@me`, {
+          method: "GET",
+          headers: this.authHeaders(),
+          signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
+        });
+        const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+        if (res.ok && body && typeof body.id === "string" && body.id.trim()) {
+          this.selfId = body.id.trim();
+          this.applicationId = body.id.trim();
+          return this.applicationId;
+        }
+      } catch {
+        // fall through to botId
+      }
+    }
+    return this.botId;
+  }
+
+  /** Edits the original deferred Discord Interaction response (`@original`). */
+  async editInteractionOriginalResponse(
+    applicationId: string,
+    interactionToken: string,
+    content: string,
+  ): Promise<{ ok: boolean; status: number; errorMessage?: string }> {
+    try {
+      const res = await fetch(
+        `${this.apiBaseUrl}/webhooks/${encodeURIComponent(applicationId)}/${encodeURIComponent(interactionToken)}/messages/@original`,
+        {
+          method: "PATCH",
+          headers: this.authHeaders({ "content-type": "application/json" }),
+          body: JSON.stringify({ content: content.slice(0, DISCORD_MAX_MESSAGE_CHARS) }),
+          signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
+        },
+      );
+      if (!res.ok) {
+        const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+        const msg = typeof body?.message === "string" ? body.message : `HTTP ${res.status}`;
+        return { ok: false, status: res.status, errorMessage: redactSecrets(msg, this.secrets) };
+      }
+      return { ok: true, status: res.status };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 0,
+        errorMessage: sanitizeErrorText(err, this.secrets),
+      };
+    }
   }
 
   private async fetchChannelMeta(channelId: string): Promise<DiscordChannelMeta | null> {
@@ -677,6 +968,12 @@ export class DiscordWorldTransport implements WorldPlatformTransport {
         if (typeof d.session_id === "string") this.sessionId = d.session_id;
         const user = isRecord(d.user) ? d.user : {};
         if (typeof user.id === "string") this.selfId = user.id;
+        const appObj = isRecord(d.application) ? d.application : {};
+        if (typeof appObj.id === "string" && appObj.id.trim()) {
+          this.applicationId = appObj.id.trim();
+        } else if (!this.applicationId && this.selfId) {
+          this.applicationId = this.selfId;
+        }
         const username = typeof user.username === "string" ? user.username.trim() : "";
         this.setStatus({
           state: "connected",
@@ -702,6 +999,30 @@ export class DiscordWorldTransport implements WorldPlatformTransport {
 
       if (t === "GUILD_CREATE") {
         const guildId = d.id !== undefined && d.id !== null ? String(d.id) : undefined;
+        if (guildId) {
+          if (Array.isArray(d.roles)) {
+            const rolesMap = new Map<string, bigint>();
+            for (const role of d.roles) {
+              if (!isRecord(role) || role.id === undefined || role.id === null) continue;
+              rolesMap.set(String(role.id), parsePermissionBits(role.permissions));
+            }
+            this.guildRolesCache.set(guildId, rolesMap);
+          }
+          if (Array.isArray(d.members)) {
+            const selfIds = new Set([this.selfId, this.applicationId, this.botId].filter(Boolean));
+            for (const mem of d.members) {
+              if (!isRecord(mem)) continue;
+              const u = isRecord(mem.user) ? mem.user : null;
+              const uid = u?.id !== undefined && u?.id !== null ? String(u.id) : "";
+              if (uid && selfIds.has(uid) && Array.isArray(mem.roles)) {
+                this.guildBotRolesCache.set(
+                  guildId,
+                  mem.roles.map((r) => String(r)).filter(Boolean),
+                );
+              }
+            }
+          }
+        }
         if (Array.isArray(d.channels)) {
           for (const ch of d.channels) this.cacheChannelRecord(ch, guildId);
         }
@@ -732,6 +1053,13 @@ export class DiscordWorldTransport implements WorldPlatformTransport {
       if (t === "INTERACTION_CREATE") {
         const interactionId = d.id !== undefined && d.id !== null ? String(d.id) : "";
         const interactionToken = typeof d.token === "string" ? d.token : "";
+        const interactionAppId =
+          typeof d.application_id === "string" && d.application_id.trim()
+            ? d.application_id.trim()
+            : (this.applicationId ?? this.selfId ?? this.botId);
+        if (typeof d.application_id === "string" && d.application_id.trim()) {
+          this.applicationId = d.application_id.trim();
+        }
         // Enforce Discord's hard <3s interaction deadline immediately upon receipt!
         if (interactionId && interactionToken) {
           await this.deferInteractionImmediate(interactionId, interactionToken);
@@ -754,8 +1082,32 @@ export class DiscordWorldTransport implements WorldPlatformTransport {
         const scopeKey = resolved.threadId
           ? `discord/${this.botId}/${isGroup ? "group" : "private"}/${resolved.chatId}/thread/${resolved.threadId}`
           : `discord/${this.botId}/${isGroup ? "group" : "private"}/${resolved.chatId}`;
+
+        const dataObj = isRecord(d.data) ? d.data : {};
+        const isApplicationCommand = d.type === 2;
+        const commandName =
+          isApplicationCommand && typeof dataObj.name === "string"
+            ? dataObj.name.trim().toLowerCase()
+            : undefined;
+        const commandOptions: Record<string, unknown> = {};
+        if (isApplicationCommand && Array.isArray(dataObj.options)) {
+          for (const opt of dataObj.options) {
+            if (!isRecord(opt) || typeof opt.name !== "string") continue;
+            commandOptions[opt.name] = opt.value;
+          }
+        }
+        const actor =
+          isRecord(d.member) && isRecord(d.member.user)
+            ? d.member.user
+            : isRecord(d.user)
+              ? d.user
+              : {};
+        const senderId =
+          actor.id !== undefined && actor.id !== null ? String(actor.id) : undefined;
+
         const enrichedD: Record<string, unknown> = {
           ...d,
+          application_id: interactionAppId,
           channel_id: resolved.chatId,
           ...(resolved.threadId ? { thread_id: resolved.threadId } : {}),
           ...(resolved.channelName ? { channel_name: resolved.channelName } : {}),
@@ -767,7 +1119,22 @@ export class DiscordWorldTransport implements WorldPlatformTransport {
           botId: this.botId,
           scopeKey,
           ...(interactionId ? { interactionId } : {}),
-          frame: { t: "INTERACTION_CREATE", d: enrichedD, ...(payload.s !== undefined ? { s: payload.s } : {}) },
+          frame: {
+            t: "INTERACTION_CREATE",
+            d: enrichedD,
+            ...(payload.s !== undefined ? { s: payload.s } : {}),
+            ...(commandName
+              ? {
+                  commandName,
+                  options: commandOptions,
+                  interactionToken,
+                  applicationId: interactionAppId,
+                  ...(senderId ? { senderId } : {}),
+                  channelId: resolved.chatId,
+                  ...(guildId ? { guildId } : {}),
+                }
+              : {}),
+          },
         });
         return;
       }
@@ -825,6 +1192,7 @@ export class DiscordWorldTransport implements WorldPlatformTransport {
           if (staged) attachments.push(staged);
         }
 
+        const quotedMessage = extractDiscordQuotedMessage(d);
         const enrichedD: Record<string, unknown> = {
           ...d,
           channel_id: resolved.chatId,
@@ -837,7 +1205,13 @@ export class DiscordWorldTransport implements WorldPlatformTransport {
           platform: "discord",
           botId: this.botId,
           scopeKey,
-          frame: { t: "MESSAGE_CREATE", d: enrichedD, ...(payload.s !== undefined ? { s: payload.s } : {}) },
+          frame: {
+            t: "MESSAGE_CREATE",
+            d: enrichedD,
+            ...(payload.s !== undefined ? { s: payload.s } : {}),
+            ...(quotedMessage ? { quotedMessage } : {}),
+          },
+          ...(quotedMessage ? { quotedMessage } : {}),
           ...(attachments.length > 0 ? { attachments } : {}),
         });
       }
@@ -1174,6 +1548,11 @@ export class DiscordWorldTransport implements WorldPlatformTransport {
         const typeNum = typeof body.type === "number" ? body.type : undefined;
         const isThread = typeNum !== undefined && DISCORD_THREAD_TYPES.has(typeNum);
         const threadMeta = isRecord(body.thread_metadata) ? body.thread_metadata : null;
+        const permissions = this.computeChannelPermissions({
+          channelBody: body,
+          chatKind: req.chatKind,
+          isThread,
+        });
         return {
           ok: true,
           action: req.action,
@@ -1204,8 +1583,98 @@ export class DiscordWorldTransport implements WorldPlatformTransport {
               : {}),
             ...(typeof body.message_count === "number" ? { messageCount: body.message_count } : {}),
             ...(typeof body.member_count === "number" ? { memberCount: body.member_count } : {}),
+            permissions,
             scopeKey: req.scopeKey,
           },
+        };
+      }
+
+      if (req.action === "discord.commands.sync") {
+        const explicitAppId = String(req.args?.applicationId ?? req.args?.appId ?? "").trim();
+        const appId = explicitAppId || (await this.resolveApplicationId());
+        const forceGlobal = req.args?.global === true;
+        let guildId = forceGlobal
+          ? ""
+          : String(req.args?.guildId ?? req.args?.guild_id ?? "").trim();
+        if (!forceGlobal && !guildId) {
+          const cached =
+            (req.threadId ? this.channelCache.get(req.threadId) : undefined) ??
+            this.channelCache.get(req.chatId);
+          guildId = cached?.guildId ?? "";
+        }
+        if (!forceGlobal && !guildId && req.chatKind === "group" && req.chatId) {
+          const meta = await this.fetchChannelMeta(req.chatId).catch(() => null);
+          guildId = meta?.guildId ?? "";
+        }
+
+        const endpoint = guildId
+          ? `${this.apiBaseUrl}/applications/${encodeURIComponent(appId)}/guilds/${encodeURIComponent(guildId)}/commands`
+          : `${this.apiBaseUrl}/applications/${encodeURIComponent(appId)}/commands`;
+        const res = await fetch(endpoint, {
+          method: "PUT",
+          headers: this.authHeaders({ "content-type": "application/json" }),
+          body: JSON.stringify(DEFAULT_DISCORD_SLASH_COMMANDS),
+          signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
+        });
+        const body = (await res.json().catch(() => null)) as unknown;
+        if (!res.ok) {
+          const msg =
+            isRecord(body) && typeof body.message === "string"
+              ? body.message
+              : `HTTP ${res.status}`;
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: `discord_commands_sync_${res.status}`,
+            errorMessage: redactSecrets(msg, this.secrets),
+          };
+        }
+        const registered = Array.isArray(body)
+          ? body
+              .filter(isRecord)
+              .map((c) => (typeof c.name === "string" ? c.name : ""))
+              .filter(Boolean)
+          : DEFAULT_DISCORD_SLASH_COMMANDS.map((c) => c.name);
+        return {
+          ok: true,
+          action: req.action,
+          result: {
+            applicationId: appId,
+            scope: guildId ? "guild" : "global",
+            ...(guildId ? { guildId } : {}),
+            commands: registered,
+            count: registered.length,
+          },
+        };
+      }
+
+      if (req.action === "discord.interaction.followup") {
+        const appId =
+          String(req.args?.applicationId ?? req.args?.appId ?? "").trim() ||
+          (await this.resolveApplicationId());
+        const interactionToken = String(req.args?.interactionToken ?? req.args?.token ?? "").trim();
+        const content = String(req.args?.content ?? req.args?.text ?? "").trim();
+        if (!interactionToken || !content) {
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: "missing_interaction_followup_args",
+            errorMessage: "缺少 interactionToken 或回复内容，无法更新 Discord 交互响应。",
+          };
+        }
+        const editRes = await this.editInteractionOriginalResponse(appId, interactionToken, content);
+        if (!editRes.ok) {
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: `discord_interaction_followup_${editRes.status}`,
+            errorMessage: editRes.errorMessage ?? `HTTP ${editRes.status}`,
+          };
+        }
+        return {
+          ok: true,
+          action: req.action,
+          result: { applicationId: appId, updated: true },
         };
       }
 

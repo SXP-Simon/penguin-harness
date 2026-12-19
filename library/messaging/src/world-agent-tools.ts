@@ -29,27 +29,28 @@ import {
   computeScopeIsolation,
   type BuildScopeCapabilityMatrixInput,
 } from "./world-capabilities.js";
-import type {
-  WorldApprovalRecord,
-  WorldBackMode,
-  WorldBindingRecord,
-  WorldChatKind,
-  WorldDeliveryRecord,
-  WorldDiscoveredScope,
-  WorldEmitMode,
-  WorldExplainPreset,
-  WorldExplainRequest,
-  WorldExplainResponse,
-  WorldMemberToolPolicy,
-  WorldOnMode,
-  WorldOutboxReceipt,
-  WorldPlatform,
-  WorldPlatformSetupGuide,
-  WorldRuntimeStatus,
-  WorldScopeCapabilities,
-  WorldScopeCapabilityItem,
-  WorldScopeMessagesResponse,
-  WorldSessionTriggerOrigin,
+import {
+  parseGitHubScopePath,
+  type WorldApprovalRecord,
+  type WorldBackMode,
+  type WorldBindingRecord,
+  type WorldChatKind,
+  type WorldDeliveryRecord,
+  type WorldDiscoveredScope,
+  type WorldEmitMode,
+  type WorldExplainPreset,
+  type WorldExplainRequest,
+  type WorldExplainResponse,
+  type WorldMemberToolPolicy,
+  type WorldOnMode,
+  type WorldOutboxReceipt,
+  type WorldPlatform,
+  type WorldPlatformSetupGuide,
+  type WorldRuntimeStatus,
+  type WorldScopeCapabilities,
+  type WorldScopeCapabilityItem,
+  type WorldScopeMessagesResponse,
+  type WorldSessionTriggerOrigin,
 } from "./world-vocabulary.js";
 
 export interface WorldProactiveSendResult {
@@ -128,6 +129,17 @@ export interface WorldAgentToolsController {
     scopeKey: string,
     opts?: { summary?: string; reason?: string; requestedBy?: string },
   ): { approval: WorldApprovalRecord };
+  requestGitHubPrMerge?(
+    scopeKey: string,
+    opts?: {
+      mergeMethod?: "merge" | "squash" | "rebase";
+      commitTitle?: string;
+      commitMessage?: string;
+      sha?: string;
+      reason?: string;
+      requestedBy?: string;
+    },
+  ): { approval: WorldApprovalRecord };
   sendProactiveMessage(args: {
     scopeKey: string;
     text: string;
@@ -175,6 +187,8 @@ const READ_ONLY_WORLD_ACTIONS = new Set([
   "discord.channel.info",
   "telegram.chat.info",
   "github.issue.info",
+  "github.pr.files",
+  "github.pr.checks",
 ]);
 
 const SAFE_UNTRUSTED_WORLD_TOOLS = new Set([
@@ -250,10 +264,13 @@ export function createWorldHostToolGuard(
         senderLabel: trigger.senderLabel,
         senderId: trigger.senderId,
       });
+      const isGitHubAction = trigger.platform === "github" || action.startsWith("github.");
       return {
         allow: false,
         code: "untrusted_member_tool_blocked",
-        reason: `安全边界拦截：当前消息来自未授权的普通群成员，无权调用写类平台动作（${action || "unknown"}）。请仅正常聊天回答，或由可信主人在电脑端操作。`,
+        reason: isGitHubAction
+          ? `安全边界拦截：当前消息来自未授权的公开 GitHub 评论者（非可信主人/维护者），无权执行维护者写类操作（${action || "unknown"}）。公开评论者仅允许只读查询（github.issue.info、github.pr.files、github.pr.checks）。`
+          : `安全边界拦截：当前消息来自未授权的普通群成员，无权调用写类平台动作（${action || "unknown"}）。请仅正常聊天回答，或由可信主人在电脑端操作。`,
       };
     }
 
@@ -369,12 +386,39 @@ function parseScopeFallback(scopeKey: string): {
   const platform: WorldPlatform = isWorldPlatform(parts[0]) ? parts[0] : "qq";
   const botId = parts[1] || "default";
   if (platform === "github") {
+    const ghParsed = parseGitHubScopePath(scopeKey);
+    if (ghParsed) {
+      const repoLabel = `${ghParsed.owner}/${ghParsed.repo}`;
+      const chatLabel =
+        ghParsed.resourceKind === "pr"
+          ? `${repoLabel} #${ghParsed.number} (PR)`
+          : ghParsed.resourceKind === "discussion"
+            ? `${repoLabel} Discussion #${ghParsed.number}`
+            : repoLabel;
+      const topicLabel =
+        ghParsed.resourceKind === "discussion"
+          ? `Discussion #${ghParsed.number}`
+          : `#${ghParsed.number}`;
+      return {
+        platform: "github",
+        botId: ghParsed.botId,
+        chatKind: "group",
+        chatLabel,
+        topicLabel,
+      };
+    }
     if (parts[2] === "repo" && parts[3] && parts[4]) {
       const repoLabel = `${parts[3]}/${parts[4]}`;
       const num =
-        (parts[5] === "issue" || parts[5] === "pr" || parts[5] === "thread" || parts[5] === "topic") &&
+        (parts[5] === "issue" ||
+          parts[5] === "pr" ||
+          parts[5] === "discussion" ||
+          parts[5] === "thread" ||
+          parts[5] === "topic") &&
         parts[6]
-          ? `#${parts[6]}`
+          ? parts[5] === "discussion"
+            ? `Discussion #${parts[6]}`
+            : `#${parts[6]}`
           : undefined;
       return {
         platform: "github",
@@ -1157,15 +1201,15 @@ export function createWorldAgentTools(
       name: "world_request_action",
       permission: "rw",
       description:
-        "为敏感 World 操作（单群重开对话 group_reopen、跨群共享上下文 cross_group_share、外部文件发送 file_send）发起一条真实的本机审批请求（viewVersion: 1）。绝不绕过审批，返回审批 ID 并提示用户在 Penguin「本机审批」中确认。\n" +
-        "Submit a sensitive World action (group_reopen, cross_group_share, or file_send) into Penguin's local approval state machine (viewVersion: 1). Never bypasses approval; returns approval ID and instructs the user to confirm in local approvals.",
+        "为敏感 World 操作（单群重开对话 group_reopen、跨群共享上下文 cross_group_share、外部文件发送 file_send、合并 GitHub PR github_pr_merge）发起一条真实的本机审批请求（viewVersion: 1）。绝不绕过审批，返回审批 ID 并提示用户在 Penguin「本机审批」中确认。\n" +
+        "Submit a sensitive World action (group_reopen, cross_group_share, file_send, or github_pr_merge) into Penguin's local approval state machine (viewVersion: 1). Never bypasses approval; returns approval ID and instructs the user to confirm in local approvals.",
       parameters: {
         type: "object",
         required: ["action"],
         properties: {
           action: {
             type: "string",
-            enum: ["group_reopen", "cross_group_share", "file_send"],
+            enum: ["group_reopen", "cross_group_share", "file_send", "github_pr_merge"],
             description: "Sensitive operation type / 敏感操作类型",
           },
           scopeKey: {
@@ -1192,6 +1236,23 @@ export function createWorldAgentTools(
             type: "string",
             description: "Reason for requesting this action (optional)",
           },
+          mergeMethod: {
+            type: "string",
+            enum: ["merge", "squash", "rebase"],
+            description: "GitHub PR merge method for github_pr_merge (merge/squash/rebase, optional)",
+          },
+          commitTitle: {
+            type: "string",
+            description: "Optional custom merge commit title for github_pr_merge",
+          },
+          commitMessage: {
+            type: "string",
+            description: "Optional custom merge commit message for github_pr_merge",
+          },
+          sha: {
+            type: "string",
+            description: "Optional expected head commit SHA for github_pr_merge safety check",
+          },
         },
         additionalProperties: false,
       },
@@ -1204,7 +1265,7 @@ export function createWorldAgentTools(
           code: "untrusted_member_denied",
           triggerTier: trigger.tier,
           reason:
-            "权限不足：当前消息来自未授权的普通群成员，无权让 AI 发起重开会话、跨群共享或外发本地文件等高危申请。请由获授权的可信主人或在电脑端操作。",
+            "权限不足：当前消息来自未授权的普通群成员或公开评论者，无权让 AI 发起重开会话、跨群共享、外发本地文件或合并 GitHub PR 等高危申请。请由获授权的可信主人或在电脑端操作。",
         });
       }
 
@@ -1212,7 +1273,8 @@ export function createWorldAgentTools(
       if (
         action !== "group_reopen" &&
         action !== "cross_group_share" &&
-        action !== "file_send"
+        action !== "file_send" &&
+        action !== "github_pr_merge"
       ) {
         return yield* emitJsonResult(
           execCtx,
@@ -1220,7 +1282,7 @@ export function createWorldAgentTools(
             ok: false,
             code: "invalid_action",
             reason:
-              '参数 action 必须为 "group_reopen"、"cross_group_share" 或 "file_send" 之一。',
+              '参数 action 必须为 "group_reopen"、"cross_group_share"、"file_send" 或 "github_pr_merge" 之一。',
           },
           "fatal",
         );
@@ -1279,6 +1341,30 @@ export function createWorldAgentTools(
           }));
         } else if (action === "group_reopen") {
           ({ approval } = controller.requestGroupReopenApproval(resolved.target.scopeKey, {
+            ...(reason ? { reason } : {}),
+            requestedBy,
+          }));
+        } else if (action === "github_pr_merge") {
+          if (!controller.requestGitHubPrMerge) {
+            return yield* emitJsonResult(execCtx, {
+              ok: false,
+              code: "unsupported_action",
+              reason: "当前运行时未启用 GitHub PR 合并审批入口。",
+            });
+          }
+          const rawMethod = asNonEmptyString(args["mergeMethod"]);
+          const mergeMethod: "merge" | "squash" | "rebase" | undefined =
+            rawMethod === "squash" || rawMethod === "rebase" || rawMethod === "merge"
+              ? rawMethod
+              : undefined;
+          const commitTitle = asNonEmptyString(args["commitTitle"]);
+          const commitMessage = asNonEmptyString(args["commitMessage"]);
+          const sha = asNonEmptyString(args["sha"]);
+          ({ approval } = controller.requestGitHubPrMerge(resolved.target.scopeKey, {
+            ...(mergeMethod ? { mergeMethod } : {}),
+            ...(commitTitle ? { commitTitle } : {}),
+            ...(commitMessage ? { commitMessage } : {}),
+            ...(sha ? { sha } : {}),
             ...(reason ? { reason } : {}),
             requestedBy,
           }));
@@ -1711,13 +1797,28 @@ export function createWorldAgentTools(
 
       const trigger = resolveTriggerOrigin(controller, ctx.sessionId);
       if (trigger.tier === "untrusted_member" && !READ_ONLY_WORLD_ACTIONS.has(action)) {
+        const isGitHubAction = trigger.platform === "github" || action.startsWith("github.");
         return yield* emitJsonResult(execCtx, {
           ok: false,
           status: "locked",
           action,
           code: "untrusted_member_denied",
           triggerTier: trigger.tier,
-          reason: `权限不足：当前消息来自未授权的普通群成员，无权调用写类平台动作（${action}）。仅获授权的可信主人或电脑端可调用。`,
+          reason: isGitHubAction
+            ? `权限不足：当前消息来自未授权的公开 GitHub 评论者（非可信主人/维护者），无权执行维护者写类操作（${action}）。仅允许调用安全只读动作（github.issue.info、github.pr.files、github.pr.checks）。`
+            : `权限不足：当前消息来自未授权的普通群成员，无权调用写类平台动作（${action}）。仅获授权的可信主人或电脑端可调用。`,
+        });
+      }
+
+      if (action === "github.pr.merge") {
+        return yield* emitJsonResult(execCtx, {
+          ok: false,
+          status: "locked",
+          action,
+          requiresApproval: true,
+          code: "approval_required",
+          reason:
+            '安全保护：合并 GitHub PR（github.pr.merge）属于高危不可逆操作，禁止通过 world_call_action 直接执行。请改用 world_request_action（action: "github_pr_merge"）提交本机审批，由主人确认后再执行合并。',
         });
       }
 
