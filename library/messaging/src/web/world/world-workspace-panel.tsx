@@ -427,18 +427,49 @@ export function WorldWorkspacePanel({
   const summaryTransportBadge = summaryTransportBot
     ? getTransportBadgeMeta(summaryTransportBot)
     : null;
-  const sampleScopeKey = overview?.scopes?.[0]?.scopeKey || "qq/10088001/group/demo";
+  const sampleScope = overview?.scopes?.[0];
+  const sampleScopeKey = sampleScope?.scopeKey || "qq/10088001/group/demo";
+  const sampleAccountName =
+    overview?.bots?.[0]?.accountName || overview?.accounts?.[0]?.name || "qq-10088001";
+  const serverOrigin =
+    typeof window !== "undefined" &&
+    window.location?.origin &&
+    /^https?:\/\//.test(window.location.origin)
+      ? window.location.origin
+      : "http://localhost:7378";
+  const cliPrefix = `penguin world --server ${serverOrigin}`;
   const cliCommands = [
-    { id: "ls", label: "查看所有群与机器人", cmd: "world ls" },
-    {
-      id: "explain",
-      label: "演练当前群的路由规则",
-      cmd: `world binding explain --on ${sampleScopeKey}`,
-    },
+    { id: "ls", label: "查看所有群与机器人", cmd: `${cliPrefix} ls` },
     {
       id: "history",
-      label: "查看最近 20 条本机记录",
-      cmd: `world history ${sampleScopeKey} --limit 20`,
+      label: "查看最近 20 条记录",
+      cmd: `${cliPrefix} history ${sampleScopeKey} --limit 20`,
+    },
+    sampleScope?.platform === "qq"
+      ? {
+          id: "action",
+          label: "实网核验当前 QQ 群权限状态",
+          cmd: `${cliPrefix} call qq.group.state ${sampleScopeKey}`,
+        }
+      : {
+          id: "explain",
+          label: "无副作用演练当前群路由规则",
+          cmd: `${cliPrefix} explain --scope ${sampleScopeKey} --mention`,
+        },
+    {
+      id: "controllers",
+      label: "查看可信主人与最近发言成员",
+      cmd: `${cliPrefix} controllers ls ${sampleAccountName}`,
+    },
+    {
+      id: "security",
+      label: "查看普通群友安全档位",
+      cmd: `${cliPrefix} security get ${sampleAccountName}`,
+    },
+    {
+      id: "approvals",
+      label: "查看待确认本机审批",
+      cmd: `${cliPrefix} approvals ls`,
     },
   ];
   const allCliCommandsText = cliCommands.map((c) => c.cmd).join("\n");

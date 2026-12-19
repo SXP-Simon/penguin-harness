@@ -957,16 +957,15 @@ describe("World Workspace Panel inside MessagingPanel (Round 4)", () => {
     expect(document.body.textContent).toContain("收到 Telegram 群消息");
     expect(document.body.textContent).toContain("发现新群等待绑定");
 
-    // 2. Technical details drawer -> World CLI copyable commands
+    // 2. Technical details drawer -> World CLI copyable commands (Round 10 live server parity)
     await click(button("技术详情"));
     expect(document.body.textContent).toContain("World CLI 快捷命令（开发者可用）");
-    expect(document.body.textContent).toContain("world ls");
-    expect(document.body.textContent).toContain(
-      "world binding explain --on telegram/bot42/group/-10088/topic/7",
-    );
-    expect(document.body.textContent).toContain(
-      "world history telegram/bot42/group/-10088/topic/7 --limit 20",
-    );
+    expect(document.body.textContent).toContain("penguin world --server");
+    expect(document.body.textContent).toContain("history telegram/bot42/group/-10088/topic/7 --limit 20");
+    expect(document.body.textContent).toContain("explain --scope telegram/bot42/group/-10088/topic/7 --mention");
+    expect(document.body.textContent).toContain("controllers ls acc-tg-42");
+    expect(document.body.textContent).toContain("security get acc-tg-42");
+    expect(document.body.textContent).toContain("approvals ls");
     await click(button("复制命令"));
     await waitFor(() => document.body.textContent?.includes("已复制") === true);
 
