@@ -5,7 +5,7 @@
  * (127.0.0.1) so production transports run their real `fetch` + `WebSocket` code with ZERO
  * mock branches or external test dependencies.
  */
-import { createHash } from "node:crypto";
+import { createHash, createVerify } from "node:crypto";
 import http from "node:http";
 import type { Socket } from "node:net";
 import type { WorldPlatform } from "../../src/world-vocabulary.js";
@@ -182,6 +182,12 @@ export interface MockGatewayCredentials {
   telegram: { botToken: string };
   discord: { botToken: string };
   wechat: { botToken: string };
+  github: {
+    appId: string;
+    installationId: string;
+    appSlug: string;
+    installationToken: string;
+  };
 }
 
 export const DEFAULT_MOCK_CREDENTIALS: MockGatewayCredentials = {
@@ -190,7 +196,40 @@ export const DEFAULT_MOCK_CREDENTIALS: MockGatewayCredentials = {
   telegram: { botToken: "90001:TG_SECRET_SUPER_SENSITIVE_777" },
   discord: { botToken: "DC_SECRET_SUPER_SENSITIVE_666" },
   wechat: { botToken: "WX_SECRET_SUPER_SENSITIVE_555" },
+  github: {
+    appId: "246810",
+    installationId: "998877",
+    appSlug: "penguin-world-bot-simon",
+    installationToken: "ghs_MOCK_GITHUB_INSTALL_TOKEN_SECRET_999999",
+  },
 };
+
+export interface MockGitHubIssueRecord {
+  id: number;
+  number: number;
+  title: string;
+  body: string;
+  state: string;
+  isPullRequest: boolean;
+  labels: string[];
+  assignees: string[];
+  authorLogin: string;
+  authorId: number;
+  authorType: "User" | "Bot";
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MockGitHubCommentRecord {
+  id: number;
+  issueNumber: number;
+  body: string;
+  authorLogin: string;
+  authorId: number;
+  authorType: "User" | "Bot";
+  createdAt: string;
+  updatedAt: string;
+}
 
 function readRawBody(req: http.IncomingMessage): Promise<Buffer> {
   return new Promise((resolve, reject) => {
@@ -287,6 +326,15 @@ export class MockPlatformGateways {
   private readonly feishuHistoryByContainer = new Map<string, Array<Record<string, unknown>>>();
   private readonly discordHistoryByChannel = new Map<string, Array<Record<string, unknown>>>();
 
+  // GitHub mock state
+  private githubPublicKeyPem: string | null = null;
+  private githubIdSeq = 50000;
+  private readonly githubIssuesByRepo = new Map<string, Map<number, MockGitHubIssueRecord>>();
+  private readonly githubCommentsByRepo = new Map<string, MockGitHubCommentRecord[]>();
+  private readonly githubCommentVersionByRepo = new Map<string, number>();
+  private readonly githubIssueVersionByRepo = new Map<string, number>();
+  githubEtag304Count = 0;
+
   readonly outboundSends: RecordedOutboundSend[] = [];
   readonly uploadedMedia: RecordedUploadedMedia[] = [];
   readonly discordInteractionAcks: RecordedDiscordInteractionAck[] = [];
@@ -304,6 +352,7 @@ export class MockPlatformGateways {
       telegram: creds.telegram ?? DEFAULT_MOCK_CREDENTIALS.telegram,
       discord: creds.discord ?? DEFAULT_MOCK_CREDENTIALS.discord,
       wechat: creds.wechat ?? DEFAULT_MOCK_CREDENTIALS.wechat,
+      github: creds.github ?? DEFAULT_MOCK_CREDENTIALS.github,
     };
 
     this.server = http.createServer((req, res) => {
@@ -421,6 +470,94 @@ export class MockPlatformGateways {
 
   enqueueWeChatMessage(msg: Record<string, unknown>): void {
     this.wechatQueue.push(msg);
+  }
+
+  setGitHubAppPublicKey(publicKeyPem: string | null): void {
+    this.githubPublicKeyPem = publicKeyPem;
+  }
+
+  seedGitHubIssue(
+    owner: string,
+    repo: string,
+    issue: {
+      number: number;
+      title: string;
+      body?: string;
+      state?: string;
+      isPullRequest?: boolean;
+      labels?: string[];
+      assignees?: string[];
+      authorLogin?: string;
+      authorId?: number;
+      authorType?: "User" | "Bot";
+      createdAt?: string;
+      updatedAt?: string;
+    },
+  ): MockGitHubIssueRecord {
+    const repoKey = `${owner}/${repo}`;
+    let map = this.githubIssuesByRepo.get(repoKey);
+    if (!map) {
+      map = new Map<number, MockGitHubIssueRecord>();
+      this.githubIssuesByRepo.set(repoKey, map);
+    }
+    const nowIso = new Date().toISOString();
+    const record: MockGitHubIssueRecord = {
+      id: ++this.githubIdSeq,
+      number: issue.number,
+      title: issue.title,
+      body: issue.body ?? "",
+      state: issue.state ?? "open",
+      isPullRequest: Boolean(issue.isPullRequest),
+      labels: [...(issue.labels ?? [])],
+      assignees: [...(issue.assignees ?? [])],
+      authorLogin: issue.authorLogin ?? "simon",
+      authorId: issue.authorId ?? 1001,
+      authorType: issue.authorType ?? "User",
+      createdAt: issue.createdAt ?? nowIso,
+      updatedAt: issue.updatedAt ?? issue.createdAt ?? nowIso,
+    };
+    map.set(issue.number, record);
+    this.githubIssueVersionByRepo.set(repoKey, (this.githubIssueVersionByRepo.get(repoKey) ?? 0) + 1);
+    return record;
+  }
+
+  enqueueGitHubComment(
+    owner: string,
+    repo: string,
+    issueNumber: number,
+    comment: {
+      id?: number;
+      body: string;
+      authorLogin?: string;
+      authorId?: number;
+      authorType?: "User" | "Bot";
+      createdAt?: string;
+      updatedAt?: string;
+    },
+  ): number {
+    const repoKey = `${owner}/${repo}`;
+    let list = this.githubCommentsByRepo.get(repoKey);
+    if (!list) {
+      list = [];
+      this.githubCommentsByRepo.set(repoKey, list);
+    }
+    const nowIso = new Date().toISOString();
+    const id = comment.id ?? ++this.githubIdSeq;
+    list.push({
+      id,
+      issueNumber,
+      body: comment.body,
+      authorLogin: comment.authorLogin ?? "simon",
+      authorId: comment.authorId ?? 1001,
+      authorType: comment.authorType ?? "User",
+      createdAt: comment.createdAt ?? nowIso,
+      updatedAt: comment.updatedAt ?? comment.createdAt ?? nowIso,
+    });
+    this.githubCommentVersionByRepo.set(
+      repoKey,
+      (this.githubCommentVersionByRepo.get(repoKey) ?? 0) + 1,
+    );
+    return id;
   }
 
   // ---------------------------------------------------------------------------
@@ -621,6 +758,18 @@ export class MockPlatformGateways {
         req,
         res,
         rawBuf,
+        jsonBody,
+        rawText,
+        contentType,
+      );
+    }
+    if (pathname.startsWith("/github/")) {
+      return this.handleGitHubHttp(
+        method,
+        pathname.slice(7),
+        parsedUrl,
+        req,
+        res,
         jsonBody,
         rawText,
         contentType,
@@ -1468,5 +1617,353 @@ export class MockPlatformGateways {
     }
 
     sendJson(res, 404, { ret: 404, errmsg: `unknown wechat path ${subpath}` });
+  }
+
+  private verifyGitHubAppJwt(authHeader: string | undefined): boolean {
+    if (!authHeader || !authHeader.startsWith("Bearer ")) return false;
+    const token = authHeader.slice("Bearer ".length).trim();
+    const parts = token.split(".");
+    if (parts.length !== 3) return false;
+    try {
+      const header = JSON.parse(Buffer.from(parts[0]!, "base64url").toString("utf8")) as {
+        alg?: string;
+        typ?: string;
+      };
+      const payload = JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8")) as {
+        iss?: string;
+        iat?: number;
+        exp?: number;
+      };
+      if (header.alg !== "RS256") return false;
+      if (String(payload.iss ?? "") !== this.creds.github.appId) return false;
+      if (typeof payload.iat !== "number" || typeof payload.exp !== "number") return false;
+      if (payload.exp <= payload.iat) return false;
+      if (this.githubPublicKeyPem) {
+        const verifier = createVerify("RSA-SHA256");
+        verifier.update(`${parts[0]}.${parts[1]}`);
+        verifier.end();
+        return verifier.verify(this.githubPublicKeyPem, Buffer.from(parts[2]!, "base64url"));
+      }
+      return parts[2]!.length > 20;
+    } catch {
+      return false;
+    }
+  }
+
+  private formatGitHubIssueJson(owner: string, repo: string, rec: MockGitHubIssueRecord): Record<string, unknown> {
+    const repoKey = `${owner}/${repo}`;
+    const commentCount = (this.githubCommentsByRepo.get(repoKey) ?? []).filter(
+      (c) => c.issueNumber === rec.number,
+    ).length;
+    return {
+      id: rec.id,
+      number: rec.number,
+      title: rec.title,
+      body: rec.body,
+      state: rec.state,
+      user: { id: rec.authorId, login: rec.authorLogin, type: rec.authorType },
+      labels: rec.labels.map((name) => ({ name })),
+      assignees: rec.assignees.map((login) => ({ login })),
+      comments: commentCount,
+      html_url: `https://github.com/${owner}/${repo}/${rec.isPullRequest ? "pull" : "issues"}/${rec.number}`,
+      created_at: rec.createdAt,
+      updated_at: rec.updatedAt,
+      ...(rec.isPullRequest
+        ? { pull_request: { url: `https://api.github.com/repos/${owner}/${repo}/pulls/${rec.number}` } }
+        : {}),
+    };
+  }
+
+  private formatGitHubCommentJson(owner: string, repo: string, rec: MockGitHubCommentRecord): Record<string, unknown> {
+    return {
+      id: rec.id,
+      body: rec.body,
+      user: { id: rec.authorId, login: rec.authorLogin, type: rec.authorType },
+      issue_url: `https://api.github.com/repos/${owner}/${repo}/issues/${rec.issueNumber}`,
+      html_url: `https://github.com/${owner}/${repo}/issues/${rec.issueNumber}#issuecomment-${rec.id}`,
+      created_at: rec.createdAt,
+      updated_at: rec.updatedAt,
+    };
+  }
+
+  private handleGitHubHttp(
+    method: string,
+    subpath: string,
+    parsedUrl: URL,
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    body: Record<string, unknown> | null,
+    rawText: string,
+    contentType: string,
+  ): void {
+    const authHeader = req.headers.authorization;
+
+    // 1. App-JWT authenticated routes
+    if (method === "GET" && subpath === "/app") {
+      if (!this.verifyGitHubAppJwt(authHeader)) {
+        sendJson(res, 401, {
+          message: `Bad credentials (${String(authHeader ?? "")})`,
+        });
+        return;
+      }
+      sendJson(res, 200, {
+        id: Number(this.creds.github.appId) || 246810,
+        slug: this.creds.github.appSlug,
+        name: "Penguin World Bot",
+      });
+      return;
+    }
+
+    const tokenMatch = /^\/app\/installations\/([^/]+)\/access_tokens$/.exec(subpath);
+    if (method === "POST" && tokenMatch) {
+      const installId = decodeURIComponent(tokenMatch[1]!);
+      if (!this.verifyGitHubAppJwt(authHeader)) {
+        sendJson(res, 401, { message: `Bad credentials (${String(authHeader ?? "")})` });
+        return;
+      }
+      if (installId !== this.creds.github.installationId) {
+        sendJson(res, 404, { message: `Installation ${installId} not found` });
+        return;
+      }
+      sendJson(res, 201, {
+        token: this.creds.github.installationToken,
+        expires_at: new Date(Date.now() + 60 * 60_000).toISOString(),
+      });
+      return;
+    }
+
+    // 2. Installation Access Token authenticated routes
+    if (authHeader !== `Bearer ${this.creds.github.installationToken}`) {
+      sendJson(res, 401, {
+        message: `Unauthorized installation token (${String(authHeader ?? "")})`,
+      });
+      return;
+    }
+
+    if (method === "GET" && subpath === "/installation/repositories") {
+      const repos = [...this.githubIssuesByRepo.keys()].map((fullName, idx) => {
+        const [owner, name] = fullName.split("/");
+        return { id: 7000 + idx, full_name: fullName, name, owner: { login: owner } };
+      });
+      sendJson(res, 200, { total_count: repos.length, repositories: repos });
+      return;
+    }
+
+    const repoMatch = /^\/repos\/([^/]+)\/([^/]+)$/.exec(subpath);
+    if (method === "GET" && repoMatch) {
+      const owner = decodeURIComponent(repoMatch[1]!);
+      const repo = decodeURIComponent(repoMatch[2]!);
+      if (repo === "missing" || repo === "nonexistent") {
+        sendJson(res, 404, { message: "Not Found" });
+        return;
+      }
+      sendJson(res, 200, {
+        id: 8001,
+        full_name: `${owner}/${repo}`,
+        name: repo,
+        owner: { login: owner },
+        private: false,
+      });
+      return;
+    }
+
+    const repoCommentsMatch = /^\/repos\/([^/]+)\/([^/]+)\/issues\/comments$/.exec(subpath);
+    if (method === "GET" && repoCommentsMatch) {
+      const owner = decodeURIComponent(repoCommentsMatch[1]!);
+      const repo = decodeURIComponent(repoCommentsMatch[2]!);
+      const repoKey = `${owner}/${repo}`;
+      const ver = this.githubCommentVersionByRepo.get(repoKey) ?? 0;
+      const sinceParam = parsedUrl.searchParams.get("since") ?? "";
+      const etag = `W/"gh-comments-${repoKey}-v${ver}"`;
+      if (req.headers["if-none-match"] === etag) {
+        this.githubEtag304Count++;
+        res.writeHead(304, { etag });
+        res.end();
+        return;
+      }
+      const sinceMs = sinceParam ? Date.parse(sinceParam) : Number.NaN;
+      const all = this.githubCommentsByRepo.get(repoKey) ?? [];
+      const filtered = Number.isFinite(sinceMs)
+        ? all.filter((c) => Date.parse(c.updatedAt) >= sinceMs)
+        : [...all];
+      const direction = parsedUrl.searchParams.get("direction") ?? "asc";
+      filtered.sort((a, b) =>
+        direction === "desc"
+          ? Date.parse(b.updatedAt) - Date.parse(a.updatedAt)
+          : Date.parse(a.updatedAt) - Date.parse(b.updatedAt),
+      );
+      const perPage = Number(parsedUrl.searchParams.get("per_page") ?? "30");
+      const sliced = filtered.slice(0, Math.max(1, perPage));
+      sendJson(
+        res,
+        200,
+        sliced.map((c) => this.formatGitHubCommentJson(owner, repo, c)),
+        { etag },
+      );
+      return;
+    }
+
+    const repoIssuesMatch = /^\/repos\/([^/]+)\/([^/]+)\/issues$/.exec(subpath);
+    if (method === "GET" && repoIssuesMatch) {
+      const owner = decodeURIComponent(repoIssuesMatch[1]!);
+      const repo = decodeURIComponent(repoIssuesMatch[2]!);
+      const repoKey = `${owner}/${repo}`;
+      const ver = this.githubIssueVersionByRepo.get(repoKey) ?? 0;
+      const etag = `W/"gh-issues-${repoKey}-v${ver}"`;
+      if (req.headers["if-none-match"] === etag) {
+        this.githubEtag304Count++;
+        res.writeHead(304, { etag });
+        res.end();
+        return;
+      }
+      const map = this.githubIssuesByRepo.get(repoKey);
+      const list = map ? [...map.values()] : [];
+      sendJson(
+        res,
+        200,
+        list.map((i) => this.formatGitHubIssueJson(owner, repo, i)),
+        { etag },
+      );
+      return;
+    }
+
+    const issueMatch = /^\/repos\/([^/]+)\/([^/]+)\/issues\/(\d+)$/.exec(subpath);
+    if (method === "GET" && issueMatch) {
+      const owner = decodeURIComponent(issueMatch[1]!);
+      const repo = decodeURIComponent(issueMatch[2]!);
+      const num = Number(issueMatch[3]);
+      const repoKey = `${owner}/${repo}`;
+      const rec = this.githubIssuesByRepo.get(repoKey)?.get(num);
+      if (!rec) {
+        sendJson(res, 404, { message: "Not Found" });
+        return;
+      }
+      this.actions.push({
+        platform: "github",
+        action: "github.issue.info",
+        method,
+        path: subpath,
+        body: null,
+      });
+      sendJson(res, 200, this.formatGitHubIssueJson(owner, repo, rec));
+      return;
+    }
+
+    const issueCommentsMatch = /^\/repos\/([^/]+)\/([^/]+)\/issues\/(\d+)\/comments$/.exec(subpath);
+    if (method === "GET" && issueCommentsMatch) {
+      const owner = decodeURIComponent(issueCommentsMatch[1]!);
+      const repo = decodeURIComponent(issueCommentsMatch[2]!);
+      const num = Number(issueCommentsMatch[3]);
+      const repoKey = `${owner}/${repo}`;
+      const perPage = Number(parsedUrl.searchParams.get("per_page") ?? "30");
+      const comments = (this.githubCommentsByRepo.get(repoKey) ?? [])
+        .filter((c) => c.issueNumber === num)
+        .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))
+        .slice(0, Math.max(1, perPage));
+      sendJson(
+        res,
+        200,
+        comments.map((c) => this.formatGitHubCommentJson(owner, repo, c)),
+      );
+      return;
+    }
+
+    if (method === "POST" && issueCommentsMatch) {
+      const owner = decodeURIComponent(issueCommentsMatch[1]!);
+      const repo = decodeURIComponent(issueCommentsMatch[2]!);
+      const num = Number(issueCommentsMatch[3]);
+      const text = typeof body?.body === "string" ? body.body : "";
+      this.outboundSends.push({
+        platform: "github",
+        method,
+        path: subpath,
+        body,
+        rawText,
+        contentType,
+      });
+      const commentId = this.enqueueGitHubComment(owner, repo, num, {
+        body: text,
+        authorLogin: `${this.creds.github.appSlug}[bot]`,
+        authorId: 99001,
+        authorType: "Bot",
+      });
+      const created = (this.githubCommentsByRepo.get(`${owner}/${repo}`) ?? []).find(
+        (c) => c.id === commentId,
+      )!;
+      sendJson(res, 201, this.formatGitHubCommentJson(owner, repo, created));
+      return;
+    }
+
+    const labelsMatch = /^\/repos\/([^/]+)\/([^/]+)\/issues\/(\d+)\/labels$/.exec(subpath);
+    if (method === "POST" && labelsMatch) {
+      const owner = decodeURIComponent(labelsMatch[1]!);
+      const repo = decodeURIComponent(labelsMatch[2]!);
+      const num = Number(labelsMatch[3]);
+      const repoKey = `${owner}/${repo}`;
+      const incoming = Array.isArray(body?.labels)
+        ? body.labels.map((l) => String(l).trim()).filter(Boolean)
+        : [];
+      const rec = this.githubIssuesByRepo.get(repoKey)?.get(num);
+      if (rec) {
+        for (const label of incoming) {
+          if (!rec.labels.includes(label)) rec.labels.push(label);
+        }
+      }
+      this.actions.push({
+        platform: "github",
+        action: "github.label.add",
+        method,
+        path: subpath,
+        body,
+      });
+      const resultingLabels = rec ? rec.labels : incoming;
+      sendJson(
+        res,
+        200,
+        resultingLabels.map((name) => ({ name })),
+      );
+      return;
+    }
+
+    const commentReactMatch =
+      /^\/repos\/([^/]+)\/([^/]+)\/issues\/comments\/([^/]+)\/reactions$/.exec(subpath);
+    if (method === "POST" && commentReactMatch) {
+      this.actions.push({
+        platform: "github",
+        action: "reaction.add",
+        method,
+        path: subpath,
+        body: {
+          commentId: decodeURIComponent(commentReactMatch[3]!),
+          ...(body ?? {}),
+        },
+      });
+      sendJson(res, 201, {
+        id: ++this.githubIdSeq,
+        content: String(body?.content ?? "+1"),
+      });
+      return;
+    }
+
+    const issueReactMatch = /^\/repos\/([^/]+)\/([^/]+)\/issues\/(\d+)\/reactions$/.exec(subpath);
+    if (method === "POST" && issueReactMatch) {
+      this.actions.push({
+        platform: "github",
+        action: "reaction.add",
+        method,
+        path: subpath,
+        body: {
+          issueNumber: Number(issueReactMatch[3]),
+          ...(body ?? {}),
+        },
+      });
+      sendJson(res, 201, {
+        id: ++this.githubIdSeq,
+        content: String(body?.content ?? "+1"),
+      });
+      return;
+    }
+
+    sendJson(res, 404, { message: `unknown github path ${subpath}` });
   }
 }

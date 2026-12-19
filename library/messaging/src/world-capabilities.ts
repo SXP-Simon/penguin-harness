@@ -57,6 +57,7 @@ export const WORLD_PLATFORMS: readonly WorldPlatform[] = [
   "telegram",
   "discord",
   "wechat",
+  "github",
 ] as const;
 
 export const DIAGNOSTIC_STAGES: readonly WorldDiagnosticStage[] = [
@@ -798,6 +799,189 @@ export const PLATFORM_SETUP_GUIDES: Readonly<Record<WorldPlatform, WorldPlatform
       },
     ],
   },
+  github: {
+    displayName: "GitHub 机器人",
+    tagline: "填入 GitHub App ID、Installation ID 和 .pem 私钥路径，自动监听仓库 Issue / PR 评论并协同回复",
+    helpUrl: "https://github.com/settings/apps",
+    helpLabel: "打开 GitHub Apps 设置页",
+    supportsQrScan: false,
+    quickstartSteps: [
+      "打开 GitHub Settings → Developer settings → GitHub Apps 创建一个应用，记下顶部的 App ID，并点击「Generate a private key」下载 .pem 私钥文件到本地安全目录。",
+      "在 Permissions & events 中把 Issues 和 Pull requests 都设为 Read and write，然后点左侧 Install App 安装到目标仓库，浏览器地址栏末尾的 .../installations/数字 就是 Installation ID。",
+      "在下方填入 App ID、Installation ID、监听仓库（格式 owner/repo）和 .pem 私钥文件路径，先点「测试连接」验证，再点击保存。",
+      "去目标仓库的任意 Issue 或 PR 下发表评论（例如 @机器人名 帮我看看这个问题），该 Issue 会自动出现在「我的机器人与群」里，按 Issue 独立隔离上下文。",
+    ],
+    fields: [
+      {
+        key: "appId",
+        label: "App ID（应用编号）",
+        placeholder: "例如 123456",
+        hint: "在 GitHub App 设置页顶部 General → About 中可以看到这串数字编号。",
+        required: true,
+        secret: false,
+      },
+      {
+        key: "installationId",
+        label: "Installation ID（安装编号）",
+        placeholder: "例如 98765432",
+        hint: "把 App 安装到账号或组织后，查看安装页网址末尾 /installations/<数字> 即可找到。",
+        required: true,
+        secret: false,
+      },
+      {
+        key: "repos",
+        label: "监听仓库（owner/repo）",
+        placeholder: "例如 octocat/hello-world（多个可用逗号分隔，留空自动发现已授权仓库）",
+        hint: "格式为「用户名或组织名/仓库名」，只监听你指定的仓库，省配额更安全。",
+        required: false,
+        secret: false,
+      },
+      {
+        key: "privateKeyPath",
+        label: "私钥文件路径（.pem）",
+        placeholder: "例如 C:\\keys\\penguin-world-bot.private-key.pem",
+        hint: "填本机 .pem 私钥文件绝对路径，系统只在本机做 RS256 签名，绝不上传或明文回显私钥。",
+        required: true,
+        secret: false,
+      },
+      {
+        key: "privateKeyPem",
+        label: "或直接粘贴 PEM 私钥内容（可选）",
+        placeholder: "-----BEGIN RSA PRIVATE KEY-----（与 .pem 路径二选一）",
+        hint: "若不方便填路径，也可直接粘贴完整 PEM 内容，仅保存在本机 0600 隔离凭据库。",
+        required: false,
+        secret: true,
+      },
+    ],
+    checklist: [
+      {
+        id: "gh-perms",
+        title: "已开通 Issues 与 Pull requests 读写权限",
+        detail: "在 GitHub App → Permissions & events 中，将 Repository permissions 下的 Issues 和 Pull requests 设为 Read and write。",
+      },
+      {
+        id: "gh-install",
+        title: "已把 App 安装到目标仓库",
+        detail: "在 Install App 页面把应用安装到包含目标仓库的账号/组织，并勾选需要监听的仓库。",
+      },
+      {
+        id: "gh-pem-safe",
+        title: "已妥善保管 .pem 私钥文件（绝不提交到 Git）",
+        detail: "确保 .pem 文件位于仓库外或已被 .gitignore 忽略，系统会自动在所有日志与状态中脱敏私钥和令牌。",
+      },
+    ],
+    troubleshooting: [
+      {
+        symptom: "测试连接提示 GET /app 401 或签名失败",
+        cause: "App ID 与 .pem 私钥不匹配、文件路径不存在，或本机系统时间偏差超过 1 分钟。",
+        fix: "核对 App ID 与私钥是否来自同一个 GitHub App，确认 .pem 文件可读，并校准电脑系统时间。",
+      },
+      {
+        symptom: "提示 Installation Token 换取失败或仓库 404/403",
+        cause: "Installation ID 填错，或者该 GitHub App 还没有被授权访问指定的 owner/repo 仓库。",
+        fix: "打开 GitHub Settings → Applications → Installed GitHub Apps 检查安装编号，并在 Repository access 中勾选目标仓库。",
+      },
+      {
+        symptom: "在 Issue 下评论后机器人没有反应",
+        cause: "机器人刚启动时不会重放历史旧评论；或该 Issue 尚未关联对话且默认规则为仅 @ 唤醒。",
+        fix: "在 Issue 下发一条包含 @机器人slug 或 @penguin 的新评论，再到「我的机器人与群」确认该 Issue 已关联 AI 对话。",
+      },
+    ],
+    friendlyHint: "使用 ETag 增量轮询（无新评论时 304 零配额消耗），并自动过滤机器人自己的回复，绝不会出现无限自回声循环！",
+    capabilitiesSummary: [
+      "监听仓库 Issue / PR 新评论",
+      "每个 Issue / PR 拥有独立上下文空间",
+      "支持拉取完整远端讨论、贴标签与表情回应",
+    ],
+    capabilityCatalog: [
+      {
+        key: "receive",
+        label: "监听仓库 Issue / PR 评论",
+        category: "core",
+        description: "通过 ETag（If-None-Match）零配额增量轮询实时感知仓库 Issue 与 PR 的新人类评论，自动忽略机器人自回声。",
+        unlockSteps: "填好 GitHub App 凭据并配置监听仓库（owner/repo），再为目标 Issue 关联 AI 对话。",
+      },
+      {
+        key: "reply",
+        label: "自动在 Issue / PR 下发表评论回复",
+        category: "core",
+        description: "AI 生成回复后直接通过 GitHub App Installation Token 发回对应 Issue 或 PR 评论区，支持完整 Markdown。",
+        unlockSteps: "确保 GitHub App 拥有 Issues Read & Write 权限，且回复规则为「回复原处」。",
+      },
+      {
+        key: "send",
+        label: "主动向指定 Issue / PR 发送进展播报",
+        category: "optional",
+        description: "支持 AI 按你的指令主动在指定 Issue / PR 下发表排查总结、发布清单或进度更新。",
+        unlockSteps: "在「回复规则」中开启允许 AI 按指令主动发送。",
+      },
+      {
+        key: "history",
+        label: "拉取 GitHub 远端完整 Issue 讨论历史",
+        category: "optional",
+        description: "直接从 GitHub API 按时间顺序读取 Issue 主楼正文与全部历史评论，自动区分人类与机器人发言。",
+        unlockSteps: "接入 GitHub App 后自动支持，无需额外开启。",
+      },
+      {
+        key: "local_history",
+        label: "本机聊天记录",
+        category: "optional",
+        description: "按 Issue 自愿开启本机缓存，便于快速回溯讨论上下文。",
+        unlockSteps: "在「本机记录」打开开关即可记录。",
+      },
+      {
+        key: "github.issue.info",
+        label: "查询 Issue / PR 详情与状态",
+        category: "platform",
+        description: "实时查询目标 Issue / PR 的标题、开关状态、是否 PR、标签列表、负责人与评论数。",
+        unlockSteps: "关联 AI 对话后即可随时查询。",
+      },
+      {
+        key: "github.label.add",
+        label: "为 Issue / PR 添加标签",
+        category: "platform",
+        description: "自动给 Issue / PR 贴上分类标签（如 bug、enhancement、world-triaged），辅助团队分诊。",
+        unlockSteps: "确保 GitHub App 具备 Issues Write 权限并关联对话即可调用。",
+      },
+      {
+        key: "reaction.add",
+        label: "GitHub 评论与 Issue 表情回应",
+        category: "platform",
+        description: "对评论或主楼贴上 👍(+1)、👀(eyes)、🚀(rocket)、❤️(heart) 等 GitHub 原生表情回应。",
+        unlockSteps: "关联 AI 对话后即可自动或按指令贴表情回应。",
+      },
+    ],
+    promptExamples: [
+      {
+        id: "gh-history",
+        title: "总结这个 Issue 的全部讨论",
+        subtitle: "拉取远端主楼与评论并提炼核心结论",
+        prompt: "帮我拉取并总结这个群对应的 GitHub Issue 到目前为止的所有讨论要点和待办项。",
+        category: "history",
+      },
+      {
+        id: "gh-info",
+        title: "查看当前 Issue 状态与标签",
+        subtitle: "查询标题、负责人、是否 PR 以及现有标签",
+        prompt: "帮我查一下这个群对应的 Issue 详情，看看目前是什么状态、打了哪些标签、有没有负责人。",
+        category: "capabilities",
+      },
+      {
+        id: "gh-label",
+        title: "给 Issue 贴标签并点个赞",
+        subtitle: "添加分类标签并给评论贴上 👍(+1) 表情回应",
+        prompt: "请给这个 Issue 加上 world-triaged 标签，并对最新评论点一个 👍 表情回应。",
+        category: "send",
+      },
+      {
+        id: "gh-reopen",
+        title: "为这个 Issue 重开新对话",
+        subtitle: "切到全新独立上下文，保留历史记录",
+        prompt: "帮这个群重开一个新的独立 AI 对话，之前的讨论记录留着别删。",
+        category: "reopen",
+      },
+    ],
+  },
 };
 
 export const DELIVERY_STATE_LABELS: Readonly<Record<WorldDeliveryState, string>> = {
@@ -965,6 +1149,30 @@ export const BUILTIN_PLATFORM_MANIFESTS: Readonly<Record<string, WorldPlatformMa
     },
     setupGuide: PLATFORM_SETUP_GUIDES.wechat,
   },
+  github: {
+    platform: "github",
+    adapter: "github-app-poller",
+    readOnly: false,
+    supportedResources: [
+      { kind: "repo", maxDepth: 2, segmentKinds: ["issue", "pr"] },
+    ],
+    supportedEvents: [
+      {
+        type: "message.created",
+        versions: [1, 2],
+        optionalFields: ["parts", "media"],
+        matchFilters: ["mention", "message"],
+      },
+    ],
+    requiredActions: ["reply"],
+    optionalActions: ["send", "history"],
+    platformSpecificActions: ["github.issue.info", "github.label.add", "reaction.add"],
+    dynamicConditions: {
+      reply: "通过 GitHub App Installation Token 发表 Issue / PR 评论，已内置防机器人自回声保护",
+      send: "支持向目标 Issue / PR 主动发表评论，并采用 ETag（304）增量轮询节省 API 配额",
+    },
+    setupGuide: PLATFORM_SETUP_GUIDES.github,
+  },
   board: {
     platform: "board",
     adapter: "board-readonly",
@@ -1053,6 +1261,27 @@ export const PENGUIN_IM_CONSUMER_MANIFEST: WorldConsumerManifest = {
       versions: [2],
       fields: ["interactionId", "approvalId", "decision", "viewVersion", "action", "value", "sender"],
     },
+    {
+      kind: "repo",
+      segments: null,
+      eventType: "message.created",
+      versions: [1, 2],
+      fields: ["text", "mentioned", "sender", "parts", "media"],
+    },
+    {
+      kind: "repo",
+      segments: ["issue", "*"],
+      eventType: "message.created",
+      versions: [1, 2],
+      fields: ["text", "mentioned", "sender", "parts", "media"],
+    },
+    {
+      kind: "repo",
+      segments: ["pr", "*"],
+      eventType: "message.created",
+      versions: [1, 2],
+      fields: ["text", "mentioned", "sender", "parts", "media"],
+    },
   ],
   supportsInteractions: true,
   supportsParts: true,
@@ -1087,6 +1316,27 @@ export const PENGUIN_TEXT_ONLY_CONSUMER_MANIFEST: WorldConsumerManifest = {
       segments: ["topic", "*"],
       eventType: "message.created",
       versions: [2],
+      fields: ["text", "mentioned", "sender"],
+    },
+    {
+      kind: "repo",
+      segments: null,
+      eventType: "message.created",
+      versions: [1, 2],
+      fields: ["text", "mentioned", "sender"],
+    },
+    {
+      kind: "repo",
+      segments: ["issue", "*"],
+      eventType: "message.created",
+      versions: [1, 2],
+      fields: ["text", "mentioned", "sender"],
+    },
+    {
+      kind: "repo",
+      segments: ["pr", "*"],
+      eventType: "message.created",
+      versions: [1, 2],
       fields: ["text", "mentioned", "sender"],
     },
   ],
@@ -1196,7 +1446,9 @@ function isValidPromptExamples(raw: unknown): raw is WorldPromptExample[] {
         (item as Record<string, unknown>).category === "reopen" ||
         (item as Record<string, unknown>).category === "share" ||
         (item as Record<string, unknown>).category === "capabilities" ||
-        (item as Record<string, unknown>).category === "send"),
+        (item as Record<string, unknown>).category === "send" ||
+        (item as Record<string, unknown>).category === "binding" ||
+        (item as Record<string, unknown>).category === "action"),
   );
 }
 
@@ -1274,18 +1526,23 @@ export function redactDiagnosticSecrets(text: string, knownSecrets: readonly str
       out = out.split(trimmed).join("[已脱敏]");
     }
   }
+  // Redact PEM private key blocks unconditionally
+  out = out.replace(
+    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    "[已脱敏私钥]",
+  );
   // Redact Telegram-style bot tokens (digits:secret)
   out = out.replace(/\b\d{5,}:[A-Za-z0-9_-]{12,}\b/g, "[已脱敏Token]");
   // Redact Discord-style 3-part tokens (xxx.yyy.zzz)
   out = out.replace(/\b[A-Za-z0-9_-]{18,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{14,}\b/g, "[已脱敏Token]");
-  // Redact common prefixed API secrets
+  // Redact common prefixed API secrets (including all GitHub token types)
   out = out.replace(
-    /\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{12,}|xoxb-[A-Za-z0-9-]{12,})\b/g,
+    /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pous]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}|xoxb-[A-Za-z0-9-]{12,})\b/g,
     "[已脱敏密钥]",
   );
   // Redact key=value / key:value secret assignments
   out = out.replace(
-    /((?:app_?secret|bot_?token|access_?token|api_?key|secret|token|password)\s*[:=]\s*)\S+/gi,
+    /((?:app_?secret|bot_?token|access_?token|api_?key|private_?key|secret|token|password)\s*[:=]\s*)\S+/gi,
     "$1[已脱敏]",
   );
   return out;
@@ -1294,7 +1551,12 @@ export function redactDiagnosticSecrets(text: string, knownSecrets: readonly str
 export function extractKnownSecrets(credentials?: WorldAccountTestRequest["credentials"]): string[] {
   if (!credentials) return [];
   const out: string[] = [];
-  for (const val of [credentials.appSecret, credentials.token, credentials.botToken]) {
+  for (const val of [
+    credentials.appSecret,
+    credentials.token,
+    credentials.botToken,
+    credentials.privateKeyPem,
+  ]) {
     if (typeof val === "string" && val.trim() !== "") {
       out.push(val.trim());
     }
@@ -1485,6 +1747,69 @@ export function diagnoseBotSetupFallback(
           : "已检测到已保存的 Discord Bot Token。",
       };
     }
+  } else if (req.platform === "github") {
+    const ghAppId = creds.appId?.trim() || (/^\d+$/.test(req.botId.trim()) ? req.botId.trim() : "");
+    const ghInstallationId = creds.installationId?.trim() || "";
+    const ghPrivateKeyPath = creds.privateKeyPath?.trim() || "";
+    const ghPrivateKeyPem = creds.privateKeyPem?.trim() || "";
+    const hasKeyOrToken = Boolean(ghPrivateKeyPath || ghPrivateKeyPem || rawToken);
+
+    if (saved && !ghAppId && !ghInstallationId && !hasKeyOrToken) {
+      credStep = {
+        stage: "credential.verify",
+        stageLabel: DIAGNOSTIC_STAGE_LABELS["credential.verify"],
+        status: "passed",
+        detail: "已检测到已保存的 GitHub App 凭据（私钥与令牌已安全隔离）。",
+      };
+    } else if (rawToken && !ghAppId && !ghInstallationId && !ghPrivateKeyPath && !ghPrivateKeyPem) {
+      credStep = {
+        stage: "credential.verify",
+        stageLabel: DIAGNOSTIC_STAGE_LABELS["credential.verify"],
+        status: "passed",
+        detail: "已检测到 GitHub 访问令牌（PAT 兼容模式，密钥已安全脱敏）。",
+      };
+    } else if (!ghAppId) {
+      credStep = {
+        stage: "credential.verify",
+        stageLabel: DIAGNOSTIC_STAGE_LABELS["credential.verify"],
+        status: "failed",
+        detail: "还没有填写 GitHub App ID，无法签发应用身份令牌。",
+        fixHint: "请在 GitHub App 设置页顶部复制 App ID 后填入。",
+      };
+    } else if (!ghInstallationId && !saved) {
+      credStep = {
+        stage: "credential.verify",
+        stageLabel: DIAGNOSTIC_STAGE_LABELS["credential.verify"],
+        status: "failed",
+        detail: "还没有填写 GitHub App 的 Installation ID。",
+        fixHint: "请打开已安装的 GitHub App 页面，从网址 .../installations/<数字ID> 复制 Installation ID。",
+      };
+    } else if (!hasKeyOrToken && !saved) {
+      credStep = {
+        stage: "credential.verify",
+        stageLabel: DIAGNOSTIC_STAGE_LABELS["credential.verify"],
+        status: "failed",
+        detail: "还没有填写 GitHub App 的 .pem 私钥路径、PEM 私钥内容或访问令牌（Token）。",
+        fixHint: "请填写本机 .pem 私钥文件绝对路径，或粘贴 PEM 私钥内容后再试。",
+      };
+    } else if (ghPrivateKeyPem && !ghPrivateKeyPem.includes("PRIVATE KEY")) {
+      credStep = {
+        stage: "credential.verify",
+        stageLabel: DIAGNOSTIC_STAGE_LABELS["credential.verify"],
+        status: "failed",
+        detail: "GitHub App PEM 私钥内容格式不完整（缺少 PRIVATE KEY 标记）。",
+        fixHint: "请确认已完整复制包含 BEGIN/END PRIVATE KEY 的私钥内容，或直接填写 .pem 文件路径。",
+      };
+    } else {
+      credStep = {
+        stage: "credential.verify",
+        stageLabel: DIAGNOSTIC_STAGE_LABELS["credential.verify"],
+        status: "passed",
+        detail: hasKeyOrToken
+          ? "GitHub App ID、Installation ID 与私钥/令牌格式校验通过（敏感凭据已脱敏）。"
+          : "已检测到已保存的 GitHub App 凭据。",
+      };
+    }
   } else {
     // wechat
     if (rawToken || saved || receiverReady) {
@@ -1528,7 +1853,9 @@ export function diagnoseBotSetupFallback(
                 ? "基础权限检查通过（提示：请确认已启用长连接并订阅接收消息事件）。"
                 : req.platform === "qq"
                   ? "基础权限检查通过（提示：请确认已在 QQ 开放平台开通群聊 @ 权限）。"
-                  : "基础权限检查通过。",
+                  : req.platform === "github"
+                    ? "基础权限检查通过（提示：请确认 GitHub App 已开通 Issues 与 Pull requests 的 Read and write 权限并安装到目标仓库）。"
+                    : "基础权限检查通过。",
       };
 
   // Stage 3: connection.start
@@ -1708,13 +2035,14 @@ export function inferResourceKind(input: {
   }
   if (input.scopeKey) {
     const seg = input.scopeKey.split("/")[2]?.trim().toLowerCase();
-    if (seg === "board" || seg === "video" || seg === "post" || seg === "resource") {
+    if (seg === "board" || seg === "video" || seg === "post" || seg === "resource" || seg === "repo") {
       return seg;
     }
     if (seg === "private" || seg === "dm") return "private";
     if (seg === "group") return "group";
   }
   if (input.platform === "board") return "board";
+  if (input.platform === "github") return "repo";
   if (input.chatKind && input.chatKind.trim() !== "") {
     return input.chatKind.trim().toLowerCase();
   }
@@ -1744,19 +2072,29 @@ export function checkBindingCompatibility(
   const eventType = input.eventType ?? "message.created";
   const hasTopic = Boolean(
     input.topicLabel ||
-      (input.scopeKey && (input.scopeKey.includes("/topic/") || input.scopeKey.includes("/thread/"))),
+      (input.scopeKey &&
+        (input.scopeKey.includes("/topic/") ||
+          input.scopeKey.includes("/thread/") ||
+          input.scopeKey.includes("/issue/") ||
+          input.scopeKey.includes("/pr/"))),
   );
   const segments: string[] | null = (() => {
     if (!hasTopic) return null;
+    const issuePrMatch = /\/(issue|pr)\/([^/]+)(?:\/|$)/.exec(input.scopeKey ?? "");
+    if (issuePrMatch) {
+      return [issuePrMatch[1]!, issuePrMatch[2]!];
+    }
     const scopeParts = input.scopeKey?.split("/") ?? [];
     const segKind =
       scopeParts[4] === "thread" || scopeParts[4] === "topic"
         ? scopeParts[4]
         : input.platform === "telegram"
           ? "topic"
-          : "thread";
+          : input.platform === "github"
+            ? "issue"
+            : "thread";
     const segId = scopeParts[5] || "1";
-    // Use platform-declared segment kind when available (e.g. discord/feishu use 'thread', telegram uses 'topic').
+    // Use platform-declared segment kind when available (e.g. discord/feishu use 'thread', telegram uses 'topic', github uses 'issue').
     const pKindRule = platformManifest.supportedResources.find((r) => r.kind === kind);
     const preferredKind =
       pKindRule?.segmentKinds && pKindRule.segmentKinds.length > 0 && !pKindRule.segmentKinds.includes(segKind)
@@ -2468,6 +2806,7 @@ const PLATFORM_DISPLAY_LABELS: Readonly<Record<WorldPlatform, string>> = {
   telegram: "Telegram",
   discord: "Discord",
   wechat: "微信",
+  github: "GitHub",
 };
 
 export interface BuildScopeCapabilityMatrixInput {
@@ -2844,21 +3183,26 @@ export function buildScopeCapabilityMatrix(
     platform === "telegram" ||
     platform === "feishu" ||
     platform === "discord" ||
-    manifest.supportedResources.some((r) => r.kind === "group" && r.maxDepth >= 2);
+    platform === "github" ||
+    manifest.supportedResources.some(
+      (r) => (r.kind === "group" || r.kind === "repo") && r.maxDepth >= 2,
+    );
   if (supportsTopics) {
     items.push(
       makeCapabilityItem({
         key: "topic",
-        label: "话题 / 子区隔离",
+        label: platform === "github" ? "Issue / PR 独立上下文隔离" : "话题 / 子区隔离",
         category: "optional",
         status: "allowed",
         reason: topicLabel
           ? `当前已定位到独立子话题「${topicLabel}」，上下文与主群天然隔离。`
-          : platform === "telegram"
-            ? "支持将 Telegram 超级群中的不同 Forum 话题分别绑定到独立 AI 对话。"
-            : platform === "feishu"
-              ? "支持将飞书群内的不同话题串（Thread）分别绑定到独立 AI 对话。"
-              : "支持将 Discord 频道与子区（Thread）分别绑定到独立 AI 对话。",
+          : platform === "github"
+            ? "支持将同一仓库下的不同 Issue / PR 分别绑定到独立 AI 对话，互不串题。"
+            : platform === "telegram"
+              ? "支持将 Telegram 超级群中的不同 Forum 话题分别绑定到独立 AI 对话。"
+              : platform === "feishu"
+                ? "支持将飞书群内的不同话题串（Thread）分别绑定到独立 AI 对话。"
+                : "支持将 Discord 频道与子区（Thread）分别绑定到独立 AI 对话。",
       }),
     );
   } else {
@@ -2908,7 +3252,9 @@ export function buildScopeCapabilityMatrix(
         reason:
           platform === "qq"
             ? "QQ 平台暂不支持原生卡片审批按钮，敏感操作会自动走本机审批弹窗或 /confirm 文本指令。"
-            : "微信通道暂不支持原生卡片审批按钮，敏感操作会走本机审批面板或 /confirm 指令。",
+            : platform === "github"
+              ? "GitHub Issue / PR 评论区暂不支持原生按钮回调，敏感操作会自动走本机审批弹窗或 /confirm 文本指令。"
+              : "微信通道暂不支持原生卡片审批按钮，敏感操作会走本机审批面板或 /confirm 指令。",
       }),
     );
   }
@@ -3133,6 +3479,43 @@ export function buildScopeCapabilityMatrix(
           : "关联对话后自动启用微信互动窗口保护机制。",
         ...(isBound ? {} : { unlockHint: "完成微信扫码登录并为该聊天关联 AI 对话。" }),
         ttlMs: 10 * 60_000,
+      }),
+    );
+  } else if (platform === "github") {
+    items.push(
+      makeCapabilityItem({
+        key: "github.issue.info",
+        label: "查询 GitHub Issue / PR 详情",
+        category: "platform",
+        status: isBound ? "allowed" : "locked",
+        reason: isBound
+          ? "可实时查询当前 Issue / PR 的标题、状态、标签、负责人与评论统计。"
+          : "关联对话后可随时查询 Issue / PR 实时状态。",
+        ...(isBound ? {} : { unlockHint: "先为该 Issue / PR 关联 AI 对话即可启用。" }),
+      }),
+    );
+    items.push(
+      makeCapabilityItem({
+        key: "github.label.add",
+        label: "为 Issue / PR 添加标签",
+        category: "platform",
+        status: isBound ? "allowed" : "locked",
+        reason: isBound
+          ? "支持自动或按指令为当前 Issue / PR 添加分类标签（如 world-triaged、bug）。"
+          : "关联对话后可调用标签能力辅助自动分诊。",
+        ...(isBound ? {} : { unlockHint: "确认 GitHub App 具备 Issues Write 权限并关联 AI 对话。" }),
+      }),
+    );
+    items.push(
+      makeCapabilityItem({
+        key: "reaction.add",
+        label: "GitHub 表情回应",
+        category: "platform",
+        status: isBound ? "allowed" : "locked",
+        reason: isBound
+          ? "支持对评论或主楼添加 👍(+1)、👀(eyes)、🚀(rocket)、❤️(heart) 等原生表情回应。"
+          : "关联对话后可对 Issue 评论添加表情回应。",
+        ...(isBound ? {} : { unlockHint: "先为该 Issue / PR 关联 AI 对话即可启用。" }),
       }),
     );
   }

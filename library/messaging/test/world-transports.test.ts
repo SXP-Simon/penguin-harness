@@ -1,15 +1,25 @@
-import { createCipheriv, randomBytes } from "node:crypto";
+import { createCipheriv, createVerify, generateKeyPairSync, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  BUILTIN_PLATFORM_MANIFESTS,
+  PLATFORM_SETUP_GUIDES,
+  WORLD_PLATFORMS,
+  buildScopeCapabilityMatrix,
+  checkBindingCompatibility,
+  diagnoseBotSetupFallback,
+} from "../src/world-capabilities.js";
 import type { WorldAccountRecord } from "../src/world-vocabulary.js";
 import {
   WeChatWorldTransport,
   WorldTransportSupervisor,
   normalizeDiscordEmojiForUrl,
+  normalizeGitHubReaction,
   normalizeQQNativeMarkdown,
+  signGitHubAppJwt,
   splitDiscordMessage,
   splitQQMessageChunks,
   splitTelegramMessage,
@@ -1299,5 +1309,361 @@ describe("World 5-Platform Live Transports & Supervisor", () => {
       eventId: "901",
     });
     expect(tgDel.ok).toBe(true);
+  });
+
+  it("13. Round 13: GitHub App RS256 JWT, live probe, ETag 304 polling, bot self-echo filter, sendMessage, fetchHistory, issue.info/label.add/reaction.add, vault persistence, and ZERO secret/PEM leakage", async () => {
+    // Generate a real ephemeral RSA-2048 keypair in memory for authentic RS256 JWT verification
+    const { privateKey: privateKeyPem, publicKey: publicKeyPem } = generateKeyPairSync("rsa", {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    const pemFilePath = path.join(tmpDir, "github-app-test.private-key.pem");
+    await fsp.writeFile(pemFilePath, privateKeyPem, { encoding: "utf8", mode: 0o600 });
+
+    mock.setGitHubAppPublicKey(publicKeyPem);
+
+    // A) Unit verify signGitHubAppJwt RS256 claims & real cryptographic signature
+    const fixedNow = 1_750_000_000;
+    const jwt = signGitHubAppJwt(mock.creds.github.appId, privateKeyPem, fixedNow);
+    const jwtParts = jwt.split(".");
+    expect(jwtParts).toHaveLength(3);
+    const decodedHeader = JSON.parse(Buffer.from(jwtParts[0]!, "base64url").toString("utf8")) as {
+      alg: string;
+      typ: string;
+    };
+    const decodedPayload = JSON.parse(Buffer.from(jwtParts[1]!, "base64url").toString("utf8")) as {
+      iat: number;
+      exp: number;
+      iss: string;
+    };
+    expect(decodedHeader).toEqual({ alg: "RS256", typ: "JWT" });
+    expect(decodedPayload).toEqual({
+      iat: fixedNow - 60,
+      exp: fixedNow + 540,
+      iss: mock.creds.github.appId,
+    });
+    const verifier = createVerify("RSA-SHA256");
+    verifier.update(`${jwtParts[0]}.${jwtParts[1]}`);
+    verifier.end();
+    expect(verifier.verify(publicKeyPem, Buffer.from(jwtParts[2]!, "base64url"))).toBe(true);
+    expect(normalizeGitHubReaction("👍")).toBe("+1");
+    expect(normalizeGitHubReaction("👀")).toBe("eyes");
+    expect(normalizeGitHubReaction("🚀")).toBe("rocket");
+    expect(normalizeGitHubReaction("❤️")).toBe("heart");
+
+    // Seed an existing issue + historical comment BEFORE transport starts (must NOT replay on startup!)
+    const owner = "simon-org";
+    const repo = "penguin-repo";
+    const oldTime = new Date(Date.now() - 60_000).toISOString();
+    mock.seedGitHubIssue(owner, repo, {
+      number: 42,
+      title: "Fix ETag polling loop",
+      body: "Original issue description for #42.",
+      labels: ["bug"],
+      assignees: ["simon"],
+      authorLogin: "simon",
+      createdAt: oldTime,
+    });
+    const historicalCommentId = mock.enqueueGitHubComment(owner, repo, 42, {
+      body: "Historical comment before startup — must never replay",
+      authorLogin: "simon",
+      authorId: 1001,
+      authorType: "User",
+      createdAt: oldTime,
+    });
+
+    // B) Live probe with valid credentials (via privateKeyPath) + invalid credentials with ZERO PEM/token leak!
+    const ghProbeOk = await supervisor.probeAccount({
+      platform: "github",
+      botId: "gh-bot",
+      credentials: {
+        appId: mock.creds.github.appId,
+        installationId: mock.creds.github.installationId,
+        privateKeyPath: pemFilePath,
+        repos: [`${owner}/${repo}`],
+      },
+      apiBaseUrl: mock.apiBaseUrl("github"),
+      liveProbe: true,
+    });
+    expect(ghProbeOk.ok).toBe(true);
+    expect(ghProbeOk.identityLabel).toBe(
+      `${mock.creds.github.appSlug}[bot] (${mock.creds.github.appId})`,
+    );
+    const probeOkJson = JSON.stringify(ghProbeOk);
+    expect(probeOkJson).not.toContain("BEGIN PRIVATE KEY");
+    expect(probeOkJson).not.toContain(privateKeyPem.slice(28, 60));
+    expect(probeOkJson).not.toContain(mock.creds.github.installationToken);
+
+    // Invalid probe (wrong App ID -> mock rejects JWT with 401 echoing Authorization header)
+    const ghProbeBad = await supervisor.probeAccount({
+      platform: "github",
+      botId: "gh-bot",
+      credentials: {
+        appId: "999999",
+        installationId: mock.creds.github.installationId,
+        privateKeyPem,
+        repos: [`${owner}/${repo}`],
+      },
+      apiBaseUrl: mock.apiBaseUrl("github"),
+      liveProbe: true,
+    });
+    expect(ghProbeBad.ok).toBe(false);
+    expect(ghProbeBad.stage).toBe("credential.verify");
+    const probeBadJson = JSON.stringify(ghProbeBad);
+    expect(probeBadJson).not.toContain("BEGIN PRIVATE KEY");
+    expect(probeBadJson).not.toContain(privateKeyPem.slice(28, 60));
+    expect(probeBadJson).not.toContain(jwtParts[2]!);
+
+    // C) Start live GitHub polling transport -> verify ETag 304 + baseline seed (no historical replay)
+    await supervisor.startTransport("github", "gh-bot", {
+      credentials: {
+        appId: mock.creds.github.appId,
+        installationId: mock.creds.github.installationId,
+        privateKeyPath: pemFilePath,
+        repos: [`${owner}/${repo}`],
+      },
+      endpoints: { apiBaseUrl: mock.apiBaseUrl("github"), pollIntervalMs: 30 },
+    });
+    await waitFor(() => supervisor.getStatus("github", "gh-bot").state === "connected");
+    // Wait for at least one ETag 304 Not Modified response during idle polling
+    await waitFor(() => mock.githubEtag304Count >= 1);
+
+    // Verify historical comment was NEVER emitted as inbound
+    expect(
+      inboundEvents.some(
+        (e) => e.platform === "github" && e.frame.commentId === String(historicalCommentId),
+      ),
+    ).toBe(false);
+
+    // D) Enqueue a Bot comment (must be filtered out) AND a human comment mentioning @penguin
+    const botEchoCommentId = mock.enqueueGitHubComment(owner, repo, 42, {
+      body: "Automated bot noise that must be ignored",
+      authorLogin: `${mock.creds.github.appSlug}[bot]`,
+      authorId: 99001,
+      authorType: "Bot",
+    });
+    const humanCommentId = mock.enqueueGitHubComment(owner, repo, 42, {
+      body: `@${mock.creds.github.appSlug} 请帮我排查一下 #42 的 ETag 问题`,
+      authorLogin: "alice",
+      authorId: 2002,
+      authorType: "User",
+    });
+
+    await waitFor(() =>
+      inboundEvents.some(
+        (e) => e.platform === "github" && e.frame.commentId === String(humanCommentId),
+      ),
+    );
+    expect(
+      inboundEvents.some(
+        (e) => e.platform === "github" && e.frame.commentId === String(botEchoCommentId),
+      ),
+    ).toBe(false);
+
+    const ghInbound = inboundEvents.find(
+      (e) => e.platform === "github" && e.frame.commentId === String(humanCommentId),
+    )!;
+    expect(ghInbound.scopeKey).toBe(`github/gh-bot/repo/${owner}/${repo}/issue/42`);
+    expect(ghInbound.chatLabel).toBe(`${owner}/${repo}`);
+    expect(ghInbound.frame.owner).toBe(owner);
+    expect(ghInbound.frame.repo).toBe(repo);
+    expect(ghInbound.frame.number).toBe(42);
+    expect(ghInbound.frame.isPullRequest).toBe(false);
+    expect(ghInbound.frame.issueTitle).toBe("Fix ETag polling loop");
+    expect(ghInbound.frame.authorLogin).toBe("alice");
+    expect(ghInbound.frame.mentioned).toBe(true);
+
+    // E) Outbound sendMessage posts comment & records returned ID so poller NEVER self-echoes it
+    const ghScopeKey = `github/gh-bot/repo/${owner}/${repo}/issue/42`;
+    const ghSend = await supervisor.sendMessage("github", "gh-bot", {
+      scopeKey: ghScopeKey,
+      chatKind: "group",
+      chatId: `${owner}/${repo}`,
+      threadId: "42",
+      text: "已完成排查：ETag 304 增量轮询已正常工作！",
+      markdown: true,
+      mode: "reply",
+    });
+    expect(ghSend.ok).toBe(true);
+    expect(ghSend.remoteMessageId).toBeTruthy();
+    const ghOutboundRecord = mock.outboundSends.find(
+      (s) => s.platform === "github" && s.path === `/repos/${owner}/${repo}/issues/42/comments`,
+    );
+    expect(ghOutboundRecord?.body?.body).toBe("已完成排查：ETag 304 增量轮询已正常工作！");
+
+    // Let several poll ticks run after outbound send and verify ZERO self-echo
+    const before304 = mock.githubEtag304Count;
+    await waitFor(() => mock.githubEtag304Count > before304);
+    expect(
+      inboundEvents.some(
+        (e) => e.platform === "github" && e.frame.commentId === ghSend.remoteMessageId,
+      ),
+    ).toBe(false);
+
+    // F) Remote history fetch returns source="remote" chronologically with OP + inbound/outbound directions
+    const ghHistory = await supervisor.fetchRemoteHistory("github", "gh-bot", {
+      scopeKey: ghScopeKey,
+      chatId: `${owner}/${repo}`,
+      chatKind: "group",
+      threadId: "42",
+      limit: 20,
+    });
+    expect(ghHistory.ok).toBe(true);
+    expect(ghHistory.supported).toBe(true);
+    expect(ghHistory.source).toBe("remote");
+    expect(ghHistory.messages.length).toBeGreaterThanOrEqual(4);
+    expect(ghHistory.messages[0]?.eventId).toBe("issue_42");
+    expect(ghHistory.messages[0]?.body).toContain("Original issue description for #42.");
+    expect(
+      ghHistory.messages.some(
+        (m) => m.eventId === String(humanCommentId) && m.direction === "inbound",
+      ),
+    ).toBe(true);
+    expect(
+      ghHistory.messages.some(
+        (m) => m.eventId === ghSend.remoteMessageId && m.direction === "outbound",
+      ),
+    ).toBe(true);
+
+    // G) Platform-specific callAction: github.issue.info, github.label.add, reaction.add (👍 -> +1)
+    const issueInfo = await supervisor.callAction("github", "gh-bot", {
+      scopeKey: ghScopeKey,
+      chatId: `${owner}/${repo}`,
+      chatKind: "group",
+      threadId: "42",
+      action: "github.issue.info",
+    });
+    expect(issueInfo.ok).toBe(true);
+    expect(issueInfo.result?.title).toBe("Fix ETag polling loop");
+    expect(issueInfo.result?.state).toBe("open");
+    expect(issueInfo.result?.isPullRequest).toBe(false);
+    expect(issueInfo.result?.labels).toEqual(["bug"]);
+    expect(issueInfo.result?.assignees).toEqual(["simon"]);
+    expect(issueInfo.result?.author).toBe("simon");
+
+    const labelAdd = await supervisor.callAction("github", "gh-bot", {
+      scopeKey: ghScopeKey,
+      chatId: `${owner}/${repo}`,
+      chatKind: "group",
+      threadId: "42",
+      action: "github.label.add",
+      args: { labels: ["world-triaged", "round-13"] },
+    });
+    expect(labelAdd.ok).toBe(true);
+    expect(labelAdd.result?.labels).toEqual(expect.arrayContaining(["bug", "world-triaged", "round-13"]));
+
+    const reactComment = await supervisor.callAction("github", "gh-bot", {
+      scopeKey: ghScopeKey,
+      chatId: `${owner}/${repo}`,
+      chatKind: "group",
+      threadId: "42",
+      action: "reaction.add",
+      eventId: String(humanCommentId),
+      args: { emoji: "👍" },
+    });
+    expect(reactComment.ok).toBe(true);
+    expect(reactComment.result?.content).toBe("+1");
+    expect(
+      mock.actions.some(
+        (a) =>
+          a.platform === "github" &&
+          a.action === "reaction.add" &&
+          a.path === `/repos/${owner}/${repo}/issues/comments/${humanCommentId}/reactions` &&
+          a.body?.content === "+1",
+      ),
+    ).toBe(true);
+
+    // H) Credential vault persists GitHub fields across supervisor restart & NEVER leaks PEM/tokens
+    const ghVaultPath = path.join(tmpDir, "gh-vault.json");
+    const ghSup1 = new WorldTransportSupervisor({ credentialStorePath: ghVaultPath });
+    ghSup1.setCredentials("github", "gh-vault-bot", {
+      appId: mock.creds.github.appId,
+      installationId: mock.creds.github.installationId,
+      privateKeyPem,
+      repos: [`${owner}/${repo}`],
+    });
+    await ghSup1.stopAll();
+
+    const ghSup2 = new WorldTransportSupervisor({ credentialStorePath: ghVaultPath });
+    try {
+      expect(ghSup2.hasCredentials("github", "gh-vault-bot")).toBe(true);
+      const vaultedProbe = await ghSup2.probeAccount({
+        platform: "github",
+        botId: "gh-vault-bot",
+        apiBaseUrl: mock.apiBaseUrl("github"),
+        liveProbe: true,
+      });
+      expect(vaultedProbe.ok).toBe(true);
+      expect(vaultedProbe.identityLabel).toBe(
+        `${mock.creds.github.appSlug}[bot] (${mock.creds.github.appId})`,
+      );
+      const serialized = JSON.stringify({
+        statuses: ghSup2.listStatuses(),
+        vaultedProbe,
+      });
+      expect(serialized).not.toContain("BEGIN PRIVATE KEY");
+      expect(serialized).not.toContain(privateKeyPem.slice(28, 60));
+      expect(serialized).not.toContain(mock.creds.github.installationToken);
+    } finally {
+      await ghSup2.stopAll();
+    }
+
+    // I) Capabilities, setup guide, compatibility, and diagnostics for GitHub
+    expect(WORLD_PLATFORMS).toContain("github");
+    expect(PLATFORM_SETUP_GUIDES.github.displayName).toBe("GitHub 机器人");
+    expect(PLATFORM_SETUP_GUIDES.github.capabilityCatalog?.length).toBeGreaterThanOrEqual(6);
+    expect(PLATFORM_SETUP_GUIDES.github.promptExamples?.length).toBeGreaterThanOrEqual(4);
+    expect(BUILTIN_PLATFORM_MANIFESTS.github?.supportedResources).toEqual([
+      { kind: "repo", maxDepth: 2, segmentKinds: ["issue", "pr"] },
+    ]);
+    expect(BUILTIN_PLATFORM_MANIFESTS.github?.platformSpecificActions).toEqual(
+      expect.arrayContaining(["github.issue.info", "github.label.add", "reaction.add"]),
+    );
+
+    const compat = checkBindingCompatibility({
+      platform: "github",
+      scopeKey: ghScopeKey,
+      chatKind: "group",
+      on: "mention",
+      back: "reply",
+    });
+    expect(compat.status).toBe("compatible");
+
+    const matrix = buildScopeCapabilityMatrix({
+      platform: "github",
+      chatKind: "group",
+      capabilities: {
+        mentionOnly: true,
+        observeAll: false,
+        proactiveSend: true,
+        localHistoryEnabled: false,
+        localHistoryCount: 0,
+      },
+    });
+    expect(matrix.map((m) => m.key)).toEqual(
+      expect.arrayContaining(["github.issue.info", "github.label.add", "reaction.add"]),
+    );
+
+    const diagMissing = diagnoseBotSetupFallback({
+      platform: "github",
+      botId: "gh-bot",
+      credentials: { appId: mock.creds.github.appId },
+    });
+    expect(diagMissing.ok).toBe(false);
+    expect(diagMissing.stage).toBe("credential.verify");
+
+    const diagOk = diagnoseBotSetupFallback({
+      platform: "github",
+      botId: "gh-bot",
+      credentials: {
+        appId: mock.creds.github.appId,
+        installationId: mock.creds.github.installationId,
+        privateKeyPem,
+      },
+    });
+    expect(diagOk.ok).toBe(true);
+    expect(JSON.stringify(diagOk)).not.toContain("BEGIN PRIVATE KEY");
+    expect(JSON.stringify(diagOk)).not.toContain(privateKeyPem.slice(28, 60));
   });
 });

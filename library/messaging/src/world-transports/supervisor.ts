@@ -27,6 +27,7 @@ import type {
 } from "../world-vocabulary.js";
 import { DiscordWorldTransport } from "./discord-transport.js";
 import { FeishuWorldTransport } from "./feishu-transport.js";
+import { GitHubWorldTransport } from "./github-transport.js";
 import { QQWorldTransport } from "./qq-transport.js";
 import { TelegramWorldTransport } from "./telegram-transport.js";
 import {
@@ -71,8 +72,25 @@ function botKey(platform: WorldPlatform, botId: string): string {
 function hasAnySecret(creds: WorldTransportCredentials | undefined): boolean {
   if (!creds) return false;
   return Boolean(
-    creds.appSecret?.trim() || creds.botToken?.trim() || creds.token?.trim(),
+    creds.appSecret?.trim() ||
+      creds.botToken?.trim() ||
+      creds.token?.trim() ||
+      creds.privateKeyPem?.trim() ||
+      creds.privateKeyPath?.trim(),
   );
+}
+
+function normalizeRepoList(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const cleaned = [
+    ...new Set(
+      raw
+        .filter((item): item is string => typeof item === "string")
+        .map((item) => item.trim())
+        .filter(Boolean),
+    ),
+  ];
+  return cleaned.length > 0 ? cleaned : undefined;
 }
 
 function extractEndpointsFromConfig(
@@ -115,6 +133,10 @@ function fingerprintConfig(
         appSecret: creds.appSecret ?? "",
         token: creds.token ?? "",
         botToken: creds.botToken ?? "",
+        installationId: creds.installationId ?? "",
+        privateKeyPath: creds.privateKeyPath ?? "",
+        privateKeyPem: creds.privateKeyPem ?? "",
+        repos: creds.repos ?? [],
         apiBaseUrl: endpoints.apiBaseUrl ?? "",
         gatewayUrl: endpoints.gatewayUrl ?? "",
         pollIntervalMs: endpoints.pollIntervalMs ?? null,
@@ -142,6 +164,8 @@ export function createPlatformTransport(
       return new DiscordWorldTransport(opts);
     case "wechat":
       return new WeChatWorldTransport(opts);
+    case "github":
+      return new GitHubWorldTransport(opts);
   }
 }
 
@@ -245,7 +269,18 @@ export class WorldTransportSupervisor {
         if (typeof val.botToken === "string" && val.botToken.trim() !== "") {
           creds.botToken = val.botToken.trim();
         }
-        if (hasAnySecret(creds) || creds.appId) {
+        if (typeof val.installationId === "string" && val.installationId.trim() !== "") {
+          creds.installationId = val.installationId.trim();
+        }
+        if (typeof val.privateKeyPath === "string" && val.privateKeyPath.trim() !== "") {
+          creds.privateKeyPath = val.privateKeyPath.trim();
+        }
+        if (typeof val.privateKeyPem === "string" && val.privateKeyPem.trim() !== "") {
+          creds.privateKeyPem = val.privateKeyPem.trim();
+        }
+        const repos = normalizeRepoList(val.repos);
+        if (repos) creds.repos = repos;
+        if (hasAnySecret(creds) || creds.appId || creds.installationId) {
           this.credentialVault.set(key, creds);
         }
       }
@@ -283,6 +318,11 @@ export class WorldTransportSupervisor {
     if (credentials.appSecret?.trim()) cleaned.appSecret = credentials.appSecret.trim();
     if (credentials.token?.trim()) cleaned.token = credentials.token.trim();
     if (credentials.botToken?.trim()) cleaned.botToken = credentials.botToken.trim();
+    if (credentials.installationId?.trim()) cleaned.installationId = credentials.installationId.trim();
+    if (credentials.privateKeyPath?.trim()) cleaned.privateKeyPath = credentials.privateKeyPath.trim();
+    if (credentials.privateKeyPem?.trim()) cleaned.privateKeyPem = credentials.privateKeyPem.trim();
+    const repos = normalizeRepoList(credentials.repos);
+    if (repos) cleaned.repos = repos;
     this.credentialVault.set(key, cleaned);
     this.persistCredentialVault();
   }
@@ -439,7 +479,14 @@ export class WorldTransportSupervisor {
       }
 
       const endpoints = extractEndpointsFromConfig(acc.config);
-      const creds = this.credentialVault.get(key);
+      const vaultedCreds = this.credentialVault.get(key);
+      const configRepos = normalizeRepoList(acc.config?.repos);
+      const creds: WorldTransportCredentials | undefined = vaultedCreds
+        ? {
+            ...vaultedCreds,
+            ...(!vaultedCreds.repos && configRepos ? { repos: configRepos } : {}),
+          }
+        : undefined;
       const shouldRunLive =
         acc.enabled && endpoints.liveTransport === true && hasAnySecret(creds);
 
@@ -449,7 +496,10 @@ export class WorldTransportSupervisor {
         if (this.transports.has(key) && existingFp === nextFp) {
           continue;
         }
-        await this.startTransport(acc.platform, acc.botId, { endpoints });
+        await this.startTransport(acc.platform, acc.botId, {
+          credentials: !vaultedCreds?.repos && configRepos ? creds : undefined,
+          endpoints,
+        });
       } else {
         if (this.transports.has(key)) {
           await this.stopTransport(acc.platform, acc.botId);
