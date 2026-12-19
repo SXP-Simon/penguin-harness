@@ -1,0 +1,48 @@
+{
+  "name": "@penguinharness/world-receiver",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Opt-in World receiver lifecycle for a local PenguinHarness server.",
+  "keywords": [
+    "penguin-plugin",
+    "penguinharness",
+    "world"
+  ],
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SXP-Simon/penguin-harness.git",
+    "directory": "plugins/world-receiver"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "ifaces.json",
+    "LICENSE"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run",
+    "build": "node ../../scripts/penguin-kit.mjs build --project tsconfig.json --out ifaces.json && tsup"
+  },
+  "devDependencies": {
+    "@prismshadow/penguin-core": "workspace:*",
+    "@types/node": "^24.0.0",
+    "tsup": "^8.3.0",
+    "typescript": "^5.6.0",
+    "vitest": "^4.1.12"
+  }
+}

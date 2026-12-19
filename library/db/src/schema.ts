@@ -180,6 +180,83 @@ CREATE TABLE IF NOT EXISTS messaging_conversations ( -- per-(bot, chat) delivery
   updated_at TEXT NOT NULL,
   PRIMARY KEY (channel, account_id, chat_id)
 );
+CREATE TABLE IF NOT EXISTS messaging_history_scopes ( -- opt-in per-scope local message history policy (default OFF: zero writes when retain = 0)
+  scope_key    TEXT PRIMARY KEY,
+  retain       INTEGER NOT NULL DEFAULT 0,
+  max_messages INTEGER NOT NULL DEFAULT 200,
+  ttl_ms       INTEGER NOT NULL DEFAULT 604800000,
+  updated_at   TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS messaging_history_messages ( -- persisted local message history for opted-in World scopes, strictly isolated by scope_key
+  id               INTEGER PRIMARY KEY AUTOINCREMENT,
+  scope_key        TEXT NOT NULL,
+  event_id         TEXT NOT NULL,
+  platform         TEXT NOT NULL,
+  sender_id        TEXT NOT NULL,
+  sender_label     TEXT,
+  direction        TEXT NOT NULL DEFAULT 'inbound',
+  body             TEXT NOT NULL,
+  attachments_json TEXT,
+  created_at_ms    INTEGER NOT NULL,
+  UNIQUE(scope_key, event_id)
+);
+CREATE INDEX IF NOT EXISTS idx_messaging_history_scope_time ON messaging_history_messages(scope_key, created_at_ms DESC, id DESC);
+CREATE TABLE IF NOT EXISTS world_bindings ( -- multi-to-many Scope <-> Session routing bindings for the World UI & HTTP API
+  name            TEXT PRIMARY KEY,
+  scope_key       TEXT NOT NULL,
+  session_id      TEXT NOT NULL,
+  bot_id          TEXT NOT NULL,
+  platform        TEXT NOT NULL,
+  chat_kind       TEXT NOT NULL DEFAULT 'group',
+  chat_label      TEXT NOT NULL,
+  topic_label     TEXT,
+  on_mode         TEXT NOT NULL DEFAULT 'mention',
+  observe         INTEGER NOT NULL DEFAULT 0,
+  back_mode       TEXT NOT NULL DEFAULT 'reply',
+  emit_mode       TEXT NOT NULL DEFAULT 'final',
+  split_lines     INTEGER NOT NULL DEFAULT 0,
+  render_markdown INTEGER NOT NULL DEFAULT 1,
+  retain_history  INTEGER NOT NULL DEFAULT 0,
+  enabled         INTEGER NOT NULL DEFAULT 1,
+  created_at      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_world_bindings_session ON world_bindings(session_id);
+CREATE INDEX IF NOT EXISTS idx_world_bindings_scope ON world_bindings(scope_key);
+CREATE TABLE IF NOT EXISTS world_accounts ( -- Agent-to-Bot account auto-session rules (bind whole bot to an Agent with automatic per-chat session creation)
+  name            TEXT PRIMARY KEY,
+  platform        TEXT NOT NULL,
+  bot_id          TEXT NOT NULL,
+  bot_label       TEXT NOT NULL,
+  agent_id        TEXT NOT NULL,
+  auto_session    INTEGER NOT NULL DEFAULT 1,
+  default_on_mode TEXT NOT NULL DEFAULT 'mention',
+  default_back    TEXT NOT NULL DEFAULT 'reply',
+  retain_history  INTEGER NOT NULL DEFAULT 0,
+  enabled         INTEGER NOT NULL DEFAULT 1,
+  config_json     TEXT NOT NULL DEFAULT '{}',
+  created_at      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_world_accounts_bot ON world_accounts(platform, bot_id);
+CREATE TABLE IF NOT EXISTS world_approvals ( -- local visual approvals for cross-group sharing, group reopen auth, and external file sends
+  id               TEXT PRIMARY KEY,
+  kind             TEXT NOT NULL,
+  status           TEXT NOT NULL DEFAULT 'pending',
+  title            TEXT NOT NULL,
+  summary          TEXT NOT NULL,
+  impact           TEXT NOT NULL,
+  source_scope_key TEXT,
+  target_scope_key TEXT,
+  session_id       TEXT,
+  requested_by     TEXT,
+  payload_json     TEXT NOT NULL DEFAULT '{}',
+  created_at       TEXT NOT NULL,
+  resolved_at      TEXT,
+  resolved_by      TEXT,
+  resolution_note  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_world_approvals_status ON world_approvals(status, created_at DESC);
 CREATE TABLE IF NOT EXISTS ui_prefs (
   user_id    TEXT PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
   prefs_json TEXT NOT NULL                    -- {theme?, lastProjectId?, ...} free-form JSON

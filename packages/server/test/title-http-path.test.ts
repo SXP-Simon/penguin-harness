@@ -59,6 +59,46 @@ describe("title generation over the web's HTTP path", () => {
     await t.cleanup();
   });
 
+  it("initialTitle on a direct task suppresses both the input fallback and the separate title call", async () => {
+    const created = await api.post(
+      "/api/projects/titler-default_project/agents/default_agent/sessions",
+      {},
+    );
+    const {
+      session: { sessionId: sid },
+    } = (await created.json()) as { session: { sessionId: string } };
+    const input = [{ type: "text", text: "private turn not for the title" }];
+    const path = "/api/sessions/" + sid + "/tasks";
+    const rejected = await api.post(path, { input, initialTitle: "  " });
+    expect(rejected.status).toBe(400);
+    expect((await api.post(path, { input, initialTitle: "Inbox", queueIfBusy: true })).status).toBe(
+      400,
+    );
+    expect(t.deps.sessionsRepo.findById(sid)!.title).toBeNull();
+    let calls = 0;
+    t.deps.manager.adopt(
+      t.deps.sessionsRepo.findById(sid)!,
+      fakeSession(sid, {
+        async generateTitle() {
+          calls++;
+          return { title: "extra", usage: null };
+        },
+        async *run() {},
+      }),
+    );
+    const start = async () => {
+      const response = await api.post(path, { input, initialTitle: "  Inbox  1 " });
+      expect(response.status).toBe(202);
+      await waitFor(() => t.deps.manager.statusOf(sid) === "idle");
+    };
+    await start();
+    expect(t.deps.sessionsRepo.findById(sid)!.title).toBe("Inbox 1");
+    t.deps.sessionsRepo.updateTitle(sid, "Renamed");
+    await start();
+    expect(t.deps.sessionsRepo.findById(sid)!.title).toBe("Renamed");
+    expect(calls).toBe(0);
+  });
+
   it("writes the user-input fallback before any model output, pushes session_title, then the LLM result replaces it", async () => {
     // 1. Create the Session exactly like the Web draft flow does.
     const created = await api.post(

@@ -3,6 +3,32 @@
  */
 import { Interface } from "@prismshadow/penguin-core/kernel";
 import type { MessagingBindingRow } from "./repos/messaging-bindings.js";
+import type {
+  AppendHistoryMessageInput,
+  QueryHistoryOptions,
+} from "./repos/messaging-history.js";
+import type {
+  CreateWorldApprovalInput,
+  PatchWorldBindingInput,
+  ResolveApprovalGuardedInput,
+  ResolveApprovalGuardedResult,
+  UpsertWorldAccountInput,
+  UpsertWorldBindingInput,
+  UpsertWorldDiscoveredScopeInput,
+  UpsertWorldRecentSpeakerInput,
+} from "./repos/world-state.js";
+import type {
+  WorldAccountRecord,
+  WorldApprovalEffect,
+  WorldApprovalRecord,
+  WorldApprovalStatus,
+  WorldBindingRecord,
+  WorldDiscoveredScope,
+  WorldHistoryPolicy,
+  WorldPlatform,
+  WorldRecentSpeakerRecord,
+  WorldScopeMessagesResponse,
+} from "./world-vocabulary.js";
 
 /** MessagingBindings: the mechanism MessagingBindingsRepo implements. */
 @Interface()
@@ -50,4 +76,63 @@ export abstract class MessagingConversations {
     chatId: string,
     state: Record<string, unknown>,
   ): void;
+}
+
+/**
+ * MessagingHistory: opt-in per-scope local message history persistence (default OFF,
+ * strictly isolated by scopeKey, bounded by maxMessages and ttlMs).
+ */
+@Interface()
+export abstract class MessagingHistory {
+  abstract getPolicy(scopeKey: string): WorldHistoryPolicy;
+  abstract listPolicies(): WorldHistoryPolicy[];
+  abstract setPolicy(
+    scopeKey: string,
+    patch: { retain: boolean; maxMessages?: number; ttlMs?: number; purgeOnDisable?: boolean },
+  ): WorldHistoryPolicy;
+  abstract append(input: AppendHistoryMessageInput, nowMs?: number): boolean;
+  abstract query(scopeKey: string, options?: QueryHistoryOptions): WorldScopeMessagesResponse;
+  abstract countScope(scopeKey: string): number;
+  abstract purgeScope(scopeKey: string): number;
+}
+
+/**
+ * WorldState: persisted World multi-to-many Scope <-> Session bindings, Agent-to-Bot account
+ * auto-session rules, and local visual approval items.
+ */
+@Interface()
+export abstract class WorldState {
+  abstract listBindings(): WorldBindingRecord[];
+  abstract findBinding(name: string): WorldBindingRecord | null;
+  abstract upsertBinding(input: UpsertWorldBindingInput): WorldBindingRecord;
+  abstract patchBinding(name: string, patch: PatchWorldBindingInput): WorldBindingRecord | null;
+  abstract deleteBinding(name: string): WorldBindingRecord | null;
+  abstract listAccounts(): WorldAccountRecord[];
+  abstract findAccount(name: string): WorldAccountRecord | null;
+  abstract upsertAccount(input: UpsertWorldAccountInput): WorldAccountRecord;
+  abstract deleteAccount(name: string): boolean;
+  abstract listApprovals(status?: WorldApprovalStatus): WorldApprovalRecord[];
+  abstract findApproval(id: string): WorldApprovalRecord | null;
+  abstract createApproval(input: CreateWorldApprovalInput): WorldApprovalRecord;
+  abstract resolveApproval(
+    id: string,
+    decision: "approved" | "rejected",
+    resolvedBy: string,
+    note?: string,
+  ): WorldApprovalRecord | null;
+  abstract resolveApprovalGuarded(
+    id: string,
+    input: ResolveApprovalGuardedInput,
+  ): ResolveApprovalGuardedResult;
+  abstract recordInteractionReceipt(
+    interactionId: string,
+    approvalId: string,
+    decision: "approved" | "rejected",
+    effect?: WorldApprovalEffect,
+  ): void;
+  abstract upsertDiscoveredScope(input: UpsertWorldDiscoveredScopeInput): WorldDiscoveredScope;
+  abstract listDiscoveredScopes(): WorldDiscoveredScope[];
+  abstract deleteDiscoveredScope(scopeKey: string): boolean;
+  abstract upsertRecentSpeaker(input: UpsertWorldRecentSpeakerInput): WorldRecentSpeakerRecord;
+  abstract listRecentSpeakers(filter?: { platform?: WorldPlatform; botId?: string }): WorldRecentSpeakerRecord[];
 }

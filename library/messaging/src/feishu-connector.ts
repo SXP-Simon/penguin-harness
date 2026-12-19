@@ -23,7 +23,8 @@ import { feishuPostOf } from "./feishu-post.js";
 import type { FeishuApiClient, FeishuCredentials, FeishuMention, FeishuSdk } from "./feishu-sdk.js";
 import { FeishuApiError, createLarkSdk } from "./feishu-sdk.js";
 import { Bind, Component, Interface, Module, Provide, Use } from "@prismshadow/penguin-core/kernel";
-import type { ClassCtx, Opaque } from "@prismshadow/penguin-core/kernel";
+import type { ClassCtx, Opaque, Slot } from "@prismshadow/penguin-core/kernel";
+import { withFeishuReceivers, type FeishuGatewayReceiver } from "./feishu-receiver.js";
 
 /** Default Feishu open-platform domain (Lark tenants override it in the form). */
 export const FEISHU_DEFAULT_DOMAIN = "https://open.feishu.cn";
@@ -349,10 +350,14 @@ export class FeishuMessaging {
 export abstract class FeishuSdkHandle {
   abstract sdk: Opaque<"FeishuSdk", FeishuSdk>;
 }
+export interface FeishuSdkHandleSlots {
+  receivers: Slot<{ version: number }, FeishuGatewayReceiver>;
+}
 @Module()
 export class FeishuSdkProvider {
   @Provide() feishuSdk!: FeishuSdkHandle;
-  setup() {
-    this.feishuSdk = { sdk: createLarkSdk() };
+  setup({ contributions }: ClassCtx) {
+    const receivers = (contributions.receivers ?? []).map((c) => c.code as FeishuGatewayReceiver);
+    this.feishuSdk = { sdk: withFeishuReceivers(createLarkSdk(), receivers) };
   }
 }

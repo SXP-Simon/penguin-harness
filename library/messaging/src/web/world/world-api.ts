@@ -1,0 +1,574 @@
+/**
+ * Typed HTTP client for the World Management API (`/api/world/...`).
+ * Uses Penguin's shared `apiFetch` transport so auth cookies, error wrapping,
+ * and machine routing behave identically to every other panel.
+ */
+import type {
+  WorldAccountCredentialsInput,
+  WorldAccountRecord,
+  WorldAccountTestRequest,
+  WorldActivityEntry,
+  WorldApprovalRecord,
+  WorldBackMode,
+  WorldBindingRecord,
+  WorldBotInfo,
+  WorldChatKind,
+  WorldCompatibilityResult,
+  WorldCompatibilityStatus,
+  WorldDeliveryRecord,
+  WorldDeliveryState,
+  WorldDiagnosticResult,
+  WorldEmitMode,
+  WorldExplainRequest,
+  WorldExplainResponse,
+  WorldHistoryPolicy,
+  WorldHistorySource,
+  WorldMemberToolPolicy,
+  WorldOnMode,
+  WorldOverviewResponse,
+  WorldPlatform,
+  WorldRecentSpeakerRecord,
+  WorldResolveApprovalResponse,
+  WorldRuntimeStatus,
+  WorldScopeMessagesResponse,
+  WorldSessionGranularity,
+  WorldTrustedControllerRecord,
+} from "../../world-vocabulary";
+import { apiFetch } from "@prismshadow/penguin-web/internal";
+
+export type { WorldAccountCredentialsInput, WorldSessionGranularity };
+
+export const WORLD_PLATFORM_META: Readonly<
+  Record<
+    WorldPlatform,
+    {
+      label: string;
+      badgeLabel: string;
+      tone: "info" | "neutral";
+      nonIm?: boolean;
+    }
+  >
+> = {
+  qq: { label: "QQ", badgeLabel: "QQ", tone: "info" },
+  feishu: { label: "飞书", badgeLabel: "飞书", tone: "info" },
+  telegram: { label: "Telegram", badgeLabel: "Telegram", tone: "info" },
+  discord: { label: "Discord", badgeLabel: "Discord", tone: "info" },
+  wechat: { label: "微信", badgeLabel: "微信", tone: "info" },
+  github: {
+    label: "GitHub",
+    badgeLabel: "GitHub 代码仓",
+    tone: "neutral",
+    nonIm: true,
+  },
+};
+
+export interface ParsedGitHubScope {
+  repo: string;
+  itemKind?: "Issue" | "PR";
+  itemNumber?: string;
+}
+
+/**
+ * Extracts structured repository + optional issue/PR info from a GitHub World scopeKey
+ * such as `github/6296498/repo/SXP-Simon/world-sandbox-test/issue/1`.
+ */
+export function parseGitHubScopeKey(scopeKey?: string): ParsedGitHubScope | null {
+  if (!scopeKey) return null;
+  const parts = scopeKey.split("/").filter(Boolean);
+  if (parts[0] !== "github" || parts[2] !== "repo" || parts.length < 5) return null;
+  const repo = `${parts[3]}/${parts[4]}`;
+  const kindRaw = parts[5]?.toLowerCase();
+  const num = parts[6];
+  if ((kindRaw === "issue" || kindRaw === "issues") && num) {
+    return { repo, itemKind: "Issue", itemNumber: num };
+  }
+  if ((kindRaw === "pr" || kindRaw === "pull" || kindRaw === "pulls") && num) {
+    return { repo, itemKind: "PR", itemNumber: num };
+  }
+  return { repo };
+}
+
+export const DELIVERY_BADGE_META: Readonly<
+  Record<
+    WorldDeliveryState,
+    { label: string; hint: string; tone: "success" | "info" | "neutral" | "attention" | "danger" }
+  >
+> = {
+  waiting: {
+    label: "等待发送",
+    hint: "消息正在排队，马上就会发出。",
+    tone: "neutral",
+  },
+  running_deferred: {
+    label: "后台处理中",
+    hint: "AI 正在后台继续思考，完成后会再次核对目标再发回群里。",
+    tone: "info",
+  },
+  delivered: {
+    label: "已送达",
+    hint: "回复已经成功发送到聊天窗口。",
+    tone: "success",
+  },
+  reply_expired: {
+    label: "回复已过期",
+    hint: "超过了平台允许回复原消息的时间，已自动停止发送，避免误发。",
+    tone: "attention",
+  },
+  blocked_target_changed: {
+    label: "目标变更已拦截",
+    hint: "目标群聊或绑定对话发生了变化，为防发错群已自动拦截。",
+    tone: "danger",
+  },
+  uncertain: {
+    label: "结果不明",
+    hint: "网络波动导致无法确认对方是否收到，请到群里看一眼。",
+    tone: "attention",
+  },
+};
+
+export const COMPATIBILITY_BADGE_META: Readonly<
+  Record<
+    WorldCompatibilityStatus,
+    { label: string; hint: string; tone: "success" | "attention" | "danger" }
+  >
+> = {
+  compatible: {
+    label: "完全支持",
+    hint: "当前平台和回复规则完全匹配，可以放心使用。",
+    tone: "success",
+  },
+  degraded: {
+    label: "部分受限",
+    hint: "可以正常聊天，但有少量平台限制需要注意。",
+    tone: "attention",
+  },
+  incompatible: {
+    label: "暂不支持",
+    hint: "该类型暂不支持自动聊天，已自动拦下。",
+    tone: "danger",
+  },
+};
+
+export interface TransportBadgeMeta {
+  label: string;
+  tone: "success" | "attention" | "danger" | "neutral";
+  detail?: string;
+}
+
+export function getTransportBadgeMeta(
+  bot: Pick<
+    WorldBotInfo,
+    "transportMode" | "transportState" | "reconnectAttempts" | "identityLabel" | "lastTransportError"
+  >,
+): TransportBadgeMeta {
+  const state = bot.transportState;
+  if (state === "connected") {
+    return {
+      label: "在线长连接",
+      tone: "success",
+      ...(bot.identityLabel ? { detail: bot.identityLabel } : {}),
+    };
+  }
+  if (state === "reconnecting" || state === "connecting") {
+    const attempts = bot.reconnectAttempts ?? 0;
+    return {
+      label: attempts > 0 ? `断线重连中 · 第 ${attempts} 次` : "断线重连中",
+      tone: "attention",
+      ...(bot.lastTransportError ? { detail: bot.lastTransportError } : {}),
+    };
+  }
+  if (state === "error") {
+    return {
+      label: "连接异常",
+      tone: "danger",
+      ...(bot.lastTransportError ? { detail: bot.lastTransportError } : {}),
+    };
+  }
+  return {
+    label: "本地演示",
+    tone: "neutral",
+  };
+}
+
+export const HISTORY_SOURCE_BADGE_META: Readonly<
+  Record<WorldHistorySource, { label: string; tone: "info" | "neutral" | "attention" }>
+> = {
+  remote: { label: "平台远端历史", tone: "info" },
+  local_db: { label: "本机局部记录", tone: "neutral" },
+  none: { label: "未开启记录", tone: "attention" },
+};
+
+export async function getWorldOverview(): Promise<WorldOverviewResponse> {
+  const raw = await apiFetch<Partial<WorldOverviewResponse> | null>("/api/world/overview", {
+    server: null,
+  });
+  return {
+    ...(raw ?? {}),
+    bots: Array.isArray(raw?.bots) ? raw.bots : [],
+    scopes: Array.isArray(raw?.scopes) ? raw.scopes : [],
+    bindings: Array.isArray(raw?.bindings) ? raw.bindings : [],
+    accounts: Array.isArray(raw?.accounts) ? raw.accounts : [],
+    approvals: Array.isArray(raw?.approvals) ? raw.approvals : [],
+    ...(Array.isArray(raw?.deliveries) ? { deliveries: raw.deliveries } : {}),
+    ...(Array.isArray(raw?.discoveredScopes) ? { discoveredScopes: raw.discoveredScopes } : {}),
+    recentActivity: Array.isArray(raw?.recentActivity) ? raw.recentActivity : [],
+  };
+}
+
+export function getWorldActivity(
+  opts: { scopeKey?: string; limit?: number } = {},
+): Promise<{ activities: WorldActivityEntry[]; count: number }> {
+  return apiFetch("/api/world/runtime/activity", {
+    query: {
+      ...(opts.scopeKey ? { scopeKey: opts.scopeKey } : {}),
+      ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
+    },
+    server: null,
+  });
+}
+
+export function splitScopeIndependent(scopeKey: string): Promise<{
+  binding: WorldBindingRecord;
+  newSessionId: string;
+  previousSessionId?: string;
+  summary: string;
+}> {
+  return apiFetch(`/api/world/scopes/${encodeURIComponent(scopeKey)}/split-independent`, {
+    method: "POST",
+    server: null,
+  });
+}
+
+export function requestCrossGroupShare(
+  scopeKey: string,
+  targetScopeKey?: string,
+): Promise<{ approval: WorldApprovalRecord }> {
+  return apiFetch(`/api/world/scopes/${encodeURIComponent(scopeKey)}/request-share`, {
+    method: "POST",
+    body: targetScopeKey ? { targetScopeKey } : {},
+    server: null,
+  });
+}
+
+export function getWorldRuntimeStatus(): Promise<WorldRuntimeStatus> {
+  return apiFetch<WorldRuntimeStatus>("/api/world/runtime/status", { server: null });
+}
+
+export function explainWorldRouting(body: WorldExplainRequest): Promise<WorldExplainResponse> {
+  return apiFetch<WorldExplainResponse>("/api/world/runtime/explain", {
+    method: "POST",
+    body,
+    server: null,
+  });
+}
+
+export interface TestWorldAccountPayload extends WorldAccountTestRequest {
+  liveProbe?: boolean;
+  apiBaseUrl?: string;
+  gatewayUrl?: string;
+}
+
+export function testWorldAccountConnection(
+  payload: TestWorldAccountPayload,
+): Promise<WorldDiagnosticResult> {
+  return apiFetch<WorldDiagnosticResult>("/api/world/accounts/test", {
+    method: "POST",
+    body: {
+      ...payload,
+      ...(payload.liveProbe !== undefined ? { liveProbe: payload.liveProbe } : {}),
+      ...(payload.apiBaseUrl ? { apiBaseUrl: payload.apiBaseUrl } : {}),
+      ...(payload.gatewayUrl ? { gatewayUrl: payload.gatewayUrl } : {}),
+    },
+    server: null,
+  });
+}
+
+export function getWorldDeliveries(
+  opts: { scopeKey?: string; bindingName?: string; state?: WorldDeliveryState; limit?: number } = {},
+): Promise<{
+  deliveries: WorldDeliveryRecord[];
+  count: number;
+  summary: Record<WorldDeliveryState, number>;
+}> {
+  return apiFetch("/api/world/runtime/deliveries", {
+    query: {
+      ...(opts.scopeKey ? { scopeKey: opts.scopeKey } : {}),
+      ...(opts.bindingName ? { bindingName: opts.bindingName } : {}),
+      ...(opts.state ? { state: opts.state } : {}),
+      ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
+    },
+    server: null,
+  });
+}
+
+export function getScopeMessages(
+  scopeKey: string,
+  opts: { limit?: number; since?: number } = {},
+): Promise<WorldScopeMessagesResponse> {
+  return apiFetch<WorldScopeMessagesResponse>(
+    `/api/world/scopes/${encodeURIComponent(scopeKey)}/messages`,
+    {
+      query: {
+        limit: opts.limit ?? 30,
+        ...(opts.since !== undefined ? { since: opts.since } : {}),
+      },
+      server: null,
+    },
+  );
+}
+
+export function purgeScopeMessages(
+  scopeKey: string,
+): Promise<{ ok: true; scopeKey: string; deleted: number }> {
+  return apiFetch(`/api/world/scopes/${encodeURIComponent(scopeKey)}/messages`, {
+    method: "DELETE",
+    server: null,
+  });
+}
+
+export function setScopeHistoryPolicy(
+  scopeKey: string,
+  body: { retain: boolean; maxMessages?: number; ttlMs?: number; purgeOnDisable?: boolean },
+): Promise<{ policy: WorldHistoryPolicy }> {
+  return apiFetch(`/api/world/scopes/${encodeURIComponent(scopeKey)}/history-policy`, {
+    method: "POST",
+    body,
+    server: null,
+  });
+}
+
+export interface CreateWorldBindingPayload {
+  name?: string;
+  scopeKey: string;
+  sessionId: string;
+  botId: string;
+  platform: WorldPlatform;
+  chatKind?: WorldChatKind;
+  chatLabel: string;
+  topicLabel?: string;
+  on?: WorldOnMode;
+  observe?: boolean;
+  back?: WorldBackMode;
+  emit?: WorldEmitMode;
+  split?: boolean;
+  markdown?: boolean;
+  retainHistory?: boolean;
+  allowProactiveTool?: boolean;
+  syncDesktopOutput?: boolean;
+  enabled?: boolean;
+}
+
+export function createWorldBinding(
+  body: CreateWorldBindingPayload,
+): Promise<{ binding: WorldBindingRecord; compatibility?: WorldCompatibilityResult }> {
+  return apiFetch("/api/world/bindings", { method: "POST", body, server: null });
+}
+
+export interface PatchWorldBindingPayload {
+  sessionId?: string;
+  chatLabel?: string;
+  topicLabel?: string | null;
+  on?: WorldOnMode;
+  observe?: boolean;
+  back?: WorldBackMode;
+  emit?: WorldEmitMode;
+  split?: boolean;
+  markdown?: boolean;
+  retainHistory?: boolean;
+  allowProactiveTool?: boolean;
+  syncDesktopOutput?: boolean;
+  enabled?: boolean;
+}
+
+export function patchWorldBinding(
+  name: string,
+  body: PatchWorldBindingPayload,
+): Promise<{ binding: WorldBindingRecord; compatibility?: WorldCompatibilityResult }> {
+  return apiFetch(`/api/world/bindings/${encodeURIComponent(name)}`, {
+    method: "PATCH",
+    body,
+    server: null,
+  });
+}
+
+export function deleteWorldBinding(
+  name: string,
+  opts: { purgeHistory?: boolean } = {},
+): Promise<{ ok: true; name: string }> {
+  return apiFetch(`/api/world/bindings/${encodeURIComponent(name)}`, {
+    method: "DELETE",
+    query: opts.purgeHistory ? { purgeHistory: "true" } : undefined,
+    server: null,
+  });
+}
+
+export interface WorldAccountTransportConfig {
+  liveTransport?: boolean;
+  apiBaseUrl?: string;
+  gatewayUrl?: string;
+  sessionGranularity?: WorldSessionGranularity;
+  installationId?: string;
+  repos?: string[];
+}
+
+export interface CreateWorldAccountPayload {
+  name?: string;
+  platform: WorldPlatform;
+  botId: string;
+  botLabel: string;
+  agentId: string;
+  autoSession?: boolean;
+  sessionGranularity?: WorldSessionGranularity;
+  defaultOn?: WorldOnMode;
+  defaultBack?: WorldBackMode;
+  retainHistory?: boolean;
+  enabled?: boolean;
+  config?: (WorldAccountTransportConfig & Record<string, unknown>) | Record<string, unknown>;
+  credentials?: WorldAccountCredentialsInput;
+  sessionId?: string;
+}
+
+export function createWorldAccount(
+  body: CreateWorldAccountPayload,
+): Promise<{ account: WorldAccountRecord }> {
+  return apiFetch("/api/world/accounts", { method: "POST", body, server: null });
+}
+
+export interface WorldAccountControllersResponse {
+  ok?: boolean;
+  removed?: boolean;
+  accountName: string;
+  controllers: WorldTrustedControllerRecord[];
+  recentSpeakers: WorldRecentSpeakerRecord[];
+}
+
+export function grantWorldAccountController(
+  accountName: string,
+  body: {
+    senderId: string;
+    label?: string;
+    sourceScopeKey?: string;
+    sourceChatLabel?: string;
+  },
+): Promise<WorldAccountControllersResponse> {
+  return apiFetch(`/api/world/accounts/${encodeURIComponent(accountName)}/controllers`, {
+    method: "POST",
+    body,
+    server: null,
+  });
+}
+
+export function revokeWorldAccountController(
+  accountName: string,
+  senderId: string,
+): Promise<WorldAccountControllersResponse> {
+  return apiFetch(
+    `/api/world/accounts/${encodeURIComponent(accountName)}/controllers/${encodeURIComponent(senderId)}`,
+    {
+      method: "DELETE",
+      server: null,
+    },
+  );
+}
+
+export function updateWorldAccountSecurity(
+  accountName: string,
+  body: { memberToolPolicy: WorldMemberToolPolicy },
+): Promise<{ ok: true; accountName: string; memberToolPolicy: WorldMemberToolPolicy }> {
+  return apiFetch(`/api/world/accounts/${encodeURIComponent(accountName)}/security`, {
+    method: "PATCH",
+    body,
+    server: null,
+  });
+}
+
+export function deleteWorldAccount(name: string): Promise<{ ok: true; name: string }> {
+  return apiFetch(`/api/world/accounts/${encodeURIComponent(name)}`, {
+    method: "DELETE",
+    server: null,
+  });
+}
+
+export interface ResolveWorldApprovalOptions {
+  note?: string;
+  viewVersion?: number;
+  interactionId?: string;
+}
+
+export function resolveWorldApproval(
+  id: string,
+  decision: "approve" | "reject",
+  noteOrOpts?: string | ResolveWorldApprovalOptions,
+): Promise<WorldResolveApprovalResponse> {
+  const opts: ResolveWorldApprovalOptions =
+    typeof noteOrOpts === "string" ? { note: noteOrOpts } : (noteOrOpts ?? {});
+  return apiFetch(`/api/world/approvals/${encodeURIComponent(id)}/resolve`, {
+    method: "POST",
+    body: {
+      decision,
+      ...(opts.note ? { note: opts.note } : {}),
+      ...(opts.viewVersion !== undefined ? { viewVersion: opts.viewVersion } : {}),
+      ...(opts.interactionId ? { interactionId: opts.interactionId } : {}),
+    },
+    server: null,
+  });
+}
+
+export interface SendWorldApprovalCardResponse {
+  ok: boolean;
+  approvalId?: string;
+  targetScopeKey?: string;
+  delivered?: boolean;
+  receiptId?: string;
+  reason?: string;
+}
+
+export function sendApprovalCardToIm(
+  approvalId: string,
+  targetScopeKey?: string,
+): Promise<SendWorldApprovalCardResponse> {
+  return apiFetch<SendWorldApprovalCardResponse>(
+    `/api/world/approvals/${encodeURIComponent(approvalId)}/card`,
+    {
+      method: "POST",
+      body: targetScopeKey ? { targetScopeKey } : {},
+      server: null,
+    },
+  );
+}
+
+/** Human-friendly Chinese fallback error message (never exposes raw technical codes). */
+export function friendlyWorldError(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) {
+    if (/[\u4e00-\u9fff]/.test(err.message)) return err.message;
+  }
+  return fallback;
+}
+
+/** Safe plain-text clipboard copy helper (works in HTTPS, localhost, plain HTTP, and jsdom). */
+export async function copyWorldText(text: string): Promise<boolean> {
+  try {
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback below
+  }
+  try {
+    if (typeof document !== "undefined") {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const copied = typeof document.execCommand === "function" ? document.execCommand("copy") : false;
+      document.body.removeChild(ta);
+      return copied || true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}

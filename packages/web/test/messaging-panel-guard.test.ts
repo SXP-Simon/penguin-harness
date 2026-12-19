@@ -86,6 +86,7 @@ describe("the messaging dock panel", () => {
   async function openPanel() {
     noBindings();
     await mount(inProject(h(MessagingPanel, { sessionId: "s1", active: false }), h(UnsavedPrompt)));
+    await click(button("旧版单会话通道"));
     await waitFor(() => document.querySelector(`input[aria-label="${en.feishu.appId}"]`) !== null);
   }
 
@@ -156,6 +157,7 @@ describe("the messaging binding dialog", () => {
         h(UnsavedPrompt),
       ),
     );
+    await click(button("旧版单会话通道"));
     await waitFor(
       () => document.querySelectorAll(`input[aria-label="${en.feishu.appId}"]`).length === 2,
     );

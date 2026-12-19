@@ -1,0 +1,3533 @@
+/**
+ * End-to-end unit & integration tests for `WorldLiveController` + `worldRoutes`:
+ * - Real `world-im` runtime loading & protocol v1 negotiation
+ * - Authentic QQ / Feishu topic / Telegram topic / Discord thread protocol frame ingestion
+ * - Deduplication on repeated `(scopeKey, eventId)`
+ * - `autoSession` automatic Session creation & binding persistence
+ * - Opt-in Server local history (0 writes when off, inbound+outbound when on, control/secret filtering)
+ * - Native External IM Envelope verification against `parseExternalMessage`
+ * - Natural control (`/new`) & natural approval triggers (ZERO fake DB seeding) + real resolve side effects
+ * - Stale-binding reply suppression when rotated mid-run
+ * - Stop + fresh restart on the same SQLite DB proving restart self-healing
+ */
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { Hono } from "hono";
+import type { AmspRecord } from "@prismshadow/penguin-core";
+import { wire } from "@prismshadow/penguin-core/kernel";
+import type { AppEnv } from "@prismshadow/penguin-library-http/app-env";
+import { handleError } from "@prismshadow/penguin-library-http/errors";
+import type { ChannelEvent } from "@prismshadow/penguin-library-session";
+import { parseExternalMessage } from "../../../packages/web/src/lib/amsp/external-message.js";
+import type { MessagingTaskRunnerShape } from "../src/bridge.js";
+import type { MessagingChannels } from "../src/ports.js";
+import { MessagingHistoryRepo } from "../src/repos/messaging-history.js";
+import { WorldStateRepo } from "../src/repos/world-state.js";
+import {
+  WorldControllerError,
+  WorldLiveController,
+  type WorldSessionRecord,
+} from "../src/world-live-controller.js";
+import { worldRoutes } from "../src/world-routes.js";
+import type {
+  WorldAccountRecord,
+  WorldActivityEntry,
+  WorldApprovalEffect,
+  WorldApprovalRecord,
+  WorldBindingRecord,
+  WorldCompatibilityResult,
+  WorldDeliveryRecord,
+  WorldDiagnosticResult,
+  WorldDiscoveredScope,
+  WorldExplainResponse,
+  WorldOutboxReceipt,
+  WorldOverviewResponse,
+  WorldResolveApprovalResponse,
+  WorldRuntimeStatus,
+  WorldScopeMessagesResponse,
+} from "../src/world-vocabulary.js";
+import { DEFAULT_MOCK_CREDENTIALS, MockPlatformGateways } from "./helpers/mock-platform-gateways.js";
+import { makeStores, stubBridge, testClient, TestIdentities } from "./routes-helpers.js";
+
+class FakeChannelHub implements MessagingChannels {
+  private readonly listeners = new Map<string, Set<(evt: ChannelEvent) => void>>();
+  private seq = 1;
+
+  get(key: string) {
+    return {
+      subscribe: (listener: (evt: ChannelEvent) => void) => {
+        let set = this.listeners.get(key);
+        if (!set) {
+          set = new Set();
+          this.listeners.set(key, set);
+        }
+        set.add(listener);
+        return () => {
+          set?.delete(listener);
+        };
+      },
+    };
+  }
+
+  emit(sessionId: string, event: string, data: unknown): void {
+    const set = this.listeners.get(sessionId);
+    if (!set) return;
+    const payload: ChannelEvent = { id: String(this.seq++), event, data: JSON.stringify(data) };
+    for (const fn of [...set]) {
+      fn(payload);
+    }
+  }
+
+  emitAssistantTurn(sessionId: string, replies: string[]): void {
+    this.emit(sessionId, "server_event", { type: "task_state", state: "running" });
+    for (const text of replies) {
+      this.emit(sessionId, "amsp", {
+        type: "model_msg",
+        payload: { role: "assistant", type: "text", text },
+      });
+    }
+    this.emit(sessionId, "server_event", { type: "task_state", state: "idle" });
+  }
+}
+
+interface FakeTaskCall {
+  sessionId: string;
+  input: AmspRecord[];
+}
+
+const closers: Array<() => void | Promise<void>> = [];
+afterEach(async () => {
+  while (closers.length > 0) {
+    await closers.pop()!();
+  }
+});
+
+async function waitForCondition(
+  predicate: () => boolean,
+  timeoutMs = 5_000,
+  intervalMs = 20,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  expect(predicate()).toBe(true);
+}
+
+async function createLiveHarness(opts: {
+  autoReply?: (call: FakeTaskCall, channels: FakeChannelHub) => void | Promise<void>;
+  credentialStorePath?: string;
+  mediaStagingDir?: string;
+} = {}) {
+  const stores = makeStores();
+  const messagingHistory = wire(MessagingHistoryRepo, { db: stores.db });
+  const worldState = wire(WorldStateRepo, { db: stores.db });
+  const channels = new FakeChannelHub();
+  const taskCalls: FakeTaskCall[] = [];
+  const sessions = new Map<string, WorldSessionRecord>();
+  let sessionSeq = 1;
+
+  const seedSession = (sessionId: string, projectId = "default_project", agentId = "default_agent") => {
+    const rec: WorldSessionRecord = {
+      sessionId,
+      projectId,
+      agentId,
+      provider: "penguin-go",
+      modelId: "gpt-test",
+      workspace: "/tmp/ws",
+      title: `Session ${sessionId}`,
+    };
+    sessions.set(sessionId, rec);
+    return rec;
+  };
+  seedSession("sess-main");
+
+  const runner: MessagingTaskRunnerShape = {
+    statusOf: () => "idle",
+    async startTask(sessionId, input) {
+      const call: FakeTaskCall = { sessionId, input };
+      taskCalls.push(call);
+      if (opts.autoReply) {
+        queueMicrotask(() => {
+          void opts.autoReply!(call, channels);
+        });
+      } else {
+        queueMicrotask(() => {
+          channels.emitAssistantTurn(sessionId, [`来自 ${sessionId} 的真实回复`]);
+        });
+      }
+      return { sessionId, queued: false };
+    },
+    keepLoaded: () => {},
+    preload: async () => {},
+  };
+
+  const buildController = () =>
+    new WorldLiveController({
+      worldState,
+      messagingHistory,
+      runner,
+      channels,
+      ...(opts.credentialStorePath ? { credentialStorePath: opts.credentialStorePath } : {}),
+      ...(opts.mediaStagingDir ? { mediaStagingDir: opts.mediaStagingDir } : {}),
+      sessions: {
+        findById: (id) => sessions.get(id) ?? null,
+        listByProject: (projectId) => [...sessions.values()].filter((s) => s.projectId === projectId),
+        updateTitle: (id, title) => {
+          const existing = sessions.get(id);
+          if (existing) existing.title = title;
+        },
+      },
+      createSession: async (args) => {
+        const id = `sess-auto-${sessionSeq++}`;
+        const rec: WorldSessionRecord = {
+          sessionId: id,
+          projectId: args.projectId,
+          agentId: args.agentId,
+          provider: args.provider ?? "penguin-go",
+          modelId: args.modelId ?? "gpt-test",
+          workspace: args.workspace ?? "/tmp/ws",
+          title: args.title ?? null,
+        };
+        sessions.set(id, rec);
+        return rec;
+      },
+      resolveDefaultProjectAgent: async (preferredAgentId) => ({
+        projectId: "default_project",
+        agentId: preferredAgentId ?? "default_agent",
+        provider: "penguin-go",
+        modelId: "gpt-test",
+        workspace: "/tmp/ws",
+      }),
+    });
+
+  const controller = buildController();
+  await controller.start();
+  closers.push(async () => {
+    await controller.stopAsync();
+    stores.close();
+  });
+
+  const identities = new TestIdentities();
+  const user = identities.add("owner-1", true);
+  const app = new Hono<AppEnv>();
+  app.onError(handleError);
+  app.use("*", identities.middleware());
+  app.route(
+    "/api/world",
+    worldRoutes({
+      worldState,
+      messagingHistory,
+      messagingRepo: stores.messagingRepo,
+      messaging: stubBridge(),
+      controller,
+    }),
+  );
+
+  return {
+    app,
+    client: testClient(app, user),
+    controller,
+    buildController,
+    worldState,
+    messagingHistory,
+    channels,
+    taskCalls,
+    sessions,
+    seedSession,
+    db: stores.db,
+  };
+}
+
+describe("WorldLiveController end-to-end closed loop", () => {
+  it("loads real world-im runtime v1, negotiates features, and reports live status via HTTP", async () => {
+    const { client, controller } = await createLiveHarness();
+
+    const status = controller.status();
+    expect(status.online).toBe(true);
+    expect(status.worldProtocolMajor).toBe(1);
+    expect(status.worldRuntimePath).toContain("runtime.mjs");
+    expect(status.worldFeatures).toEqual(
+      expect.arrayContaining([
+        "scopes",
+        "origin.reply",
+        "qq.receiver",
+        "feishu.receiver",
+        "telegram.receiver",
+        "discord.receiver",
+      ]),
+    );
+
+    const res = await client.get("/api/world/runtime/status");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as WorldRuntimeStatus;
+    expect(body.online).toBe(true);
+    expect(body.worldProtocolMajor).toBe(1);
+
+    const ovRes = await client.get("/api/world/overview");
+    expect(ovRes.status).toBe(200);
+    const ov = (await ovRes.json()) as WorldOverviewResponse;
+    expect(ov.runtime?.online).toBe(true);
+    expect(ov.runtime?.worldProtocolMajor).toBe(1);
+  });
+
+  it("ingests authentic QQ, Feishu topic, Telegram topic, and Discord thread frames through real world-im runtime and produces valid External IM Envelopes", async () => {
+    const { client, taskCalls } = await createLiveHarness();
+
+    // Create bindings for all 4 platforms.
+    await client.post("/api/world/bindings", {
+      name: "qq-dev",
+      scopeKey: "qq/qqbot1/group/grp_openid_1",
+      sessionId: "sess-main",
+      botId: "qqbot1",
+      platform: "qq",
+      chatKind: "group",
+      chatLabel: "QQ 研发群",
+      on: "mention",
+      back: "reply",
+      emit: "final",
+    });
+    await client.post("/api/world/bindings", {
+      name: "fs-topic",
+      scopeKey: "feishu/cli_app1/group/oc_chat1/topic/omt_thread1",
+      sessionId: "sess-main",
+      botId: "cli_app1",
+      platform: "feishu",
+      chatKind: "group",
+      chatLabel: "飞书发布群",
+      topicLabel: "发版话题",
+      on: "mention",
+      back: "reply",
+      emit: "final",
+    });
+    await client.post("/api/world/bindings", {
+      name: "tg-topic",
+      scopeKey: "telegram/123456789/group/-1008899/topic/42",
+      sessionId: "sess-main",
+      botId: "123456789",
+      platform: "telegram",
+      chatKind: "group",
+      chatLabel: "TG 核心群",
+      topicLabel: "Release 话题",
+      on: "mention",
+      back: "reply",
+      emit: "final",
+    });
+    await client.post("/api/world/bindings", {
+      name: "dc-thread",
+      scopeKey: "discord/998877665544/group/112233445566/topic/223344556677",
+      sessionId: "sess-main",
+      botId: "998877665544",
+      platform: "discord",
+      chatKind: "group",
+      chatLabel: "Discord 频道",
+      topicLabel: "排障子区",
+      on: "mention",
+      back: "reply",
+      emit: "final",
+    });
+
+    // 1. QQ GROUP_AT_MESSAGE_CREATE with voice ASR + file attachments
+    const qqRes = await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId: "qqbot1",
+      waitForReplyMs: 2_000,
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: {
+          id: "qq-msg-1",
+          group_openid: "grp_openid_1",
+          content: "帮我看下构建日志",
+          author: { member_openid: "qq_member_1" },
+          attachments: [
+            { kind: "voice", transcript: "platform_asr", content: "语音转写测试内容" },
+            { kind: "file", name: "build.log", content: "OK 100%" },
+          ],
+        },
+      },
+    });
+    expect(qqRes.status).toBe(200);
+    const qqOut = (await qqRes.json()) as {
+      outcome: string;
+      viaWorldRuntime: boolean;
+      receipts: WorldOutboxReceipt[];
+    };
+    expect(qqOut.outcome).toBe("dispatched");
+    expect(qqOut.viaWorldRuntime).toBe(true);
+    expect(qqOut.receipts).toHaveLength(1);
+    expect(qqOut.receipts[0]!.viaWorldRuntime).toBe(true);
+
+    // 2. Feishu schema 2.0 topic message
+    const fsRes = await client.post("/api/world/runtime/ingest", {
+      platform: "feishu",
+      botId: "cli_app1",
+      waitForReplyMs: 2_000,
+      frame: {
+        schema: "2.0",
+        header: { event_type: "im.message.receive_v1", app_id: "cli_app1", tenant_key: "tenant_default" },
+        event: {
+          sender: { sender_id: { open_id: "ou_alice" }, sender_type: "user" },
+          message: {
+            message_id: "om_fs_1",
+            chat_id: "oc_chat1",
+            chat_type: "group",
+            thread_id: "omt_thread1",
+            message_type: "text",
+            content: JSON.stringify({ text: "@_user_1 总结一下今天进度" }),
+            mentions: [{ key: "@_user_1", id: { open_id: "ou_bot_cli_app1" } }],
+          },
+        },
+      },
+    });
+    expect(fsRes.status).toBe(200);
+    const fsOut = (await fsRes.json()) as { outcome: string; viaWorldRuntime: boolean; receipts: WorldOutboxReceipt[] };
+    expect(fsOut.outcome).toBe("dispatched");
+    expect(fsOut.viaWorldRuntime).toBe(true);
+    expect(fsOut.receipts[0]!.viaWorldRuntime).toBe(true);
+
+    // 3. Telegram forum topic message with entity mention
+    const tgRes = await client.post("/api/world/runtime/ingest", {
+      platform: "telegram",
+      botId: "123456789",
+      waitForReplyMs: 2_000,
+      frame: {
+        update_id: 9001,
+        message: {
+          message_id: 7001,
+          chat: { id: -1008899, type: "supergroup", title: "TG 核心群" },
+          message_thread_id: 42,
+          from: { id: 556677, first_name: "Bob", is_bot: false },
+          text: "@penguin_world_bot 检查发布清单",
+          entities: [{ type: "mention", offset: 0, length: 18 }],
+        },
+      },
+    });
+    expect(tgRes.status).toBe(200);
+    const tgOut = (await tgRes.json()) as { outcome: string; viaWorldRuntime: boolean; receipts: WorldOutboxReceipt[] };
+    expect(tgOut.outcome).toBe("dispatched");
+    expect(tgOut.viaWorldRuntime).toBe(true);
+    expect(tgOut.receipts[0]!.viaWorldRuntime).toBe(true);
+
+    // 4. Discord thread message with mention
+    const dcRes = await client.post("/api/world/runtime/ingest", {
+      platform: "discord",
+      botId: "998877665544",
+      waitForReplyMs: 2_000,
+      frame: {
+        t: "MESSAGE_CREATE",
+        d: {
+          id: "880011223344",
+          guild_id: "770011223344",
+          channel_id: "112233445566",
+          thread_id: "223344556677",
+          author: { id: "660011223344", username: "carol", bot: false },
+          content: "<@998877665544> 排查线上报错",
+          mentions: [{ id: "998877665544" }],
+        },
+      },
+    });
+    expect(dcRes.status).toBe(200);
+    const dcOut = (await dcRes.json()) as { outcome: string; viaWorldRuntime: boolean; receipts: WorldOutboxReceipt[] };
+    expect(dcOut.outcome).toBe("dispatched");
+    expect(dcOut.viaWorldRuntime).toBe(true);
+    expect(dcOut.receipts[0]!.viaWorldRuntime).toBe(true);
+
+    // Verify ALL 4 envelopes parse cleanly with the real Web UI External IM Bubble parser!
+    expect(taskCalls).toHaveLength(4);
+    const modelCtx = { nested: false };
+    const parsedMetas = taskCalls.map((call) => {
+      const payload = call.input[0]!.payload as { role: string; type: string; text: string };
+      return parseExternalMessage(modelCtx, payload);
+    });
+    expect(parsedMetas.every((m) => m !== undefined)).toBe(true);
+    expect(parsedMetas[0]!.platform).toBe("qq");
+    expect(parsedMetas[0]!.attachments).toHaveLength(2);
+    expect(parsedMetas[0]!.attachments[0]!.kind).toBe("voice");
+    expect(parsedMetas[0]!.attachments[0]!.text).toBe("语音转写测试内容");
+    expect(parsedMetas[0]!.attachments[1]!.kind).toBe("file");
+    expect(parsedMetas[1]!.platform).toBe("feishu");
+    expect(parsedMetas[1]!.topicLabel).toBe("发版话题");
+    expect(parsedMetas[2]!.platform).toBe("telegram");
+    expect(parsedMetas[2]!.topicLabel).toBe("Release 话题");
+    expect(parsedMetas[3]!.platform).toBe("discord");
+    expect(parsedMetas[3]!.topicLabel).toBe("排障子区");
+
+    // Verify outbox endpoint lists all 4 delivered receipts.
+    const outboxRes = await client.get("/api/world/runtime/outbox");
+    expect(outboxRes.status).toBe(200);
+    const outbox = (await outboxRes.json()) as { receipts: WorldOutboxReceipt[]; count: number };
+    expect(outbox.count).toBe(4);
+  });
+
+  it("deduplicates repeated eventId and prevents duplicate Task/reply", async () => {
+    const { client, taskCalls } = await createLiveHarness();
+    await client.post("/api/world/bindings", {
+      name: "qq-dedupe",
+      scopeKey: "qq/bot1/group/g_dedupe",
+      sessionId: "sess-main",
+      botId: "bot1",
+      platform: "qq",
+      chatKind: "group",
+      chatLabel: "去重测试群",
+      on: "mention",
+      back: "reply",
+    });
+
+    const frame = {
+      t: "GROUP_AT_MESSAGE_CREATE",
+      d: { id: "dup-ev-1", group_openid: "g_dedupe", content: "你好", author: { member_openid: "u1" } },
+    };
+
+    const r1 = await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId: "bot1",
+      waitForReplyMs: 2_000,
+      frame,
+    });
+    expect(((await r1.json()) as { outcome: string }).outcome).toBe("dispatched");
+
+    const r2 = await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId: "bot1",
+      waitForReplyMs: 2_000,
+      frame,
+    });
+    expect(((await r2.json()) as { outcome: string }).outcome).toBe("duplicate");
+    expect(taskCalls).toHaveLength(1);
+  });
+
+  it("auto-creates a real Penguin Session and binding when an enabled World account has autoSession=true", async () => {
+    const { client, worldState, taskCalls } = await createLiveHarness();
+    const accRes = await client.post("/api/world/accounts", {
+      name: "tg-auto",
+      platform: "telegram",
+      botId: "777001",
+      botLabel: "自动建会话机器人",
+      agentId: "agent-alpha",
+      autoSession: true,
+      defaultOn: "mention",
+      defaultBack: "reply",
+      retainHistory: false,
+    });
+    expect(accRes.status).toBe(201);
+
+    const res = await client.post("/api/world/runtime/ingest", {
+      platform: "telegram",
+      botId: "777001",
+      waitForReplyMs: 2_000,
+      frame: {
+        message: {
+          message_id: 101,
+          chat: { id: -100555, type: "supergroup", title: "新接入项目群" },
+          from: { id: 4455, first_name: "Alice", is_bot: false },
+          text: "@penguin_world_bot 请开始协助我们",
+          entities: [{ type: "mention", offset: 0, length: 18 }],
+        },
+      },
+    });
+    expect(res.status).toBe(200);
+    const out = (await res.json()) as {
+      outcome: string;
+      autoCreatedSession: boolean;
+      sessionId: string;
+      receipts: WorldOutboxReceipt[];
+    };
+    expect(out.outcome).toBe("dispatched");
+    expect(out.autoCreatedSession).toBe(true);
+    expect(out.sessionId).toMatch(/^sess-auto-/);
+    expect(out.receipts).toHaveLength(1);
+    expect(taskCalls).toHaveLength(1);
+    expect(worldState.listBindings()).toHaveLength(1);
+    expect(worldState.listBindings()[0]!.sessionId).toBe(out.sessionId);
+  });
+
+  it("enforces opt-in local history (0 writes when off, inbound+outbound persisted when on, filters /pair and secrets)", async () => {
+    const { client, messagingHistory } = await createLiveHarness();
+    const scopeOff = "qq/bot_h/group/grp_off";
+    const scopeOn = "qq/bot_h/group/grp_on";
+
+    await client.post("/api/world/bindings", {
+      name: "hist-off",
+      scopeKey: scopeOff,
+      sessionId: "sess-main",
+      botId: "bot_h",
+      platform: "qq",
+      chatKind: "group",
+      chatLabel: "无历史群",
+      on: "all",
+      back: "reply",
+      retainHistory: false,
+    });
+    await client.post("/api/world/bindings", {
+      name: "hist-on",
+      scopeKey: scopeOn,
+      sessionId: "sess-main",
+      botId: "bot_h",
+      platform: "qq",
+      chatKind: "group",
+      chatLabel: "有历史群",
+      on: "all",
+      back: "reply",
+      retainHistory: true,
+    });
+
+    // Send message to retainHistory=false scope -> ZERO writes.
+    await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId: "bot_h",
+      waitForReplyMs: 2_000,
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: { id: "h-off-1", group_openid: "grp_off", content: "绝不能落盘", author: { member_openid: "u1" } },
+      },
+    });
+    expect(messagingHistory.countScope(scopeOff)).toBe(0);
+
+    // Send normal message + secret/control messages to retainHistory=true scope.
+    await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId: "bot_h",
+      waitForReplyMs: 2_000,
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: { id: "h-on-1", group_openid: "grp_on", content: "今天要发布 v3", author: { member_openid: "u1" } },
+      },
+    });
+    await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId: "bot_h",
+      waitForReplyMs: 2_000,
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: { id: "h-secret-1", group_openid: "grp_on", content: "/pair 0123456789abcdef01234567", author: { member_openid: "u1" } },
+      },
+    });
+    await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId: "bot_h",
+      waitForReplyMs: 2_000,
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: { id: "h-secret-2", group_openid: "grp_on", content: "我的密钥是 sk-1234567890abcdefghij", author: { member_openid: "u1" } },
+      },
+    });
+
+    const hist = messagingHistory.query(scopeOn, { limit: 20 });
+    expect(hist.retained).toBe(true);
+    const inboundBodies = hist.messages.filter((m) => m.direction === "inbound").map((m) => m.body);
+    const outboundBodies = hist.messages.filter((m) => m.direction === "outbound").map((m) => m.body);
+    expect(inboundBodies).toEqual(["今天要发布 v3"]);
+    expect(outboundBodies.length).toBeGreaterThanOrEqual(1);
+    expect(hist.messages.some((m) => m.body.includes("/pair") || m.body.includes("sk-123456"))).toBe(false);
+  });
+
+  it("triggers natural approvals without fake DB seeding and executes real session rotation / cross-group share / file send on approve", async () => {
+    const { client, worldState, seedSession } = await createLiveHarness();
+    seedSession("sess-dm");
+    seedSession("sess-g1");
+    seedSession("sess-g2");
+
+    await client.post("/api/world/bindings", {
+      name: "dm-b",
+      scopeKey: "qq/bot_apr/private/u_owner",
+      sessionId: "sess-dm",
+      botId: "bot_apr",
+      platform: "qq",
+      chatKind: "private",
+      chatLabel: "主人私聊",
+      on: "all",
+      back: "reply",
+    });
+    await client.post("/api/world/bindings", {
+      name: "g1-b",
+      scopeKey: "qq/bot_apr/group/grp_alpha",
+      sessionId: "sess-g1",
+      botId: "bot_apr",
+      platform: "qq",
+      chatKind: "group",
+      chatLabel: "研发一群",
+      on: "mention",
+      back: "reply",
+    });
+    await client.post("/api/world/bindings", {
+      name: "g2-b",
+      scopeKey: "qq/bot_apr/group/grp_beta",
+      sessionId: "sess-g2",
+      botId: "bot_apr",
+      platform: "qq",
+      chatKind: "group",
+      chatLabel: "测试二群",
+      on: "mention",
+      back: "reply",
+    });
+
+    // 1. Direct authorized /new in DM rotates immediately without approval.
+    const dmNewRes = await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId: "bot_apr",
+      frame: {
+        t: "C2C_MESSAGE_CREATE",
+        d: { id: "dm-new-1", content: "/new", author: { user_openid: "u_owner" } },
+      },
+    });
+    const dmNew = (await dmNewRes.json()) as { outcome: string; oldSessionId: string; newSessionId: string };
+    expect(dmNew.outcome).toBe("rotated");
+    expect(dmNew.oldSessionId).toBe("sess-dm");
+    expect(dmNew.newSessionId).not.toBe("sess-dm");
+    const rotatedDmSessionId = dmNew.newSessionId;
+    expect(worldState.findBinding("dm-b")!.sessionId).toBe(rotatedDmSessionId);
+
+    // 2. Unauthorized /new in group naturally creates a pending group_reopen approval.
+    const gReopenRes = await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId: "bot_apr",
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: { id: "g1-new-1", group_openid: "grp_alpha", content: "/new", author: { member_openid: "u_member" } },
+      },
+    });
+    const gReopen = (await gReopenRes.json()) as { outcome: string; approval: WorldApprovalRecord };
+    expect(gReopen.outcome).toBe("approval_requested");
+    expect(gReopen.approval.kind).toBe("group_reopen");
+    expect(gReopen.approval.status).toBe("pending");
+
+    // Resolve group_reopen -> actually creates a new session and switches g1-b!
+    const resolveReopen = await client.post(`/api/world/approvals/${gReopen.approval.id}/resolve`, {
+      decision: "approve",
+    });
+    expect(resolveReopen.status).toBe(200);
+    const reopenData = (await resolveReopen.json()) as {
+      approval: WorldApprovalRecord;
+      effect: WorldApprovalEffect;
+    };
+    expect(reopenData.approval.status).toBe("approved");
+    expect(reopenData.effect.applied).toBe(true);
+    expect(reopenData.effect.newSessionId).toBeTruthy();
+    expect(reopenData.effect.newSessionId).not.toBe("sess-g1");
+    expect(worldState.findBinding("g1-b")!.sessionId).toBe(reopenData.effect.newSessionId);
+
+    // 3. Natural language cross-group share request -> approval -> shared new session for BOTH groups, NEVER touching DM!
+    const shareReqRes = await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId: "bot_apr",
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: {
+          id: "g1-share-1",
+          group_openid: "grp_alpha",
+          content: "请让研发一群和测试二群共享会话",
+          author: { member_openid: "u_member" },
+        },
+      },
+    });
+    const shareReq = (await shareReqRes.json()) as { outcome: string; approval: WorldApprovalRecord };
+    expect(shareReq.outcome).toBe("approval_requested");
+    expect(shareReq.approval.kind).toBe("cross_group_share");
+    expect(shareReq.approval.targetScopeKey).toBe("qq/bot_apr/group/grp_beta");
+
+    const resolveShare = await client.post(`/api/world/approvals/${shareReq.approval.id}/resolve`, {
+      decision: "approve",
+    });
+    const shareData = (await resolveShare.json()) as {
+      approval: WorldApprovalRecord;
+      effect: WorldApprovalEffect;
+    };
+    expect(shareData.effect.applied).toBe(true);
+    const sharedSid = shareData.effect.newSessionId!;
+    expect(worldState.findBinding("g1-b")!.sessionId).toBe(sharedSid);
+    expect(worldState.findBinding("g2-b")!.sessionId).toBe(sharedSid);
+    // Private DM binding MUST remain completely untouched!
+    expect(worldState.findBinding("dm-b")!.sessionId).toBe(rotatedDmSessionId);
+
+    // 4. Natural language file send request -> approval -> outbox delivery!
+    const fileReqRes = await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId: "bot_apr",
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: {
+          id: "g1-file-1",
+          group_openid: "grp_alpha",
+          content: "请把发布报告.pdf发到本群",
+          author: { member_openid: "u_member" },
+        },
+      },
+    });
+    const fileReq = (await fileReqRes.json()) as { outcome: string; approval: WorldApprovalRecord };
+    expect(fileReq.outcome).toBe("approval_requested");
+    expect(fileReq.approval.kind).toBe("file_send");
+
+    const resolveFile = await client.post(`/api/world/approvals/${fileReq.approval.id}/resolve`, {
+      decision: "approve",
+    });
+    const fileData = (await resolveFile.json()) as { effect: WorldApprovalEffect };
+    expect(fileData.effect.applied).toBe(true);
+    expect(fileData.effect.receiptId).toBeTruthy();
+  });
+
+  it("suppresses stale outbound replies when a binding is rotated mid-run", async () => {
+    let releaseRun!: () => void;
+    const { client, worldState, channels, controller } = await createLiveHarness({
+      autoReply: async (call, ch) => {
+        ch.emit(call.sessionId, "server_event", { type: "task_state", state: "running" });
+        await new Promise<void>((resolve) => {
+          releaseRun = resolve;
+        });
+        ch.emit(call.sessionId, "amsp", {
+          type: "model_msg",
+          payload: { role: "assistant", type: "text", text: "旧会话迟到的回复，必须被拦截" },
+        });
+        ch.emit(call.sessionId, "server_event", { type: "task_state", state: "idle" });
+      },
+    });
+
+    await client.post("/api/world/bindings", {
+      name: "stale-test",
+      scopeKey: "qq/bot_s/group/grp_stale",
+      sessionId: "sess-main",
+      botId: "bot_s",
+      platform: "qq",
+      chatKind: "group",
+      chatLabel: "防串线测试群",
+      on: "mention",
+      back: "reply",
+      emit: "final",
+    });
+
+    const ingestPromise = controller.ingestFrame({
+      platform: "qq",
+      botId: "bot_s",
+      waitForReplyMs: 2_000,
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: { id: "stale-ev-1", group_openid: "grp_stale", content: "慢任务", author: { member_openid: "u1" } },
+      },
+    });
+
+    // Wait a tick for the task to enter `running`.
+    await new Promise((r) => setTimeout(r, 20));
+    // Rotate the binding mid-run to a brand-new session!
+    worldState.patchBinding("stale-test", { sessionId: "sess-new-after-rotate" });
+    controller.sync();
+    // Now let the old session finish and emit its delayed reply.
+    releaseRun();
+
+    const result = await ingestPromise;
+    expect(result.outcome).toBe("dispatched");
+    expect(result.receipts).toEqual([]);
+    expect(controller.getOutbox({ scopeKey: "qq/bot_s/group/grp_stale" })).toHaveLength(0);
+    // Sanity check channels didn't leak.
+    expect(channels).toBeDefined();
+  });
+
+  it("self-heals after controller stop and fresh restart on the same SQLite DB with ZERO re-configuration", async () => {
+    const { client, controller, buildController, taskCalls } = await createLiveHarness();
+
+    await client.post("/api/world/bindings", {
+      name: "restart-b",
+      scopeKey: "qq/bot_r/group/grp_persist",
+      sessionId: "sess-main",
+      botId: "bot_r",
+      platform: "qq",
+      chatKind: "group",
+      chatLabel: "重启自愈群",
+      on: "mention",
+      back: "reply",
+      retainHistory: true,
+    });
+
+    expect(controller.status().activeReceivers).toHaveLength(1);
+
+    // Simulate Penguin Server process shutdown.
+    controller.stop();
+    expect(controller.status().online).toBe(false);
+
+    // Simulate a brand-new Server process starting on the SAME SQLite database.
+    const freshController = buildController();
+    closers.push(() => freshController.stop());
+    await freshController.start();
+
+    const restoredStatus = freshController.status();
+    expect(restoredStatus.online).toBe(true);
+    expect(restoredStatus.worldProtocolMajor).toBe(1);
+    expect(restoredStatus.bindingCount).toBe(1);
+    expect(restoredStatus.activeReceivers).toHaveLength(1);
+    expect(restoredStatus.activeReceivers[0]!.viaWorldRuntime).toBe(true);
+
+    // Immediately ingest a frame on the fresh controller — ZERO re-pairing or re-binding!
+    const res = await freshController.ingestFrame({
+      platform: "qq",
+      botId: "bot_r",
+      waitForReplyMs: 2_000,
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: { id: "after-restart-1", group_openid: "grp_persist", content: "重启后还在吗？", author: { member_openid: "u1" } },
+      },
+    });
+    expect(res.outcome).toBe("dispatched");
+    expect(res.viaWorldRuntime).toBe(true);
+    expect(res.receipts).toHaveLength(1);
+    expect(res.receipts![0]!.viaWorldRuntime).toBe(true);
+    expect(taskCalls).toHaveLength(1);
+  });
+
+  it("checks Platform/Consumer compatibility with live world-im and preserves Message Chain parts end-to-end", async () => {
+    const { client, taskCalls } = await createLiveHarness();
+
+    // 1. Hard-incompatible board binding -> 422
+    const boardRes = await client.post("/api/world/bindings", {
+      name: "board-reject",
+      scopeKey: "board/b1/board/kanban_1",
+      sessionId: "sess-main",
+      botId: "b1",
+      platform: "board",
+      resourceKind: "board",
+      chatLabel: "看板",
+    });
+    expect(boardRes.status).toBe(422);
+    const boardBody = (await boardRes.json()) as { compatibility: WorldCompatibilityResult };
+    expect(boardBody.compatibility.status).toBe("incompatible");
+
+    // 2. Compatible Discord group binding -> 201
+    const dcBindRes = await client.post("/api/world/bindings", {
+      name: "dc-parts",
+      scopeKey: "discord/998877665544/group/112233445599",
+      sessionId: "sess-main",
+      botId: "998877665544",
+      platform: "discord",
+      chatKind: "group",
+      chatLabel: "消息链频道",
+      on: "mention",
+      back: "reply",
+    });
+    expect(dcBindRes.status).toBe(201);
+    const dcBindBody = (await dcBindRes.json()) as { compatibility: WorldCompatibilityResult };
+    expect(dcBindBody.compatibility.status).toBe("compatible");
+
+    // 3. Ingest inbound message carrying structured Message Chain `parts`
+    const ingestRes = await client.post("/api/world/runtime/ingest", {
+      platform: "discord",
+      botId: "998877665544",
+      waitForReplyMs: 2_000,
+      frame: {
+        t: "MESSAGE_CREATE",
+        d: {
+          id: "880099112233",
+          guild_id: "770011223344",
+          channel_id: "112233445599",
+          author: { id: "660011223344", username: "alice", bot: false },
+          content: "<@998877665544> 请核对发版清单",
+          mentions: [{ id: "998877665544" }],
+          parts: [
+            { type: "mention", target: "998877665544" },
+            { type: "text", text: "请核对发版清单" },
+          ],
+        },
+      },
+    });
+    expect(ingestRes.status).toBe(200);
+    expect(taskCalls).toHaveLength(1);
+    const payload = taskCalls[0]!.input[0]!.payload as { role: string; type: string; text: string };
+    // Still parses cleanly as a native External IM Envelope AND preserves structured `parts`!
+    const parsedMeta = parseExternalMessage({ nested: false }, payload);
+    expect(parsedMeta?.platform).toBe("discord");
+    const rawEnvelope = JSON.parse(payload.text) as { parts?: Array<{ type: string; target?: string; text?: string }> };
+    expect(rawEnvelope.parts).toEqual([
+      { type: "mention", target: "998877665544" },
+      { type: "text", text: "请核对发版清单" },
+    ]);
+  });
+
+  it("evaluates side-effect-free POST /api/world/runtime/explain across all 6 scenarios with ZERO writes/tasks/sends", async () => {
+    const { client, controller, messagingHistory, worldState, taskCalls } = await createLiveHarness();
+    const dcScope = "discord/998877665544/group/112233445577";
+
+    await client.post("/api/world/bindings", {
+      name: "dc-explain-target",
+      scopeKey: dcScope,
+      sessionId: "sess-main",
+      botId: "998877665544",
+      platform: "discord",
+      chatKind: "group",
+      chatLabel: "预演测试频道",
+      on: "mention",
+      back: "reply",
+      retainHistory: true,
+    });
+
+    const presets = [
+      "plain_group",
+      "mention_group",
+      "rich_parts",
+      "channel_button",
+      "topic_button",
+      "board_event",
+    ] as const;
+
+    const results: Record<string, WorldExplainResponse> = {};
+    for (const preset of presets) {
+      const res = await client.post("/api/world/runtime/explain", {
+        preset,
+        ...(preset === "board_event" ? { platform: "board" } : { scopeKey: dcScope, platform: "discord" }),
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as WorldExplainResponse;
+      expect(body.sideEffects).toBe(false);
+      results[preset] = body;
+    }
+
+    // 1. plain_group (unmentioned on mention-only binding) -> skipped (not_mentioned)
+    expect(results.plain_group!.matches[0]!.decision).toBe("skipped");
+    expect(results.plain_group!.matches[0]!.code).toBe("not_mentioned");
+
+    // 2. mention_group -> matched
+    expect(results.mention_group!.matches[0]!.decision).toBe("matched");
+    expect(results.mention_group!.actions.some((a) => a.name === "reply" && a.available)).toBe(true);
+
+    // 3. rich_parts -> matched + hasParts=true + parts.preserve available
+    expect(results.rich_parts!.eventSummary.hasParts).toBe(true);
+    expect(results.rich_parts!.matches[0]!.decision).toBe("matched");
+    expect(results.rich_parts!.actions.some((a) => a.name === "parts.preserve" && a.available)).toBe(true);
+
+    // 4. channel_button -> interaction.created v2 + interaction.ack available
+    expect(results.channel_button!.eventSummary.type).toBe("interaction.created");
+    expect(results.channel_button!.eventSummary.version).toBe(2);
+    expect(results.channel_button!.matches[0]!.decision).toBe("matched");
+    expect(results.channel_button!.actions.some((a) => a.name === "interaction.ack" && a.available)).toBe(true);
+
+    // 5. topic_button -> interaction.created v2 matched
+    expect(results.topic_button!.eventSummary.type).toBe("interaction.created");
+    expect(results.topic_button!.matches[0]!.decision).toBe("matched");
+
+    // 6. board_event -> incompatible + reply unavailable (readOnly)
+    expect(results.board_event!.eventSummary.kind).toBe("board");
+    expect(results.board_event!.matches.some((m) => m.decision === "incompatible")).toBe(true);
+    expect(results.board_event!.actions.some((a) => a.name === "reply" && !a.available)).toBe(true);
+
+    // STRICT ZERO-SIDE-EFFECT ASSERTIONS:
+    expect(taskCalls).toHaveLength(0);
+    expect(messagingHistory.countScope(dcScope)).toBe(0);
+    expect(worldState.listApprovals()).toHaveLength(0);
+    expect(controller.getOutbox()).toHaveLength(0);
+    expect(controller.getDeliveries()).toHaveLength(0);
+    expect(controller.status().inboundCount).toBe(0);
+    expect(controller.status().outboundCount).toBe(0);
+  });
+
+  it("guards structured interaction.created and /confirm text fallback with interactionId idempotency, viewVersion, and concurrent conflict", async () => {
+    const { client, controller, worldState, sessions } = await createLiveHarness();
+
+    await client.post("/api/world/bindings", {
+      name: "dc-guard",
+      scopeKey: "discord/998877665544/group/112233445588",
+      sessionId: "sess-main",
+      botId: "998877665544",
+      platform: "discord",
+      chatKind: "group",
+      chatLabel: "审批并发群",
+      on: "mention",
+      back: "reply",
+    });
+
+    // Naturally trigger a group_reopen approval via /new
+    const reqRes = await client.post("/api/world/runtime/ingest", {
+      platform: "discord",
+      botId: "998877665544",
+      frame: {
+        t: "MESSAGE_CREATE",
+        d: {
+          id: "880011220001",
+          guild_id: "770011223344",
+          channel_id: "112233445588",
+          author: { id: "660011220001", username: "alice", bot: false },
+          content: "<@998877665544> /new",
+          mentions: [{ id: "998877665544" }],
+        },
+      },
+    });
+    const reqOut = (await reqRes.json()) as { outcome: string; approval: WorldApprovalRecord };
+    expect(reqOut.outcome).toBe("approval_requested");
+    const approvalId = reqOut.approval.id;
+    expect(reqOut.approval.viewVersion).toBe(1);
+
+    const sessionsBefore = sessions.size;
+    const outboxBefore = controller.getOutbox().length;
+
+    // 1. Outdated viewVersion via Discord INTERACTION_CREATE -> conflict (stale_view)
+    const staleIntRes = await client.post("/api/world/runtime/ingest", {
+      platform: "discord",
+      botId: "998877665544",
+      frame: {
+        t: "INTERACTION_CREATE",
+        d: {
+          id: "dc-int-stale",
+          user: { id: "u_admin", username: "admin1" },
+          data: { custom_id: `approve:${approvalId}:v0` },
+        },
+      },
+    });
+    const staleInt = (await staleIntRes.json()) as { outcome: string; conflictCode: string; reason: string };
+    expect(staleInt.outcome).toBe("conflict");
+    expect(staleInt.conflictCode).toBe("stale_view");
+    expect(staleInt.reason).toContain("审批视图已过期");
+    expect(sessions.size).toBe(sessionsBefore);
+
+    // 2. First valid structured button click -> rotates session ONCE
+    const validClickRes = await client.post("/api/world/runtime/ingest", {
+      platform: "discord",
+      botId: "998877665544",
+      frame: {
+        t: "INTERACTION_CREATE",
+        d: {
+          id: "dc-int-ok-1",
+          user: { id: "u_admin", username: "admin1" },
+          data: { custom_id: `approve:${approvalId}:v1` },
+        },
+      },
+    });
+    const validClick = (await validClickRes.json()) as {
+      outcome: string;
+      approval: WorldApprovalRecord;
+      effect: WorldApprovalEffect;
+    };
+    expect(validClick.outcome).toBe("approval_resolved");
+    expect(validClick.approval.status).toBe("approved");
+    expect(validClick.approval.viewVersion).toBe(2);
+    expect(validClick.effect.applied).toBe(true);
+    const rotatedSessionId = validClick.effect.newSessionId!;
+    expect(sessions.size).toBe(sessionsBefore + 1);
+    const outboxAfterFirst = controller.getOutbox().length;
+    expect(outboxAfterFirst).toBe(outboxBefore + 1);
+
+    // 3. Replaying the EXACT same interactionId -> idempotent duplicate, ZERO second session or send!
+    const replayClickRes = await client.post("/api/world/runtime/ingest", {
+      platform: "discord",
+      botId: "998877665544",
+      frame: {
+        t: "INTERACTION_CREATE",
+        d: {
+          id: "dc-int-ok-1",
+          user: { id: "u_admin", username: "admin1" },
+          data: { custom_id: `approve:${approvalId}:v1` },
+        },
+      },
+    });
+    const replayClick = (await replayClickRes.json()) as {
+      outcome: string;
+      duplicate: boolean;
+      effect: WorldApprovalEffect;
+    };
+    expect(replayClick.outcome).toBe("duplicate");
+    expect(replayClick.duplicate).toBe(true);
+    expect(replayClick.effect.newSessionId).toBe(rotatedSessionId);
+    expect(sessions.size).toBe(sessionsBefore + 1);
+    expect(controller.getOutbox().length).toBe(outboxAfterFirst);
+
+    // 4. Second concurrent user clicks via canonical interaction.created (without stale v1) -> already_resolved!
+    const secondUserRes = await client.post("/api/world/runtime/ingest", {
+      platform: "discord",
+      botId: "998877665544",
+      frame: {
+        type: "interaction.created",
+        interactionId: "int-user-2",
+        approvalId,
+        decision: "approve",
+        sender: "admin2",
+      },
+    });
+    const secondUser = (await secondUserRes.json()) as { outcome: string; conflictCode: string; reason: string };
+    expect(secondUser.outcome).toBe("conflict");
+    expect(secondUser.conflictCode).toBe("already_resolved");
+    expect(secondUser.reason).toContain("已批准");
+
+    // 5. Text fallback security & parity:
+    //    - Group chat `/confirm` is ALWAYS hard-denied (prevents group members from self-approving!).
+    //    - Untrusted private DM `/confirm` is ALSO hard-denied!
+    //    - Authorized trusted controller in private DM resolves `/confirm <id>`, and a 2nd trusted controller hits `already_resolved`!
+    const apr2 = worldState.createApproval({
+      kind: "file_send",
+      title: "文本回退审批测试",
+      summary: "测试 /confirm 文本回退指令",
+      impact: "仅用于验证文本指令与按钮走同一状态机且严防群内越权。",
+      sourceScopeKey: "discord/998877665544/group/112233445588",
+      targetScopeKey: "discord/998877665544/group/112233445588",
+    });
+
+    // 5a. Group chat `/confirm` -> HARD DENIED!
+    const groupConfirmDeny = await client.post("/api/world/runtime/ingest", {
+      platform: "discord",
+      botId: "998877665544",
+      frame: {
+        t: "MESSAGE_CREATE",
+        d: {
+          id: "880011220002",
+          guild_id: "770011223344",
+          channel_id: "112233445588",
+          author: { id: "660011220002", username: "bob", bot: false },
+          content: `<@998877665544> /confirm ${apr2.id}`,
+          mentions: [{ id: "998877665544" }],
+        },
+      },
+    });
+    const groupDenyOut = (await groupConfirmDeny.json()) as { outcome: string; reason: string };
+    expect(groupDenyOut.outcome).toBe("denied");
+    expect(groupDenyOut.reason).toBe("approval_group_forbidden");
+    expect(worldState.findApproval(apr2.id)?.status).toBe("pending");
+
+    // Seed Discord bot account & DM binding for trusted vs untrusted DM `/confirm` verification
+    worldState.upsertAccount({
+      name: "dc-sec-acc",
+      platform: "discord",
+      botId: "998877665544",
+      botLabel: "Discord 安全测试机",
+      agentId: "agent-default",
+      autoSession: false,
+      defaultOn: "mention",
+      defaultBack: "reply",
+      retainHistory: false,
+      enabled: true,
+      config: {
+        controllers: [
+          { senderId: "660011220002", label: "Owner Bob", grantedAt: "2026-12-19T00:00:00Z" },
+          { senderId: "660011220003", label: "Owner Carol", grantedAt: "2026-12-19T00:00:00Z" },
+        ],
+      },
+    });
+    worldState.upsertBinding({
+      name: "dc-dm-owner",
+      scopeKey: "discord/998877665544/private/dm_chan_1",
+      sessionId: "sess-main",
+      botId: "998877665544",
+      platform: "discord",
+      chatKind: "private",
+      chatLabel: "私聊频道",
+      on: "all",
+      back: "reply",
+    });
+
+    // 5b. Untrusted sender in private DM `/confirm` -> HARD DENIED!
+    const untrustedDmDeny = await client.post("/api/world/runtime/ingest", {
+      platform: "discord",
+      botId: "998877665544",
+      frame: {
+        t: "MESSAGE_CREATE",
+        d: {
+          id: "880011220002_untrusted",
+          channel_id: "dm_chan_1",
+          author: { id: "stranger_999", username: "stranger", bot: false },
+          content: `/confirm ${apr2.id}`,
+        },
+      },
+    });
+    const untrustedDmOut = (await untrustedDmDeny.json()) as { outcome: string; reason: string };
+    expect(untrustedDmOut.outcome).toBe("denied");
+    expect(untrustedDmOut.reason).toBe("approval_untrusted_sender");
+    expect(worldState.findApproval(apr2.id)?.status).toBe("pending");
+
+    // 5c. Trusted controller in private DM `/confirm` -> APPROVED!
+    const txtConfirm1 = await client.post("/api/world/runtime/ingest", {
+      platform: "discord",
+      botId: "998877665544",
+      frame: {
+        t: "MESSAGE_CREATE",
+        d: {
+          id: "880011220002_dm",
+          channel_id: "dm_chan_1",
+          author: { id: "660011220002", username: "bob", bot: false },
+          content: `/confirm ${apr2.id}`,
+        },
+      },
+    });
+    const txtOut1 = (await txtConfirm1.json()) as { outcome: string; approval: WorldApprovalRecord };
+    expect(txtOut1.outcome).toBe("approval_resolved");
+    expect(txtOut1.approval.status).toBe("approved");
+    expect(txtOut1.approval.viewVersion).toBe(2);
+
+    // 5d. Second trusted controller sends `/confirm <apr2.id>` in DM -> hits the EXACT SAME already_resolved guard!
+    const txtConfirm2 = await client.post("/api/world/runtime/ingest", {
+      platform: "discord",
+      botId: "998877665544",
+      frame: {
+        t: "MESSAGE_CREATE",
+        d: {
+          id: "880011220003_dm",
+          channel_id: "dm_chan_1",
+          author: { id: "660011220003", username: "carol", bot: false },
+          content: `/confirm ${apr2.id}`,
+        },
+      },
+    });
+    const txtOut2 = (await txtConfirm2.json()) as { outcome: string; conflictCode: string; reason: string };
+    expect(txtOut2.outcome).toBe("conflict");
+    expect(txtOut2.conflictCode).toBe("already_resolved");
+    expect(txtOut2.reason).toContain("已批准");
+  });
+
+  it("tracks deferred delivery states & enforces sendChecked (display rename allowed, account/scope drift blocked, reply_expired never downgrades, uncertain never auto-retries)", async () => {
+    let releaseDeferred!: () => void;
+    let deferNext = false;
+    const { client, controller, worldState } = await createLiveHarness({
+      autoReply: async (call, ch) => {
+        ch.emit(call.sessionId, "server_event", { type: "task_state", state: "running" });
+        if (deferNext) {
+          deferNext = false;
+          await new Promise<void>((resolve) => {
+            releaseDeferred = resolve;
+          });
+        }
+        ch.emit(call.sessionId, "amsp", {
+          type: "model_msg",
+          payload: { role: "assistant", type: "text", text: "校验后投递回复" },
+        });
+        ch.emit(call.sessionId, "server_event", { type: "task_state", state: "idle" });
+      },
+    });
+
+    const scopeKey = "qq/bot_dlv/group/grp_dlv";
+    await client.post("/api/world/bindings", {
+      name: "dlv-binding",
+      scopeKey,
+      sessionId: "sess-main",
+      botId: "bot_dlv",
+      platform: "qq",
+      chatKind: "group",
+      chatLabel: "原始群名",
+      on: "mention",
+      back: "reply",
+      emit: "final",
+    });
+
+    // 1. Foreground timeout -> `running_deferred` -> rename display chatLabel ONLY -> `delivered`!
+    deferNext = true;
+    const defRes = await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId: "bot_dlv",
+      waitForReplyMs: 25,
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: { id: "dlv-ev-1", group_openid: "grp_dlv", content: "慢任务测试", author: { member_openid: "u1" } },
+      },
+    });
+    const defOut = (await defRes.json()) as { pending: boolean; delivery: WorldDeliveryRecord };
+    expect(defOut.pending).toBe(true);
+    expect(defOut.delivery.state).toBe("running_deferred");
+
+    // Rename display label ONLY (stable scopeKey & accountFingerprint unchanged) -> ALLOWED!
+    worldState.patchBinding("dlv-binding", { chatLabel: "改名后的群名" });
+    releaseDeferred();
+    await new Promise((r) => setTimeout(r, 40));
+
+    const dlvAfterRename = controller.getDeliveries({ scopeKey })[0]!;
+    expect(dlvAfterRename.state).toBe("delivered");
+    expect(dlvAfterRename.chatLabel).toBe("改名后的群名");
+    expect(dlvAfterRename.receiptId).toBeTruthy();
+    expect(controller.getOutbox({ scopeKey })).toHaveLength(1);
+
+    // 2. Account fingerprint drift -> `blocked_target_changed`, ZERO outbox receipt!
+    const accDriftRes = await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId: "bot_dlv",
+      waitForReplyMs: 2_000,
+      simulateTargetDrift: "account",
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: { id: "dlv-ev-2", group_openid: "grp_dlv", content: "账号漂移测试", author: { member_openid: "u1" } },
+      },
+    });
+    const accDrift = (await accDriftRes.json()) as { receipts: WorldOutboxReceipt[]; delivery: WorldDeliveryRecord };
+    expect(accDrift.receipts).toHaveLength(0);
+    expect(accDrift.delivery.state).toBe("blocked_target_changed");
+    expect(controller.getOutbox({ scopeKey })).toHaveLength(1);
+
+    // 3. Stable scopeKey drift -> `blocked_target_changed`, ZERO outbox receipt!
+    const scopeDriftRes = await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId: "bot_dlv",
+      waitForReplyMs: 2_000,
+      simulateTargetDrift: "scope",
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: { id: "dlv-ev-3", group_openid: "grp_dlv", content: "目标漂移测试", author: { member_openid: "u1" } },
+      },
+    });
+    const scopeDrift = (await scopeDriftRes.json()) as { receipts: WorldOutboxReceipt[]; delivery: WorldDeliveryRecord };
+    expect(scopeDrift.receipts).toHaveLength(0);
+    expect(scopeDrift.delivery.state).toBe("blocked_target_changed");
+    expect(controller.getOutbox({ scopeKey })).toHaveLength(1);
+
+    // 4. Reply TTL expired -> `reply_expired`, NEVER silently downgrades to proactive send!
+    const expiredRes = await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId: "bot_dlv",
+      waitForReplyMs: 2_000,
+      replyTtlMs: -10,
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: { id: "dlv-ev-4", group_openid: "grp_dlv", content: "回复过期测试", author: { member_openid: "u1" } },
+      },
+    });
+    const expired = (await expiredRes.json()) as { receipts: WorldOutboxReceipt[]; delivery: WorldDeliveryRecord };
+    expect(expired.receipts).toHaveLength(0);
+    expect(expired.delivery.state).toBe("reply_expired");
+    expect(expired.delivery.reason).toContain("绝不静默降级");
+    expect(controller.getOutbox({ scopeKey })).toHaveLength(1);
+
+    // 5. Ambiguous transport error -> `uncertain`, NEVER auto-retries!
+    const uncRes = await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId: "bot_dlv",
+      waitForReplyMs: 2_000,
+      simulateUncertainError: true,
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: { id: "dlv-ev-5", group_openid: "grp_dlv", content: "结果未知测试", author: { member_openid: "u1" } },
+      },
+    });
+    const unc = (await uncRes.json()) as { receipts: WorldOutboxReceipt[]; delivery: WorldDeliveryRecord };
+    expect(unc.receipts).toHaveLength(0);
+    expect(unc.delivery.state).toBe("uncertain");
+    expect(unc.delivery.reason).toContain("绝不自动重发");
+    expect(controller.getOutbox({ scopeKey })).toHaveLength(1);
+
+    // Verify GET /api/world/runtime/deliveries exposes all 5 records & summary!
+    const listRes = await client.get("/api/world/runtime/deliveries");
+    expect(listRes.status).toBe(200);
+    const listBody = (await listRes.json()) as {
+      deliveries: WorldDeliveryRecord[];
+      count: number;
+      summary: Record<string, number>;
+    };
+    expect(listBody.count).toBe(5);
+    expect(listBody.summary.delivered).toBe(1);
+    expect(listBody.summary.blocked_target_changed).toBe(2);
+    expect(listBody.summary.reply_expired).toBe(1);
+    expect(listBody.summary.uncertain).toBe(1);
+  });
+
+  it("auto-discovers unbound real groups in safe whitelist mode (zero AI calls) and transitions cleanly to bound on POST /bindings", async () => {
+    const { client, worldState, controller, taskCalls } = await createLiveHarness();
+
+    // Register a QQ bot with autoSession=false (safe default whitelist mode)
+    const accRes = await client.post("/api/world/accounts", {
+      name: "qq-whitelist-bot",
+      platform: "qq",
+      botId: "qqbot_wl",
+      botLabel: "校园助手机器人",
+      agentId: "agent-default",
+      autoSession: false,
+      credentials: { appId: "qqbot_wl", appSecret: "qq_secret_super_private_9988" },
+    });
+    expect(accRes.status).toBe(201);
+
+    // 1. First authentic inbound message from an unbound QQ group -> discovered_unbound (NO AI task, NO reply!)
+    const firstRes = await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId: "qqbot_wl",
+      waitForReplyMs: 1_500,
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: {
+          id: "qq-wl-msg-1",
+          group_openid: "grp_real_4_members",
+          group_name: "4 人测试群",
+          content: "<@!qqbot_wl> 大家好，机器人进群啦！",
+          author: { member_openid: "mem_alice", username: "小明" },
+        },
+      },
+    });
+    expect(firstRes.status).toBe(200);
+    const firstBody = (await firstRes.json()) as {
+      outcome: string;
+      scopeKey: string;
+      discoveredScope?: WorldDiscoveredScope;
+      whitelistHint?: string;
+    };
+    expect(firstBody.outcome).toBe("discovered_unbound");
+    expect(firstBody.scopeKey).toBe("qq/qqbot_wl/group/grp_real_4_members");
+    expect(firstBody.discoveredScope?.chatLabel).toBe("4 人测试群");
+    expect(firstBody.discoveredScope?.firstMessagePreview).toBe("大家好，机器人进群啦！");
+    expect(firstBody.discoveredScope?.messageCount).toBe(1);
+    expect(firstBody.whitelistHint).toContain("出于安全默认未自动回复");
+
+    // Verify ZERO AI model task calls and ZERO outbound replies!
+    expect(taskCalls).toHaveLength(0);
+    expect(controller.getOutbox()).toHaveLength(0);
+
+    // 2. Second message in the same unbound group increments messageCount while preserving firstMessagePreview
+    const secondRes = await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId: "qqbot_wl",
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: {
+          id: "qq-wl-msg-2",
+          group_openid: "grp_real_4_members",
+          group_name: "4 人测试群",
+          content: "<@!qqbot_wl> 再发一句测试",
+          author: { member_openid: "mem_bob", username: "小红" },
+        },
+      },
+    });
+    expect(secondRes.status).toBe(200);
+    const secondBody = (await secondRes.json()) as {
+      outcome: string;
+      discoveredScope?: WorldDiscoveredScope;
+    };
+    expect(secondBody.outcome).toBe("discovered_unbound");
+    expect(secondBody.discoveredScope?.messageCount).toBe(2);
+    expect(secondBody.discoveredScope?.firstMessagePreview).toBe("大家好，机器人进群啦！");
+    expect(taskCalls).toHaveLength(0);
+
+    // Persisted in SQLite world_discovered_scopes
+    expect(worldState.listDiscoveredScopes()).toHaveLength(1);
+
+    // 3. Appears immediately in GET /api/world/overview with discovered: true
+    const ovBefore = (await (await client.get("/api/world/overview")).json()) as WorldOverviewResponse;
+    expect(ovBefore.discoveredScopes).toHaveLength(1);
+    const discoveredNode = ovBefore.scopes.find(
+      (s) => s.scopeKey === "qq/qqbot_wl/group/grp_real_4_members",
+    );
+    expect(discoveredNode).toBeDefined();
+    expect(discoveredNode?.discovered).toBe(true);
+    expect(discoveredNode?.statusLabel).toBe("刚发现 · 待绑定");
+    expect(discoveredNode?.firstMessagePreview).toBe("大家好，机器人进群啦！");
+    expect(discoveredNode?.whitelistHint).toContain("出于安全默认未自动回复");
+
+    // 4. Bind the discovered group via POST /api/world/bindings -> transitions cleanly to bound!
+    const bindRes = await client.post("/api/world/bindings", {
+      name: "qq-4-members-bound",
+      scopeKey: "qq/qqbot_wl/group/grp_real_4_members",
+      sessionId: "sess-main",
+      botId: "qqbot_wl",
+      platform: "qq",
+      chatKind: "group",
+      chatLabel: "4 人测试群",
+      on: "mention",
+      back: "reply",
+    });
+    expect(bindRes.status).toBe(201);
+    expect(worldState.listDiscoveredScopes()).toHaveLength(0);
+
+    const ovAfter = (await (await client.get("/api/world/overview")).json()) as WorldOverviewResponse;
+    expect(ovAfter.discoveredScopes).toHaveLength(0);
+    const boundNode = ovAfter.scopes.find(
+      (s) => s.scopeKey === "qq/qqbot_wl/group/grp_real_4_members",
+    );
+    expect(boundNode?.discovered).toBeUndefined();
+    expect(boundNode?.statusLabel).toBe("已挂载");
+    expect(boundNode?.boundSessionIds).toEqual(["sess-main"]);
+
+    // 5. Now an inbound @ message DOES trigger the real AI task and reply!
+    const thirdRes = await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId: "qqbot_wl",
+      waitForReplyMs: 2_000,
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: {
+          id: "qq-wl-msg-3",
+          group_openid: "grp_real_4_members",
+          group_name: "4 人测试群",
+          content: "<@!qqbot_wl> 现在可以帮我们总结今天安排吗？",
+          author: { member_openid: "mem_alice", username: "小明" },
+        },
+      },
+    });
+    expect(thirdRes.status).toBe(200);
+    const thirdBody = (await thirdRes.json()) as {
+      outcome: string;
+      receipts: WorldOutboxReceipt[];
+    };
+    expect(thirdBody.outcome).toBe("dispatched");
+    expect(taskCalls).toHaveLength(1);
+    expect(thirdBody.receipts).toHaveLength(1);
+  });
+
+  it("runs staged controller diagnostics via POST /api/world/accounts/test with strict secret redaction", async () => {
+    const { client, db } = await createLiveHarness();
+    const feishuAppId = "cli_a1b2c3d4e5f6";
+    const secretVal = "fs_secret_DO_NOT_LEAK_XYZ12345";
+
+    // Before saving account: missing credentials -> error
+    const missingRes = await client.post("/api/world/accounts/test", {
+      platform: "feishu",
+      botId: feishuAppId,
+    });
+    expect(missingRes.status).toBe(200);
+    const missing = (await missingRes.json()) as WorldDiagnosticResult;
+    expect(missing.ok).toBe(false);
+    expect(missing.status).toBe("error");
+    expect(missing.stage).toBe("credential.verify");
+
+    // Malformed Telegram token -> error & redacted
+    const badTgToken = "bad_tg_secret_not_valid_999";
+    const badTgRes = await client.post("/api/world/accounts/test", {
+      platform: "telegram",
+      botId: "tg_bad_1",
+      credentials: { botToken: badTgToken },
+    });
+    expect(badTgRes.status).toBe(200);
+    const badTgRaw = await badTgRes.text();
+    expect(badTgRaw).not.toContain(badTgToken);
+    const badTg = JSON.parse(badTgRaw) as WorldDiagnosticResult;
+    expect(badTg.ok).toBe(false);
+    expect(badTg.stage).toBe("credential.verify");
+
+    // Unified save with credentials -> marks hasCredentials=true, never persists secret in world_accounts.config_json
+    const saveRes = await client.post("/api/world/accounts", {
+      name: "feishu-diag-bot",
+      platform: "feishu",
+      botId: feishuAppId,
+      botLabel: "飞书诊断机器人",
+      agentId: "agent-default",
+      autoSession: false,
+      credentials: { appId: feishuAppId, appSecret: secretVal },
+    });
+    expect(saveRes.status).toBe(201);
+    const saveText = await saveRes.text();
+    expect(saveText).not.toContain(secretVal);
+    const saveBody = JSON.parse(saveText) as {
+      account: WorldAccountRecord;
+      hasCredentials: boolean;
+      diagnostic: WorldDiagnosticResult;
+    };
+    expect(saveBody.hasCredentials).toBe(true);
+    expect(saveBody.diagnostic.ok).toBe(true);
+    expect(saveBody.diagnostic.status).toBe("healthy");
+    expect(saveBody.diagnostic.copyText).not.toContain(secretVal);
+
+    const dbRow = db
+      .prepare("SELECT config_json FROM world_accounts WHERE name = ?")
+      .get("feishu-diag-bot") as { config_json: string };
+    expect(dbRow.config_json).not.toContain(secretVal);
+
+    // Explicit test with secret supplied -> healthy & completely redacted
+    const testRes = await client.post("/api/world/accounts/test", {
+      platform: "feishu",
+      botId: feishuAppId,
+      credentials: { appId: feishuAppId, appSecret: secretVal },
+    });
+    expect(testRes.status).toBe(200);
+    const testRaw = await testRes.text();
+    expect(testRaw).not.toContain(secretVal);
+    const testDiag = JSON.parse(testRaw) as WorldDiagnosticResult;
+    expect(testDiag.ok).toBe(true);
+    expect(testDiag.status).toBe("healthy");
+    expect(testDiag.steps).toHaveLength(5);
+    expect(testDiag.steps.every((s) => s.status === "passed")).toBe(true);
+
+    // Overview exposes bot.hasCredentials, bot.lastDiagnostic, diagnosticsByBot, and setupGuides
+    const ovRaw = await (await client.get("/api/world/overview")).text();
+    expect(ovRaw).not.toContain(secretVal);
+    const ov = JSON.parse(ovRaw) as WorldOverviewResponse;
+    expect(ov.diagnosticsByBot?.[`feishu:${feishuAppId}`]?.status).toBe("healthy");
+    const fsBot = ov.bots.find((b) => b.platform === "feishu" && b.botId === feishuAppId);
+    expect(fsBot?.hasCredentials).toBe(true);
+    expect(fsBot?.lastDiagnostic?.status).toBe("healthy");
+    expect(ov.setupGuides?.feishu?.quickstartSteps.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("supports end-to-end request-share -> approval resolve -> shared -> split-independent -> independent and tracks live activity without leaking secrets", async () => {
+    const { client, sessions, controller } = await createLiveHarness();
+
+    // Register a QQ account (autoSession=false so unknown groups auto-discover)
+    await client.post("/api/world/accounts", {
+      name: "qq-r5-bot",
+      platform: "qq",
+      botId: "qq_r5",
+      botLabel: "R5 展示机器人",
+      agentId: "agent-default",
+      autoSession: false,
+      credentials: { appId: "qq_r5", appSecret: "qq_secret_r5_never_leak_999" },
+    });
+
+    // Bind two independent QQ groups + one private DM
+    const scopeA = "qq/qq_r5/group/grp_alpha";
+    const scopeB = "qq/qq_r5/group/grp_beta";
+    const scopeDm = "qq/qq_r5/private/u_owner";
+
+    await client.post("/api/world/bindings", {
+      name: "r5-alpha",
+      scopeKey: scopeA,
+      sessionId: "sess-main",
+      botId: "qq_r5",
+      platform: "qq",
+      chatKind: "group",
+      chatLabel: "5 人测试群",
+      on: "mention",
+      back: "reply",
+    });
+
+    await client.post("/api/world/bindings", {
+      name: "r5-beta",
+      scopeKey: scopeB,
+      sessionId: "sess-beta-orig",
+      botId: "qq_r5",
+      platform: "qq",
+      chatKind: "group",
+      chatLabel: "发版同步群",
+      on: "mention",
+      back: "reply",
+    });
+
+    await client.post("/api/world/bindings", {
+      name: "r5-dm",
+      scopeKey: scopeDm,
+      sessionId: "sess-dm-private",
+      botId: "qq_r5",
+      platform: "qq",
+      chatKind: "private",
+      chatLabel: "主人私聊",
+      on: "all",
+      back: "reply",
+    });
+
+    // 1. Trigger multiple live activity events:
+    //    (a) discovered unbound group
+    await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId: "qq_r5",
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: {
+          id: "r5-disc-1",
+          group_openid: "grp_new_discover",
+          group_name: "新发现群",
+          content: "<@!qq_r5> 机器人你好",
+          author: { member_openid: "u_new", username: "新人" },
+        },
+      },
+    });
+
+    //    (b) skipped (not mentioned in group)
+    await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId: "qq_r5",
+      frame: {
+        t: "GROUP_MESSAGE_CREATE",
+        d: {
+          id: "r5-skip-1",
+          group_openid: "grp_alpha",
+          content: "群里随便聊一句不提机器人",
+          author: { member_openid: "u_1" },
+        },
+      },
+    });
+
+    //    (c) inbound + outbound containing a fake secret string that MUST be redacted in activity log!
+    const secretInMsg = "sk-SecretLeakCheckValue987654321";
+    await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId: "qq_r5",
+      waitForReplyMs: 2_000,
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: {
+          id: "r5-in-1",
+          group_openid: "grp_alpha",
+          content: `<@!qq_r5> 帮我排查一下配置 ${secretInMsg}`,
+          author: { member_openid: "u_1" },
+        },
+      },
+    });
+
+    //    (d) delivery expired check
+    await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId: "qq_r5",
+      waitForReplyMs: 2_000,
+      replyTtlMs: -10,
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: {
+          id: "r5-exp-1",
+          group_openid: "grp_alpha",
+          content: "<@!qq_r5> 这条故意过期",
+          author: { member_openid: "u_1" },
+        },
+      },
+    });
+
+    // 2. Request cross-group share via POST /scopes/:scopeKey/request-share -> creates pending approval
+    const reqShareRes = await client.post(
+      `/api/world/scopes/${encodeURIComponent(scopeA)}/request-share`,
+      { targetScopeKey: scopeB },
+    );
+    expect(reqShareRes.status).toBe(201);
+    const { approval } = (await reqShareRes.json()) as { approval: WorldApprovalRecord };
+    expect(approval.kind).toBe("cross_group_share");
+    expect(approval.status).toBe("pending");
+    expect(approval.sourceScopeKey).toBe(scopeA);
+    expect(approval.targetScopeKey).toBe(scopeB);
+
+    // Verify private DM is rejected with 400
+    const dmRejectRes = await client.post(
+      `/api/world/scopes/${encodeURIComponent(scopeDm)}/request-share`,
+      {},
+    );
+    expect(dmRejectRes.status).toBe(400);
+
+    // 3. Approve via POST /api/world/approvals/:id/resolve -> creates real shared session & flips BOTH groups to shared!
+    const resolveRes = await client.post(`/api/world/approvals/${approval.id}/resolve`, {
+      decision: "approve",
+      viewVersion: approval.viewVersion,
+      note: "批准两个测试群共享上下文",
+    });
+    expect(resolveRes.status).toBe(200);
+    const resolved = (await resolveRes.json()) as WorldResolveApprovalResponse;
+    expect(resolved.approval.status).toBe("approved");
+    expect(resolved.effect?.applied).toBe(true);
+    const sharedSessionId = resolved.effect?.newSessionId!;
+    expect(sharedSessionId).toBeTruthy();
+    expect(sessions.has(sharedSessionId)).toBe(true);
+
+    // Check overview: scopeA and scopeB are now `shared` with each other; private DM untouched & independent!
+    const ovShared = (await (await client.get("/api/world/overview")).json()) as WorldOverviewResponse;
+    const nodeA = ovShared.scopes.find((s) => s.scopeKey === scopeA)!;
+    const nodeB = ovShared.scopes.find((s) => s.scopeKey === scopeB)!;
+    const nodeDm = ovShared.scopes.find((s) => s.scopeKey === scopeDm)!;
+
+    expect(nodeA.boundSessionIds).toEqual([sharedSessionId]);
+    expect(nodeB.boundSessionIds).toEqual([sharedSessionId]);
+    expect(nodeA.isolation?.mode).toBe("shared");
+    expect(nodeA.isolation?.sharedWith.map((p) => p.scopeKey)).toEqual([scopeB]);
+    expect(nodeB.isolation?.mode).toBe("shared");
+    expect(nodeB.isolation?.sharedWith.map((p) => p.scopeKey)).toEqual([scopeA]);
+    expect(nodeDm.boundSessionIds).toEqual(["sess-dm-private"]);
+    expect(nodeDm.isolation?.mode).toBe("independent");
+
+    // 4. Split scopeA back to an independent session via POST /scopes/:scopeKey/split-independent
+    const splitRes = await client.post(
+      `/api/world/scopes/${encodeURIComponent(scopeA)}/split-independent`,
+      {},
+    );
+    expect(splitRes.status).toBe(200);
+    const splitBody = (await splitRes.json()) as {
+      binding: WorldBindingRecord;
+      newSessionId: string;
+      previousSessionId: string;
+      summary: string;
+    };
+    expect(splitBody.previousSessionId).toBe(sharedSessionId);
+    expect(splitBody.newSessionId).not.toBe(sharedSessionId);
+    expect(sessions.has(splitBody.newSessionId)).toBe(true);
+    expect(splitBody.binding.sessionId).toBe(splitBody.newSessionId);
+
+    // Both scopeA and scopeB are now `independent` again!
+    const ovAfterSplit = (await (await client.get("/api/world/overview")).json()) as WorldOverviewResponse;
+    expect(ovAfterSplit.scopes.find((s) => s.scopeKey === scopeA)?.isolation?.mode).toBe("independent");
+    expect(ovAfterSplit.scopes.find((s) => s.scopeKey === scopeB)?.isolation?.mode).toBe("independent");
+
+    // 5. GET /api/world/runtime/activity captures ALL 7 event kinds with ZERO secret leakage!
+    const actRes = await client.get("/api/world/runtime/activity?limit=50");
+    expect(actRes.status).toBe(200);
+    const actRaw = await actRes.text();
+    expect(actRaw).not.toContain(secretInMsg);
+    expect(actRaw).not.toContain("qq_secret_r5_never_leak_999");
+
+    const actBody = JSON.parse(actRaw) as { activities: WorldActivityEntry[]; count: number };
+    expect(actBody.count).toBe(actBody.activities.length);
+    const kinds = new Set(actBody.activities.map((a) => a.kind));
+    expect(kinds.has("discovered")).toBe(true);
+    expect(kinds.has("skipped")).toBe(true);
+    expect(kinds.has("inbound")).toBe(true);
+    expect(kinds.has("outbound")).toBe(true);
+    expect(kinds.has("delivery")).toBe(true);
+    expect(kinds.has("approval")).toBe(true);
+    expect(kinds.has("isolation")).toBe(true);
+
+    // Scope-filtered activity query works cleanly
+    const scopedActRes = await client.get(
+      `/api/world/runtime/activity?scopeKey=${encodeURIComponent(scopeA)}&limit=10`,
+    );
+    expect(scopedActRes.status).toBe(200);
+    const scopedAct = (await scopedActRes.json()) as { activities: WorldActivityEntry[]; count: number };
+    expect(scopedAct.count).toBeGreaterThan(0);
+    expect(scopedAct.activities.every((a) => a.scopeKey === scopeA)).toBe(true);
+
+    // Overview also exposes recentActivity (capped <= 25) with zero secret leakage
+    expect(ovAfterSplit.recentActivity).toBeDefined();
+    expect(ovAfterSplit.recentActivity!.length).toBeGreaterThan(0);
+    expect(ovAfterSplit.recentActivity!.length).toBeLessThanOrEqual(25);
+    expect(JSON.stringify(ovAfterSplit.recentActivity)).not.toContain(secretInMsg);
+    expect(controller.getRecentActivity({ limit: 5 })).toHaveLength(5);
+  });
+
+  it("mirrors desktop-initiated replies on pure-output bindings (on=off, back=send, emit=final) and strictly filters non-public/internal messages", async () => {
+    const { client, controller, channels, messagingHistory } = await createLiveHarness();
+    const scopeKey = "telegram/777900/group/-1009911";
+
+    const bindRes = await client.post("/api/world/bindings", {
+      name: "tg-pure-final",
+      scopeKey,
+      sessionId: "sess-main",
+      botId: "777900",
+      platform: "telegram",
+      chatKind: "group",
+      chatLabel: "桌面同步播报群",
+      on: "off",
+      back: "send",
+      emit: "final",
+      split: false,
+      markdown: true,
+      retainHistory: true,
+    });
+    expect(bindRes.status).toBe(201);
+
+    // Desktop starts a turn on `sess-main` with internal/non-public events mixed in.
+    channels.emit("sess-main", "server_event", { type: "task_state", state: "running" });
+    channels.emit("sess-main", "amsp", {
+      type: "model_msg",
+      payload: { role: "user", type: "text", text: "桌面用户提问" },
+    });
+    channels.emit("sess-main", "amsp", {
+      type: "model_msg",
+      payload: { role: "system", type: "text", text: "系统提示词" },
+    });
+    channels.emit("sess-main", "amsp", {
+      type: "model_msg",
+      payload: { role: "assistant", type: "thinking", text: "内部思考过程绝对不能外发" },
+    });
+    channels.emit("sess-main", "amsp", {
+      type: "model_msg",
+      payload: { role: "assistant", type: "tool_call", text: "bash ls" },
+    });
+    channels.emit("sess-main", "amsp", {
+      type: "model_msg",
+      payload: { role: "tool", type: "tool_call_output", text: "file1.txt" },
+    });
+    channels.emit("sess-main", "amsp", {
+      type: "model_msg",
+      origin: ["subagent-worker-1"],
+      payload: { role: "assistant", type: "text", text: "子代理内部输出绝不能外发" },
+    });
+    // Compaction window should be skipped completely.
+    channels.emit("sess-main", "amsp", {
+      type: "event_msg",
+      payload: { type: "compaction_begin" },
+    });
+    channels.emit("sess-main", "amsp", {
+      type: "model_msg",
+      payload: { role: "assistant", type: "text", text: "压缩摘要绝不能外发" },
+    });
+    channels.emit("sess-main", "amsp", {
+      type: "event_msg",
+      payload: { type: "compaction_end" },
+    });
+
+    // Two public assistant text turns during the run: `emit: "final"` must hold and send ONLY the last on idle!
+    channels.emit("sess-main", "amsp", {
+      type: "model_msg",
+      payload: { role: "assistant", type: "text", text: "中间工作进度（不应在 final 模式下发送）" },
+    });
+    channels.emit("sess-main", "amsp", {
+      type: "model_msg",
+      payload: { role: "assistant", type: "text", text: "最终桌面结论：发布已就绪" },
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+    // Still running -> nothing delivered yet under `emit: "final"`!
+    expect(controller.getOutbox({ scopeKey })).toHaveLength(0);
+
+    // Transition to idle -> flushes ONLY the last public assistant text!
+    channels.emit("sess-main", "server_event", { type: "task_state", state: "idle" });
+    await new Promise((r) => setTimeout(r, 35));
+
+    const outbox = controller.getOutbox({ scopeKey });
+    expect(outbox).toHaveLength(1);
+    expect(outbox[0]!.text).toBe("最终桌面结论：发布已就绪");
+    expect(outbox[0]!.sessionId).toBe("sess-main");
+    expect(outbox[0]!.viaWorldRuntime).toBe(true);
+
+    const deliveries = controller.getDeliveries({ scopeKey });
+    expect(deliveries).toHaveLength(1);
+    expect(deliveries[0]!.state).toBe("delivered");
+    expect(deliveries[0]!.receiptId).toBe(outbox[0]!.id);
+
+    const hist = messagingHistory.query(scopeKey, { limit: 10 });
+    expect(hist.retained).toBe(true);
+    expect(hist.messages.filter((m) => m.direction === "outbound").map((m) => m.body)).toEqual([
+      "最终桌面结论：发布已就绪",
+    ]);
+
+    const outboundActivities = controller
+      .getRecentActivity({ scopeKey, limit: 10 })
+      .filter((a) => a.kind === "outbound");
+    expect(outboundActivities).toHaveLength(1);
+    expect(outboundActivities[0]!.summary).toContain("桌面回复已自动同步至「桌面同步播报群」");
+
+    // Teardown on `stop()` must detach persistent output hooks so subsequent events do NOT deliver.
+    controller.stop();
+    channels.emitAssistantTurn("sess-main", ["停机后的桌面回复不应投递"]);
+    await new Promise((r) => setTimeout(r, 25));
+    expect(controller.getOutbox({ scopeKey })).toHaveLength(1);
+  });
+
+  it("streams pure-output binding with emit=each and split=true immediately line-by-line", async () => {
+    const { client, controller, channels } = await createLiveHarness();
+    const scopeKey = "discord/998877665544/group/112233446600";
+
+    const bindRes = await client.post("/api/world/bindings", {
+      name: "dc-pure-each-split",
+      scopeKey,
+      sessionId: "sess-main",
+      botId: "998877665544",
+      platform: "discord",
+      chatKind: "group",
+      chatLabel: "逐条拆行频道",
+      on: "off",
+      back: "send",
+      emit: "each",
+      split: true,
+      markdown: false,
+    });
+    expect(bindRes.status).toBe(201);
+
+    channels.emit("sess-main", "server_event", { type: "task_state", state: "running" });
+    channels.emit("sess-main", "amsp", {
+      type: "model_msg",
+      payload: { role: "assistant", type: "text", text: "第一行进度\n\n第二行进度" },
+    });
+
+    // Delivered immediately BEFORE `task_state === "idle"`!
+    await new Promise((r) => setTimeout(r, 35));
+    const midOutbox = controller.getOutbox({ scopeKey });
+    expect(midOutbox.map((r) => r.text)).toEqual(["第一行进度", "第二行进度"]);
+    expect(midOutbox.every((r) => r.markdown === false)).toBe(true);
+
+    // Second assistant message in the same turn is also sent immediately.
+    channels.emit("sess-main", "amsp", {
+      type: "model_msg",
+      payload: { role: "assistant", type: "text", text: "第三行完成" },
+    });
+    channels.emit("sess-main", "server_event", { type: "task_state", state: "idle" });
+    await new Promise((r) => setTimeout(r, 35));
+
+    const finalOutbox = controller.getOutbox({ scopeKey });
+    expect(finalOutbox.map((r) => r.text)).toEqual(["第一行进度", "第二行进度", "第三行完成"]);
+  });
+
+  it("never leaks desktop private chat on interactive back=send bindings unless syncDesktopOutput=true, and prevents double-send when opted in", async () => {
+    const { client, controller, channels } = await createLiveHarness();
+    const scopeKey = "telegram/777901/group/-1009922";
+
+    const bindRes = await client.post("/api/world/bindings", {
+      name: "tg-bidi-send",
+      scopeKey,
+      sessionId: "sess-main",
+      botId: "777901",
+      platform: "telegram",
+      chatKind: "group",
+      chatLabel: "双向主动群",
+      on: "mention",
+      back: "send",
+      emit: "final",
+    });
+    expect(bindRes.status).toBe(201);
+    const created = (await bindRes.json()) as {
+      binding: { syncDesktopOutput?: boolean; allowProactiveTool?: boolean };
+    };
+    expect(created.binding.syncDesktopOutput).toBe(false);
+    expect(created.binding.allowProactiveTool).toBe(true);
+
+    // 1. Inbound IM message triggers Task on `sess-main` -> MUST deliver ONCE, NOT twice!
+    const ingestRes = await client.post("/api/world/runtime/ingest", {
+      platform: "telegram",
+      botId: "777901",
+      waitForReplyMs: 2_000,
+      frame: {
+        message: {
+          message_id: 9101,
+          chat: { id: -1009922, type: "supergroup", title: "双向主动群" },
+          from: { id: 12345, first_name: "Alice", is_bot: false },
+          text: "@penguin_world_bot 你好",
+          entities: [{ type: "mention", offset: 0, length: 18 }],
+        },
+      },
+    });
+    expect(ingestRes.status).toBe(200);
+    const ingestOut = (await ingestRes.json()) as {
+      outcome: string;
+      receipts: WorldOutboxReceipt[];
+    };
+    expect(ingestOut.outcome).toBe("dispatched");
+    expect(ingestOut.receipts).toHaveLength(1);
+
+    // 2. Desktop-initiated private chat on the SAME session MUST NOT leak into the group while syncDesktopOutput=false!
+    channels.emitAssistantTurn("sess-main", ["这是桌面私密对话，绝不能自动发进群里"]);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(controller.getOutbox({ scopeKey })).toHaveLength(1);
+
+    // 3. Explicitly opt in to broadcast mode (`syncDesktopOutput: true`) -> later desktop turns DO forward once!
+    const optInRes = await client.patch("/api/world/bindings/tg-bidi-send", {
+      syncDesktopOutput: true,
+    });
+    expect(optInRes.status).toBe(200);
+
+    channels.emitAssistantTurn("sess-main", ["这是开启播报模式后的桌面同步消息"]);
+    await new Promise((r) => setTimeout(r, 40));
+
+    const outbox = controller.getOutbox({ scopeKey });
+    expect(outbox).toHaveLength(2);
+    expect(outbox[1]!.text).toBe("这是开启播报模式后的桌面同步消息");
+  });
+
+  it("decouples sendProactiveMessage from inbound back mode via allowProactiveTool & live platform permissions, and enforces sendChecked", async () => {
+    const { client, controller, messagingHistory } = await createLiveHarness();
+    const sendScope = "telegram/777902/group/-1009933";
+    const replyScope = "telegram/777902/group/-1009934";
+    const offScope = "telegram/777902/group/-1009935";
+
+    await client.post("/api/world/bindings", {
+      name: "proactive-allowed",
+      scopeKey: sendScope,
+      sessionId: "sess-main",
+      botId: "777902",
+      platform: "telegram",
+      chatKind: "group",
+      chatLabel: "主动播报群",
+      on: "off",
+      back: "send",
+      split: true,
+      markdown: true,
+      retainHistory: true,
+    });
+    await client.post("/api/world/bindings", {
+      name: "proactive-reply-only",
+      scopeKey: replyScope,
+      sessionId: "sess-main",
+      botId: "777902",
+      platform: "telegram",
+      chatKind: "group",
+      chatLabel: "仅回复原消息群",
+      on: "mention",
+      back: "reply",
+    });
+    await client.post("/api/world/bindings", {
+      name: "proactive-off",
+      scopeKey: offScope,
+      sessionId: "sess-main",
+      botId: "777902",
+      platform: "telegram",
+      chatKind: "group",
+      chatLabel: "禁发群",
+      on: "off",
+      back: "off",
+    });
+
+    // 1. Missing binding -> binding_not_found
+    const missing = await controller.sendProactiveMessage({
+      scopeKey: "telegram/777902/group/-1009999",
+      text: "hello",
+    });
+    expect(missing.ok).toBe(false);
+    expect(missing.code).toBe("binding_not_found");
+
+    // 2. back === "reply" with allowProactiveTool=true (default) on Telegram -> ALLOWED without forcing back="send"!
+    const allowedOnReply = await controller.sendProactiveMessage({
+      scopeKey: replyScope,
+      text: "保持原处回复规则也能按指令主动发消息",
+    });
+    expect(allowedOnReply.ok).toBe(true);
+    expect(controller.getOutbox({ scopeKey: replyScope })).toHaveLength(1);
+
+    // 2b. Turning off allowProactiveTool explicitly -> rejected with proactive_tool_disabled
+    await client.patch("/api/world/bindings/proactive-reply-only", {
+      allowProactiveTool: false,
+    });
+    const deniedToolOff = await controller.sendProactiveMessage({
+      scopeKey: replyScope,
+      text: "关掉主动发送开关后不应发出去",
+    });
+    expect(deniedToolOff.ok).toBe(false);
+    expect(deniedToolOff.code).toBe("proactive_tool_disabled");
+    expect(controller.getOutbox({ scopeKey: replyScope })).toHaveLength(1);
+
+    // 3. back === "off" defaults allowProactiveTool=false -> rejected with proactive_tool_disabled
+    const deniedOff = await controller.sendProactiveMessage({
+      scopeKey: offScope,
+      text: "也不应该发出去",
+    });
+    expect(deniedOff.ok).toBe(false);
+    expect(deniedOff.code).toBe("proactive_tool_disabled");
+    expect(controller.getOutbox({ scopeKey: offScope })).toHaveLength(0);
+
+    // 4. back === "send" -> succeeds, respects split=true, records outbox/delivery/history/activity!
+    const okRes = await controller.sendProactiveMessage({
+      scopeKey: sendScope,
+      text: "发版提醒第一行\n发版提醒第二行",
+      sessionId: "sess-main",
+    });
+    expect(okRes.ok).toBe(true);
+    expect(okRes.receipt).toBeDefined();
+    expect(okRes.delivery?.state).toBe("delivered");
+    const sentOutbox = controller.getOutbox({ scopeKey: sendScope });
+    expect(sentOutbox.map((r) => r.text)).toEqual(["发版提醒第一行", "发版提醒第二行"]);
+    expect(messagingHistory.query(sendScope, { limit: 10 }).messages).toHaveLength(2);
+    expect(
+      controller
+        .getRecentActivity({ scopeKey: sendScope, limit: 10 })
+        .some((a) => a.kind === "outbound"),
+    ).toBe(true);
+
+    // 5. sendChecked drift checks: account drift, scope drift, uncertain transport
+    const accDrift = await controller.sendProactiveMessage({
+      scopeKey: sendScope,
+      text: "账号漂移拦截",
+      simulateTargetDrift: "account",
+    });
+    expect(accDrift.ok).toBe(false);
+    expect(accDrift.code).toBe("blocked_target_changed");
+    expect(accDrift.delivery?.state).toBe("blocked_target_changed");
+    expect(controller.getOutbox({ scopeKey: sendScope })).toHaveLength(2);
+
+    const scopeDrift = await controller.sendProactiveMessage({
+      scopeKey: sendScope,
+      text: "目标漂移拦截",
+      simulateTargetDrift: "scope",
+    });
+    expect(scopeDrift.ok).toBe(false);
+    expect(scopeDrift.code).toBe("blocked_target_changed");
+    expect(scopeDrift.delivery?.state).toBe("blocked_target_changed");
+    expect(controller.getOutbox({ scopeKey: sendScope })).toHaveLength(2);
+
+    const unc = await controller.sendProactiveMessage({
+      scopeKey: sendScope,
+      text: "超时未知状态",
+      simulateUncertainError: true,
+    });
+    expect(unc.ok).toBe(false);
+    expect(unc.code).toBe("uncertain");
+    expect(unc.delivery?.state).toBe("uncertain");
+    expect(controller.getOutbox({ scopeKey: sendScope })).toHaveLength(2);
+  });
+
+  it("creates real pending v1 approvals for requestGroupReopenApproval and requestFileSendApproval with activity & real resolve effects", async () => {
+    const { client, controller, worldState } = await createLiveHarness();
+    const grpScope = "qq/bot_req/group/grp_req_1";
+    const dmScope = "qq/bot_req/private/u_req_dm";
+
+    await client.post("/api/world/bindings", {
+      name: "req-grp",
+      scopeKey: grpScope,
+      sessionId: "sess-main",
+      botId: "bot_req",
+      platform: "qq",
+      chatKind: "group",
+      chatLabel: "审批测试群",
+      on: "mention",
+      back: "reply",
+    });
+    await client.post("/api/world/bindings", {
+      name: "req-dm",
+      scopeKey: dmScope,
+      sessionId: "sess-main",
+      botId: "bot_req",
+      platform: "qq",
+      chatKind: "private",
+      chatLabel: "测试私聊",
+      on: "all",
+      back: "reply",
+    });
+
+    // Unbound scope throws WorldControllerError(404)
+    expect(() => controller.requestGroupReopenApproval("qq/bot_req/group/nonexistent")).toThrow(
+      WorldControllerError,
+    );
+    expect(() => controller.requestFileSendApproval("qq/bot_req/group/nonexistent")).toThrow(
+      WorldControllerError,
+    );
+    // Private DM rejects group_reopen with WorldControllerError(400)
+    expect(() => controller.requestGroupReopenApproval(dmScope)).toThrow(WorldControllerError);
+
+    // 1. requestGroupReopenApproval creates pending v1 approval + activity, and executes real session rotation on approve!
+    const { approval: reopenApr } = controller.requestGroupReopenApproval(grpScope, {
+      reason: "需要开启全新话题上下文",
+      requestedBy: "agent-tool",
+    });
+    expect(reopenApr.kind).toBe("group_reopen");
+    expect(reopenApr.status).toBe("pending");
+    expect(reopenApr.viewVersion).toBe(1);
+    expect(reopenApr.sourceScopeKey).toBe(grpScope);
+    expect(reopenApr.payload).toMatchObject({
+      bindingName: "req-grp",
+      platform: "qq",
+      botId: "bot_req",
+      chatId: "grp_req_1",
+    });
+    expect(
+      controller
+        .getRecentActivity({ scopeKey: grpScope, limit: 10 })
+        .some((a) => a.kind === "approval" && a.summary.includes("单群重开")),
+    ).toBe(true);
+
+    const reopenResolved = await controller.resolveApprovalWithGuard(reopenApr.id, {
+      decision: "approved",
+      resolvedBy: "owner",
+      viewVersion: 1,
+    });
+    expect(reopenResolved.status).toBe("accepted");
+    if (reopenResolved.status === "accepted") {
+      expect(reopenResolved.effect.applied).toBe(true);
+      expect(reopenResolved.effect.newSessionId).toBeTruthy();
+      expect(worldState.findBinding("req-grp")!.sessionId).toBe(reopenResolved.effect.newSessionId);
+    }
+
+    // 2. requestFileSendApproval creates pending v1 approval + activity, and delivers outbox receipt on approve!
+    const { approval: fileApr } = controller.requestFileSendApproval(grpScope, {
+      summary: "weekly-report.pdf",
+      reason: "同步本周研发进展",
+      requestedBy: "agent-tool",
+    });
+    expect(fileApr.kind).toBe("file_send");
+    expect(fileApr.status).toBe("pending");
+    expect(fileApr.viewVersion).toBe(1);
+    expect(fileApr.sourceScopeKey).toBe(grpScope);
+    expect(fileApr.targetScopeKey).toBe(grpScope);
+    expect(fileApr.payload).toMatchObject({
+      bindingName: "req-grp",
+      platform: "qq",
+      botId: "bot_req",
+      chatId: "grp_req_1",
+    });
+    expect(
+      controller
+        .getRecentActivity({ scopeKey: grpScope, limit: 10 })
+        .some((a) => a.kind === "approval" && a.summary.includes("文件发送")),
+    ).toBe(true);
+
+    const fileResolved = await controller.resolveApprovalWithGuard(fileApr.id, {
+      decision: "approved",
+      resolvedBy: "owner",
+      viewVersion: 1,
+    });
+    expect(fileResolved.status).toBe("accepted");
+    if (fileResolved.status === "accepted") {
+      expect(fileResolved.effect.applied).toBe(true);
+      expect(fileResolved.effect.receiptId).toBeTruthy();
+    }
+  });
+});
+
+describe("Round 7: WorldLiveController real 5-platform transport integration (MockPlatformGateways)", () => {
+  it("runs live protocol credential probe (valid & invalid) via testAccountConnectionLive with ZERO secret leakage", async () => {
+    const gateways = new MockPlatformGateways();
+    await gateways.start();
+    closers.push(() => gateways.stop());
+
+    const { controller } = await createLiveHarness();
+
+    // 1. Valid Feishu live probe
+    const okDiag = await controller.testAccountConnectionLive({
+      platform: "feishu",
+      botId: DEFAULT_MOCK_CREDENTIALS.feishu.appId,
+      credentials: {
+        appId: DEFAULT_MOCK_CREDENTIALS.feishu.appId,
+        appSecret: DEFAULT_MOCK_CREDENTIALS.feishu.appSecret,
+      },
+      liveProbe: true,
+      apiBaseUrl: gateways.apiBaseUrl("feishu"),
+    });
+    expect(okDiag.ok).toBe(true);
+    expect(okDiag.status).toBe("healthy");
+    expect(okDiag.probeMode).toBe("live");
+    expect(okDiag.identityLabel).toContain("Penguin 飞书助手");
+    expect(okDiag.steps).toHaveLength(5);
+    expect(okDiag.steps.every((s) => s.status === "passed")).toBe(true);
+    expect(JSON.stringify(okDiag)).not.toContain(DEFAULT_MOCK_CREDENTIALS.feishu.appSecret);
+
+    // 2. Invalid Discord live probe — mock echoes raw token in 401 body, MUST be redacted!
+    const badSecret = "DC_WRONG_SECRET_MUST_NEVER_LEAK_777";
+    const badDiag = await controller.testAccountConnectionLive({
+      platform: "discord",
+      botId: "dc_bot_bad",
+      credentials: { botToken: badSecret },
+      liveProbe: true,
+      apiBaseUrl: gateways.apiBaseUrl("discord"),
+    });
+    expect(badDiag.ok).toBe(false);
+    expect(badDiag.status).toBe("error");
+    expect(badDiag.stage).toBe("credential.verify");
+    expect(badDiag.probeMode).toBe("live");
+    expect(badDiag.steps[0]!.status).toBe("failed");
+    expect(badDiag.steps[1]!.status).toBe("skipped");
+    expect(JSON.stringify(badDiag)).not.toContain(badSecret);
+  });
+
+  it("completes real WS inbound -> Penguin task -> real outbound transport reply AND pure-output Hook -> real outbound send", async () => {
+    const gateways = new MockPlatformGateways();
+    await gateways.start();
+    closers.push(() => gateways.stop());
+
+    const { client, controller, channels, taskCalls } = await createLiveHarness();
+    const feishuBotId = DEFAULT_MOCK_CREDENTIALS.feishu.appId;
+    const chatId = "oc_live_ws_chat_1";
+    const scopeKey = `feishu/${feishuBotId}/group/${chatId}`;
+
+    // Save live Feishu account via HTTP (credentials persisted in supervisor vault, NEVER in SQLite)
+    const accRes = await client.post("/api/world/accounts", {
+      name: "fs-live-1",
+      platform: "feishu",
+      botId: feishuBotId,
+      botLabel: "飞书实网助手",
+      agentId: "default_agent",
+      autoSession: false,
+      credentials: {
+        appId: DEFAULT_MOCK_CREDENTIALS.feishu.appId,
+        appSecret: DEFAULT_MOCK_CREDENTIALS.feishu.appSecret,
+      },
+      config: {
+        liveTransport: true,
+        apiBaseUrl: gateways.apiBaseUrl("feishu"),
+        gatewayUrl: gateways.gatewayUrl("feishu"),
+        heartbeatMs: 5_000,
+      },
+    });
+    expect(accRes.status).toBe(201);
+
+    await waitForCondition(
+      () => controller.getTransportStatus("feishu", feishuBotId).state === "connected",
+    );
+
+    // Bind group scope for @mention -> reply
+    await client.post("/api/world/bindings", {
+      name: "fs-live-bind",
+      scopeKey,
+      sessionId: "sess-main",
+      botId: feishuBotId,
+      platform: "feishu",
+      chatKind: "group",
+      chatLabel: "飞书实网研发群",
+      on: "mention",
+      back: "reply",
+      emit: "final",
+    });
+
+    // Push authentic Feishu WS inbound event -> runner executes -> real outbound REST reply sent!
+    gateways.pushFeishuEvent({
+      sender: { sender_type: "user", sender_id: { open_id: "ou_user_42" } },
+      message: {
+        message_id: "om_in_ws_1",
+        chat_id: chatId,
+        chat_type: "group",
+        message_type: "text",
+        content: JSON.stringify({ text: "@_user_1 帮我看下实网链路状态" }),
+        mentions: [{ key: "@_user_1", id: { open_id: "ou_bot_feishu_01" } }],
+      },
+    });
+
+    await waitForCondition(
+      () => gateways.outboundSends.some((s) => s.platform === "feishu" && s.path.includes("om_in_ws_1/reply")),
+    );
+    expect(taskCalls).toHaveLength(1);
+    const replyReceipt = controller.getOutbox({ scopeKey }).find((r) => r.replyToMessageId === "om_in_ws_1");
+    expect(replyReceipt?.transportDelivered).toBe(true);
+    expect(replyReceipt?.remoteMessageId).toMatch(/^om_out_/);
+
+    // Pure-output Hook (on="off", back="send") -> desktop turn automatically triggers real outbound REST send!
+    const hookChatId = "oc_live_hook_broadcast";
+    const hookScope = `feishu/${feishuBotId}/group/${hookChatId}`;
+    await client.post("/api/world/bindings", {
+      name: "fs-pure-hook",
+      scopeKey: hookScope,
+      sessionId: "sess-desktop-hook",
+      botId: feishuBotId,
+      platform: "feishu",
+      chatKind: "group",
+      chatLabel: "飞书播报群",
+      on: "off",
+      back: "send",
+      emit: "final",
+    });
+
+    const beforeCount = gateways.outboundSends.length;
+    channels.emitAssistantTurn("sess-desktop-hook", ["桌面端发布完成，自动同步到飞书！"]);
+    await waitForCondition(() => gateways.outboundSends.length > beforeCount);
+
+    const hookSend = gateways.outboundSends[gateways.outboundSends.length - 1]!;
+    expect(hookSend.platform).toBe("feishu");
+    expect(hookSend.path).toBe("/open-apis/im/v1/messages");
+    expect(hookSend.rawText).toContain("桌面端发布完成");
+    const hookReceipt = controller.getOutbox({ scopeKey: hookScope })[0]!;
+    expect(hookReceipt.transportDelivered).toBe(true);
+    expect(hookReceipt.remoteMessageId).toMatch(/^om_out_/);
+
+    // Transport status activity entry recorded cleanly
+    expect(
+      controller.getRecentActivity({ limit: 30 }).some((a) => a.kind === "transport"),
+    ).toBe(true);
+  });
+
+  it("fetches Feishu & Discord remote history (source='remote'), uploads real files on file_send approval, and persists vault across restart", async () => {
+    const gateways = new MockPlatformGateways();
+    await gateways.start();
+    closers.push(() => gateways.stop());
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "world-r7-ctrl-"));
+    closers.push(() => {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+    const vaultPath = path.join(tmpDir, "world-credentials.json");
+    const mediaDir = path.join(tmpDir, "world-media");
+    const uploadFile = path.join(tmpDir, "release-notes.txt");
+    fs.writeFileSync(uploadFile, "Penguin Round 7 Release Notes\n", "utf8");
+
+    const { client, controller, buildController, db } = await createLiveHarness({
+      credentialStorePath: vaultPath,
+      mediaStagingDir: mediaDir,
+    });
+
+    // 1. Seed Feishu & Discord remote history in MockPlatformGateways
+    const fsBotId = DEFAULT_MOCK_CREDENTIALS.feishu.appId;
+    const fsChatId = "oc_remote_hist_1";
+    const fsScope = `feishu/${fsBotId}/group/${fsChatId}`;
+    gateways.seedFeishuHistory(fsChatId, [
+      {
+        message_id: "om_hist_1",
+        create_time: String(Date.now() - 5_000),
+        sender: { id: "ou_alice", sender_type: "user" },
+        msg_type: "text",
+        body: { content: JSON.stringify({ text: "飞书远端历史消息 A" }) },
+      },
+    ]);
+
+    const dcBotId = "dc_live_bot";
+    const dcChannelId = "112233445566778899";
+    const dcScope = `discord/${dcBotId}/group/${dcChannelId}`;
+    gateways.seedDiscordHistory(dcChannelId, [
+      {
+        id: "9000001",
+        timestamp: new Date(Date.now() - 4_000).toISOString(),
+        author: { id: "u_dc_1", username: "AliceDC", bot: false },
+        content: "Discord 远端历史消息 B",
+      },
+    ]);
+
+    // Save both live accounts -> persists secrets into 0o600 vault file ONLY
+    await client.post("/api/world/accounts", {
+      name: "fs-vault-acc",
+      platform: "feishu",
+      botId: fsBotId,
+      botLabel: "飞书持久化机器人",
+      agentId: "default_agent",
+      credentials: {
+        appId: DEFAULT_MOCK_CREDENTIALS.feishu.appId,
+        appSecret: DEFAULT_MOCK_CREDENTIALS.feishu.appSecret,
+      },
+      config: {
+        liveTransport: true,
+        apiBaseUrl: gateways.apiBaseUrl("feishu"),
+        gatewayUrl: gateways.gatewayUrl("feishu"),
+        heartbeatMs: 5_000,
+      },
+    });
+    await client.post("/api/world/accounts", {
+      name: "dc-vault-acc",
+      platform: "discord",
+      botId: dcBotId,
+      botLabel: "Discord 持久化机器人",
+      agentId: "default_agent",
+      credentials: { botToken: DEFAULT_MOCK_CREDENTIALS.discord.botToken },
+      config: {
+        liveTransport: true,
+        apiBaseUrl: gateways.apiBaseUrl("discord"),
+        gatewayUrl: gateways.gatewayUrl("discord"),
+        heartbeatMs: 5_000,
+      },
+    });
+
+    await waitForCondition(
+      () =>
+        controller.getTransportStatus("feishu", fsBotId).state === "connected" &&
+        controller.getTransportStatus("discord", dcBotId).state === "connected",
+    );
+
+    // Bind both scopes with retainHistory = false to prove remote history works even when local DB is off!
+    await client.post("/api/world/bindings", {
+      name: "fs-remote-bind",
+      scopeKey: fsScope,
+      sessionId: "sess-main",
+      botId: fsBotId,
+      platform: "feishu",
+      chatKind: "group",
+      chatLabel: "飞书远端历史群",
+      retainHistory: false,
+    });
+    await client.post("/api/world/bindings", {
+      name: "dc-remote-bind",
+      scopeKey: dcScope,
+      sessionId: "sess-dc-only",
+      botId: dcBotId,
+      platform: "discord",
+      chatKind: "group",
+      chatLabel: "Discord 远端频道",
+      retainHistory: false,
+    });
+
+    // 2. Remote history returns source: "remote" for both Feishu & Discord
+    const fsHist = await controller.getScopeHistory(fsScope, { limit: 10 });
+    expect(fsHist.source).toBe("remote");
+    expect(fsHist.sourceLabel).toBe("平台远端历史");
+    expect(fsHist.coverage).toBe("remote_recent");
+    expect(fsHist.messages).toHaveLength(1);
+    expect(fsHist.messages[0]!.body).toContain("飞书远端历史消息 A");
+
+    const dcHist = await controller.getScopeHistory(dcScope, { limit: 10 });
+    expect(dcHist.source).toBe("remote");
+    expect(dcHist.messages).toHaveLength(1);
+    expect(dcHist.messages[0]!.body).toContain("Discord 远端历史消息 B");
+
+    // 3. file_send approval uploads real file bytes through live Feishu transport!
+    const { approval: fileApr } = controller.requestFileSendApproval(fsScope, {
+      summary: "发送发布说明文档",
+      filePath: uploadFile,
+      fileName: "release-notes.txt",
+      requestedBy: "owner",
+    });
+    const resolved = await controller.resolveApprovalWithGuard(fileApr.id, {
+      decision: "approved",
+      resolvedBy: "owner",
+      viewVersion: 1,
+    });
+    expect(resolved.status).toBe("accepted");
+    expect(gateways.uploadedMedia.some((u) => u.platform === "feishu" && u.sizeBytes > 0)).toBe(true);
+    const outboxRec = controller.getOutbox({ scopeKey: fsScope }).at(-1)!;
+    expect(outboxRec.transportDelivered).toBe(true);
+    expect(outboxRec.attachments?.length).toBeGreaterThan(0);
+
+    // 4. Live platform action execution via callScopeAction hits MockPlatformGateways!
+    const actionRes = await controller.callScopeAction({
+      scopeKey: fsScope,
+      action: "reaction.add",
+      eventId: "om_hist_1",
+      args: { emojiType: "THUMBSUP" },
+    });
+    expect(actionRes.ok).toBe(true);
+    expect(actionRes.viaTransport).toBe(true);
+    expect(gateways.actions.some((a) => a.platform === "feishu" && a.action === "reaction.add")).toBe(true);
+
+    // 5. Verify SQLite has ZERO secrets, vault file exists, and restart hydrates credentials + reconnects automatically!
+    const dbRows = db.prepare("SELECT config_json FROM world_accounts").all() as Array<{ config_json: string }>;
+    for (const row of dbRows) {
+      expect(row.config_json).not.toContain(DEFAULT_MOCK_CREDENTIALS.feishu.appSecret);
+      expect(row.config_json).not.toContain(DEFAULT_MOCK_CREDENTIALS.discord.botToken);
+    }
+    expect(fs.existsSync(vaultPath)).toBe(true);
+
+    await controller.stopAsync();
+
+    // Fresh controller instance on the SAME SQLite DB + SAME credentialStorePath
+    const restarted = buildController();
+    closers.push(() => restarted.stopAsync());
+    await restarted.start();
+
+    expect(restarted.hasBotCredentials("feishu", fsBotId)).toBe(true);
+    expect(restarted.hasBotCredentials("discord", dcBotId)).toBe(true);
+    await waitForCondition(
+      () =>
+        restarted.getTransportStatus("feishu", fsBotId).state === "connected" &&
+        restarted.getTransportStatus("discord", dcBotId).state === "connected",
+    );
+
+    // Live probe works after restart using persisted vault credentials (no credentials in request!)
+    const postRestartProbe = await restarted.testAccountConnectionLive({
+      platform: "discord",
+      botId: dcBotId,
+      liveProbe: true,
+    });
+    expect(postRestartProbe.ok).toBe(true);
+    expect(postRestartProbe.probeMode).toBe("live");
+    expect(postRestartProbe.identityLabel).toContain("PenguinDiscordBot");
+    expect(JSON.stringify(postRestartProbe)).not.toContain(DEFAULT_MOCK_CREDENTIALS.discord.botToken);
+
+    // Controlled single-scope manageScopeBinding + cross-group approval guard on real controller
+    const blockedShare = restarted.manageScopeBinding({
+      operation: "update",
+      scopeKey: dcScope,
+      sessionId: "sess-main",
+      requestedBy: "agent",
+    });
+    expect(blockedShare.ok).toBe(false);
+    expect(blockedShare.requiresApproval).toBe(true);
+    expect(blockedShare.approval?.kind).toBe("cross_group_share");
+    expect(blockedShare.approval?.viewVersion).toBe(1);
+  });
+
+  it("syncs live QQ bot_state permissions (recv_msg_setting/allow_proactive_msg/admin_permissions) into capabilityMatrix and allows proactive send on back=reply without leaking desktop chat", async () => {
+    const gateways = new MockPlatformGateways();
+    await gateways.start();
+    closers.push(() => gateways.stop());
+
+    const { client, controller, channels } = await createLiveHarness();
+    const qqBotId = DEFAULT_MOCK_CREDENTIALS.qq.appId;
+    const fullScope = `qq/${qqBotId}/group/grp_full_perm`;
+    const deniedScope = `qq/${qqBotId}/group/grp_denied_proactive`;
+
+    // Connect live QQ transport pointing at our mock gateway
+    const accRes = await client.post("/api/world/accounts", {
+      name: "qq-live-cap-sync",
+      platform: "qq",
+      botId: qqBotId,
+      botLabel: "阿卡林酱",
+      agentId: "agent-default",
+      autoSession: false,
+      enabled: true,
+      credentials: {
+        appId: DEFAULT_MOCK_CREDENTIALS.qq.appId,
+        appSecret: DEFAULT_MOCK_CREDENTIALS.qq.appSecret,
+      },
+      config: {
+        liveTransport: true,
+        apiBaseUrl: gateways.apiBaseUrl("qq"),
+        tokenUrl: `${gateways.apiBaseUrl("qq")}/app/getAppAccessToken`,
+      },
+    });
+    expect(accRes.status).toBe(201);
+
+    // Bind two QQ groups, BOTH keeping back="reply" and on="mention" (safe defaults!)
+    const b1 = await client.post("/api/world/bindings", {
+      name: "qq-full-perm-group",
+      scopeKey: fullScope,
+      sessionId: "sess-main",
+      botId: qqBotId,
+      platform: "qq",
+      chatKind: "group",
+      chatLabel: "5人",
+      on: "mention",
+      back: "reply",
+      retainHistory: true,
+    });
+    expect(b1.status).toBe(201);
+
+    const b2 = await client.post("/api/world/bindings", {
+      name: "qq-denied-proactive-group",
+      scopeKey: deniedScope,
+      sessionId: "sess-secondary",
+      botId: qqBotId,
+      platform: "qq",
+      chatKind: "group",
+      chatLabel: "普通限权群",
+      on: "mention",
+      back: "reply",
+    });
+    expect(b2.status).toBe(201);
+
+    await waitForCondition(
+      () =>
+        controller.getTransportStatus("qq", qqBotId).state === "connected" &&
+        controller.getScopePlatformPermissions(fullScope)?.proactiveSend === true,
+    );
+
+    // 1. Overview capabilityMatrix reflects real Tencent bot_state even though local rules stay on="mention", back="reply"!
+    const overviewRes = await client.get("/api/world/overview");
+    expect(overviewRes.status).toBe(200);
+    const overview = (await overviewRes.json()) as {
+      scopes: Array<{
+        scopeKey: string;
+        platformPermissions?: {
+          observeAll?: boolean;
+          proactiveSend?: boolean;
+          adminPermissions?: Record<string, boolean>;
+        };
+        capabilityMatrix?: Array<{ key: string; status: string; statusLabel: string }>;
+      }>;
+    };
+
+    const fullNode = overview.scopes.find((s) => s.scopeKey === fullScope);
+    expect(fullNode?.platformPermissions?.observeAll).toBe(true);
+    expect(fullNode?.platformPermissions?.proactiveSend).toBe(true);
+    expect(fullNode?.platformPermissions?.adminPermissions?.at_all_members).toBe(true);
+    expect(fullNode?.platformPermissions?.adminPermissions?.recall_others_message).toBe(true);
+
+    const observeCap = fullNode?.capabilityMatrix?.find((c) => c.key === "observe_all");
+    const sendCap = fullNode?.capabilityMatrix?.find((c) => c.key === "send");
+    const atAllCap = fullNode?.capabilityMatrix?.find((c) => c.key === "qq.at_all_members");
+    const recallCap = fullNode?.capabilityMatrix?.find((c) => c.key === "qq.recall_others_message");
+    expect(observeCap?.status).toBe("allowed");
+    expect(observeCap?.statusLabel).toBe("平台已开通");
+    expect(sendCap?.status).toBe("allowed");
+    expect(sendCap?.statusLabel).toBe("可用");
+    expect(atAllCap?.status).toBe("allowed");
+    expect(atAllCap?.statusLabel).toBe("平台已授权");
+    expect(recallCap?.status).toBe("allowed");
+    expect(recallCap?.statusLabel).toBe("平台已授权");
+
+    // 2. Explicit proactive send works on `fullScope` while keeping `back="reply"`!
+    const proactiveOk = await controller.sendProactiveMessage({
+      scopeKey: fullScope,
+      text: "按主人要求主动发进 5 人群的通知",
+      sessionId: "sess-main",
+    });
+    expect(proactiveOk.ok).toBe(true);
+    expect(
+      gateways.outboundSends.some(
+        (s) => s.platform === "qq" && s.path.includes("grp_full_perm") && s.rawText.includes("按主人要求主动发进 5 人群的通知"),
+      ),
+    ).toBe(true);
+
+    // 3. Private desktop chat on `sess-main` MUST NOT leak to QQ group `fullScope`!
+    const sendCountBefore = gateways.outboundSends.length;
+    channels.emitAssistantTurn("sess-main", ["我在电脑上私下问 AI 的内容绝不能发到 QQ 群"]);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(gateways.outboundSends.length).toBe(sendCountBefore);
+
+    // 4. `deniedScope` (allow_proactive_msg=false) rejects proactive send with platform_proactive_denied!
+    await controller.callScopeAction({ scopeKey: deniedScope, action: "qq.group.state" });
+    const proactiveDenied = await controller.sendProactiveMessage({
+      scopeKey: deniedScope,
+      text: "这个群没开平台主动消息权限",
+    });
+    expect(proactiveDenied.ok).toBe(false);
+    expect(proactiveDenied.code).toBe("platform_proactive_denied");
+  });
+
+  it("enforces Round 8 3-tier trusted identity: recent speakers auto-capture, grant -> direct /new & DM /confirm -> revoke immediately denies -> re-grant restores -> persists across restart", async () => {
+    const { client, controller, buildController, worldState, seedSession } = await createLiveHarness();
+    seedSession("sess-grp");
+    seedSession("sess-dm");
+
+    const botId = "1906706705";
+    worldState.upsertAccount({
+      name: "qq-main-bot",
+      platform: "qq",
+      botId,
+      botLabel: "阿卡林酱",
+      agentId: "default_agent",
+      autoSession: false,
+      defaultOn: "mention",
+      defaultBack: "reply",
+      retainHistory: true,
+      enabled: true,
+      config: {},
+    });
+    worldState.upsertBinding({
+      name: "qq-grp-5",
+      scopeKey: `qq/${botId}/group/grp_5`,
+      sessionId: "sess-grp",
+      botId,
+      platform: "qq",
+      chatKind: "group",
+      chatLabel: "5人",
+      on: "mention",
+      back: "reply",
+      retainHistory: true,
+    });
+    worldState.upsertBinding({
+      name: "qq-dm-owner",
+      scopeKey: `qq/${botId}/private/u_owner`,
+      sessionId: "sess-dm",
+      botId,
+      platform: "qq",
+      chatKind: "private",
+      chatLabel: "主人私聊",
+      on: "all",
+      back: "reply",
+    });
+
+    // 1. Ordinary group member speaks -> auto-captured in recentSpeakers, untrusted `/new` cannot rotate directly!
+    await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId,
+      waitForReplyMs: 1_000,
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: {
+          id: "ev-chat-1",
+          group_openid: "grp_5",
+          content: "你好",
+          author: { member_openid: "u_owner", nickname: "Helian Nuits" },
+        },
+      },
+    });
+    const listBefore = (await (await client.get("/api/world/accounts/qq-main-bot/controllers")).json()) as {
+      controllers: Array<{ senderId: string }>;
+      recentSpeakers: Array<{ senderId: string; senderLabel?: string; isTrusted?: boolean }>;
+    };
+    expect(listBefore.controllers).toHaveLength(0);
+    expect(
+      listBefore.recentSpeakers.some(
+        (s) => s.senderId === "u_owner" && s.senderLabel === "Helian Nuits" && !s.isTrusted,
+      ),
+    ).toBe(true);
+
+    // Before grant: `/new` in group does NOT rotate directly (creates pending approval)
+    const beforeGrantNew = (await (
+      await client.post("/api/world/runtime/ingest", {
+        platform: "qq",
+        botId,
+        frame: {
+          t: "GROUP_AT_MESSAGE_CREATE",
+          d: { id: "ev-new-1", group_openid: "grp_5", content: "/new", author: { member_openid: "u_owner" } },
+        },
+      })
+    ).json()) as { outcome: string; approval?: { id: string } };
+    expect(beforeGrantNew.outcome).toBe("approval_requested");
+    const pendingAprId = beforeGrantNew.approval!.id;
+
+    // Group `/confirm` is HARD DENIED even before grant!
+    const grpConfirm = (await (
+      await client.post("/api/world/runtime/ingest", {
+        platform: "qq",
+        botId,
+        frame: {
+          t: "GROUP_AT_MESSAGE_CREATE",
+          d: {
+            id: "ev-cfm-grp",
+            group_openid: "grp_5",
+            content: `/confirm ${pendingAprId}`,
+            author: { member_openid: "u_owner" },
+          },
+        },
+      })
+    ).json()) as { outcome: string; reason: string };
+    expect(grpConfirm.outcome).toBe("denied");
+    expect(grpConfirm.reason).toBe("approval_group_forbidden");
+
+    // 2. Grant `u_owner` as trusted controller via REST API!
+    const grantRes = await client.post("/api/world/accounts/qq-main-bot/controllers", {
+      senderId: "u_owner",
+      label: "Helian Nuits",
+      sourceScopeKey: `qq/${botId}/group/grp_5`,
+      sourceChatLabel: "5人",
+    });
+    expect(grantRes.status).toBe(201);
+
+    // Now trusted `u_owner` confirms pending group approval from private DM with `/confirm` (no explicit id needed!)
+    const dmConfirm = (await (
+      await client.post("/api/world/runtime/ingest", {
+        platform: "qq",
+        botId,
+        frame: {
+          t: "C2C_MESSAGE_CREATE",
+          d: { id: "ev-cfm-dm", content: "/confirm", author: { user_openid: "u_owner" } },
+        },
+      })
+    ).json()) as { outcome: string; approval?: { id: string; status: string } };
+    expect(dmConfirm.outcome).toBe("approval_resolved");
+    expect(dmConfirm.approval?.id).toBe(pendingAprId);
+    expect(dmConfirm.approval?.status).toBe("approved");
+
+    // Trusted `u_owner` can now directly `/new` in group -> rotates immediately!
+    const directNew = (await (
+      await client.post("/api/world/runtime/ingest", {
+        platform: "qq",
+        botId,
+        frame: {
+          t: "GROUP_AT_MESSAGE_CREATE",
+          d: { id: "ev-new-trusted", group_openid: "grp_5", content: "/new", author: { member_openid: "u_owner" } },
+        },
+      })
+    ).json()) as { outcome: string; newSessionId?: string };
+    expect(directNew.outcome).toBe("rotated");
+    expect(directNew.newSessionId).toBeTruthy();
+
+    // 3. Revoke `u_owner` -> IMMEDIATELY takes effect!
+    const revokeRes = await client.delete("/api/world/accounts/qq-main-bot/controllers/u_owner");
+    expect(revokeRes.status).toBe(200);
+    const afterRevokeNew = (await (
+      await client.post("/api/world/runtime/ingest", {
+        platform: "qq",
+        botId,
+        frame: {
+          t: "GROUP_AT_MESSAGE_CREATE",
+          d: { id: "ev-new-revoked", group_openid: "grp_5", content: "/new", author: { member_openid: "u_owner" } },
+        },
+      })
+    ).json()) as { outcome: string };
+    expect(afterRevokeNew.outcome).toBe("approval_requested");
+
+    // 4. Re-grant `u_owner` and verify persistence across controller restart!
+    await client.post("/api/world/accounts/qq-main-bot/controllers", {
+      senderId: "u_owner",
+      label: "Helian Nuits",
+    });
+    await controller.stopAsync();
+
+    const restarted = buildController();
+    closers.push(() => restarted.stopAsync());
+    await restarted.start();
+    expect(restarted.isTrustedController("qq", botId, "u_owner")).toBe(true);
+    expect(
+      restarted.listBotRecentSpeakers("qq", botId).some((s) => s.senderId === "u_owner" && s.isTrusted),
+    ).toBe(true);
+  });
+
+  it("persists Round 9 memberToolPolicy via PATCH /accounts/:name/security and returns honest partial-delivery receipts on cross_group_share approval", async () => {
+    const gateways = new MockPlatformGateways();
+    await gateways.start();
+    closers.push(() => gateways.stop());
+
+    const { client, controller, buildController, seedSession } = await createLiveHarness();
+    seedSession("sess-5");
+    seedSession("sess-4");
+    const qqBotId = DEFAULT_MOCK_CREDENTIALS.qq.appId;
+
+    await client.post("/api/world/accounts", {
+      name: "qq-r9-sec",
+      platform: "qq",
+      botId: qqBotId,
+      botLabel: "阿卡林酱",
+      agentId: "default_agent",
+      enabled: true,
+      credentials: DEFAULT_MOCK_CREDENTIALS.qq,
+      config: {
+        liveTransport: true,
+        apiBaseUrl: gateways.apiBaseUrl("qq"),
+        tokenUrl: `${gateways.apiBaseUrl("qq")}/app/getAppAccessToken`,
+      },
+    });
+    await waitForCondition(() => controller.getTransportStatus("qq", qqBotId).state === "connected");
+
+    // 1. Default memberToolPolicy is `chat_only`, PATCH updates & persists across restart!
+    expect(controller.getMemberToolPolicy("qq", qqBotId)).toBe("chat_only");
+    const patchRes = await client.patch("/api/world/accounts/qq-r9-sec/security", {
+      memberToolPolicy: "workspace_readonly",
+    });
+    expect(patchRes.status).toBe(200);
+    expect(controller.getMemberToolPolicy("qq", qqBotId)).toBe("workspace_readonly");
+
+    // 2. Cross-group share between `grp_alpha` (proactive ok) and `grp_proactive_disabled` (QQ 400 proactive off)
+    await client.post("/api/world/bindings", {
+      name: "qq-grp-5",
+      scopeKey: `qq/${qqBotId}/group/grp_alpha`,
+      sessionId: "sess-5",
+      botId: qqBotId,
+      platform: "qq",
+      chatKind: "group",
+      chatLabel: "5人",
+      on: "mention",
+      back: "reply",
+    });
+    await client.post("/api/world/bindings", {
+      name: "qq-grp-4",
+      scopeKey: `qq/${qqBotId}/group/grp_proactive_disabled`,
+      sessionId: "sess-4",
+      botId: qqBotId,
+      platform: "qq",
+      chatKind: "group",
+      chatLabel: "4人",
+      on: "mention",
+      back: "reply",
+    });
+
+    const { approval } = controller.requestCrossGroupShare(`qq/${qqBotId}/group/grp_alpha`, {
+      targetScopeKey: `qq/${qqBotId}/group/grp_proactive_disabled`,
+      requestedBy: "local_user",
+    });
+    const resolveRes = await client.post(`/api/world/approvals/${approval.id}/resolve`, {
+      decision: "approve",
+      viewVersion: 1,
+      interactionId: "r9_partial_delivery_1",
+    });
+    expect(resolveRes.status).toBe(200);
+    const resolvedBody = (await resolveRes.json()) as {
+      effect?: {
+        applied: boolean;
+        summary: string;
+        deliveryResults?: Array<{ chatLabel: string; delivered: boolean; reason?: string }>;
+      };
+    };
+    expect(resolvedBody.effect?.applied).toBe(true);
+    expect(resolvedBody.effect?.summary).toContain("已通知「5人」");
+    expect(resolvedBody.effect?.summary).toContain("4人");
+    expect(resolvedBody.effect?.summary).toContain("未开启 QQ 群主动发言开关");
+    expect(resolvedBody.effect?.deliveryResults).toHaveLength(2);
+    expect(resolvedBody.effect?.deliveryResults?.find((d) => d.chatLabel === "5人")?.delivered).toBe(true);
+    const grp4Res = resolvedBody.effect?.deliveryResults?.find((d) => d.chatLabel === "4人");
+    expect(grp4Res?.delivered).toBe(false);
+    expect(grp4Res?.reason).toContain("未开启 QQ 群主动发言开关");
+
+    // 3. Restart persists `memberToolPolicy: "workspace_readonly"`
+    await controller.stopAsync();
+    const restarted = buildController();
+    closers.push(() => restarted.stopAsync());
+    await restarted.start();
+    expect(restarted.getMemberToolPolicy("qq", qqBotId)).toBe("workspace_readonly");
+  });
+
+  it("supports Round 13 per_account single session with strict minimum-scope origin reply routing across channels", async () => {
+    const { client, controller, taskCalls, sessions } = await createLiveHarness();
+    const sessionsBefore = sessions.size;
+
+    const saveRes = await client.post("/api/world/accounts", {
+      name: "tg-shared-bot",
+      platform: "telegram",
+      botId: "880011",
+      botLabel: "整号共享助理",
+      agentId: "agent-shared",
+      autoSession: true,
+      sessionGranularity: "per_account",
+      defaultOn: "mention",
+      defaultBack: "reply",
+      enabled: true,
+      config: { selfUsername: "shared_bot" },
+    });
+    expect(saveRes.status).toBe(201);
+
+    // 1. Message from Channel A -> creates ONE shared account session & replies strictly to Channel A
+    const resA = await client.post("/api/world/runtime/ingest", {
+      platform: "telegram",
+      botId: "880011",
+      waitForReplyMs: 3_000,
+      frame: {
+        message: {
+          message_id: 101,
+          chat: { id: -100111, type: "supergroup", title: "渠道 A 群" },
+          from: { id: 5001, is_bot: false, first_name: "Alice" },
+          text: "@shared_bot 渠道A的问题",
+          entities: [{ type: "mention", offset: 0, length: 11 }],
+        },
+      },
+    });
+    const outA = (await resA.json()) as {
+      outcome: string;
+      sessionId: string;
+      scopeKey: string;
+      receipts?: WorldOutboxReceipt[];
+    };
+    expect(outA.outcome).toBe("dispatched");
+    expect(outA.scopeKey).toBe("telegram/880011/group/-100111");
+    expect(sessions.size).toBe(sessionsBefore + 1);
+    const sharedSessionId = outA.sessionId;
+    expect(sessions.get(sharedSessionId)?.title).toContain("整号共享对话");
+    expect(outA.receipts?.[0]?.chatId).toBe("-100111");
+    expect(outA.receipts?.[0]?.replyToMessageId).toBe("101");
+
+    // 2. Message from Channel B -> REUSES the SAME shared session & replies strictly back to Channel B
+    const resB = await client.post("/api/world/runtime/ingest", {
+      platform: "telegram",
+      botId: "880011",
+      waitForReplyMs: 3_000,
+      frame: {
+        message: {
+          message_id: 202,
+          chat: { id: -100222, type: "supergroup", title: "渠道 B 群" },
+          from: { id: 5002, is_bot: false, first_name: "Bob" },
+          text: "@shared_bot 渠道B的问题",
+          entities: [{ type: "mention", offset: 0, length: 11 }],
+        },
+      },
+    });
+    const outB = (await resB.json()) as {
+      outcome: string;
+      sessionId: string;
+      scopeKey: string;
+      receipts?: WorldOutboxReceipt[];
+    };
+    expect(outB.outcome).toBe("dispatched");
+    expect(outB.scopeKey).toBe("telegram/880011/group/-100222");
+    expect(outB.sessionId).toBe(sharedSessionId);
+    expect(sessions.size).toBe(sessionsBefore + 1);
+    expect(outB.receipts?.[0]?.chatId).toBe("-100222");
+    expect(outB.receipts?.[0]?.replyToMessageId).toBe("202");
+
+    // Verify both task inputs carried their exact distinct origin scope
+    expect(taskCalls).toHaveLength(2);
+    const envA = JSON.parse((taskCalls[0]!.input[0]!.payload as { text: string }).text) as {
+      origin: { scope: string; eventId: string };
+    };
+    const envB = JSON.parse((taskCalls[1]!.input[0]!.payload as { text: string }).text) as {
+      origin: { scope: string; eventId: string };
+    };
+    expect(envA.origin.scope).toBe("telegram/880011/group/-100111");
+    expect(envA.origin.eventId).toBe("101");
+    expect(envB.origin.scope).toBe("telegram/880011/group/-100222");
+    expect(envB.origin.eventId).toBe("202");
+
+    // Verify GET /overview exposes sessionGranularity & accountSessionId
+    const ovRes = await client.get("/api/world/overview");
+    const ov = (await ovRes.json()) as WorldOverviewResponse;
+    const bot = ov.bots.find((b) => b.platform === "telegram" && b.botId === "880011");
+    expect(bot?.sessionGranularity).toBe("per_account");
+    expect(bot?.accountSessionId).toBe(sharedSessionId);
+    expect(controller.getOutbox({ scopeKey: "telegram/880011/group/-100111" })).toHaveLength(1);
+    expect(controller.getOutbox({ scopeKey: "telegram/880011/group/-100222" })).toHaveLength(1);
+  });
+
+  it("supports Round 13 unbound direct send (with image/file attachments) & unbound platform actions for online accounts", async () => {
+    const gateways = new MockPlatformGateways();
+    await gateways.start();
+    closers.push(() => gateways.stop());
+
+    const { client, controller } = await createLiveHarness();
+    const tgBotId = "90001";
+
+    await client.post("/api/world/accounts", {
+      name: "tg-unbound-live",
+      platform: "telegram",
+      botId: tgBotId,
+      botLabel: "直发测试机器人",
+      agentId: "default_agent",
+      autoSession: false,
+      enabled: true,
+      credentials: { botToken: DEFAULT_MOCK_CREDENTIALS.telegram.botToken },
+      config: {
+        liveTransport: true,
+        apiBaseUrl: gateways.apiBaseUrl("telegram"),
+        pollIntervalMs: 50,
+      },
+    });
+    await waitForCondition(() => controller.getTransportStatus("telegram", tgBotId).state === "connected");
+
+    // Create temporary image & text files for attachment send
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "world-r13-send-"));
+    closers.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const imgPath = path.join(tmpDir, "preview.png");
+    const docPath = path.join(tmpDir, "report.txt");
+    fs.writeFileSync(imgPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    fs.writeFileSync(docPath, "Round 13 report body", "utf8");
+
+    const unboundScope = `telegram/${tgBotId}/group/-100777888`;
+
+    // 1. Unbound sendProactiveMessage with image + file (and ZERO Session binding!)
+    const sendRes = await client.post("/api/world/runtime/send", {
+      scopeKey: unboundScope,
+      text: "无绑定直发测试",
+      attachments: [
+        { kind: "image", filePath: imgPath },
+        { kind: "file", filePath: docPath },
+      ],
+    });
+    expect(sendRes.status).toBe(200);
+    const sendBody = (await sendRes.json()) as {
+      ok: boolean;
+      receipt?: WorldOutboxReceipt;
+      delivery?: { state: string };
+    };
+    expect(sendBody.ok).toBe(true);
+    expect(sendBody.delivery?.state).toBe("delivered");
+    expect(sendBody.receipt?.transportDelivered).toBe(true);
+    expect(sendBody.receipt?.attachments).toHaveLength(2);
+    expect(gateways.uploadedMedia.some((u) => u.platform === "telegram" && u.fileName === "preview.png")).toBe(true);
+    expect(gateways.uploadedMedia.some((u) => u.platform === "telegram" && u.fileName === "report.txt")).toBe(true);
+
+    // 2. Unbound callScopeAction (`telegram.chat.info` + `telegram.topic.create`) succeeds via active transport!
+    const infoRes = await controller.callScopeAction({
+      scopeKey: unboundScope,
+      action: "telegram.chat.info",
+    });
+    expect(infoRes.ok).toBe(true);
+    expect(infoRes.viaTransport).toBe(true);
+
+    const topicRes = await controller.callScopeAction({
+      scopeKey: unboundScope,
+      action: "telegram.topic.create",
+      args: { name: "无绑定新建话题" },
+    });
+    expect(topicRes.ok).toBe(true);
+    expect(topicRes.viaTransport).toBe(true);
+  });
+
+  it("attaches real multimodal image_url & readable document preview in startTask input records", async () => {
+    const { client, controller, taskCalls } = await createLiveHarness();
+    const scopeKey = "telegram/771234/group/-100555666";
+
+    await client.post("/api/world/bindings", {
+      name: "tg-vision-bind",
+      scopeKey,
+      sessionId: "sess-main",
+      botId: "771234",
+      platform: "telegram",
+      chatKind: "group",
+      chatLabel: "多模态测试群",
+      on: "all",
+      back: "reply",
+    });
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "world-r13-vision-"));
+    closers.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+    const imgPath = path.join(tmpDir, "chart.png");
+    const txtPath = path.join(tmpDir, "notes.md");
+    fs.writeFileSync(imgPath, pngBytes);
+    fs.writeFileSync(txtPath, "# 发布清单\n- 检查数据库迁移\n", "utf8");
+
+    const res = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "771234",
+      scopeKey,
+      waitForReplyMs: 3_000,
+      frame: {
+        message: {
+          message_id: 901,
+          chat: { id: -100555666, type: "supergroup", title: "多模态测试群" },
+          from: { id: 3001, is_bot: false, first_name: "VisionUser" },
+          caption: "帮我看下这张图和文档",
+          photo: [{ file_id: "photo_1" }],
+          document: { file_id: "doc_1", file_name: "notes.md" },
+        },
+      },
+      stagedAttachments: [
+        {
+          kind: "image",
+          label: "chart.png",
+          fileName: "chart.png",
+          mimeType: "image/png",
+          sizeBytes: pngBytes.length,
+          localPath: imgPath,
+        },
+        {
+          kind: "file",
+          label: "notes.md",
+          fileName: "notes.md",
+          mimeType: "text/markdown",
+          sizeBytes: 32,
+          localPath: txtPath,
+        },
+      ],
+    });
+
+    expect(res.outcome).toBe("dispatched");
+    expect(taskCalls).toHaveLength(1);
+    const inputRecords = taskCalls[0]!.input;
+    // Record 0: valid canonical JSON envelope with readable UTF-8 preview of notes.md
+    const envelopePayload = inputRecords[0]!.payload as { type: string; role: string; text: string };
+    expect(envelopePayload.type).toBe("text");
+    const parsedEnv = JSON.parse(envelopePayload.text) as {
+      world: number;
+      text: string;
+      attachments: Array<{ kind: string; content: string; name?: string }>;
+    };
+    expect(parsedEnv.world).toBe(1);
+    expect(parsedEnv.text).toBe("帮我看下这张图和文档");
+    const fileEnv = parsedEnv.attachments.find((a) => a.kind === "file");
+    expect(fileEnv?.content).toContain("检查数据库迁移");
+
+    // Record 1: real multimodal image_url record with base64 data URL!
+    const imageRec = inputRecords.find(
+      (r) => (r.payload as { type?: string }).type === "image_url",
+    );
+    expect(imageRec).toBeDefined();
+    const imgUrl = (imageRec!.payload as { image_url: string }).image_url;
+    expect(imgUrl).toBe(`data:image/png;base64,${pngBytes.toString("base64")}`);
+
+    // Trailing record: canonical `[attached file: ...]` line for file tools
+    const fileLineRec = inputRecords.find(
+      (r) =>
+        (r.payload as { type?: string; text?: string }).type === "text" &&
+        typeof (r.payload as { text?: string }).text === "string" &&
+        (r.payload as { text: string }).text.includes("[attached file:"),
+    );
+    expect(fileLineRec).toBeDefined();
+  });
+
+  it("dispatches native Telegram approval button cards, enforces trusted-controller click auth, resolves idempotently, and edits card in-place", async () => {
+    const gateways = new MockPlatformGateways();
+    await gateways.start();
+    closers.push(() => gateways.stop());
+
+    const { client, controller, worldState, seedSession } = await createLiveHarness();
+    seedSession("sess-tg-grp");
+    const tgBotId = "90001";
+    const ownerId = "55667788";
+    const intruderId = "99990000";
+
+    await client.post("/api/world/accounts", {
+      name: "tg-appr-card",
+      platform: "telegram",
+      botId: tgBotId,
+      botLabel: "审批卡片机器人",
+      agentId: "default_agent",
+      enabled: true,
+      credentials: { botToken: DEFAULT_MOCK_CREDENTIALS.telegram.botToken },
+      config: {
+        liveTransport: true,
+        apiBaseUrl: gateways.apiBaseUrl("telegram"),
+        pollIntervalMs: 50,
+      },
+    });
+    await waitForCondition(() => controller.getTransportStatus("telegram", tgBotId).state === "connected");
+
+    // Grant owner as trusted controller with a Telegram private DM scope
+    const ownerDmScope = `telegram/${tgBotId}/private/${ownerId}`;
+    await client.post("/api/world/accounts/tg-appr-card/controllers", {
+      senderId: ownerId,
+      label: "Owner",
+      sourceScopeKey: ownerDmScope,
+      sourceChatLabel: "主人私聊",
+    });
+
+    const grpScope = `telegram/${tgBotId}/group/-100888999`;
+    await client.post("/api/world/bindings", {
+      name: "tg-card-grp",
+      scopeKey: grpScope,
+      sessionId: "sess-tg-grp",
+      botId: tgBotId,
+      platform: "telegram",
+      chatKind: "group",
+      chatLabel: "核心研发群",
+      on: "mention",
+      back: "reply",
+    });
+
+    // 1. Create approval & explicitly dispatch native card via POST /api/world/approvals/:id/card
+    const { approval } = controller.requestGroupReopenApproval(grpScope, {
+      reason: "切换新任务上下文",
+      requestedBy: "member_a",
+    });
+    const cardRes = await client.post(`/api/world/approvals/${approval.id}/card`, {
+      targetScopeKey: ownerDmScope,
+    });
+    expect(cardRes.status).toBe(200);
+    const cardBody = (await cardRes.json()) as {
+      ok: boolean;
+      dispatched: boolean;
+      messageId?: string;
+    };
+    expect(cardBody.ok).toBe(true);
+    expect(cardBody.dispatched).toBe(true);
+    expect(cardBody.messageId).toBeTruthy();
+
+    // Verify Telegram sendMessage payload included real inline_keyboard buttons with world_appr: callback_data
+    const sentWithButtons = gateways.outboundSends.find((s) => {
+      const rm = (s.body as Record<string, unknown> | undefined)?.reply_markup as
+        | { inline_keyboard?: Array<Array<{ text: string; callback_data: string }>> }
+        | undefined;
+      return Boolean(rm?.inline_keyboard?.length);
+    });
+    expect(sentWithButtons).toBeDefined();
+    const keyboard = (
+      (sentWithButtons!.body as Record<string, unknown>).reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+      }
+    ).inline_keyboard;
+    expect(keyboard[0]![0]!.callback_data).toBe(`world_appr:approve:${approval.id}:v1`);
+    expect(keyboard[0]![1]!.callback_data).toBe(`world_appr:reject:${approval.id}:v1`);
+    expect(keyboard[0]![0]!.callback_data.length).toBeLessThanOrEqual(64);
+
+    // 2. Untrusted user clicking Telegram button -> DENIED, approval stays pending!
+    const deniedClick = await controller.ingestFrame({
+      platform: "telegram",
+      botId: tgBotId,
+      frame: {
+        callback_query: {
+          id: "cb_intruder_1",
+          from: { id: Number(intruderId), first_name: "Stranger" },
+          message: {
+            message_id: Number(cardBody.messageId),
+            chat: { id: Number(ownerId), type: "private" },
+          },
+          data: `world_appr:approve:${approval.id}:v1`,
+        },
+      },
+    });
+    expect(deniedClick.outcome).toBe("denied");
+    expect(deniedClick.reason).toContain("权限不足");
+    expect(worldState.findApproval(approval.id)?.status).toBe("pending");
+
+    // 3. Trusted controller clicking Approve -> RESOLVED + idempotent replay + in-place editMessageText!
+    const okClick = await controller.ingestFrame({
+      platform: "telegram",
+      botId: tgBotId,
+      frame: {
+        callback_query: {
+          id: "cb_owner_1",
+          from: { id: Number(ownerId), first_name: "Owner" },
+          message: {
+            message_id: Number(cardBody.messageId),
+            chat: { id: Number(ownerId), type: "private" },
+          },
+          data: `world_appr:approve:${approval.id}:v1`,
+        },
+      },
+    });
+    expect(okClick.outcome).toBe("approval_resolved");
+    expect(okClick.approval?.status).toBe("approved");
+    expect(okClick.effect?.applied).toBe(true);
+    const rotatedSession = okClick.effect?.newSessionId;
+    expect(rotatedSession).toBeTruthy();
+
+    // Idempotent replay with same callback_query id -> duplicate, zero second side effect
+    const replayClick = await controller.ingestFrame({
+      platform: "telegram",
+      botId: tgBotId,
+      frame: {
+        callback_query: {
+          id: "cb_owner_1",
+          from: { id: Number(ownerId), first_name: "Owner" },
+          message: {
+            message_id: Number(cardBody.messageId),
+            chat: { id: Number(ownerId), type: "private" },
+          },
+          data: `world_appr:approve:${approval.id}:v1`,
+        },
+      },
+    });
+    expect(replayClick.outcome).toBe("duplicate");
+    expect(replayClick.duplicate).toBe(true);
+
+    // Verify original card was edited in-place with ✅ 已批准 and empty inline_keyboard
+    const editAction = gateways.actions.find(
+      (a) =>
+        a.platform === "telegram" &&
+        a.action === "telegram.message.edit" &&
+        String((a.body as Record<string, unknown> | undefined)?.message_id) === String(cardBody.messageId),
+    );
+    expect(editAction).toBeDefined();
+    const editBody = editAction!.body as {
+      text?: string;
+      reply_markup?: { inline_keyboard?: unknown[] };
+    };
+    expect(editBody.text).toContain("✅ 已批准");
+    expect(editBody.reply_markup?.inline_keyboard).toEqual([]);
+  });
+
+  it("normalizes GitHub Issue/PR comment frames and resolves repo/issue & repo/pr scope keys", async () => {
+    const { client, taskCalls } = await createLiveHarness();
+    const prScope = "github/123456/repo/octocat/penguin/pr/42";
+
+    await client.post("/api/world/bindings", {
+      name: "gh-pr-42",
+      scopeKey: prScope,
+      sessionId: "sess-main",
+      botId: "123456",
+      platform: "github",
+      chatKind: "group",
+      chatLabel: "octocat/penguin",
+      topicLabel: "#42 Fix auth flow",
+      on: "mention",
+      back: "reply",
+    });
+
+    const ingestRes = await client.post("/api/world/runtime/ingest", {
+      platform: "github",
+      botId: "123456",
+      waitForReplyMs: 3_000,
+      frame: {
+        owner: "octocat",
+        repo: "penguin",
+        number: 42,
+        isPullRequest: true,
+        issueTitle: "Fix auth flow",
+        commentId: 900123,
+        authorLogin: "octo-dev",
+        authorId: 778899,
+        body: "@penguin-bot 请帮我审查这个 PR 的安全边界",
+        mentioned: true,
+        url: "https://github.com/octocat/penguin/pull/42#issuecomment-900123",
+      },
+    });
+    expect(ingestRes.status).toBe(200);
+    const out = (await ingestRes.json()) as {
+      outcome: string;
+      scopeKey: string;
+      eventId: string;
+    };
+    expect(out.outcome).toBe("dispatched");
+    expect(out.scopeKey).toBe(prScope);
+    expect(out.eventId).toBe("900123");
+    expect(taskCalls).toHaveLength(1);
+    const env = JSON.parse((taskCalls[0]!.input[0]!.payload as { text: string }).text) as {
+      origin: { platform: string; scope: string; chatLabel: string; topicLabel?: string };
+      senderLabel?: string;
+    };
+    expect(env.origin.platform).toBe("github");
+    expect(env.origin.scope).toBe(prScope);
+    expect(env.origin.chatLabel).toBe("octocat/penguin");
+    expect(env.origin.topicLabel).toBe("#42 Fix auth flow");
+    expect(env.senderLabel).toBe("octo-dev");
+  });
+});

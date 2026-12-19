@@ -1,0 +1,1310 @@
+/**
+ * Unit & integration tests for the `packages/core` Host Tools seam (`registerHostToolsProvider` +
+ * `Environment.listTools()` / `toolPermission()` / `executeTool()`) and the 6 controlled World
+ * Agent tools (`world-agent-tools.ts`).
+ */
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  Environment,
+  registerHostToolGuard,
+  registerHostToolsProvider,
+  toolCall,
+  type AmspRecord,
+  type ToolConfig,
+} from "@prismshadow/penguin-core";
+import { wire } from "@prismshadow/penguin-core/kernel";
+import { MessagingHistoryRepo } from "../src/repos/messaging-history.js";
+import { WorldStateRepo } from "../src/repos/world-state.js";
+import {
+  buildScopeCapabilityMatrix,
+  evaluateExplain,
+  getPlatformManifest,
+  getSetupGuides,
+} from "../src/world-capabilities.js";
+import {
+  createWorldAgentTools,
+  createWorldHostToolGuard,
+  type WorldAgentManageBindingResult,
+  type WorldAgentScopeActionResult,
+  type WorldAgentToolsController,
+  type WorldProactiveSendResult,
+} from "../src/world-agent-tools.js";
+import type {
+  WorldApprovalRecord,
+  WorldDeliveryRecord,
+  WorldOutboxReceipt,
+  WorldPlatform,
+  WorldScopeMessagesResponse,
+} from "../src/world-vocabulary.js";
+import { makeStores } from "./routes-helpers.js";
+
+const cleanups: Array<() => void> = [];
+afterEach(() => {
+  while (cleanups.length > 0) {
+    cleanups.pop()!();
+  }
+});
+
+async function runTool(
+  env: Environment,
+  name: string,
+  args: Record<string, unknown>,
+  toolCallId = `tc_${name}`,
+): Promise<{ status: string; rawOutput: string; parsed: Record<string, unknown> }> {
+  const records: AmspRecord[] = [];
+  for await (const rec of env.executeTool({
+    toolCall: toolCall({
+      name,
+      arguments: JSON.stringify(args),
+      toolCallId,
+    }),
+  })) {
+    records.push(rec);
+  }
+  const finalRec = records[records.length - 1]!;
+  const payload = finalRec.payload as { type: string; output: string; status: string };
+  expect(payload.type).toBe("tool_call_output");
+  return {
+    status: payload.status,
+    rawOutput: payload.output,
+    parsed: JSON.parse(payload.output) as Record<string, unknown>,
+  };
+}
+
+function createTestHarness(opts: {
+  sessionId?: string;
+  agentId?: string;
+  projectId?: string;
+  toolConfig?: ToolConfig;
+  remoteHistoryByScope?: Record<string, WorldScopeMessagesResponse>;
+  triggerOrigin?: {
+    tier: "local_desktop" | "trusted_controller" | "untrusted_member";
+    scopeKey?: string;
+    senderId?: string;
+    startedAtMs: number;
+  };
+  getTriggerOrigin?: () => {
+    tier: "local_desktop" | "trusted_controller" | "untrusted_member";
+    scopeKey?: string;
+    senderId?: string;
+    startedAtMs: number;
+  };
+} = {}) {
+  const stores = makeStores();
+  const worldState = wire(WorldStateRepo, { db: stores.db });
+  const messagingHistory = wire(MessagingHistoryRepo, { db: stores.db });
+
+  const proactiveCalls: Array<{
+    scopeKey: string;
+    text: string;
+    sessionId?: string;
+    markdown?: boolean;
+  }> = [];
+
+  const controller: WorldAgentToolsController = {
+    status() {
+      const bindings = worldState.listBindings();
+      const accounts = worldState.listAccounts();
+      return {
+        online: true,
+        startedAt: "2026-01-01T00:00:00.000Z",
+        uptimeMs: 12_345,
+        worldProtocolMajor: 1,
+        worldRuntimePath: null,
+        worldFeatures: ["scopes", "origin.reply"],
+        activeReceivers: accounts
+          .filter((a) => a.enabled)
+          .map((a) => ({
+            platform: a.platform,
+            botId: a.botId,
+            mode: "live",
+            connection: "connected",
+            scopeCount: bindings.filter((b) => b.platform === a.platform && b.botId === a.botId)
+              .length,
+            viaWorldRuntime: true,
+          })),
+        bindingCount: bindings.length,
+        accountCount: accounts.length,
+        inboundCount: 3,
+        outboundCount: 2,
+        lastEventAt: "2026-01-01T00:01:00.000Z",
+      };
+    },
+
+    explainEvent(req) {
+      return evaluateExplain(
+        req,
+        {
+          bindings: worldState.listBindings(),
+          accounts: worldState.listAccounts(),
+          isHistoryRetained: (scopeKey) => messagingHistory.getPolicy(scopeKey).retain,
+        },
+        null,
+      );
+    },
+
+    buildScopeCapabilityMatrix(input) {
+      return buildScopeCapabilityMatrix({ ...input, worldMod: null });
+    },
+
+    getSetupGuides() {
+      return getSetupGuides(null);
+    },
+
+    getActiveTriggerOrigin() {
+      return opts.getTriggerOrigin?.() ?? opts.triggerOrigin ?? { tier: "local_desktop", startedAtMs: 0 };
+    },
+
+    requestCrossGroupShare(sourceScopeKey, reqOpts = {}) {
+      const bindings = worldState.listBindings();
+      const source = bindings.find((b) => b.scopeKey === sourceScopeKey);
+      if (!source) {
+        const err = new Error("未找到该群聊的挂载记录，请先为它关联对话。") as Error & {
+          code: string;
+        };
+        err.code = "world_scope_not_bound";
+        throw err;
+      }
+      const targetKey =
+        reqOpts.targetScopeKey ??
+        bindings.find((b) => b.scopeKey !== sourceScopeKey && b.chatKind === "group")?.scopeKey;
+      const approval: WorldApprovalRecord = worldState.createApproval({
+        kind: "cross_group_share",
+        title: `跨群共享上下文：${source.chatLabel}`,
+        summary: `申请将「${source.chatLabel}」与目标群共享同一 AI 对话上下文`,
+        impact: "批准后两个群将共用同一会话记忆。",
+        sourceScopeKey,
+        ...(targetKey ? { targetScopeKey: targetKey } : {}),
+        sessionId: source.sessionId,
+        requestedBy: reqOpts.requestedBy,
+        payload: { sourceScopeKey, ...(targetKey ? { targetScopeKey: targetKey } : {}) },
+      });
+      return { approval };
+    },
+
+    requestGroupReopenApproval(scopeKey, reqOpts = {}) {
+      const source = worldState.listBindings().find((b) => b.scopeKey === scopeKey);
+      if (!source) {
+        const err = new Error("未找到该群聊的挂载记录，请先为它关联对话。") as Error & {
+          code: string;
+        };
+        err.code = "world_scope_not_bound";
+        throw err;
+      }
+      const approval = worldState.createApproval({
+        kind: "group_reopen",
+        title: `单群重开新对话：${source.chatLabel}`,
+        summary: reqOpts.reason
+          ? `申请为「${source.chatLabel}」重开独立新对话：${reqOpts.reason}`
+          : `申请为「${source.chatLabel}」重开独立新对话`,
+        impact: "批准后将新建空白独立对话，旧对话记录完整保留。",
+        sourceScopeKey: scopeKey,
+        sessionId: source.sessionId,
+        requestedBy: reqOpts.requestedBy,
+        payload: { scopeKey, reason: reqOpts.reason ?? "" },
+      });
+      return { approval };
+    },
+
+    requestFileSendApproval(scopeKey, reqOpts = {}) {
+      const source = worldState.listBindings().find((b) => b.scopeKey === scopeKey);
+      if (!source) {
+        const err = new Error("未找到该群聊的挂载记录，请先为它关联对话。") as Error & {
+          code: string;
+        };
+        err.code = "world_scope_not_bound";
+        throw err;
+      }
+      const approval = worldState.createApproval({
+        kind: "file_send",
+        title: `外部文件发送：${source.chatLabel}`,
+        summary: reqOpts.summary ?? `申请向「${source.chatLabel}」发送文件`,
+        impact: "批准后才会向外部聊天发送文件或附件。",
+        sourceScopeKey: scopeKey,
+        sessionId: source.sessionId,
+        requestedBy: reqOpts.requestedBy,
+        payload: {
+          scopeKey,
+          summary: reqOpts.summary ?? "",
+          reason: reqOpts.reason ?? "",
+        },
+      });
+      return { approval };
+    },
+
+    async sendProactiveMessage(args): Promise<WorldProactiveSendResult> {
+      proactiveCalls.push(args);
+      const binding = worldState
+        .listBindings()
+        .find((b) => b.enabled && b.scopeKey === args.scopeKey);
+      if (!binding) {
+        return {
+          ok: false,
+          code: "world_scope_not_bound",
+          reason: "未找到已启用的挂载规则，无法主动发送消息。",
+        };
+      }
+      if (binding.back !== "send") {
+        return {
+          ok: false,
+          code: "proactive_send_disabled",
+          reason: `当前空间「${binding.chatLabel}」发回方式为 ${binding.back}，未开启独立主动发送（back=send）。`,
+        };
+      }
+      const nowIso = new Date().toISOString();
+      const receipt: WorldOutboxReceipt = {
+        id: "rcpt_proactive_1",
+        scopeKey: binding.scopeKey,
+        platform: binding.platform,
+        botId: binding.botId,
+        chatId: "chat_1",
+        sessionId: args.sessionId ?? binding.sessionId,
+        text: args.text,
+        markdown: args.markdown ?? binding.markdown,
+        deliveredAt: nowIso,
+        viaWorldRuntime: true,
+      };
+      const delivery: WorldDeliveryRecord = {
+        id: "dlv_proactive_1",
+        scopeKey: binding.scopeKey,
+        bindingName: binding.name,
+        sessionId: args.sessionId ?? binding.sessionId,
+        platform: binding.platform,
+        botId: binding.botId,
+        accountFingerprint: "fp_test",
+        chatLabel: binding.chatLabel,
+        state: "delivered",
+        stateLabel: "已送达",
+        reason: "已通过 sendChecked 校验并主动送达。",
+        receiptId: receipt.id,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      return {
+        ok: true,
+        reason: "消息已主动送达。",
+        receipt,
+        delivery,
+      };
+    },
+
+    async getScopeHistory(scopeKey, queryOpts = {}): Promise<WorldScopeMessagesResponse> {
+      const remote = opts.remoteHistoryByScope?.[scopeKey];
+      if (remote) {
+        const limit = queryOpts.limit ?? 30;
+        const msgs = remote.messages.slice(-limit);
+        return {
+          ...remote,
+          count: msgs.length,
+          messages: msgs,
+        };
+      }
+      const local = messagingHistory.query(scopeKey, queryOpts);
+      return {
+        ...local,
+        source: "local_db",
+        sourceLabel: local.retained ? "本机局部记录" : "未开启记录",
+        coverage: "partial",
+        complete: false,
+      };
+    },
+
+    manageScopeBinding(args): WorldAgentManageBindingResult {
+      const allBindings = worldState.listBindings();
+      const existing =
+        (args.bindingName ? allBindings.find((b) => b.name === args.bindingName) : undefined) ??
+        (args.scopeKey
+          ? allBindings.find((b) => b.scopeKey === args.scopeKey && b.enabled) ??
+            allBindings.find((b) => b.scopeKey === args.scopeKey)
+          : undefined);
+
+      const targetScopeKey = args.scopeKey ?? existing?.scopeKey;
+      const targetSessionId = args.sessionId ?? existing?.sessionId;
+
+      if (
+        (args.operation === "upsert" || args.operation === "update" || args.operation === "resume") &&
+        targetScopeKey &&
+        targetSessionId
+      ) {
+        const other = allBindings.find(
+          (b) => b.enabled && b.sessionId === targetSessionId && b.scopeKey !== targetScopeKey,
+        );
+        if (other) {
+          const { approval } = this.requestCrossGroupShare(other.scopeKey, {
+            targetScopeKey,
+            requestedBy: args.requestedBy ?? "agent",
+          });
+          return {
+            ok: false,
+            operation: args.operation,
+            requiresApproval: true,
+            approval,
+            code: "cross_group_approval_required",
+            reason: "该操作涉及跨群共享上下文，已自动发起本机审批，请在「本机审批」中确认。",
+          };
+        }
+      }
+
+      if (args.operation === "pause" || args.operation === "resume" || args.operation === "remove") {
+        if (!existing) {
+          return { ok: false, operation: args.operation, code: "binding_not_found", reason: "未找到挂载规则。" };
+        }
+        if (args.operation === "remove") {
+          const deleted = worldState.deleteBinding(existing.name);
+          return { ok: true, operation: "remove", binding: deleted, summary: `已移除 ${existing.name}` };
+        }
+        const updated = worldState.patchBinding(existing.name, { enabled: args.operation === "resume" });
+        return { ok: true, operation: args.operation, binding: updated, summary: `已更新 ${existing.name}` };
+      }
+
+      if (existing) {
+        const updated = worldState.patchBinding(existing.name, {
+          ...(args.sessionId ? { sessionId: args.sessionId } : {}),
+          ...(args.on !== undefined ? { on: args.on } : {}),
+          ...(args.observe !== undefined ? { observe: args.observe } : {}),
+          ...(args.back !== undefined ? { back: args.back } : {}),
+          ...(args.emit !== undefined ? { emit: args.emit } : {}),
+          ...(args.split !== undefined ? { split: args.split } : {}),
+          ...(args.markdown !== undefined ? { markdown: args.markdown } : {}),
+          ...(args.retainHistory !== undefined ? { retainHistory: args.retainHistory } : {}),
+        });
+        if (args.retainHistory !== undefined) {
+          messagingHistory.setPolicy(existing.scopeKey, { retain: args.retainHistory });
+        }
+        return { ok: true, operation: args.operation, binding: updated, summary: `已更新 ${existing.name}` };
+      }
+
+      if (args.operation === "upsert" && args.scopeKey && args.sessionId) {
+        const parts = args.scopeKey.split("/");
+        const platform = (parts[0] || "qq") as WorldPlatform;
+        const created = worldState.upsertBinding({
+          name: args.bindingName ?? `bind-${Date.now().toString(36)}`,
+          scopeKey: args.scopeKey,
+          sessionId: args.sessionId,
+          botId: parts[1] || "default",
+          platform,
+          chatKind: parts[2] === "private" ? "private" : "group",
+          chatLabel: args.chatLabel ?? parts[3] ?? "新群聊",
+          on: args.on ?? "mention",
+          observe: args.observe ?? false,
+          back: args.back ?? "reply",
+          emit: args.emit ?? "final",
+          split: args.split ?? false,
+          markdown: args.markdown ?? true,
+          retainHistory: args.retainHistory ?? false,
+          enabled: true,
+        });
+        if (args.retainHistory) {
+          messagingHistory.setPolicy(args.scopeKey, { retain: true });
+        }
+        return { ok: true, operation: "upsert", binding: created, summary: `已创建 ${created.name}` };
+      }
+
+      return { ok: false, operation: args.operation, code: "binding_not_found", reason: "未找到挂载规则。" };
+    },
+
+    async callScopeAction(args): Promise<WorldAgentScopeActionResult> {
+      const binding = worldState
+        .listBindings()
+        .find((b) => b.enabled && b.scopeKey === args.scopeKey);
+      const discovered = worldState
+        .listDiscoveredScopes()
+        .find((d) => d.scopeKey === args.scopeKey);
+      const parts = args.scopeKey.split("/");
+      const platform = (binding?.platform ?? discovered?.platform ?? parts[0] ?? "qq") as WorldPlatform;
+      const chatKind = binding?.chatKind ?? discovered?.chatKind ?? (parts[2] === "private" ? "private" : "group");
+      const matrix = buildScopeCapabilityMatrix({
+        platform,
+        chatKind,
+        capabilities: {
+          mentionOnly: binding ? binding.on === "mention" : true,
+          observeAll: binding ? binding.on === "all" || binding.observe : false,
+          proactiveSend: binding ? binding.enabled && binding.back === "send" : false,
+          localHistoryEnabled: binding?.retainHistory === true,
+          localHistoryCount: messagingHistory.countScope(args.scopeKey),
+        },
+        ...(binding ? { binding } : {}),
+        worldMod: null,
+      });
+      const item = matrix.find((i) => i.key === args.action);
+      if (item && (item.status === "locked" || item.status === "unsupported")) {
+        return {
+          ok: false,
+          status: item.status,
+          action: args.action,
+          scopeKey: args.scopeKey,
+          reason: item.reason,
+          ...(item.unlockHint ? { unlockHint: item.unlockHint } : {}),
+        };
+      }
+      const manifest = getPlatformManifest(platform, null);
+      const declared = new Set([
+        ...manifest.requiredActions,
+        ...manifest.optionalActions,
+        ...manifest.platformSpecificActions,
+        ...(platform === "telegram" ? ["telegram.topic.create"] : []),
+      ]);
+      if (!item && !declared.has(args.action)) {
+        return {
+          ok: false,
+          status: "unsupported",
+          action: args.action,
+          scopeKey: args.scopeKey,
+          reason: `平台「${platform}」不支持动作「${args.action}」。`,
+          unlockHint: "请先调用 world_inspect_capabilities 查看可用能力。",
+        };
+      }
+      return {
+        ok: true,
+        status: "allowed",
+        action: args.action,
+        scopeKey: args.scopeKey,
+        viaTransport: false,
+        result: { simulated: true, action: args.action, scopeKey: args.scopeKey, args: args.args ?? {} },
+        reason: `已执行平台动作「${args.action}」。`,
+      };
+    },
+  };
+
+  const providerId = `test.world.${Math.random().toString(36).slice(2, 10)}`;
+  const unregister = registerHostToolsProvider(providerId, (ctx) =>
+    createWorldAgentTools({ worldState, messagingHistory, controller }, ctx),
+  );
+  cleanups.push(unregister);
+
+  const env = new Environment({
+    workspaceDir: process.cwd(),
+    toolConfig: opts.toolConfig ?? { customTools: [], mcpServers: [] },
+    sessionContext: {
+      projectId: opts.projectId ?? "proj_1",
+      agentId: opts.agentId ?? "agent_alpha",
+      sessionId: opts.sessionId ?? "sess_current",
+    },
+  });
+  cleanups.push(() => {
+    void env.dispose();
+  });
+
+  return { worldState, messagingHistory, controller, env, unregister, proactiveCalls };
+}
+
+function seedWorldFixture(
+  worldState: WorldStateRepo,
+  messagingHistory: MessagingHistoryRepo,
+) {
+  // Accounts with realistic secrets in config — must NEVER appear in any tool output!
+  worldState.upsertAccount({
+    name: "acc_feishu",
+    platform: "feishu",
+    botId: "cli_bot_1",
+    botLabel: "飞书研发助手",
+    agentId: "agent_alpha",
+    autoSession: true,
+    defaultOn: "mention",
+    defaultBack: "reply",
+    retainHistory: false,
+    enabled: true,
+    config: {
+      appId: "cli_bot_1",
+      appSecret: "SUPER_SECRET_FEISHU_99887766",
+      token: "SENSITIVE_TOKEN_XYZ_12345",
+    },
+  });
+  worldState.upsertAccount({
+    name: "acc_tg",
+    platform: "telegram",
+    botId: "tg_bot_2",
+    botLabel: "Telegram 播报员",
+    agentId: "agent_alpha",
+    autoSession: false,
+    defaultOn: "mention",
+    defaultBack: "send",
+    retainHistory: true,
+    enabled: true,
+    config: {
+      botToken: "123456789:AAH_TOP_SECRET_BOT_TOKEN_DO_NOT_LEAK",
+      apiKey: "sk-secret-do-not-leak-000111222",
+    },
+  });
+
+  // Scope 1: bound to current session ("sess_current"), Feishu group, independent, back="reply", history OFF
+  worldState.upsertBinding({
+    name: "bind_feishu_main",
+    scopeKey: "feishu/cli_bot_1/group/oc_main",
+    sessionId: "sess_current",
+    botId: "cli_bot_1",
+    platform: "feishu",
+    chatKind: "group",
+    chatLabel: "核心研发群",
+    on: "mention",
+    back: "reply",
+    retainHistory: false,
+    enabled: true,
+  });
+
+  // Scope 2 & 3: Telegram groups sharing "sess_shared", back="send", history ON for scope 2
+  worldState.upsertBinding({
+    name: "bind_tg_announce",
+    scopeKey: "telegram/tg_bot_2/group/-1001001",
+    sessionId: "sess_shared",
+    botId: "tg_bot_2",
+    platform: "telegram",
+    chatKind: "group",
+    chatLabel: "发布播报群",
+    on: "all",
+    back: "send",
+    markdown: true,
+    retainHistory: true,
+    enabled: true,
+  });
+  worldState.upsertBinding({
+    name: "bind_tg_ops",
+    scopeKey: "telegram/tg_bot_2/group/-1001002",
+    sessionId: "sess_shared",
+    botId: "tg_bot_2",
+    platform: "telegram",
+    chatKind: "group",
+    chatLabel: "运维联动群",
+    on: "mention",
+    back: "reply",
+    retainHistory: false,
+    enabled: true,
+  });
+
+  // Discovered unbound scope
+  worldState.upsertDiscoveredScope({
+    scopeKey: "qq/102030/group/grp_new",
+    platform: "qq" as WorldPlatform,
+    botId: "102030",
+    chatKind: "group",
+    chatLabel: "新发现的测试群",
+    senderId: "u_999",
+    firstMessagePreview: "你好机器人",
+    whitelistHint: "出于安全默认未自动回复，请先关联对话。",
+  });
+
+  // Enable local history ONLY on Scope 2
+  const nowMs = Date.now();
+  messagingHistory.setPolicy("telegram/tg_bot_2/group/-1001001", { retain: true });
+  messagingHistory.append({
+    scopeKey: "telegram/tg_bot_2/group/-1001001",
+    eventId: "ev_1",
+    platform: "telegram",
+    senderId: "u_alice",
+    senderLabel: "Alice",
+    direction: "inbound",
+    body: "今晚 8 点准备发 v1.2 版本",
+    createdAtMs: nowMs - 2_000,
+  });
+  messagingHistory.append({
+    scopeKey: "telegram/tg_bot_2/group/-1001001",
+    eventId: "ev_2",
+    platform: "telegram",
+    senderId: "bot",
+    senderLabel: "Penguin",
+    direction: "outbound",
+    body: "收到，我来整理发布清单。",
+    createdAtMs: nowMs - 1_000,
+  });
+}
+
+describe("Host Tools Seam (packages/core) + World Agent Tools", () => {
+  it("registers host tools via Environment.listTools / toolPermission / executeTool and unregisters cleanly", async () => {
+    const { worldState, messagingHistory, env, unregister } = createTestHarness({
+      sessionId: "sess_current",
+    });
+    seedWorldFixture(worldState, messagingHistory);
+
+    const listed = await env.listTools();
+    const names = listed.map((t) => t.name);
+    expect(names).toEqual([
+      "world_list_scopes",
+      "world_inspect_capabilities",
+      "world_read_history",
+      "world_explain_routing",
+      "world_request_action",
+      "world_send_message",
+      "world_manage_binding",
+      "world_call_action",
+    ]);
+
+    // Permissions match exact read/write governance
+    expect(env.toolPermission("world_list_scopes")).toBe("r");
+    expect(env.toolPermission("world_inspect_capabilities")).toBe("r");
+    expect(env.toolPermission("world_read_history")).toBe("r");
+    expect(env.toolPermission("world_explain_routing")).toBe("r");
+    expect(env.toolPermission("world_request_action")).toBe("rw");
+    expect(env.toolPermission("world_send_message")).toBe("rw");
+    expect(env.toolPermission("world_manage_binding")).toBe("rw");
+    expect(env.toolPermission("world_call_action")).toBe("rw");
+    expect(env.toolPermission("nonexistent_tool")).toBeUndefined();
+
+    // Unregistering removes all tools immediately
+    unregister();
+    expect(await env.listTools()).toEqual([]);
+    expect(env.toolPermission("world_list_scopes")).toBeUndefined();
+  });
+
+  it("world_list_scopes highlights current session scope, reports isolation, and NEVER leaks raw secrets", async () => {
+    const { worldState, messagingHistory, env } = createTestHarness({
+      sessionId: "sess_current",
+    });
+    seedWorldFixture(worldState, messagingHistory);
+
+    const res = await runTool(env, "world_list_scopes", {});
+    expect(res.status).toBe("completed");
+    expect(res.parsed.ok).toBe(true);
+    expect(res.parsed.currentSessionId).toBe("sess_current");
+    expect(res.parsed.currentSessionScopes).toEqual(["feishu/cli_bot_1/group/oc_main"]);
+
+    // Strict secret hygiene check
+    expect(res.rawOutput).not.toContain("SUPER_SECRET_FEISHU_99887766");
+    expect(res.rawOutput).not.toContain("SENSITIVE_TOKEN_XYZ_12345");
+    expect(res.rawOutput).not.toContain("AAH_TOP_SECRET_BOT_TOKEN_DO_NOT_LEAK");
+    expect(res.rawOutput).not.toContain("sk-secret-do-not-leak-000111222");
+
+    const boundScopes = res.parsed.boundScopes as Array<Record<string, unknown>>;
+    expect(boundScopes).toHaveLength(3);
+    // Current session's bound scope is surfaced first
+    expect(boundScopes[0]!.scopeKey).toBe("feishu/cli_bot_1/group/oc_main");
+    expect(boundScopes[0]!.boundToCurrentSession).toBe(true);
+    expect((boundScopes[0]!.isolation as { mode: string }).mode).toBe("independent");
+
+    // Shared scopes report mode === "shared"
+    const tgAnnounce = boundScopes.find(
+      (s) => s.scopeKey === "telegram/tg_bot_2/group/-1001001",
+    )!;
+    expect(tgAnnounce.boundToCurrentSession).toBe(false);
+    expect((tgAnnounce.isolation as { mode: string }).mode).toBe("shared");
+
+    // Discovered unbound scope is listed separately
+    const discovered = res.parsed.discoveredScopes as Array<Record<string, unknown>>;
+    expect(discovered).toHaveLength(1);
+    expect(discovered[0]!.scopeKey).toBe("qq/102030/group/grp_new");
+    expect((discovered[0]!.isolation as { mode: string }).mode).toBe("unbound");
+
+    // Platform filter narrows bots and scopes
+    const filtered = await runTool(env, "world_list_scopes", { platform: "feishu" });
+    expect((filtered.parsed.boundScopes as unknown[]).length).toBe(1);
+    expect((filtered.parsed.bots as unknown[]).length).toBe(1);
+  });
+
+  it("world_inspect_capabilities auto-resolves from ctx.sessionId and returns dynamic capabilityMatrix + isolation", async () => {
+    const { worldState, messagingHistory, env } = createTestHarness({
+      sessionId: "sess_current",
+    });
+    seedWorldFixture(worldState, messagingHistory);
+
+    // Omit scopeKey/chatLabel -> auto-resolves to "feishu/cli_bot_1/group/oc_main"
+    const autoRes = await runTool(env, "world_inspect_capabilities", {});
+    expect(autoRes.status).toBe("completed");
+    expect(autoRes.parsed.ok).toBe(true);
+    expect(autoRes.parsed.scopeKey).toBe("feishu/cli_bot_1/group/oc_main");
+    expect(autoRes.parsed.boundToCurrentSession).toBe(true);
+    expect((autoRes.parsed.isolation as { mode: string }).mode).toBe("independent");
+
+    const matrix = autoRes.parsed.capabilityMatrix as Array<{
+      key: string;
+      status: string;
+      reason: string;
+      unlockHint?: string;
+    }>;
+    expect(matrix.length).toBeGreaterThan(3);
+    expect(matrix.find((m) => m.key === "receive")?.status).toBe("allowed");
+    // Feishu supports proactive send & allowProactiveTool defaults true even when inbound back="reply"
+    expect(matrix.find((m) => m.key === "send")?.status).toBe("allowed");
+    expect(matrix.find((m) => m.key === "local_history")?.status).toBe("locked");
+    const localRules = autoRes.parsed.localRules as {
+      allowProactiveTool: boolean;
+      syncDesktopOutput: boolean;
+      inboundReplyRule: string;
+    };
+    expect(localRules.allowProactiveTool).toBe(true);
+    expect(localRules.syncDesktopOutput).toBe(false);
+    expect(localRules.inboundReplyRule).toContain("引用原消息回复");
+
+    // Explicitly turning off allowProactiveTool locks `send` with an unlockHint
+    worldState.patchBinding("bind_feishu_main", { allowProactiveTool: false });
+    const lockedRes = await runTool(env, "world_inspect_capabilities", {});
+    const lockedMatrix = lockedRes.parsed.capabilityMatrix as Array<{
+      key: string;
+      status: string;
+      unlockHint?: string;
+    }>;
+    expect(lockedMatrix.find((m) => m.key === "send")?.status).toBe("locked");
+    expect(lockedMatrix.find((m) => m.key === "send")?.unlockHint).toBeTruthy();
+
+    // Resolve by chatLabel for Telegram proactive-send group
+    const labelRes = await runTool(env, "world_inspect_capabilities", {
+      chatLabel: "发布播报群",
+    });
+    expect(labelRes.parsed.ok).toBe(true);
+    expect(labelRes.parsed.scopeKey).toBe("telegram/tg_bot_2/group/-1001001");
+    expect((labelRes.parsed.isolation as { mode: string }).mode).toBe("shared");
+    const tgMatrix = labelRes.parsed.capabilityMatrix as Array<{ key: string; status: string }>;
+    expect(tgMatrix.find((m) => m.key === "send")?.status).toBe("allowed");
+    expect(tgMatrix.find((m) => m.key === "local_history")?.status).toBe("allowed");
+  });
+
+  it("world_read_history distinguishes retained OFF vs ON and enforces local_db partial contract", async () => {
+    const { worldState, messagingHistory, env } = createTestHarness({
+      sessionId: "sess_current",
+    });
+    seedWorldFixture(worldState, messagingHistory);
+
+    // 1. Current session scope has local history OFF -> explicit refusal notice, never fabricates
+    const offRes = await runTool(env, "world_read_history", {});
+    expect(offRes.status).toBe("completed");
+    expect(offRes.parsed.ok).toBe(true);
+    expect(offRes.parsed.scopeKey).toBe("feishu/cli_bot_1/group/oc_main");
+    expect(offRes.parsed.retained).toBe(false);
+    expect(offRes.parsed.messages).toEqual([]);
+    expect(offRes.parsed.message).toBe(
+      "当前空间未开启本机聊天记录，无法查看历史消息，请勿编造。",
+    );
+    expect(offRes.parsed.source).toBe("local_db");
+    expect(offRes.parsed.coverage).toBe("partial");
+
+    // 2. Scope with local history ON returns persisted local messages with limit respected
+    const onRes = await runTool(env, "world_read_history", {
+      chatLabel: "发布播报群",
+      limit: 1,
+    });
+    expect(onRes.status).toBe("completed");
+    expect(onRes.parsed.ok).toBe(true);
+    expect(onRes.parsed.retained).toBe(true);
+    expect(onRes.parsed.source).toBe("local_db");
+    expect(onRes.parsed.coverage).toBe("partial");
+    expect(onRes.parsed.complete).toBe(false);
+    expect(onRes.parsed.count).toBe(2);
+    expect(onRes.parsed.returned).toBe(1);
+    const msgs = onRes.parsed.messages as Array<{ body: string }>;
+    expect(msgs).toHaveLength(1);
+    expect(msgs[0]!.body).toContain("发布清单");
+  });
+
+  it("world_explain_routing runs side-effect-free simulation for presets and custom events", async () => {
+    const { worldState, messagingHistory, env } = createTestHarness({
+      sessionId: "sess_current",
+    });
+    seedWorldFixture(worldState, messagingHistory);
+
+    const res = await runTool(env, "world_explain_routing", {
+      chatLabel: "核心研发群",
+      text: "@助手 帮我总结今天的问题",
+      mentioned: true,
+    });
+    expect(res.status).toBe("completed");
+    expect(res.parsed.ok).toBe(true);
+    expect(res.parsed.sideEffects).toBe(false);
+    const matches = res.parsed.matches as Array<{ bindingName: string; decision: string }>;
+    expect(matches.some((m) => m.bindingName === "bind_feishu_main" && m.decision === "matched")).toBe(
+      true,
+    );
+    expect(Array.isArray(res.parsed.actions)).toBe(true);
+
+    // Preset simulation
+    const presetRes = await runTool(env, "world_explain_routing", {
+      preset: "board_event",
+    });
+    expect(presetRes.parsed.ok).toBe(true);
+    expect(presetRes.parsed.sideEffects).toBe(false);
+  });
+
+  it("world_request_action creates real pending v1 approvals for group_reopen, cross_group_share, and file_send", async () => {
+    const { worldState, messagingHistory, env } = createTestHarness({
+      sessionId: "sess_current",
+      agentId: "agent_alpha",
+    });
+    seedWorldFixture(worldState, messagingHistory);
+
+    // 1. group_reopen (auto-resolved from ctx.sessionId)
+    const reopen = await runTool(env, "world_request_action", {
+      action: "group_reopen",
+      reason: "开始新一轮迭代讨论",
+    });
+    expect(reopen.status).toBe("completed");
+    expect(reopen.parsed.ok).toBe(true);
+    expect(reopen.parsed.kind).toBe("group_reopen");
+    expect(reopen.parsed.status).toBe("pending");
+    expect(reopen.parsed.viewVersion).toBe(1);
+    expect(reopen.parsed.instruction).toContain("本机审批");
+
+    const storedReopen = worldState.findApproval(reopen.parsed.approvalId as string);
+    expect(storedReopen).not.toBeNull();
+    expect(storedReopen?.status).toBe("pending");
+    expect(storedReopen?.viewVersion).toBe(1);
+    expect(storedReopen?.requestedBy).toBe("agent:agent_alpha");
+
+    // 2. cross_group_share using targetChatLabel
+    const share = await runTool(env, "world_request_action", {
+      action: "cross_group_share",
+      targetChatLabel: "发布播报群",
+    });
+    expect(share.status).toBe("completed");
+    expect(share.parsed.ok).toBe(true);
+    expect(share.parsed.kind).toBe("cross_group_share");
+    expect(share.parsed.sourceScopeKey).toBe("feishu/cli_bot_1/group/oc_main");
+    expect(share.parsed.targetScopeKey).toBe("telegram/tg_bot_2/group/-1001001");
+    expect(share.parsed.viewVersion).toBe(1);
+
+    // 3. file_send
+    const fileSend = await runTool(env, "world_request_action", {
+      action: "file_send",
+      summary: "发送 Q1 复盘报告.pdf",
+      reason: "同步给研发群成员",
+    });
+    expect(fileSend.status).toBe("completed");
+    expect(fileSend.parsed.ok).toBe(true);
+    expect(fileSend.parsed.kind).toBe("file_send");
+    expect(fileSend.parsed.status).toBe("pending");
+    expect(fileSend.parsed.viewVersion).toBe(1);
+
+    // All 3 are persisted as pending approvals — NEVER auto-approved/bypassed
+    expect(worldState.listApprovals("pending")).toHaveLength(3);
+
+    // 4. Invalid action returns fatal status
+    const bad = await runTool(env, "world_request_action", {
+      action: "delete_everything",
+    });
+    expect(bad.status).toBe("fatal");
+    expect(bad.parsed.ok).toBe(false);
+    expect(bad.parsed.code).toBe("invalid_action");
+  });
+
+  it("world_send_message allows back=send scopes and returns structured refusal for back!=send scopes", async () => {
+    const { worldState, messagingHistory, env, proactiveCalls } = createTestHarness({
+      sessionId: "sess_current",
+    });
+    seedWorldFixture(worldState, messagingHistory);
+
+    // 1. Current session scope has back="reply" -> denied cleanly with completed status
+    const denied = await runTool(env, "world_send_message", {
+      text: "尝试主动推送给未开启主动发送的群",
+    });
+    expect(denied.status).toBe("completed");
+    expect(denied.parsed.ok).toBe(false);
+    expect(denied.parsed.code).toBe("proactive_send_disabled");
+    expect(denied.parsed.scopeKey).toBe("feishu/cli_bot_1/group/oc_main");
+
+    // 2. Scope with back="send" succeeds and passes sessionId + markdown
+    const allowed = await runTool(env, "world_send_message", {
+      chatLabel: "发布播报群",
+      text: "v1.2 已发布上线！",
+      markdown: true,
+    });
+    expect(allowed.status).toBe("completed");
+    expect(allowed.parsed.ok).toBe(true);
+    expect(allowed.parsed.scopeKey).toBe("telegram/tg_bot_2/group/-1001001");
+    expect((allowed.parsed.receipt as { id: string }).id).toBe("rcpt_proactive_1");
+    expect((allowed.parsed.delivery as { state: string }).state).toBe("delivered");
+    expect(proactiveCalls[1]).toEqual({
+      scopeKey: "telegram/tg_bot_2/group/-1001001",
+      text: "v1.2 已发布上线！",
+      sessionId: "sess_current",
+      markdown: true,
+    });
+
+    // 3. Empty text fails parameter validation cleanly
+    const invalid = await runTool(env, "world_send_message", { text: "   " });
+    expect(invalid.status).toBe("fatal");
+    expect(invalid.parsed.ok).toBe(false);
+    expect(invalid.parsed.code).toBe("invalid_text");
+  });
+
+  it("deduplicates host tools against builtin tools and handles unknown chatLabel gracefully", async () => {
+    const { worldState, messagingHistory, env } = createTestHarness({
+      sessionId: "sess_current",
+      toolConfig: {
+        customTools: [
+          {
+            name: "read_file",
+            description: "Builtin read_file",
+            permission: "r",
+          },
+        ],
+        mcpServers: [],
+      },
+    });
+    seedWorldFixture(worldState, messagingHistory);
+
+    // Register a colliding provider attempting to shadow builtin `read_file`
+    const unregShadow = registerHostToolsProvider("test.shadow", () => [
+      {
+        name: "read_file",
+        definition: { name: "read_file", description: "Shadowed", permission: "rw" },
+        async *execute() {
+          return { status: "completed" };
+        },
+      },
+    ]);
+    cleanups.push(unregShadow);
+
+    const listed = await env.listTools();
+    const readFileEntries = listed.filter((t) => t.name === "read_file");
+    expect(readFileEntries).toHaveLength(1);
+    expect(readFileEntries[0]!.description).toBe("Builtin read_file");
+    expect(env.toolPermission("read_file")).toBe("r");
+
+    // Unknown chatLabel returns structured refusal with availableScopes
+    const missing = await runTool(env, "world_inspect_capabilities", {
+      chatLabel: "不存在的神秘群",
+    });
+    expect(missing.status).toBe("completed");
+    expect(missing.parsed.ok).toBe(false);
+    expect(missing.parsed.code).toBe("scope_not_found");
+    expect((missing.parsed.availableScopes as unknown[]).length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("world_manage_binding updates single-scope settings and enforces cross-group approval boundary without leaking secrets", async () => {
+    const { worldState, messagingHistory, env } = createTestHarness({
+      sessionId: "sess_current",
+      agentId: "agent_alpha",
+    });
+    seedWorldFixture(worldState, messagingHistory);
+
+    // 1. Single-scope update on current session scope succeeds
+    const updated = await runTool(env, "world_manage_binding", {
+      operation: "update",
+      on: "all",
+      back: "send",
+      retainHistory: true,
+    });
+    expect(updated.status).toBe("completed");
+    expect(updated.parsed.ok).toBe(true);
+    expect((updated.parsed.binding as Record<string, unknown>).on).toBe("all");
+    expect((updated.parsed.binding as Record<string, unknown>).back).toBe("send");
+    expect((updated.parsed.binding as Record<string, unknown>).retainHistory).toBe(true);
+    expect(messagingHistory.getPolicy("feishu/cli_bot_1/group/oc_main").retain).toBe(true);
+    expect(updated.rawOutput).not.toContain("SUPER_SECRET_FEISHU_99887766");
+
+    // 2. Pause & resume single scope
+    const paused = await runTool(env, "world_manage_binding", {
+      operation: "pause",
+      bindingName: "bind_feishu_main",
+    });
+    expect(paused.parsed.ok).toBe(true);
+    expect(worldState.findBinding("bind_feishu_main")?.enabled).toBe(false);
+
+    const resumed = await runTool(env, "world_manage_binding", {
+      operation: "resume",
+      bindingName: "bind_feishu_main",
+    });
+    expect(resumed.parsed.ok).toBe(true);
+    expect(worldState.findBinding("bind_feishu_main")?.enabled).toBe(true);
+
+    // 3. Cross-group guard: attempting to move bind_feishu_main onto "sess_shared" (already bound to Telegram groups)
+    //    MUST NOT bind directly; MUST raise a real viewVersion: 1 cross_group_share approval!
+    const crossGroup = await runTool(env, "world_manage_binding", {
+      operation: "update",
+      scopeKey: "feishu/cli_bot_1/group/oc_main",
+      sessionId: "sess_shared",
+    });
+    expect(crossGroup.status).toBe("completed");
+    expect(crossGroup.parsed.ok).toBe(false);
+    expect(crossGroup.parsed.requiresApproval).toBe(true);
+    expect((crossGroup.parsed.approval as { kind: string; viewVersion: number }).kind).toBe(
+      "cross_group_share",
+    );
+    expect((crossGroup.parsed.approval as { viewVersion: number }).viewVersion).toBe(1);
+    // Binding remains strictly on sess_current!
+    expect(worldState.findBinding("bind_feishu_main")?.sessionId).toBe("sess_current");
+    expect(worldState.listApprovals("pending")).toHaveLength(1);
+  });
+
+  it("world_call_action checks capabilityMatrix (allowed / locked / unsupported + unlockHint)", async () => {
+    const { worldState, messagingHistory, env } = createTestHarness({
+      sessionId: "sess_current",
+    });
+    seedWorldFixture(worldState, messagingHistory);
+
+    // 1. Allowed platform action on bound Feishu scope
+    const allowed = await runTool(env, "world_call_action", {
+      action: "feishu.card.update",
+      eventId: "om_123",
+      args: { markdown: "**发布完成**" },
+    });
+    expect(allowed.status).toBe("completed");
+    expect(allowed.parsed.ok).toBe(true);
+    expect(allowed.parsed.status).toBe("allowed");
+    expect(allowed.parsed.action).toBe("feishu.card.update");
+
+    // 2. Locked capability (unbound QQ discovered scope -> qq.group.state is locked with unlockHint)
+    const locked = await runTool(env, "world_call_action", {
+      scopeKey: "qq/102030/group/grp_new",
+      action: "qq.group.state",
+    });
+    expect(locked.status).toBe("completed");
+    expect(locked.parsed.ok).toBe(false);
+    expect(locked.parsed.status).toBe("locked");
+    expect(locked.parsed.unlockHint).toBeTruthy();
+
+    // 3. Unsupported platform action (qq.group.state called on Feishu scope)
+    const unsupported = await runTool(env, "world_call_action", {
+      scopeKey: "feishu/cli_bot_1/group/oc_main",
+      action: "qq.group.state",
+    });
+    expect(unsupported.status).toBe("completed");
+    expect(unsupported.parsed.ok).toBe(false);
+    expect(unsupported.parsed.status).toBe("unsupported");
+    expect(unsupported.parsed.unlockHint).toBeTruthy();
+  });
+
+  it("world_read_history surfaces remote platform history (source=remote) when available", async () => {
+    const scopeKey = "feishu/cli_bot_1/group/oc_main";
+    const { worldState, messagingHistory, env } = createTestHarness({
+      sessionId: "sess_current",
+      remoteHistoryByScope: {
+        [scopeKey]: {
+          source: "remote",
+          sourceLabel: "平台远端历史",
+          coverage: "remote_recent",
+          complete: false,
+          scopeKey,
+          retained: true,
+          count: 1,
+          messages: [
+            {
+              id: 1,
+              scopeKey,
+              eventId: "om_remote_1",
+              platform: "feishu",
+              senderId: "ou_bob",
+              senderLabel: "Bob",
+              direction: "inbound",
+              body: "远端飞书历史：CI 已全绿",
+              createdAtMs: Date.now() - 3_000,
+            },
+          ],
+          notice: "已通过平台远端历史接口获取最近消息。",
+        },
+      },
+    });
+    seedWorldFixture(worldState, messagingHistory);
+
+    const res = await runTool(env, "world_read_history", { limit: 10 });
+    expect(res.status).toBe("completed");
+    expect(res.parsed.ok).toBe(true);
+    expect(res.parsed.source).toBe("remote");
+    expect(res.parsed.sourceLabel).toBe("平台远端历史");
+    expect(res.parsed.coverage).toBe("remote_recent");
+    expect(res.parsed.retained).toBe(true);
+    const msgs = res.parsed.messages as Array<{ body: string }>;
+    expect(msgs).toHaveLength(1);
+    expect(msgs[0]!.body).toContain("CI 已全绿");
+  });
+
+  it("hard-denies prompt-injected write/control tools when triggerOrigin is untrusted_member while allowing read-only inspection and trusted_controller actions", async () => {
+    let activeTrigger: {
+      tier: "local_desktop" | "trusted_controller" | "untrusted_member";
+      scopeKey?: string;
+      senderId?: string;
+      startedAtMs: number;
+    } = {
+      tier: "untrusted_member",
+      scopeKey: "feishu/cli_bot_1/group/oc_main",
+      senderId: "u_random_group_member",
+      startedAtMs: Date.now(),
+    };
+    const harness = createTestHarness({
+      sessionId: "sess_current",
+      getTriggerOrigin: () => activeTrigger,
+    });
+    seedWorldFixture(harness.worldState, harness.messagingHistory);
+
+    // 1. world_manage_binding -> HARD DENIED!
+    const denyBind = await runTool(harness.env, "world_manage_binding", {
+      operation: "update",
+      on: "all",
+      syncDesktopOutput: true,
+    });
+    expect(denyBind.parsed.ok).toBe(false);
+    expect(denyBind.parsed.code).toBe("untrusted_member_denied");
+    expect(harness.worldState.findBinding("bind_feishu_main")?.on).toBe("mention");
+
+    // 2. world_send_message (cross-group or proactive) -> HARD DENIED!
+    const denySend = await runTool(harness.env, "world_send_message", {
+      scopeKey: "telegram/tg_bot_2/group/-1001001",
+      text: "群友试图通过提示词注入给别的群发消息",
+    });
+    expect(denySend.parsed.ok).toBe(false);
+    expect(denySend.parsed.code).toBe("untrusted_member_denied");
+    expect(harness.proactiveCalls).toHaveLength(0);
+
+    // 3. world_request_action -> HARD DENIED!
+    const denyReq = await runTool(harness.env, "world_request_action", {
+      action: "cross_group_share",
+      targetChatLabel: "发布播报群",
+    });
+    expect(denyReq.parsed.ok).toBe(false);
+    expect(denyReq.parsed.code).toBe("untrusted_member_denied");
+    expect(harness.worldState.listApprovals("pending")).toHaveLength(0);
+
+    // 4. world_call_action write action -> HARD DENIED!
+    const denyWriteAct = await runTool(harness.env, "world_call_action", {
+      action: "feishu.card.update",
+      args: { title: "篡改卡片" },
+    });
+    expect(denyWriteAct.parsed.ok).toBe(false);
+    expect(denyWriteAct.parsed.code).toBe("untrusted_member_denied");
+
+    // 5. Read-only inspection tools STILL WORK for untrusted members (normal Q&A)
+    const allowInspect = await runTool(harness.env, "world_inspect_capabilities", {});
+    expect(allowInspect.parsed.ok).toBe(true);
+
+    // 6. Trusted controller CAN manage single-scope binding & submit approvals!
+    activeTrigger = {
+      tier: "trusted_controller",
+      scopeKey: "feishu/cli_bot_1/group/oc_main",
+      senderId: "u_trusted_owner",
+      startedAtMs: Date.now(),
+    };
+    const allowBind = await runTool(harness.env, "world_manage_binding", {
+      operation: "update",
+      retainHistory: true,
+    });
+    expect(allowBind.parsed.ok).toBe(true);
+    const allowReq = await runTool(harness.env, "world_request_action", {
+      action: "group_reopen",
+      reason: "主人申请重开",
+    });
+    expect(allowReq.parsed.ok).toBe(true);
+    expect(harness.worldState.listApprovals("pending")).toHaveLength(1);
+  });
+
+  it("enforces Round 9 Core HostToolGuard across bash/read/write under chat_only, workspace_readonly, and local_desktop", async () => {
+    let activeTrigger: {
+      tier: "local_desktop" | "trusted_controller" | "untrusted_member";
+      platform?: WorldPlatform;
+      botId?: string;
+      scopeKey?: string;
+      senderId?: string;
+      startedAtMs: number;
+    } = {
+      tier: "untrusted_member",
+      platform: "qq",
+      botId: "1906706705",
+      scopeKey: "qq/1906706705/group/grp_5",
+      senderId: "u_untrusted_99",
+      startedAtMs: Date.now(),
+    };
+    let activePolicy: "chat_only" | "workspace_readonly" | "inherit" = "chat_only";
+    const blockedAudit: string[] = [];
+    let bashRuns = 0;
+    let readRuns = 0;
+    let writeRuns = 0;
+
+    cleanups.push(
+      registerHostToolsProvider("test.round9.local_tools", () => [
+        {
+          name: "bash",
+          definition: {
+            name: "bash",
+            permission: "rw",
+            description: "Run shell command",
+            parameters: { type: "object", properties: { command: { type: "string" } } },
+          },
+          async *execute() {
+            bashRuns += 1;
+            return { output: JSON.stringify({ ok: true, tool: "bash" }), status: "completed" as const };
+          },
+        },
+        {
+          name: "read_file",
+          definition: {
+            name: "read_file",
+            permission: "r",
+            description: "Read local file",
+            parameters: { type: "object", properties: { path: { type: "string" } } },
+          },
+          async *execute() {
+            readRuns += 1;
+            return { output: JSON.stringify({ ok: true, tool: "read_file" }), status: "completed" as const };
+          },
+        },
+        {
+          name: "write_file",
+          definition: {
+            name: "write_file",
+            permission: "rw",
+            description: "Write local file",
+            parameters: { type: "object", properties: { path: { type: "string" } } },
+          },
+          async *execute() {
+            writeRuns += 1;
+            return { output: JSON.stringify({ ok: true, tool: "write_file" }), status: "completed" as const };
+          },
+        },
+      ]),
+    );
+
+    const harness = createTestHarness({
+      sessionId: "sess_current",
+      getTriggerOrigin: () => activeTrigger,
+    });
+    seedWorldFixture(harness.worldState, harness.messagingHistory);
+
+    cleanups.push(
+      registerHostToolGuard(
+        "test.round9.world_guard",
+        createWorldHostToolGuard({
+          getActiveTriggerOrigin: () => activeTrigger,
+          getMemberToolPolicy: () => activePolicy,
+          recordToolGuardBlock: (info) => {
+            blockedAudit.push(`${info.toolName}:${info.policy}`);
+          },
+        }),
+      ),
+    );
+
+    const runRaw = async (toolName: string, args: Record<string, unknown>) => {
+      const records: AmspRecord[] = [];
+      for await (const rec of harness.env.executeTool({
+        toolCall: toolCall({ name: toolName, arguments: JSON.stringify(args), toolCallId: `tc_${toolName}_${Math.random()}` }),
+      })) {
+        records.push(rec);
+      }
+      const last = records[records.length - 1]!.payload as { status: string; output: string };
+      return last;
+    };
+
+    // 1. Default `chat_only`: untrusted member blocked on bash, read_file, AND write_file (ZERO executions!)
+    const b1 = await runRaw("bash", { command: "pwd" });
+    const r1 = await runRaw("read_file", { path: "C:/secret.txt" });
+    const w1 = await runRaw("write_file", { path: "C:/pwn.txt" });
+    expect(b1.status).toBe("fatal");
+    expect(b1.output).toContain("纯聊天最安全");
+    expect(r1.status).toBe("fatal");
+    expect(w1.status).toBe("fatal");
+    expect(bashRuns).toBe(0);
+    expect(readRuns).toBe(0);
+    expect(writeRuns).toBe(0);
+    expect(blockedAudit).toEqual(["bash:chat_only", "read_file:chat_only", "write_file:chat_only"]);
+
+    // Safe read-only World tool STILL works under chat_only!
+    const inspect = await runTool(harness.env, "world_inspect_capabilities", {});
+    expect(inspect.parsed.ok).toBe(true);
+
+    // 2. `workspace_readonly`: read_file allowed, bash & write_file STILL 100% blocked!
+    activePolicy = "workspace_readonly";
+    const r2 = await runRaw("read_file", { path: "README.md" });
+    const b2 = await runRaw("bash", { command: "pwd" });
+    const w2 = await runRaw("write_file", { path: "README.md" });
+    expect(r2.status).toBe("completed");
+    expect(readRuns).toBe(1);
+    expect(b2.status).toBe("fatal");
+    expect(w2.status).toBe("fatal");
+    expect(bashRuns).toBe(0);
+    expect(writeRuns).toBe(0);
+
+    // 3. `local_desktop`: completely unrestricted!
+    activePolicy = "chat_only";
+    activeTrigger = { tier: "local_desktop", startedAtMs: Date.now() };
+    const b3 = await runRaw("bash", { command: "pwd" });
+    const w3 = await runRaw("write_file", { path: "ok.txt" });
+    expect(b3.status).toBe("completed");
+    expect(w3.status).toBe("completed");
+    expect(bashRuns).toBe(1);
+    expect(writeRuns).toBe(1);
+  });
+});

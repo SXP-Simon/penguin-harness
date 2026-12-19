@@ -1,0 +1,2329 @@
+/**
+ * `penguin world [args...]` — dual-mode World CLI.
+ *
+ * 1. **Standalone proxy mode** (default when neither `--server` nor `PENGUIN_SERVER_URL` is set):
+ *    100% transparent thin proxy to the standalone `world-im/src/cli.mjs` entrypoint, forwarding
+ *    all arguments verbatim (`--help`, `demo --json`, `ls`, `binding`, `hook`, etc.) without
+ *    bundling or coupling `world-im`.
+ *
+ * 2. **Live Penguin Server sync mode** (when `--server <url>` or `PENGUIN_SERVER_URL` is set):
+ *    Talks directly to the running Penguin Server's `/api/world/...` HTTP API so CLI queries and
+ *    binding changes synchronize immediately with the live Web UI and runtime.
+ */
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import { createRequire } from "node:module";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import type { Command } from "commander";
+import { Bind, Component } from "@prismshadow/penguin-core/kernel";
+import type {
+  CliCommandCode,
+  CliCommandContext,
+  CliCommandProgram,
+  CliCommandStream,
+} from "@prismshadow/penguin-core/cli";
+import type { CliMessages } from "../messages/index.js";
+
+/** The node the host located for a key, typed with this package's commander. */
+const node = (command: CliCommandProgram): Command => command as Command;
+
+export interface ResolveWorldCliOptions {
+  env?: NodeJS.ProcessEnv;
+  cwd?: string;
+  moduleDir?: string;
+}
+
+export interface WorldCliIo {
+  stdout: Pick<CliCommandStream, "write">;
+  stderr: Pick<CliCommandStream, "write">;
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+  cliPath?: string | null;
+  fetchImpl?: typeof fetch;
+}
+
+type WorldPlatform = "qq" | "feishu" | "telegram" | "discord" | "wechat" | "github";
+type WorldChatKind = "group" | "private";
+type WorldOnMode = "off" | "mention" | "all";
+type WorldBackMode = "off" | "reply" | "send";
+type WorldEmitMode = "final" | "each";
+
+interface WorldRuntimeReceiverInfo {
+  platform: string;
+  botId: string;
+  mode?: string;
+  connection?: string;
+  scopeCount?: number;
+  viaWorldRuntime?: boolean;
+  transportMode?: string;
+  transportState?: string;
+  reconnectAttempts?: number;
+  identityLabel?: string;
+  lastError?: string;
+}
+
+interface WorldRuntimeStatus {
+  online: boolean;
+  startedAt: string | null;
+  uptimeMs: number;
+  worldProtocolMajor: number | null;
+  worldRuntimePath: string | null;
+  worldFeatures?: string[];
+  activeReceivers?: WorldRuntimeReceiverInfo[];
+  bindingCount: number;
+  accountCount: number;
+  inboundCount: number;
+  outboundCount: number;
+  lastEventAt: string | null;
+}
+
+type WorldMemberToolPolicy = "chat_only" | "workspace_readonly" | "inherit";
+
+interface WorldTrustedControllerRecord {
+  senderId: string;
+  label?: string;
+  sourceScopeKey?: string;
+  sourceChatLabel?: string;
+  grantedAt?: string;
+}
+
+interface WorldRecentSpeakerRecord {
+  senderId: string;
+  senderLabel?: string;
+  platform: string;
+  botId: string;
+  scopeKey: string;
+  chatLabel: string;
+  messageCount: number;
+  lastSeenAt: string;
+  isTrusted?: boolean;
+}
+
+interface WorldBotInfo {
+  botId: string;
+  accountName?: string;
+  platform: string;
+  platformLabel?: string;
+  label: string;
+  state: string;
+  statusLabel?: string;
+  hint?: string;
+  autoSession?: boolean;
+  agentId?: string;
+  scopeCount: number;
+  transportMode?: string;
+  transportState?: string;
+  transportLabel?: string;
+  identityLabel?: string;
+  lastTransportError?: string;
+  memberToolPolicy?: WorldMemberToolPolicy;
+  controllers?: WorldTrustedControllerRecord[];
+  recentSpeakers?: WorldRecentSpeakerRecord[];
+}
+
+interface WorldScopeCapabilityItem {
+  key: string;
+  label: string;
+  category?: string;
+  status: "allowed" | "locked" | "unsupported";
+  statusLabel?: string;
+  reason: string;
+  unlockHint?: string;
+  ttlMs?: number;
+}
+
+interface WorldCompatibilityResult {
+  status: "compatible" | "degraded" | "incompatible";
+  code: string;
+  reason: string;
+  warnings?: string[];
+}
+
+interface WorldScopeNode {
+  scopeKey: string;
+  botId: string;
+  platform: string;
+  platformLabel?: string;
+  chatKind: string;
+  chatLabel: string;
+  topicLabel?: string;
+  statusLabel?: string;
+  hint?: string;
+  capabilities?: {
+    mentionOnly?: boolean;
+    observeAll?: boolean;
+    proactiveSend?: boolean;
+    localHistoryEnabled?: boolean;
+    localHistoryCount?: number;
+  };
+  boundSessionIds?: string[];
+  bindingNames?: string[];
+  compatibility?: WorldCompatibilityResult;
+  discovered?: boolean;
+  capabilityMatrix?: WorldScopeCapabilityItem[];
+  isolation?: {
+    mode: string;
+    label: string;
+    summary?: string;
+  };
+}
+
+interface WorldBindingRecord {
+  name: string;
+  scopeKey: string;
+  sessionId: string;
+  botId: string;
+  platform: string;
+  chatKind: string;
+  chatLabel: string;
+  topicLabel?: string;
+  on: string;
+  observe: boolean;
+  back: string;
+  emit: string;
+  split: boolean;
+  markdown: boolean;
+  retainHistory: boolean;
+  allowProactiveTool?: boolean;
+  syncDesktopOutput?: boolean;
+  enabled: boolean;
+  compatibility?: WorldCompatibilityResult;
+}
+
+interface WorldAccountRecord {
+  name: string;
+  platform: string;
+  botId: string;
+  botLabel: string;
+  agentId: string;
+  enabled: boolean;
+  config?: Record<string, unknown>;
+}
+
+interface WorldApprovalDeliveryResult {
+  scopeKey: string;
+  chatLabel: string;
+  delivered: boolean;
+  reason?: string;
+  receiptId?: string;
+}
+
+interface WorldApprovalRecord {
+  id: string;
+  kind: string;
+  kindLabel?: string;
+  status: "pending" | "approved" | "rejected";
+  title: string;
+  summary: string;
+  impact?: string;
+  sourceScopeKey?: string;
+  targetScopeKey?: string;
+  sessionId?: string;
+  requestedBy?: string;
+  viewVersion?: number;
+  createdAt?: string;
+  resolvedAt?: string;
+  resolvedBy?: string;
+  resolutionNote?: string;
+}
+
+interface WorldOverviewResponse {
+  bots?: WorldBotInfo[];
+  scopes?: WorldScopeNode[];
+  bindings?: WorldBindingRecord[];
+  accounts?: WorldAccountRecord[];
+  approvals?: WorldApprovalRecord[];
+}
+
+interface WorldHistoryAttachment {
+  kind: string;
+  label?: string;
+  fileName?: string;
+  text?: string;
+}
+
+interface WorldHistoryMessage {
+  id: number;
+  scopeKey: string;
+  eventId: string;
+  platform: string;
+  senderId: string;
+  senderLabel?: string;
+  direction: "inbound" | "outbound";
+  body: string;
+  attachments?: WorldHistoryAttachment[];
+  createdAtMs: number;
+}
+
+interface WorldScopeMessagesResponse {
+  source: "remote" | "local_db" | "none";
+  sourceLabel?: string;
+  coverage?: string;
+  complete?: boolean;
+  scopeKey: string;
+  retained: boolean;
+  count: number;
+  messages: WorldHistoryMessage[];
+  notice?: string;
+}
+
+interface WorldExplainResponse {
+  sideEffects?: boolean;
+  eventSummary?: {
+    type?: string;
+    version?: number;
+    kind?: string;
+    mentioned?: boolean;
+    hasParts?: boolean;
+    partsCount?: number;
+    platform?: string;
+    scopeKey?: string;
+    textPreview?: string;
+  };
+  matches?: Array<{
+    bindingName: string;
+    sessionId?: string;
+    decision: "matched" | "skipped" | "incompatible";
+    code: string;
+    reason: string;
+  }>;
+  actions?: Array<{
+    name: string;
+    available: boolean;
+    reason: string;
+    ttlMs?: number;
+  }>;
+}
+
+const VALID_PLATFORMS = new Set<string>(["qq", "feishu", "telegram", "discord", "wechat", "github"]);
+const VALID_ON_MODES = new Set<string>(["off", "mention", "all"]);
+const VALID_BACK_MODES = new Set<string>(["off", "reply", "send"]);
+const VALID_EMIT_MODES = new Set<string>(["final", "each"]);
+const VALID_CHAT_KINDS = new Set<string>(["group", "private"]);
+const VALID_MEMBER_TOOL_POLICIES = new Set<string>(["chat_only", "workspace_readonly", "inherit"]);
+const VALID_APPROVAL_STATUSES = new Set<string>(["pending", "approved", "rejected"]);
+
+/** Options whose immediately following token is a value (not another global flag). */
+const KNOWN_VALUE_OPTIONS = new Set<string>([
+  "--scope",
+  "--session",
+  "--name",
+  "--platform",
+  "--bot",
+  "--bot-id",
+  "--chat-kind",
+  "--chat-label",
+  "--topic",
+  "--on",
+  "--back",
+  "--emit",
+  "--limit",
+  "--since",
+  "--preset",
+  "--text",
+  "--consumer",
+  "--event-type",
+  "--sender",
+  "--action",
+  "--args",
+  "--event",
+  "--label",
+  "--chat",
+  "--policy",
+  "--status",
+  "--version",
+  "--note",
+  "--image",
+  "--file",
+]);
+
+/** Collects a directory and up to `depth` parent directories. */
+function ancestorDirs(startDir: string, depth: number): string[] {
+  const dirs: string[] = [];
+  let cur = path.resolve(startDir);
+  for (let i = 0; i <= depth; i += 1) {
+    dirs.push(cur);
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return dirs;
+}
+
+/**
+ * Resolves the standalone `world-im/src/cli.mjs` entrypoint without bundling or coupling `world-im`.
+ *
+ * Search order:
+ * 1. `WORLD_CLI_PATH` environment variable (if set and existing)
+ * 2. Ancestor directories of `cwd` and this module (`world-im/src/cli.mjs`, `node_modules/world-im/src/cli.mjs`, `node_modules/world/src/cli.mjs`)
+ * 3. Node module resolution for `world-im/src/cli.mjs`
+ */
+export function resolveWorldCliPath(options: ResolveWorldCliOptions = {}): string | null {
+  const env = options.env ?? process.env;
+  const cwd = options.cwd ?? process.cwd();
+  const moduleDir = options.moduleDir ?? path.dirname(fileURLToPath(import.meta.url));
+
+  const seen = new Set<string>();
+  const tryCandidate = (candidate: string): string | null => {
+    const resolved = path.resolve(candidate);
+    if (seen.has(resolved)) return null;
+    seen.add(resolved);
+    try {
+      if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) return resolved;
+    } catch {
+      // Ignore unreadable candidates and continue searching.
+    }
+    return null;
+  };
+
+  const envPath = env.WORLD_CLI_PATH?.trim();
+  if (envPath) {
+    const hit = tryCandidate(path.isAbsolute(envPath) ? envPath : path.resolve(cwd, envPath));
+    if (hit) return hit;
+  }
+
+  const roots = [...ancestorDirs(cwd, 6), ...ancestorDirs(moduleDir, 6)];
+  for (const dir of roots) {
+    const sibling = tryCandidate(path.join(dir, "world-im", "src", "cli.mjs"));
+    if (sibling) return sibling;
+  }
+  for (const dir of roots) {
+    const pkgHit =
+      tryCandidate(path.join(dir, "node_modules", "world-im", "src", "cli.mjs")) ??
+      tryCandidate(path.join(dir, "node_modules", "world", "src", "cli.mjs"));
+    if (pkgHit) return pkgHit;
+  }
+
+  try {
+    const req = createRequire(import.meta.url);
+    const resolved = req.resolve("world-im/src/cli.mjs");
+    const hit = tryCandidate(resolved);
+    if (hit) return hit;
+  } catch {
+    // Standalone world-im package is optional in node_modules.
+  }
+
+  return null;
+}
+
+interface ExtractedServerFlags {
+  serverUrl?: string;
+  token?: string;
+  cookie?: string;
+  hasServerFlag: boolean;
+  rest: string[];
+  error?: string;
+}
+
+function extractGlobalServerFlags(
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+): ExtractedServerFlags {
+  let serverFlag: string | undefined;
+  let tokenFlag: string | undefined;
+  let cookieFlag: string | undefined;
+  let hasServerFlag = false;
+  const rest: string[] = [];
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (arg === "--") {
+      rest.push(...args.slice(i));
+      break;
+    }
+    if (arg === "--server") {
+      hasServerFlag = true;
+      if (i + 1 >= args.length) {
+        return {
+          hasServerFlag: true,
+          rest,
+          error: "参数 --server 缺少服务端地址，例如：--server http://127.0.0.1:7369",
+        };
+      }
+      serverFlag = args[i + 1]!;
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--server=")) {
+      hasServerFlag = true;
+      serverFlag = arg.slice("--server=".length);
+      continue;
+    }
+    if (arg === "--token") {
+      if (i + 1 >= args.length) {
+        return {
+          hasServerFlag,
+          rest,
+          error: "参数 --token 缺少认证凭据。",
+        };
+      }
+      tokenFlag = args[i + 1]!;
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--token=")) {
+      tokenFlag = arg.slice("--token=".length);
+      continue;
+    }
+    if (arg === "--cookie") {
+      if (i + 1 >= args.length) {
+        return {
+          hasServerFlag,
+          rest,
+          error: "参数 --cookie 缺少 Cookie 字符串。",
+        };
+      }
+      cookieFlag = args[i + 1]!;
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--cookie=")) {
+      cookieFlag = arg.slice("--cookie=".length);
+      continue;
+    }
+    if (KNOWN_VALUE_OPTIONS.has(arg) && i + 1 < args.length) {
+      rest.push(arg, args[i + 1]!);
+      i += 1;
+      continue;
+    }
+    rest.push(arg);
+  }
+
+  if (hasServerFlag && !serverFlag?.trim()) {
+    return {
+      hasServerFlag: true,
+      rest,
+      error: "参数 --server 不能为空，请提供 http:// 或 https:// 开头的服务端地址。",
+    };
+  }
+
+  const envServer = env.PENGUIN_SERVER_URL?.trim();
+  const envToken = env.PENGUIN_AUTH_TOKEN?.trim();
+  const envCookie = env.PENGUIN_COOKIE?.trim();
+  const resolvedServer = serverFlag?.trim() || envServer || undefined;
+  const resolvedToken = tokenFlag?.trim() || envToken || undefined;
+  const resolvedCookie = cookieFlag?.trim() || envCookie || undefined;
+
+  return {
+    ...(resolvedServer ? { serverUrl: resolvedServer } : {}),
+    ...(resolvedToken ? { token: resolvedToken } : {}),
+    ...(resolvedCookie ? { cookie: resolvedCookie } : {}),
+    hasServerFlag,
+    rest,
+  };
+}
+
+/** Strips any embedded userinfo so error messages never leak URL credentials. */
+function formatSafeBaseUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    parsed.username = "";
+    parsed.password = "";
+    return parsed.toString().replace(/\/+$/, "");
+  } catch {
+    return "(无效地址)";
+  }
+}
+
+/** Ensures sensitive token/cookie strings are never echoed to stdout or stderr. */
+function redactSecret(text: string, token?: string, cookie?: string): string {
+  let out = text;
+  if (token) out = out.split(token).join("[REDACTED]");
+  if (cookie) out = out.split(cookie).join("[REDACTED]");
+  return out;
+}
+
+function normalizeServerBaseUrl(rawUrl: string): { baseUrl: string } | { error: string } {
+  const trimmed = rawUrl.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return {
+      error: "无效的服务端地址（--server / PENGUIN_SERVER_URL）：请提供 http:// 或 https:// 开头的完整 URL。",
+    };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return {
+      error: "服务端地址协议不支持：仅支持 http:// 或 https://。",
+    };
+  }
+  return { baseUrl: trimmed.replace(/\/+$/, "") };
+}
+
+function buildAuthHeaders(token?: string, cookie?: string): Record<string, string> {
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+  };
+  if (cookie) {
+    headers.Cookie = cookie;
+  }
+  if (token) {
+    if (token.includes("=")) {
+      headers.Cookie = headers.Cookie ? `${headers.Cookie}; ${token}` : token;
+    } else {
+      headers.Authorization = `Bearer ${token}`;
+    }
+  }
+  return headers;
+}
+
+interface HttpCallOk<T> {
+  ok: true;
+  status: number;
+  data: T;
+}
+
+interface HttpCallErr {
+  ok: false;
+  message: string;
+}
+
+function extractApiErrorMessage(payload: unknown, rawText: string): string {
+  if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+    const obj = payload as Record<string, unknown>;
+    if (obj.error && typeof obj.error === "object" && !Array.isArray(obj.error)) {
+      const errObj = obj.error as Record<string, unknown>;
+      if (typeof errObj.message === "string" && errObj.message.trim()) {
+        return errObj.message.trim();
+      }
+      if (typeof errObj.code === "string" && errObj.code.trim()) {
+        return errObj.code.trim();
+      }
+    }
+    if (typeof obj.error === "string" && obj.error.trim()) {
+      return obj.error.trim();
+    }
+    if (typeof obj.message === "string" && obj.message.trim()) {
+      return obj.message.trim();
+    }
+  }
+  const cleanText = rawText.trim();
+  if (cleanText.length > 0 && cleanText.length <= 300) {
+    return cleanText;
+  }
+  return "请求失败";
+}
+
+interface WorldServerRequestConfig {
+  baseUrl: string;
+  token?: string;
+  cookie?: string;
+  fetchImpl: typeof fetch;
+}
+
+async function requestWorldApi<T>(
+  config: WorldServerRequestConfig,
+  method: "GET" | "POST" | "PATCH" | "DELETE",
+  apiPath: string,
+  body?: unknown,
+): Promise<HttpCallOk<T> | HttpCallErr> {
+  const url = `${config.baseUrl}${apiPath}`;
+  const headers = buildAuthHeaders(config.token, config.cookie);
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
+
+  let response: Response;
+  try {
+    response = await config.fetchImpl(url, {
+      method,
+      headers,
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch (err) {
+    const rawReason = err instanceof Error ? err.message : String(err);
+    const reason = redactSecret(rawReason, config.token, config.cookie);
+    return {
+      ok: false,
+      message: `无法连接到 Penguin Server（${formatSafeBaseUrl(config.baseUrl)}）：${reason}`,
+    };
+  }
+
+  const rawText = await response.text();
+  let parsed: unknown = undefined;
+  if (rawText.trim().length > 0) {
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      parsed = undefined;
+    }
+  }
+
+  if (!response.ok) {
+    const detail = redactSecret(extractApiErrorMessage(parsed, rawText), config.token, config.cookie);
+    if (response.status === 401 || response.status === 403) {
+      return {
+        ok: false,
+        message: `鉴权失败（HTTP ${response.status}）：${detail}（请检查 --token、--cookie 或 PENGUIN_AUTH_TOKEN）`,
+      };
+    }
+    if (response.status === 404) {
+      return {
+        ok: false,
+        message: `资源不存在（HTTP 404）：${detail}`,
+      };
+    }
+    if (response.status === 422) {
+      return {
+        ok: false,
+        message: `规则不兼容或校验未通过（HTTP 422）：${detail}`,
+      };
+    }
+    return {
+      ok: false,
+      message: `服务端返回错误（HTTP ${response.status}）：${detail}`,
+    };
+  }
+
+  if (parsed === undefined) {
+    return {
+      ok: false,
+      message: `服务端返回了非 JSON 响应（HTTP ${response.status}）。`,
+    };
+  }
+
+  return { ok: true, status: response.status, data: parsed as T };
+}
+
+export interface DerivedScopeParts {
+  platform?: WorldPlatform | "board";
+  botId?: string;
+  chatKind?: WorldChatKind;
+  chatLabel?: string;
+  topicLabel?: string;
+}
+
+/**
+ * Derives `platform`, `botId`, `chatKind`, `chatLabel`, and `topicLabel` from a standard
+ * World `scopeKey` such as `qq/bot1/group/12345` or `telegram/tg1/group/-1001/topic/42`.
+ */
+export function deriveScopeParts(scopeKey: string): DerivedScopeParts {
+  const parts = scopeKey
+    .split("/")
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0);
+  if (parts.length === 0) return {};
+
+  const rawPlatform = parts[0]!.toLowerCase();
+  const platform: WorldPlatform | "board" | undefined =
+    VALID_PLATFORMS.has(rawPlatform)
+      ? (rawPlatform as WorldPlatform)
+      : rawPlatform === "board"
+        ? "board"
+        : undefined;
+
+  const botId = parts[1] || undefined;
+  if (platform === "github") {
+    if (parts[2] === "repo" && parts[3] && parts[4]) {
+      const repoLabel = `${parts[3]}/${parts[4]}`;
+      const topicLabel =
+        (parts[5] === "issue" || parts[5] === "pr" || parts[5] === "thread" || parts[5] === "topic") &&
+        parts[6]
+          ? `#${parts[6]}`
+          : undefined;
+      return {
+        platform: "github",
+        ...(botId ? { botId } : {}),
+        chatKind: "group",
+        chatLabel: repoLabel,
+        ...(topicLabel ? { topicLabel } : {}),
+      };
+    }
+    if (
+      (parts[2] === "group" || parts[2] === "private") &&
+      parts[3] &&
+      parts[4] &&
+      (parts[5] === "thread" || parts[5] === "topic") &&
+      parts[6]
+    ) {
+      return {
+        platform: "github",
+        ...(botId ? { botId } : {}),
+        chatKind: parts[2] === "private" ? "private" : "group",
+        chatLabel: `${parts[3]}/${parts[4]}`,
+        topicLabel: `#${parts[6]}`,
+      };
+    }
+  }
+  const kindToken = parts[2]?.toLowerCase();
+  const chatKind: WorldChatKind | undefined =
+    kindToken === "private" || kindToken === "dm" || kindToken === "c2c" || kindToken === "direct"
+      ? "private"
+      : kindToken
+        ? "group"
+        : undefined;
+  const chatLabel = parts[3] || undefined;
+  const topicLabel =
+    (parts[4] === "topic" || parts[4] === "thread") && parts[5] ? parts[5] : undefined;
+
+  return {
+    ...(platform ? { platform } : {}),
+    ...(botId ? { botId } : {}),
+    ...(chatKind ? { chatKind } : {}),
+    ...(chatLabel ? { chatLabel } : {}),
+    ...(topicLabel ? { topicLabel } : {}),
+  };
+}
+
+interface ParsedSubcommandArgs {
+  positionals: string[];
+  strings: Record<string, string>;
+  stringLists: Record<string, string[]>;
+  booleans: Record<string, boolean>;
+  error?: string;
+}
+
+function parseSubcommandArgs(
+  args: readonly string[],
+  spec: {
+    stringFlags?: readonly string[];
+    repeatableStringFlags?: readonly string[];
+    booleanFlags?: readonly string[];
+    negatableBooleans?: readonly string[];
+  },
+): ParsedSubcommandArgs {
+  const stringSet = new Set(spec.stringFlags ?? []);
+  const repeatSet = new Set(spec.repeatableStringFlags ?? []);
+  const boolSet = new Set(spec.booleanFlags ?? []);
+  const negSet = new Set(spec.negatableBooleans ?? []);
+  const positionals: string[] = [];
+  const strings: Record<string, string> = {};
+  const stringLists: Record<string, string[]> = {};
+  const booleans: Record<string, boolean> = {};
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (arg === "--") {
+      positionals.push(...args.slice(i + 1));
+      break;
+    }
+    if (arg === "-h" || arg === "--help") {
+      booleans.help = true;
+      continue;
+    }
+    if (!arg.startsWith("--")) {
+      positionals.push(arg);
+      continue;
+    }
+
+    const eqIdx = arg.indexOf("=");
+    const rawName = eqIdx >= 0 ? arg.slice(2, eqIdx) : arg.slice(2);
+    const inlineValue = eqIdx >= 0 ? arg.slice(eqIdx + 1) : undefined;
+
+    if (repeatSet.has(rawName)) {
+      let val: string;
+      if (inlineValue !== undefined) {
+        val = inlineValue;
+      } else {
+        if (i + 1 >= args.length) {
+          return { positionals, strings, stringLists, booleans, error: `参数 --${rawName} 缺少值。` };
+        }
+        val = args[i + 1]!;
+        i += 1;
+      }
+      const list = stringLists[rawName] ?? [];
+      list.push(val);
+      stringLists[rawName] = list;
+      continue;
+    }
+
+    if (stringSet.has(rawName)) {
+      if (inlineValue !== undefined) {
+        strings[rawName] = inlineValue;
+      } else {
+        if (i + 1 >= args.length) {
+          return { positionals, strings, stringLists, booleans, error: `参数 --${rawName} 缺少值。` };
+        }
+        strings[rawName] = args[i + 1]!;
+        i += 1;
+      }
+      continue;
+    }
+
+    if (boolSet.has(rawName)) {
+      if (inlineValue === undefined || inlineValue === "true" || inlineValue === "1") {
+        booleans[rawName] = true;
+      } else if (inlineValue === "false" || inlineValue === "0") {
+        booleans[rawName] = false;
+      } else {
+        return {
+          positionals,
+          strings,
+          stringLists,
+          booleans,
+          error: `布尔参数 --${rawName} 的值无效（仅支持 true 或 false）。`,
+        };
+      }
+      continue;
+    }
+
+    if (rawName.startsWith("no-") && negSet.has(rawName.slice(3))) {
+      const target = rawName.slice(3);
+      booleans[target] = false;
+      continue;
+    }
+
+    return {
+      positionals,
+      strings,
+      stringLists,
+      booleans,
+      error: `未知参数：--${rawName}`,
+    };
+  }
+
+  return { positionals, strings, stringLists, booleans };
+}
+
+function formatServerHelp(): string {
+  return [
+    "Penguin World 实时服务端同步模式（--server <url> 或 PENGUIN_SERVER_URL）",
+    "",
+    "用法：",
+    "  penguin world --server <url> [--token <token>] [--cookie <cookie>] <子命令> [参数...]",
+    "",
+    "子命令：",
+    "  status [--json]                                  查看 World 实时运行时状态",
+    "  ls [scopeKey] [--json]                           列出机器人与空间，或查看单个空间能力矩阵",
+    "  history <scopeKey> [--limit N] [--json]          查看空间历史消息（自动标注平台远端/本机记录）",
+    "  binding ls [--json]                              列出空间挂载规则（兼容别名：hook ls）",
+    "  binding set --scope <scopeKey> --session <id>    新增或更新空间挂载规则（兼容别名：hook set）",
+    "              [--name <name>] [--platform <p>] [--bot <id>] [--chat-kind group|private]",
+    "              [--chat-label <label>] [--topic <t>] [--on off|mention|all]",
+    "              [--back off|reply|send] [--emit final|each] [--observe] [--split]",
+    "              [--markdown] [--retain-history] [--allow-proactive-tool] [--sync-desktop-output] [--json]",
+    "  binding rm <name> [--purge-history] [--json]     删除空间挂载规则（兼容别名：hook rm）",
+    "  explain [--preset <p>] [--scope <scopeKey>]      无副作用预演消息路由与可用动作",
+    "          [--text <text>] [--mention] [--json]",
+    "  call send <scopeKey> [--text <msg>]              向已授权或在线账号空间主动发送消息/图片/文件（走 sendChecked 复核）",
+    "       [--image <path>] [--file <path>] [--markdown | --no-markdown] [--session <id>] [--json]",
+    "  call <action> <scopeKey>                         调用平台动作（如 qq.group.state、reaction.add）",
+    "       [--args '<json>'] [--event <id>] [--json]",
+    "  controllers ls <accountName> [--json]            查看机器人可信主人与最近发言成员",
+    "  controllers grant <accountName> <senderId>       授予可信主人权限（立即生效并持久化）",
+    "              [--label <name>] [--scope <scopeKey>] [--chat <label>] [--json]",
+    "  controllers revoke <accountName> <senderId>      撤销可信主人权限（立即失效）",
+    "  security get <accountName> [--json]              查看普通群友本机工具安全档位",
+    "  security set <accountName> --policy <policy>     切换安全档位（chat_only|workspace_readonly|inherit）",
+    "  approvals ls [--status pending|approved|rejected] [--json]  查看本机审批列表",
+    "  approvals approve <id> [--version <n>] [--note <text>] [--json]  批准敏感操作并查看通知送达明细",
+    "  approvals reject <id> [--version <n>] [--note <text>] [--json]   拒绝敏感操作",
+    "",
+    "鉴权：",
+    "  --token <token> / PENGUIN_AUTH_TOKEN（Bearer Token 或含 '=' 的 Cookie）",
+    "  --cookie <cookie> / PENGUIN_COOKIE（直接作为 Cookie 请求头发送）",
+    "",
+  ].join("\n");
+}
+
+function formatDurationMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return "0s";
+  const secs = Math.floor(ms / 1000);
+  const mins = Math.floor(secs / 60);
+  const hours = Math.floor(mins / 60);
+  if (hours > 0) return `${hours}h ${mins % 60}m ${secs % 60}s`;
+  if (mins > 0) return `${mins}m ${secs % 60}s`;
+  return `${secs}s`;
+}
+
+function formatRuntimeStatus(status: WorldRuntimeStatus): string {
+  const lines: string[] = [];
+  lines.push(`World 运行时状态：${status.online ? "在线" : "离线"}`);
+  if (status.startedAt) {
+    lines.push(`启动时间：${status.startedAt}（已运行 ${formatDurationMs(status.uptimeMs)}）`);
+  }
+  if (status.worldProtocolMajor !== null) {
+    lines.push(`协议主版本：v${status.worldProtocolMajor}`);
+  }
+  lines.push(
+    `统计：挂载规则 ${status.bindingCount} 条 | 机器人账号 ${status.accountCount} 个 | 入站 ${status.inboundCount} | 出站 ${status.outboundCount}`,
+  );
+  lines.push(`最近事件：${status.lastEventAt ?? "无"}`);
+
+  const receivers = status.activeReceivers ?? [];
+  if (receivers.length > 0) {
+    lines.push(`活跃接收器（${receivers.length}）：`);
+    for (const r of receivers) {
+      const statePart = r.transportState || r.connection || "unknown";
+      const modePart = r.transportMode ? ` [${r.transportMode}]` : "";
+      const idPart = r.identityLabel ? ` (${r.identityLabel})` : "";
+      const scopesPart = typeof r.scopeCount === "number" ? ` · ${r.scopeCount} 个空间` : "";
+      const errPart = r.lastError ? ` · 错误: ${r.lastError}` : "";
+      lines.push(`  - ${r.platform}/${r.botId}${idPart}${modePart}: ${statePart}${scopesPart}${errPart}`);
+    }
+  } else {
+    lines.push("活跃接收器：无");
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function formatOverviewList(overview: WorldOverviewResponse): string {
+  const bots = overview.bots ?? [];
+  const scopes = overview.scopes ?? [];
+  const lines: string[] = [];
+
+  lines.push(`机器人（${bots.length}）：`);
+  if (bots.length === 0) {
+    lines.push("  （暂无机器人）");
+  } else {
+    for (const b of bots) {
+      const platform = b.platformLabel || b.platform;
+      const status = b.transportLabel || b.statusLabel || b.state;
+      const identity = b.identityLabel ? ` · ${b.identityLabel}` : "";
+      const auto = b.autoSession ? ` · 自动建会话(${b.agentId ?? "default"})` : "";
+      lines.push(`  - [${platform}] ${b.label} (${b.botId}) — ${status}${identity} · ${b.scopeCount} 个空间${auto}`);
+    }
+  }
+
+  lines.push("");
+  lines.push(`World 空间（${scopes.length}）：`);
+  if (scopes.length === 0) {
+    lines.push("  （暂无空间）");
+  } else {
+    for (const s of scopes) {
+      const kind = s.chatKind === "private" ? "私聊" : "群聊";
+      const topic = s.topicLabel ? ` / ${s.topicLabel}` : "";
+      const sessions = s.boundSessionIds?.length ? s.boundSessionIds.join(", ") : "未绑定";
+      const status = s.statusLabel || (s.discovered ? "待绑定" : "正常");
+      const isolation = s.isolation?.label ? ` · ${s.isolation.label}` : "";
+      lines.push(`  - ${s.scopeKey} | ${s.chatLabel}${topic} (${kind}) [${status}]${isolation} -> 会话: ${sessions}`);
+    }
+  }
+
+  return `${lines.join("\n")}\n`;
+}
+
+function capabilityStatusIcon(status: WorldScopeCapabilityItem["status"]): string {
+  if (status === "allowed") return "✅";
+  if (status === "locked") return "🔒";
+  return "⛔";
+}
+
+function formatScopeDetail(scope: WorldScopeNode): string {
+  const lines: string[] = [];
+  const kind = scope.chatKind === "private" ? "私聊" : "群聊";
+  lines.push(`空间详情：${scope.scopeKey}`);
+  lines.push(
+    `平台：${scope.platformLabel || scope.platform} | 机器人：${scope.botId} | 类型：${kind} | 名称：${scope.chatLabel}${scope.topicLabel ? ` / ${scope.topicLabel}` : ""}`,
+  );
+  if (scope.statusLabel) {
+    lines.push(`状态：${scope.statusLabel}`);
+  }
+  lines.push(
+    `绑定会话：${scope.boundSessionIds?.length ? scope.boundSessionIds.join(", ") : "未绑定"}`,
+  );
+  lines.push(
+    `挂载规则：${scope.bindingNames?.length ? scope.bindingNames.join(", ") : "无"}`,
+  );
+  if (scope.isolation) {
+    lines.push(
+      `上下文隔离：${scope.isolation.label}${scope.isolation.summary ? ` — ${scope.isolation.summary}` : ""}`,
+    );
+  }
+  if (scope.compatibility) {
+    lines.push(`兼容性：${scope.compatibility.status} — ${scope.compatibility.reason}`);
+  }
+  if (scope.capabilities) {
+    const cap = scope.capabilities;
+    lines.push(
+      `基础能力：仅@触发=${cap.mentionOnly ? "是" : "否"} | 全量观察=${cap.observeAll ? "是" : "否"} | 主动发送=${cap.proactiveSend ? "是" : "否"} | 本机历史=${cap.localHistoryEnabled ? `开启(${cap.localHistoryCount ?? 0}条)` : "关闭"}`,
+    );
+  }
+  if (scope.hint) {
+    lines.push(`提示：${scope.hint}`);
+  }
+
+  const matrix = scope.capabilityMatrix ?? [];
+  if (matrix.length > 0) {
+    lines.push("");
+    lines.push(`能力矩阵（${matrix.length}）：`);
+    for (const item of matrix) {
+      const icon = capabilityStatusIcon(item.status);
+      const statusLabel = item.statusLabel || item.status;
+      lines.push(`  ${icon} ${item.label} (${item.key}) [${statusLabel}] — ${item.reason}`);
+      if (item.unlockHint) {
+        lines.push(`     解锁方式：${item.unlockHint}`);
+      }
+    }
+  }
+
+  return `${lines.join("\n")}\n`;
+}
+
+function resolveHistorySourceLabel(resp: WorldScopeMessagesResponse): string {
+  if (resp.sourceLabel && resp.sourceLabel.trim()) {
+    return resp.sourceLabel.trim();
+  }
+  if (resp.source === "remote") return "平台远端";
+  if (resp.source === "local_db") return "本机记录";
+  return "无记录";
+}
+
+function formatHistoryResponse(resp: WorldScopeMessagesResponse): string {
+  const lines: string[] = [];
+  const sourceLabel = resolveHistorySourceLabel(resp);
+  lines.push(`历史消息 — ${resp.scopeKey}`);
+  lines.push(
+    `来源：${sourceLabel} | 条数：${resp.count} | 本机留存：${resp.retained ? "已开启" : "未开启"}`,
+  );
+  if (resp.notice) {
+    lines.push(`提示：${resp.notice}`);
+  }
+  lines.push("");
+
+  const messages = resp.messages ?? [];
+  if (messages.length === 0) {
+    lines.push("（暂无消息记录）");
+  } else {
+    for (const msg of messages) {
+      const ts = Number.isFinite(msg.createdAtMs)
+        ? new Date(msg.createdAtMs).toISOString()
+        : "-";
+      const dir = msg.direction === "outbound" ? "发出" : "收到";
+      const sender = msg.senderLabel || msg.senderId || "unknown";
+      const attachText =
+        msg.attachments && msg.attachments.length > 0
+          ? ` [附件: ${msg.attachments.map((a) => a.fileName || a.label || a.kind).join(", ")}]`
+          : "";
+      lines.push(`[${ts}] (${dir}) ${sender}: ${msg.body}${attachText}`);
+    }
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function formatBindingsList(bindings: readonly WorldBindingRecord[]): string {
+  if (bindings.length === 0) {
+    return "暂无空间挂载规则。\n";
+  }
+  const lines: string[] = [`空间挂载规则（${bindings.length}）：`];
+  for (const b of bindings) {
+    const kind = b.chatKind === "private" ? "私聊" : "群聊";
+    const topic = b.topicLabel ? ` / ${b.topicLabel}` : "";
+    const status = b.enabled ? "已启用" : "已暂停";
+    lines.push(`- ${b.name} [${status}]`);
+    lines.push(`  空间：${b.scopeKey} (${b.platform}/${b.botId} · ${kind} · ${b.chatLabel}${topic})`);
+    lines.push(
+      `  会话：${b.sessionId} | 触发：on=${b.on}${b.observe ? " (全量观察)" : ""} | 回复：back=${b.back} | 输出：emit=${b.emit} | 历史：${b.retainHistory ? "开启" : "关闭"} | 主动工具：${b.allowProactiveTool === false ? "关" : "开"} | 桌面播报：${b.syncDesktopOutput ? "开" : "关"}`,
+    );
+    if (b.compatibility && b.compatibility.status !== "compatible") {
+      lines.push(`  兼容性：${b.compatibility.status} — ${b.compatibility.reason}`);
+    }
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function formatExplainResult(resp: WorldExplainResponse): string {
+  const lines: string[] = ["路由预演结果（无副作用）"];
+  const es = resp.eventSummary;
+  if (es) {
+    lines.push(
+      `事件：平台=${es.platform ?? "-"} | 类型=${es.type ?? "-"} v${es.version ?? 1} | 形态=${es.kind ?? "-"} | @提及=${es.mentioned ? "是" : "否"}`,
+    );
+    if (es.scopeKey) lines.push(`空间：${es.scopeKey}`);
+    if (es.textPreview) lines.push(`内容预览：${es.textPreview}`);
+  }
+
+  const matches = resp.matches ?? [];
+  lines.push("");
+  lines.push(`规则匹配（${matches.length}）：`);
+  if (matches.length === 0) {
+    lines.push("  （无匹配挂载规则）");
+  } else {
+    for (const m of matches) {
+      const label =
+        m.decision === "matched" ? "匹配" : m.decision === "incompatible" ? "不兼容" : "跳过";
+      const target = m.sessionId ? ` -> ${m.sessionId}` : "";
+      lines.push(`  - [${label}] ${m.bindingName}${target} (${m.code}): ${m.reason}`);
+    }
+  }
+
+  const actions = resp.actions ?? [];
+  if (actions.length > 0) {
+    lines.push("");
+    lines.push(`动作可用性（${actions.length}）：`);
+    for (const a of actions) {
+      const icon = a.available ? "✅" : "⛔";
+      lines.push(`  ${icon} ${a.name}: ${a.reason}`);
+    }
+  }
+
+  return `${lines.join("\n")}\n`;
+}
+
+async function runWorldServerCommand(
+  args: readonly string[],
+  config: WorldServerRequestConfig,
+  io: Pick<WorldCliIo, "stdout" | "stderr" | "cwd">,
+): Promise<number> {
+  if (args.length === 0 || args[0] === "--help" || args[0] === "-h" || args[0] === "help") {
+    io.stdout.write(formatServerHelp());
+    return 0;
+  }
+
+  const [cmd, ...rest] = args;
+
+  if (cmd === "status") {
+    const parsed = parseSubcommandArgs(rest, { booleanFlags: ["json"] });
+    if (parsed.booleans.help) {
+      io.stdout.write("用法：penguin world --server <url> status [--json]\n");
+      return 0;
+    }
+    if (parsed.error) {
+      io.stderr.write(`${parsed.error}\n`);
+      return 1;
+    }
+    if (parsed.positionals.length > 0) {
+      io.stderr.write(`status 不接受额外位置参数：${parsed.positionals.join(" ")}\n`);
+      return 1;
+    }
+    const res = await requestWorldApi<WorldRuntimeStatus>(config, "GET", "/api/world/runtime/status");
+    if (!res.ok) {
+      io.stderr.write(`${res.message}\n`);
+      return 1;
+    }
+    if (parsed.booleans.json) {
+      io.stdout.write(`${JSON.stringify(res.data, null, 2)}\n`);
+    } else {
+      io.stdout.write(formatRuntimeStatus(res.data));
+    }
+    return 0;
+  }
+
+  if (cmd === "ls") {
+    const parsed = parseSubcommandArgs(rest, { booleanFlags: ["json"] });
+    if (parsed.booleans.help) {
+      io.stdout.write("用法：penguin world --server <url> ls [scopeKey] [--json]\n");
+      return 0;
+    }
+    if (parsed.error) {
+      io.stderr.write(`${parsed.error}\n`);
+      return 1;
+    }
+    if (parsed.positionals.length > 1) {
+      io.stderr.write("ls 最多接受一个 scopeKey 参数。\n");
+      return 1;
+    }
+    const targetScope = parsed.positionals[0]?.trim();
+    const res = await requestWorldApi<WorldOverviewResponse>(config, "GET", "/api/world/overview");
+    if (!res.ok) {
+      io.stderr.write(`${res.message}\n`);
+      return 1;
+    }
+    if (!targetScope) {
+      if (parsed.booleans.json) {
+        io.stdout.write(`${JSON.stringify(res.data, null, 2)}\n`);
+      } else {
+        io.stdout.write(formatOverviewList(res.data));
+      }
+      return 0;
+    }
+    const scope = (res.data.scopes ?? []).find((s) => s.scopeKey === targetScope);
+    if (!scope) {
+      io.stderr.write(`未找到对应的 World 空间：${targetScope}\n`);
+      return 1;
+    }
+    if (parsed.booleans.json) {
+      io.stdout.write(`${JSON.stringify(scope, null, 2)}\n`);
+    } else {
+      io.stdout.write(formatScopeDetail(scope));
+    }
+    return 0;
+  }
+
+  if (cmd === "history") {
+    const parsed = parseSubcommandArgs(rest, {
+      stringFlags: ["limit", "since", "scope"],
+      booleanFlags: ["json"],
+    });
+    if (parsed.booleans.help) {
+      io.stdout.write("用法：penguin world --server <url> history <scopeKey> [--limit N] [--since <ms>] [--json]\n");
+      return 0;
+    }
+    if (parsed.error) {
+      io.stderr.write(`${parsed.error}\n`);
+      return 1;
+    }
+    const scopeKey = parsed.positionals[0]?.trim() || parsed.strings.scope?.trim();
+    if (!scopeKey) {
+      io.stderr.write("history 缺少必填参数 <scopeKey>，例如：penguin world --server <url> history qq/bot1/group/123\n");
+      return 1;
+    }
+    const query = new URLSearchParams();
+    if (parsed.strings.limit !== undefined) {
+      const limit = Number(parsed.strings.limit);
+      if (!Number.isInteger(limit) || limit < 1) {
+        io.stderr.write("参数 --limit 必须为正整数。\n");
+        return 1;
+      }
+      query.set("limit", String(limit));
+    } else {
+      query.set("limit", "30");
+    }
+    if (parsed.strings.since !== undefined) {
+      const since = Number(parsed.strings.since);
+      if (!Number.isFinite(since)) {
+        io.stderr.write("参数 --since 必须为毫秒时间戳数字。\n");
+        return 1;
+      }
+      query.set("since", String(Math.floor(since)));
+    }
+
+    const encodedScope = encodeURIComponent(scopeKey);
+    const res = await requestWorldApi<WorldScopeMessagesResponse>(
+      config,
+      "GET",
+      `/api/world/scopes/${encodedScope}/messages?${query.toString()}`,
+    );
+    if (!res.ok) {
+      io.stderr.write(`${res.message}\n`);
+      return 1;
+    }
+    if (parsed.booleans.json) {
+      io.stdout.write(`${JSON.stringify(res.data, null, 2)}\n`);
+    } else {
+      io.stdout.write(formatHistoryResponse(res.data));
+    }
+    return 0;
+  }
+
+  if (cmd === "binding" || cmd === "hook") {
+    const [sub, ...subRest] = rest;
+    if (!sub || sub === "--help" || sub === "-h" || sub === "help") {
+      io.stdout.write(
+        [
+          `用法：penguin world --server <url> ${cmd} <ls|set|rm|explain> [参数...]`,
+          `  ${cmd} ls [--json]`,
+          `  ${cmd} set --scope <scopeKey> --session <sessionId> [--name <name>] [--platform <p>] [--bot <id>] [--chat-kind group|private] [--chat-label <label>] [--topic <t>] [--on off|mention|all] [--back off|reply|send] [--emit final|each] [--observe] [--split] [--markdown] [--retain-history] [--json]`,
+          `  ${cmd} rm <name> [--purge-history] [--json]`,
+          "",
+        ].join("\n"),
+      );
+      return 0;
+    }
+
+    if (sub === "ls" || sub === "list") {
+      const parsed = parseSubcommandArgs(subRest, { booleanFlags: ["json"] });
+      if (parsed.booleans.help) {
+        io.stdout.write(`用法：penguin world --server <url> ${cmd} ls [--json]\n`);
+        return 0;
+      }
+      if (parsed.error) {
+        io.stderr.write(`${parsed.error}\n`);
+        return 1;
+      }
+      const res = await requestWorldApi<WorldOverviewResponse>(config, "GET", "/api/world/overview");
+      if (!res.ok) {
+        io.stderr.write(`${res.message}\n`);
+        return 1;
+      }
+      const bindings = res.data.bindings ?? [];
+      if (parsed.booleans.json) {
+        io.stdout.write(`${JSON.stringify({ bindings, count: bindings.length }, null, 2)}\n`);
+      } else {
+        io.stdout.write(formatBindingsList(bindings));
+      }
+      return 0;
+    }
+
+    if (sub === "set") {
+      const parsed = parseSubcommandArgs(subRest, {
+        stringFlags: [
+          "scope",
+          "session",
+          "name",
+          "platform",
+          "bot",
+          "bot-id",
+          "chat-kind",
+          "chat-label",
+          "topic",
+          "on",
+          "back",
+          "emit",
+        ],
+        booleanFlags: [
+          "observe",
+          "split",
+          "markdown",
+          "retain-history",
+          "allow-proactive-tool",
+          "sync-desktop-output",
+          "json",
+        ],
+        negatableBooleans: [
+          "observe",
+          "split",
+          "markdown",
+          "retain-history",
+          "allow-proactive-tool",
+          "sync-desktop-output",
+        ],
+      });
+      if (parsed.booleans.help) {
+        io.stdout.write(
+          `用法：penguin world --server <url> ${cmd} set --scope <scopeKey> --session <sessionId> [--name <name>] [--platform <p>] [--bot <id>] [--chat-kind group|private] [--chat-label <label>] [--topic <t>] [--on off|mention|all] [--back off|reply|send] [--emit final|each] [--observe] [--split] [--markdown] [--retain-history] [--allow-proactive-tool|--no-allow-proactive-tool] [--sync-desktop-output|--no-sync-desktop-output] [--json]\n`,
+        );
+        return 0;
+      }
+      if (parsed.error) {
+        io.stderr.write(`${parsed.error}\n`);
+        return 1;
+      }
+      const scopeKey = parsed.strings.scope?.trim();
+      const sessionId = parsed.strings.session?.trim();
+      if (!scopeKey) {
+        io.stderr.write("binding set 缺少必填参数 --scope <scopeKey>。\n");
+        return 1;
+      }
+      if (!sessionId) {
+        io.stderr.write("binding set 缺少必填参数 --session <sessionId>。\n");
+        return 1;
+      }
+
+      const derived = deriveScopeParts(scopeKey);
+      const platform = parsed.strings.platform?.trim().toLowerCase() || derived.platform;
+      if (!platform || (!VALID_PLATFORMS.has(platform) && platform !== "board")) {
+        io.stderr.write(
+          "无法识别平台类型：请通过 --platform 指定 qq/feishu/telegram/discord/wechat/github，或使用 <platform>/<botId>/<group|private|repo>/<id> 格式的 --scope。\n",
+        );
+        return 1;
+      }
+
+      const botId =
+        parsed.strings.bot?.trim() ||
+        parsed.strings["bot-id"]?.trim() ||
+        derived.botId ||
+        "default";
+
+      const rawChatKind = parsed.strings["chat-kind"]?.trim().toLowerCase();
+      if (rawChatKind !== undefined && !VALID_CHAT_KINDS.has(rawChatKind)) {
+        io.stderr.write("参数 --chat-kind 必须为 group 或 private。\n");
+        return 1;
+      }
+      const chatKind: WorldChatKind =
+        (rawChatKind as WorldChatKind | undefined) ?? derived.chatKind ?? "group";
+
+      const rawOn = parsed.strings.on?.trim().toLowerCase();
+      if (rawOn !== undefined && !VALID_ON_MODES.has(rawOn)) {
+        io.stderr.write("参数 --on 必须为 off、mention 或 all。\n");
+        return 1;
+      }
+      const rawBack = parsed.strings.back?.trim().toLowerCase();
+      if (rawBack !== undefined && !VALID_BACK_MODES.has(rawBack)) {
+        io.stderr.write("参数 --back 必须为 off、reply 或 send。\n");
+        return 1;
+      }
+      const rawEmit = parsed.strings.emit?.trim().toLowerCase();
+      if (rawEmit !== undefined && !VALID_EMIT_MODES.has(rawEmit)) {
+        io.stderr.write("参数 --emit 必须为 final 或 each。\n");
+        return 1;
+      }
+
+      const name = parsed.strings.name?.trim() || parsed.positionals[0]?.trim();
+      const chatLabel = parsed.strings["chat-label"]?.trim() || derived.chatLabel;
+      const topicLabel = parsed.strings.topic?.trim() || derived.topicLabel;
+
+      const payload: Record<string, unknown> = {
+        scopeKey,
+        sessionId,
+        platform,
+        botId,
+        chatKind,
+        ...(name ? { name } : {}),
+        ...(chatLabel ? { chatLabel } : {}),
+        ...(topicLabel ? { topicLabel } : {}),
+        ...(rawOn ? { on: rawOn as WorldOnMode } : {}),
+        ...(rawBack ? { back: rawBack as WorldBackMode } : {}),
+        ...(rawEmit ? { emit: rawEmit as WorldEmitMode } : {}),
+        ...(parsed.booleans.observe !== undefined ? { observe: parsed.booleans.observe } : {}),
+        ...(parsed.booleans.split !== undefined ? { split: parsed.booleans.split } : {}),
+        ...(parsed.booleans.markdown !== undefined ? { markdown: parsed.booleans.markdown } : {}),
+        ...(parsed.booleans["retain-history"] !== undefined
+          ? { retainHistory: parsed.booleans["retain-history"] }
+          : {}),
+        ...(parsed.booleans["allow-proactive-tool"] !== undefined
+          ? { allowProactiveTool: parsed.booleans["allow-proactive-tool"] }
+          : {}),
+        ...(parsed.booleans["sync-desktop-output"] !== undefined
+          ? { syncDesktopOutput: parsed.booleans["sync-desktop-output"] }
+          : {}),
+      };
+
+      const res = await requestWorldApi<{
+        binding?: WorldBindingRecord;
+        compatibility?: WorldCompatibilityResult;
+      }>(config, "POST", "/api/world/bindings", payload);
+      if (!res.ok) {
+        io.stderr.write(`${res.message}\n`);
+        return 1;
+      }
+      if (parsed.booleans.json) {
+        io.stdout.write(`${JSON.stringify(res.data, null, 2)}\n`);
+      } else {
+        const b = res.data.binding;
+        if (b) {
+          const kind = b.chatKind === "private" ? "私聊" : "群聊";
+          const lines = [
+            `已保存空间挂载规则：${b.name}`,
+            `  空间：${b.scopeKey} (${b.platform}/${b.botId} · ${kind} · ${b.chatLabel}${b.topicLabel ? ` / ${b.topicLabel}` : ""})`,
+            `  会话：${b.sessionId}`,
+            `  策略：on=${b.on}${b.observe ? " (全量观察)" : ""} | back=${b.back} | emit=${b.emit} | split=${b.split ? "开" : "关"} | markdown=${b.markdown ? "开" : "关"} | 历史留存=${b.retainHistory ? "开" : "关"} | 主动工具=${b.allowProactiveTool === false ? "关" : "开"} | 桌面播报=${b.syncDesktopOutput ? "开" : "关"}`,
+          ];
+          const warnings = res.data.compatibility?.warnings ?? b.compatibility?.warnings ?? [];
+          for (const w of warnings) {
+            lines.push(`  注意：${w}`);
+          }
+          io.stdout.write(`${lines.join("\n")}\n`);
+        } else {
+          io.stdout.write("已保存空间挂载规则。\n");
+        }
+      }
+      return 0;
+    }
+
+    if (sub === "rm" || sub === "remove" || sub === "delete") {
+      const parsed = parseSubcommandArgs(subRest, {
+        stringFlags: ["name"],
+        booleanFlags: ["purge-history", "json"],
+      });
+      if (parsed.booleans.help) {
+        io.stdout.write(`用法：penguin world --server <url> ${cmd} rm <name> [--purge-history] [--json]\n`);
+        return 0;
+      }
+      if (parsed.error) {
+        io.stderr.write(`${parsed.error}\n`);
+        return 1;
+      }
+      const name = parsed.positionals[0]?.trim() || parsed.strings.name?.trim();
+      if (!name) {
+        io.stderr.write(`${cmd} rm 缺少必填参数 <name>。\n`);
+        return 1;
+      }
+      const suffix = parsed.booleans["purge-history"] ? "?purgeHistory=true" : "";
+      const res = await requestWorldApi<{ ok?: boolean; name?: string }>(
+        config,
+        "DELETE",
+        `/api/world/bindings/${encodeURIComponent(name)}${suffix}`,
+      );
+      if (!res.ok) {
+        io.stderr.write(`${res.message}\n`);
+        return 1;
+      }
+      if (parsed.booleans.json) {
+        io.stdout.write(`${JSON.stringify(res.data, null, 2)}\n`);
+      } else {
+        io.stdout.write(`已删除空间挂载规则：${res.data.name ?? name}\n`);
+      }
+      return 0;
+    }
+
+    if (sub === "explain") {
+      return await runExplainSubcommand(subRest, config, io);
+    }
+
+    io.stderr.write(`未知的 ${cmd} 子命令：${sub}（支持 ls、set、rm、explain）。\n`);
+    return 1;
+  }
+
+  if (cmd === "explain") {
+    return await runExplainSubcommand(rest, config, io);
+  }
+
+  if (cmd === "call") {
+    return await runCallSubcommand(rest, config, io);
+  }
+
+  if (cmd === "controllers" || cmd === "controller") {
+    return await runControllersSubcommand(rest, config, io);
+  }
+
+  if (cmd === "security") {
+    return await runSecuritySubcommand(rest, config, io);
+  }
+
+  if (cmd === "approvals" || cmd === "approval") {
+    return await runApprovalsSubcommand(rest, config, io);
+  }
+
+  io.stderr.write(
+    `服务端同步模式下不支持子命令「${cmd}」（支持：status、ls、history、binding、hook、explain、call、controllers、security、approvals）。\n`,
+  );
+  return 1;
+}
+
+const MEMBER_POLICY_LABELS: Readonly<Record<WorldMemberToolPolicy, string>> = {
+  chat_only: "🛡️ 纯聊天最安全（禁止普通群友访问本机文件与终端）",
+  workspace_readonly: "📖 仅允许只读查资料（禁止写入与终端）",
+  inherit: "⚙️ 跟随电脑端权限（高权限注意）",
+};
+
+async function runCallSubcommand(
+  rest: readonly string[],
+  config: WorldServerRequestConfig,
+  io: Pick<WorldCliIo, "stdout" | "stderr" | "cwd">,
+): Promise<number> {
+  if (rest.length === 0 || rest[0] === "--help" || rest[0] === "-h") {
+    io.stdout.write(
+      [
+        "用法：",
+        "  penguin world --server <url> call send <scopeKey> [--text <msg>] [--image <path>] [--file <path>] [--markdown|--no-markdown] [--session <id>] [--json]",
+        "  penguin world --server <url> call <action> <scopeKey> [--args '<json>'] [--event <id>] [--json]",
+        "",
+      ].join("\n"),
+    );
+    return 0;
+  }
+
+  const [actionName, ...subRest] = rest;
+  if (!actionName) {
+    io.stderr.write("call 缺少动作名，例如：call send <scopeKey> --text ... 或 call qq.group.state <scopeKey>。\n");
+    return 1;
+  }
+
+  if (actionName === "send") {
+    const parsed = parseSubcommandArgs(subRest, {
+      stringFlags: ["scope", "text", "session"],
+      repeatableStringFlags: ["image", "file"],
+      booleanFlags: ["markdown", "json"],
+      negatableBooleans: ["markdown"],
+    });
+    if (parsed.booleans.help) {
+      io.stdout.write(
+        "用法：penguin world --server <url> call send <scopeKey> [--text <msg>] [--image <path>] [--file <path>] [--markdown|--no-markdown] [--session <id>] [--json]\n",
+      );
+      return 0;
+    }
+    if (parsed.error) {
+      io.stderr.write(`${parsed.error}\n`);
+      return 1;
+    }
+    const scopeKey = parsed.positionals[0]?.trim() || parsed.strings.scope?.trim();
+    const text = parsed.strings.text ?? "";
+    const rawImages = parsed.stringLists.image ?? [];
+    const rawFiles = parsed.stringLists.file ?? [];
+    if (!scopeKey) {
+      io.stderr.write("call send 缺少目标空间 <scopeKey>。\n");
+      return 1;
+    }
+    if (!text.trim() && rawImages.length === 0 && rawFiles.length === 0) {
+      io.stderr.write("call send 需要至少提供 --text <msg>、--image <path> 或 --file <path> 之一。\n");
+      return 1;
+    }
+
+    const baseCwd = io.cwd ?? process.cwd();
+    const attachments: Array<{ kind: "image" | "file"; filePath: string; fileName: string }> = [];
+    for (const imgPath of rawImages) {
+      const resolved = path.isAbsolute(imgPath) ? imgPath : path.resolve(baseCwd, imgPath);
+      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+        io.stderr.write(`图片路径不存在或不是有效文件：${imgPath}\n`);
+        return 1;
+      }
+      attachments.push({ kind: "image", filePath: resolved, fileName: path.basename(resolved) });
+    }
+    for (const filePath of rawFiles) {
+      const resolved = path.isAbsolute(filePath) ? filePath : path.resolve(baseCwd, filePath);
+      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+        io.stderr.write(`文件路径不存在或不是有效文件：${filePath}\n`);
+        return 1;
+      }
+      attachments.push({ kind: "file", filePath: resolved, fileName: path.basename(resolved) });
+    }
+
+    const payload: Record<string, unknown> = {
+      scopeKey,
+      text,
+      ...(attachments.length > 0 ? { attachments } : {}),
+      ...(parsed.strings.session?.trim() ? { sessionId: parsed.strings.session.trim() } : {}),
+      ...(parsed.booleans.markdown !== undefined ? { markdown: parsed.booleans.markdown } : {}),
+    };
+    const res = await requestWorldApi<{
+      ok: boolean;
+      code?: string;
+      reason: string;
+      receipt?: { id: string; scopeKey: string; remoteMessageId?: string };
+      delivery?: { state: string; stateLabel?: string };
+    }>(config, "POST", "/api/world/runtime/send", payload);
+    if (!res.ok) {
+      io.stderr.write(`${res.message}\n`);
+      return 1;
+    }
+    if (parsed.booleans.json) {
+      io.stdout.write(`${JSON.stringify(res.data, null, 2)}\n`);
+    } else if (res.data.ok) {
+      const rec = res.data.receipt;
+      const dlv = res.data.delivery;
+      io.stdout.write(
+        [
+          `✅ 已发送消息至 ${scopeKey}`,
+          `  投递状态：${dlv?.stateLabel ?? dlv?.state ?? "已送达"}`,
+          ...(rec?.id ? [`  回执 ID：${rec.id}${rec.remoteMessageId ? ` (平台消息 ID: ${rec.remoteMessageId})` : ""}`] : []),
+          `  说明：${res.data.reason}`,
+          "",
+        ].join("\n"),
+      );
+    } else {
+      io.stderr.write(`发送被拦截（${res.data.code ?? "denied"}）：${res.data.reason}\n`);
+    }
+    return res.data.ok ? 0 : 1;
+  }
+
+  // Generic platform action (`call <action> <scopeKey> [--args '<json>'] [--event <id>]`)
+  const parsed = parseSubcommandArgs(subRest, {
+    stringFlags: ["scope", "args", "event"],
+    booleanFlags: ["json"],
+  });
+  if (parsed.booleans.help) {
+    io.stdout.write(
+      `用法：penguin world --server <url> call ${actionName} <scopeKey> [--args '<json>'] [--event <id>] [--json]\n`,
+    );
+    return 0;
+  }
+  if (parsed.error) {
+    io.stderr.write(`${parsed.error}\n`);
+    return 1;
+  }
+  const scopeKey = parsed.positionals[0]?.trim() || parsed.strings.scope?.trim();
+  if (!scopeKey) {
+    io.stderr.write(`call ${actionName} 缺少目标空间 <scopeKey>。\n`);
+    return 1;
+  }
+  let actionArgs: Record<string, unknown> | undefined;
+  if (parsed.strings.args !== undefined) {
+    try {
+      const parsedJson = JSON.parse(parsed.strings.args) as unknown;
+      if (!parsedJson || typeof parsedJson !== "object" || Array.isArray(parsedJson)) {
+        io.stderr.write("参数 --args 必须是 JSON 对象，例如：--args '{\"emoji\":\"1\"}'\n");
+        return 1;
+      }
+      actionArgs = parsedJson as Record<string, unknown>;
+    } catch (err) {
+      io.stderr.write(
+        `参数 --args JSON 解析失败：${err instanceof Error ? err.message : String(err)}\n`,
+      );
+      return 1;
+    }
+  }
+
+  const res = await requestWorldApi<{
+    ok: boolean;
+    status: string;
+    action: string;
+    scopeKey: string;
+    viaTransport?: boolean;
+    result?: Record<string, unknown>;
+    reason: string;
+    unlockHint?: string;
+    errorCode?: string;
+  }>(config, "POST", "/api/world/runtime/action", {
+    scopeKey,
+    action: actionName,
+    ...(actionArgs ? { args: actionArgs } : {}),
+    ...(parsed.strings.event?.trim() ? { eventId: parsed.strings.event.trim() } : {}),
+  });
+  if (!res.ok) {
+    io.stderr.write(`${res.message}\n`);
+    return 1;
+  }
+  if (parsed.booleans.json) {
+    io.stdout.write(`${JSON.stringify(res.data, null, 2)}\n`);
+  } else if (res.data.ok) {
+    const lines = [
+      `✅ 已执行动作 ${res.data.action}（${res.data.scopeKey}）${res.data.viaTransport ? " [实网通道]" : ""}`,
+      `  说明：${res.data.reason}`,
+    ];
+    if (res.data.result && Object.keys(res.data.result).length > 0) {
+      lines.push(`  返回结果：${JSON.stringify(res.data.result, null, 2)}`);
+    }
+    io.stdout.write(`${lines.join("\n")}\n`);
+  } else {
+    const lines = [
+      `动作 ${res.data.action} 未执行（${res.data.errorCode ?? res.data.status}）：${res.data.reason}`,
+    ];
+    if (res.data.unlockHint) {
+      lines.push(`解锁提示：${res.data.unlockHint}`);
+    }
+    io.stderr.write(`${lines.join("\n")}\n`);
+  }
+  return res.data.ok ? 0 : 1;
+}
+
+async function runControllersSubcommand(
+  rest: readonly string[],
+  config: WorldServerRequestConfig,
+  io: Pick<WorldCliIo, "stdout" | "stderr">,
+): Promise<number> {
+  const [sub, ...subRest] = rest;
+  if (!sub || sub === "--help" || sub === "-h") {
+    io.stdout.write(
+      [
+        "用法：",
+        "  penguin world --server <url> controllers ls <accountName> [--json]",
+        "  penguin world --server <url> controllers grant <accountName> <senderId> [--label <name>] [--scope <scopeKey>] [--chat <label>] [--json]",
+        "  penguin world --server <url> controllers revoke <accountName> <senderId> [--json]",
+        "",
+      ].join("\n"),
+    );
+    return 0;
+  }
+
+  if (sub === "ls" || sub === "list") {
+    const parsed = parseSubcommandArgs(subRest, { booleanFlags: ["json"] });
+    if (parsed.error) {
+      io.stderr.write(`${parsed.error}\n`);
+      return 1;
+    }
+    const accountName = parsed.positionals[0]?.trim();
+    if (!accountName) {
+      io.stderr.write("controllers ls 缺少必填参数 <accountName>。\n");
+      return 1;
+    }
+    const res = await requestWorldApi<{
+      accountName: string;
+      platform: string;
+      botId: string;
+      controllers: WorldTrustedControllerRecord[];
+      recentSpeakers: WorldRecentSpeakerRecord[];
+    }>(config, "GET", `/api/world/accounts/${encodeURIComponent(accountName)}/controllers`);
+    if (!res.ok) {
+      io.stderr.write(`${res.message}\n`);
+      return 1;
+    }
+    if (parsed.booleans.json) {
+      io.stdout.write(`${JSON.stringify(res.data, null, 2)}\n`);
+    } else {
+      const ctrls = res.data.controllers ?? [];
+      const speakers = res.data.recentSpeakers ?? [];
+      const lines = [
+        `可信主人列表 — 账号 ${res.data.accountName} (${res.data.platform}/${res.data.botId})`,
+        `已授权可信主人（${ctrls.length}）：`,
+      ];
+      if (ctrls.length === 0) {
+        lines.push("  （暂无手机端可信主人，当前仅限电脑端操作）");
+      } else {
+        for (const c of ctrls) {
+          const from = c.sourceChatLabel ? ` · 来自「${c.sourceChatLabel}」` : "";
+          lines.push(`  - ${c.label || c.senderId} (ID: ${c.senderId})${from}`);
+        }
+      }
+      lines.push("");
+      lines.push(`最近发言成员（${speakers.length}）：`);
+      if (speakers.length === 0) {
+        lines.push("  （暂无最近发言记录）");
+      } else {
+        for (const s of speakers) {
+          const tag = s.isTrusted ? "[可信主人]" : "[普通成员]";
+          lines.push(
+            `  - ${tag} ${s.senderLabel || s.senderId} (ID: ${s.senderId}) · 最近在「${s.chatLabel}」发言 ${s.messageCount} 条`,
+          );
+        }
+      }
+      io.stdout.write(`${lines.join("\n")}\n`);
+    }
+    return 0;
+  }
+
+  if (sub === "grant" || sub === "add") {
+    const parsed = parseSubcommandArgs(subRest, {
+      stringFlags: ["label", "scope", "chat"],
+      booleanFlags: ["json"],
+    });
+    if (parsed.error) {
+      io.stderr.write(`${parsed.error}\n`);
+      return 1;
+    }
+    const accountName = parsed.positionals[0]?.trim();
+    const senderId = parsed.positionals[1]?.trim();
+    if (!accountName || !senderId) {
+      io.stderr.write("controllers grant 缺少必填参数：<accountName> <senderId>。\n");
+      return 1;
+    }
+    const res = await requestWorldApi<{
+      ok: boolean;
+      accountName: string;
+      controllers: WorldTrustedControllerRecord[];
+    }>(config, "POST", `/api/world/accounts/${encodeURIComponent(accountName)}/controllers`, {
+      senderId,
+      ...(parsed.strings.label?.trim() ? { label: parsed.strings.label.trim() } : {}),
+      ...(parsed.strings.scope?.trim() ? { sourceScopeKey: parsed.strings.scope.trim() } : {}),
+      ...(parsed.strings.chat?.trim() ? { sourceChatLabel: parsed.strings.chat.trim() } : {}),
+    });
+    if (!res.ok) {
+      io.stderr.write(`${res.message}\n`);
+      return 1;
+    }
+    if (parsed.booleans.json) {
+      io.stdout.write(`${JSON.stringify(res.data, null, 2)}\n`);
+    } else {
+      io.stdout.write(
+        `✅ 已将 ${parsed.strings.label?.trim() || senderId} (${senderId}) 设为账号「${accountName}」的可信主人（当前共 ${res.data.controllers.length} 位）。\n`,
+      );
+    }
+    return 0;
+  }
+
+  if (sub === "revoke" || sub === "rm" || sub === "remove") {
+    const parsed = parseSubcommandArgs(subRest, { booleanFlags: ["json"] });
+    if (parsed.error) {
+      io.stderr.write(`${parsed.error}\n`);
+      return 1;
+    }
+    const accountName = parsed.positionals[0]?.trim();
+    const senderId = parsed.positionals[1]?.trim();
+    if (!accountName || !senderId) {
+      io.stderr.write("controllers revoke 缺少必填参数：<accountName> <senderId>。\n");
+      return 1;
+    }
+    const res = await requestWorldApi<{
+      ok: boolean;
+      removed: boolean;
+      accountName: string;
+      controllers: WorldTrustedControllerRecord[];
+    }>(
+      config,
+      "DELETE",
+      `/api/world/accounts/${encodeURIComponent(accountName)}/controllers/${encodeURIComponent(senderId)}`,
+    );
+    if (!res.ok) {
+      io.stderr.write(`${res.message}\n`);
+      return 1;
+    }
+    if (parsed.booleans.json) {
+      io.stdout.write(`${JSON.stringify(res.data, null, 2)}\n`);
+    } else {
+      io.stdout.write(
+        res.data.removed
+          ? `✅ 已撤销 ${senderId} 在账号「${accountName}」的可信主人权限（立即生效，剩余 ${res.data.controllers.length} 位）。\n`
+          : `提示：${senderId} 不在账号「${accountName}」的可信主人列表中。\n`,
+      );
+    }
+    return 0;
+  }
+
+  io.stderr.write(`未知的 controllers 子命令：${sub}（支持 ls、grant、revoke）。\n`);
+  return 1;
+}
+
+async function runSecuritySubcommand(
+  rest: readonly string[],
+  config: WorldServerRequestConfig,
+  io: Pick<WorldCliIo, "stdout" | "stderr">,
+): Promise<number> {
+  const [sub, ...subRest] = rest;
+  if (!sub || sub === "--help" || sub === "-h") {
+    io.stdout.write(
+      [
+        "用法：",
+        "  penguin world --server <url> security get <accountName> [--json]",
+        "  penguin world --server <url> security set <accountName> --policy chat_only|workspace_readonly|inherit [--json]",
+        "",
+      ].join("\n"),
+    );
+    return 0;
+  }
+
+  if (sub === "get" || sub === "ls" || sub === "show") {
+    const parsed = parseSubcommandArgs(subRest, { booleanFlags: ["json"] });
+    if (parsed.error) {
+      io.stderr.write(`${parsed.error}\n`);
+      return 1;
+    }
+    const accountName = parsed.positionals[0]?.trim();
+    if (!accountName) {
+      io.stderr.write("security get 缺少必填参数 <accountName>。\n");
+      return 1;
+    }
+    const res = await requestWorldApi<WorldOverviewResponse>(config, "GET", "/api/world/overview");
+    if (!res.ok) {
+      io.stderr.write(`${res.message}\n`);
+      return 1;
+    }
+    const bot = (res.data.bots ?? []).find((b) => b.accountName === accountName);
+    const acc = (res.data.accounts ?? []).find((a) => a.name === accountName);
+    if (!bot && !acc) {
+      io.stderr.write(`未找到机器人账号「${accountName}」。\n`);
+      return 1;
+    }
+    const rawPolicy = bot?.memberToolPolicy ?? acc?.config?.memberToolPolicy;
+    const policy: WorldMemberToolPolicy =
+      rawPolicy === "workspace_readonly" || rawPolicy === "inherit" ? rawPolicy : "chat_only";
+    const result = {
+      accountName,
+      platform: bot?.platform ?? acc?.platform,
+      botId: bot?.botId ?? acc?.botId,
+      memberToolPolicy: policy,
+      description: MEMBER_POLICY_LABELS[policy],
+    };
+    if (parsed.booleans.json) {
+      io.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    } else {
+      io.stdout.write(
+        [
+          `普通群友本机工具安全档位 — 账号 ${accountName}`,
+          `  当前档位：${policy}（${MEMBER_POLICY_LABELS[policy]}）`,
+          "",
+        ].join("\n"),
+      );
+    }
+    return 0;
+  }
+
+  if (sub === "set") {
+    const parsed = parseSubcommandArgs(subRest, {
+      stringFlags: ["policy"],
+      booleanFlags: ["json"],
+    });
+    if (parsed.error) {
+      io.stderr.write(`${parsed.error}\n`);
+      return 1;
+    }
+    const accountName = parsed.positionals[0]?.trim();
+    const policy = (parsed.strings.policy ?? parsed.positionals[1])?.trim();
+    if (!accountName) {
+      io.stderr.write("security set 缺少必填参数 <accountName>。\n");
+      return 1;
+    }
+    if (!policy || !VALID_MEMBER_TOOL_POLICIES.has(policy)) {
+      io.stderr.write("参数 --policy 必须为 chat_only、workspace_readonly 或 inherit。\n");
+      return 1;
+    }
+    const res = await requestWorldApi<{
+      ok: boolean;
+      accountName: string;
+      memberToolPolicy: WorldMemberToolPolicy;
+    }>(config, "PATCH", `/api/world/accounts/${encodeURIComponent(accountName)}/security`, {
+      memberToolPolicy: policy,
+    });
+    if (!res.ok) {
+      io.stderr.write(`${res.message}\n`);
+      return 1;
+    }
+    if (parsed.booleans.json) {
+      io.stdout.write(`${JSON.stringify(res.data, null, 2)}\n`);
+    } else {
+      const p = res.data.memberToolPolicy;
+      io.stdout.write(
+        `✅ 已更新账号「${res.data.accountName}」普通群友安全档位：${p}（${MEMBER_POLICY_LABELS[p]}）。\n`,
+      );
+    }
+    return 0;
+  }
+
+  io.stderr.write(`未知的 security 子命令：${sub}（支持 get、set）。\n`);
+  return 1;
+}
+
+async function runApprovalsSubcommand(
+  rest: readonly string[],
+  config: WorldServerRequestConfig,
+  io: Pick<WorldCliIo, "stdout" | "stderr">,
+): Promise<number> {
+  const [sub, ...subRest] = rest;
+  if (!sub || sub === "--help" || sub === "-h") {
+    io.stdout.write(
+      [
+        "用法：",
+        "  penguin world --server <url> approvals ls [--status pending|approved|rejected] [--json]",
+        "  penguin world --server <url> approvals approve <id> [--version <n>] [--note <text>] [--json]",
+        "  penguin world --server <url> approvals reject <id> [--version <n>] [--note <text>] [--json]",
+        "",
+      ].join("\n"),
+    );
+    return 0;
+  }
+
+  if (sub === "ls" || sub === "list") {
+    const parsed = parseSubcommandArgs(subRest, {
+      stringFlags: ["status"],
+      booleanFlags: ["json"],
+    });
+    if (parsed.error) {
+      io.stderr.write(`${parsed.error}\n`);
+      return 1;
+    }
+    const status = parsed.strings.status?.trim();
+    if (status && !VALID_APPROVAL_STATUSES.has(status)) {
+      io.stderr.write("参数 --status 必须为 pending、approved 或 rejected。\n");
+      return 1;
+    }
+    const qs = status ? `?status=${encodeURIComponent(status)}` : "";
+    const res = await requestWorldApi<{
+      approvals: WorldApprovalRecord[];
+      pendingCount: number;
+    }>(config, "GET", `/api/world/approvals${qs}`);
+    if (!res.ok) {
+      io.stderr.write(`${res.message}\n`);
+      return 1;
+    }
+    if (parsed.booleans.json) {
+      io.stdout.write(`${JSON.stringify(res.data, null, 2)}\n`);
+    } else {
+      const list = res.data.approvals ?? [];
+      if (list.length === 0) {
+        io.stdout.write("暂无符合条件的本机审批项。\n");
+      } else {
+        const lines = [`本机审批列表（共 ${list.length} 条，待处理 ${res.data.pendingCount} 条）：`];
+        for (const a of list) {
+          const st = a.status === "pending" ? "待确认" : a.status === "approved" ? "已批准" : "已拒绝";
+          lines.push(
+            `- ${a.id} [v${a.viewVersion ?? 1} · ${st}] ${a.kindLabel || a.kind}：${a.title}`,
+          );
+          lines.push(`  说明：${a.summary}`);
+        }
+        io.stdout.write(`${lines.join("\n")}\n`);
+      }
+    }
+    return 0;
+  }
+
+  if (sub === "approve" || sub === "reject") {
+    const parsed = parseSubcommandArgs(subRest, {
+      stringFlags: ["version", "note"],
+      booleanFlags: ["json"],
+    });
+    if (parsed.error) {
+      io.stderr.write(`${parsed.error}\n`);
+      return 1;
+    }
+    const approvalId = parsed.positionals[0]?.trim();
+    if (!approvalId) {
+      io.stderr.write(`approvals ${sub} 缺少必填参数 <id>。\n`);
+      return 1;
+    }
+    let viewVersion: number | undefined;
+    if (parsed.strings.version !== undefined) {
+      const n = Number(parsed.strings.version);
+      if (!Number.isInteger(n) || n < 1) {
+        io.stderr.write("参数 --version 必须为正整数。\n");
+        return 1;
+      }
+      viewVersion = n;
+    }
+    const res = await requestWorldApi<{
+      approval: WorldApprovalRecord;
+      effect?: {
+        applied: boolean;
+        summary: string;
+        newSessionId?: string;
+        deliveryResults?: WorldApprovalDeliveryResult[];
+      };
+      duplicate?: boolean;
+    }>(config, "POST", `/api/world/approvals/${encodeURIComponent(approvalId)}/resolve`, {
+      decision: sub,
+      ...(viewVersion !== undefined ? { viewVersion } : {}),
+      ...(parsed.strings.note?.trim() ? { note: parsed.strings.note.trim() } : {}),
+      interactionId: `cli_${approvalId}_${sub}_${Date.now().toString(36)}`,
+    });
+    if (!res.ok) {
+      io.stderr.write(`${res.message}\n`);
+      return 1;
+    }
+    if (parsed.booleans.json) {
+      io.stdout.write(`${JSON.stringify(res.data, null, 2)}\n`);
+    } else {
+      const a = res.data.approval;
+      const eff = res.data.effect;
+      const lines = [
+        `${sub === "approve" ? "✅ 已批准" : "🛑 已拒绝"}审批 ${a.id}（${a.title}，当前版本 v${a.viewVersion ?? 1}）`,
+      ];
+      if (eff?.summary) lines.push(`  结果：${eff.summary}`);
+      if (eff?.newSessionId) lines.push(`  新会话 ID：${eff.newSessionId}`);
+      if (eff?.deliveryResults && eff.deliveryResults.length > 0) {
+        lines.push("  进群通知送达明细：");
+        for (const item of eff.deliveryResults) {
+          lines.push(
+            `    ${item.delivered ? "✅ 已通知" : "⚠️ 未发进群通知"}「${item.chatLabel}」${item.reason ? ` — ${item.reason}` : ""}`,
+          );
+        }
+      }
+      io.stdout.write(`${lines.join("\n")}\n`);
+    }
+    return 0;
+  }
+
+  io.stderr.write(`未知的 approvals 子命令：${sub}（支持 ls、approve、reject）。\n`);
+  return 1;
+}
+
+async function runExplainSubcommand(
+  rest: readonly string[],
+  config: WorldServerRequestConfig,
+  io: Pick<WorldCliIo, "stdout" | "stderr">,
+): Promise<number> {
+  const parsed = parseSubcommandArgs(rest, {
+    stringFlags: ["preset", "scope", "text", "platform", "chat-kind", "topic", "consumer", "event-type", "sender", "action"],
+    booleanFlags: ["mention", "mentioned", "json"],
+    negatableBooleans: ["mention", "mentioned"],
+  });
+  if (parsed.booleans.help) {
+    io.stdout.write(
+      "用法：penguin world --server <url> explain [--preset <p>] [--scope <scopeKey>] [--text <text>] [--mention] [--json]\n",
+    );
+    return 0;
+  }
+  if (parsed.error) {
+    io.stderr.write(`${parsed.error}\n`);
+    return 1;
+  }
+
+  const mentioned =
+    parsed.booleans.mention !== undefined
+      ? parsed.booleans.mention
+      : parsed.booleans.mentioned;
+
+  const payload: Record<string, unknown> = {
+    ...(parsed.strings.preset?.trim() ? { preset: parsed.strings.preset.trim() } : {}),
+    ...(parsed.strings.scope?.trim() ? { scopeKey: parsed.strings.scope.trim() } : {}),
+    ...(parsed.strings.text !== undefined ? { text: parsed.strings.text } : {}),
+    ...(mentioned !== undefined ? { mentioned } : {}),
+    ...(parsed.strings.platform?.trim() ? { platform: parsed.strings.platform.trim() } : {}),
+    ...(parsed.strings["chat-kind"]?.trim() ? { chatKind: parsed.strings["chat-kind"].trim() } : {}),
+    ...(parsed.strings.topic?.trim() ? { topicLabel: parsed.strings.topic.trim() } : {}),
+    ...(parsed.strings.consumer?.trim() ? { consumer: parsed.strings.consumer.trim() } : {}),
+    ...(parsed.strings["event-type"]?.trim() ? { eventType: parsed.strings["event-type"].trim() } : {}),
+    ...(parsed.strings.sender?.trim() ? { senderId: parsed.strings.sender.trim() } : {}),
+    ...(parsed.strings.action?.trim() ? { action: parsed.strings.action.trim() } : {}),
+  };
+
+  const res = await requestWorldApi<WorldExplainResponse>(
+    config,
+    "POST",
+    "/api/world/runtime/explain",
+    payload,
+  );
+  if (!res.ok) {
+    io.stderr.write(`${res.message}\n`);
+    return 1;
+  }
+  if (parsed.booleans.json) {
+    io.stdout.write(`${JSON.stringify(res.data, null, 2)}\n`);
+  } else {
+    io.stdout.write(formatExplainResult(res.data));
+  }
+  return 0;
+}
+
+/**
+ * Runs `penguin world`:
+ * - When `--server <url>` or `PENGUIN_SERVER_URL` is set, calls the live Penguin Server HTTP API.
+ * - Otherwise, transparently spawns standalone `world-im/src/cli.mjs` via `process.execPath`.
+ */
+export async function runWorldCli(
+  args: readonly string[],
+  io: WorldCliIo = {
+    stdout: { write: (text) => void process.stdout.write(text) },
+    stderr: { write: (text) => void process.stderr.write(text) },
+  },
+): Promise<number> {
+  const env = io.env ?? process.env;
+  const extracted = extractGlobalServerFlags(args, env);
+
+  if (extracted.error) {
+    io.stderr.write(`${extracted.error}\n`);
+    return 1;
+  }
+
+  if (extracted.serverUrl) {
+    const normalized = normalizeServerBaseUrl(extracted.serverUrl);
+    if ("error" in normalized) {
+      io.stderr.write(`${normalized.error}\n`);
+      return 1;
+    }
+    return await runWorldServerCommand(
+      extracted.rest,
+      {
+        baseUrl: normalized.baseUrl,
+        ...(extracted.token ? { token: extracted.token } : {}),
+        ...(extracted.cookie ? { cookie: extracted.cookie } : {}),
+        fetchImpl: io.fetchImpl ?? fetch,
+      },
+      io,
+    );
+  }
+
+  // Standalone transparent proxy mode — 100% unchanged forwarding to `world-im/src/cli.mjs`.
+  const cliPath =
+    io.cliPath !== undefined
+      ? io.cliPath
+      : resolveWorldCliPath({ env, cwd: io.cwd });
+
+  if (!cliPath) {
+    io.stderr.write(
+      "Could not locate world-im CLI (world-im/src/cli.mjs). Set WORLD_CLI_PATH or place world-im beside this repository.\n",
+    );
+    return 1;
+  }
+
+  return await new Promise<number>((resolve) => {
+    const child = spawn(process.execPath, [cliPath, ...args], {
+      cwd: io.cwd ?? process.cwd(),
+      env,
+      stdio: ["inherit", "pipe", "pipe"],
+    });
+
+    child.stdout.on("data", (chunk: Buffer | string) => {
+      io.stdout.write(typeof chunk === "string" ? chunk : chunk.toString("utf8"));
+    });
+    child.stderr.on("data", (chunk: Buffer | string) => {
+      io.stderr.write(typeof chunk === "string" ? chunk : chunk.toString("utf8"));
+    });
+    child.on("error", (err: Error) => {
+      io.stderr.write(`Failed to launch world-im CLI: ${err.message}\n`);
+      resolve(1);
+    });
+    child.on("close", (code, signal) => {
+      if (typeof code === "number") {
+        resolve(code);
+        return;
+      }
+      resolve(signal ? 1 : 0);
+    });
+  });
+}
+
+export function registerWorldCommand(
+  world: Command,
+  ctx: Pick<CliCommandContext<CliMessages>, "stdout" | "stderr" | "exit">,
+): void {
+  world
+    .helpOption(false)
+    .allowUnknownOption(true)
+    .allowExcessArguments(true)
+    .passThroughOptions(true)
+    .argument("[args...]")
+    .action(async (args: string[] = []) => {
+      const code = await runWorldCli(args, {
+        stdout: ctx.stdout,
+        stderr: ctx.stderr,
+      });
+      ctx.exit(code);
+    });
+}
+
+/** `penguin world`. */
+@Component({
+  contributes: {
+    "CliCommandsModule.commands": [
+      {
+        id: "cli.world",
+        key: "world",
+        summary: {
+          en: "Explore, watch, call and bind external World spaces",
+          zh: "探索、监听、调用并挂载外部 World 空间（支持直连服务端或透传 world-im CLI）",
+        },
+      },
+    ],
+  },
+})
+export class WorldCommand {
+  @Bind("cli.world") command!: CliCommandCode<CliMessages>;
+  setup() {
+    this.command = {
+      register: (command, ctx) => {
+        registerWorldCommand(node(command), ctx);
+      },
+    };
+  }
+}

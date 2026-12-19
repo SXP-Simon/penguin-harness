@@ -22,6 +22,7 @@ import { bootCompanyCommands } from "@prismshadow/penguin-server/cli";
 import { getMessages, resolveLanguage } from "./messages/index.js";
 import { dispatchPluginCommand, serverPluginCommands } from "./plugin-cli-commands.js";
 import { reportCommanderError } from "./usage-error.js";
+import { createIMSession, localIMSession, localTextTask, localOutput } from "./text-task.js";
 
 /** The node for a dotted key under `program`, found or built one segment at a time. */
 function commandAt(program: Command, key: string): Command {
@@ -71,6 +72,10 @@ export async function cli(argv: string[]): Promise<number> {
     // must not create any.
     command.code.register(node as unknown as CliCommandProgram, {
       messages: t,
+      runTextTask: localTextTask(t),
+      imSession: localIMSession(t),
+      createIMSession: createIMSession(t),
+      watchIMOutput: localOutput(t),
       stdout: { write: (text) => void process.stdout.write(text) },
       stderr: { write: (text) => void process.stderr.write(text) },
       exit: (code) => {
