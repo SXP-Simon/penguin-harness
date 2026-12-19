@@ -16,6 +16,7 @@ import {
   type WorldChatKind,
   type WorldCompatibilityResult,
   type WorldCompatibilityStatus,
+  type WorldCursorRecord,
   type WorldDeliveryRecord,
   type WorldDeliveryState,
   type WorldDiagnosticResult,
@@ -28,6 +29,7 @@ import {
   type WorldMemberToolPolicy,
   type WorldOnMode,
   type WorldOverviewResponse,
+  type WorldPendingOwnerClaim,
   type WorldPlatform,
   type WorldRecentSpeakerRecord,
   type WorldResolveApprovalResponse,
@@ -290,6 +292,8 @@ export async function getWorldOverview(): Promise<WorldOverviewResponse> {
     approvals: Array.isArray(raw?.approvals) ? raw.approvals : [],
     ...(Array.isArray(raw?.deliveries) ? { deliveries: raw.deliveries } : {}),
     ...(Array.isArray(raw?.discoveredScopes) ? { discoveredScopes: raw.discoveredScopes } : {}),
+    ...(Array.isArray(raw?.cursors) ? { cursors: raw.cursors } : {}),
+    ...(Array.isArray(raw?.pendingOwners) ? { pendingOwners: raw.pendingOwners } : {}),
     recentActivity: Array.isArray(raw?.recentActivity) ? raw.recentActivity : [],
   };
 }
@@ -560,6 +564,44 @@ export function updateWorldAccountSecurity(
     server: null,
   });
 }
+
+export interface ClaimWorldFirstOwnerPayload {
+  platform: WorldPlatform;
+  botId: string;
+  senderId: string;
+  label?: string;
+  bindPrivateChat?: boolean;
+}
+
+export interface ClaimWorldFirstOwnerResponse {
+  ok: boolean;
+  accountName?: string;
+  senderId?: string;
+  label?: string;
+  boundPrivateChat?: boolean;
+  binding?: WorldBindingRecord;
+  sessionId?: string;
+  summary?: string;
+  message?: string;
+}
+
+export function claimWorldFirstOwner(
+  input: ClaimWorldFirstOwnerPayload,
+): Promise<ClaimWorldFirstOwnerResponse> {
+  return apiFetch<ClaimWorldFirstOwnerResponse>("/api/world/auth/claim-owner", {
+    method: "POST",
+    body: {
+      platform: input.platform,
+      botId: input.botId,
+      senderId: input.senderId,
+      ...(input.label ? { label: input.label } : {}),
+      ...(input.bindPrivateChat !== undefined ? { bindPrivateChat: input.bindPrivateChat } : {}),
+    },
+    server: null,
+  });
+}
+
+export type { WorldCursorRecord, WorldPendingOwnerClaim };
 
 export function deleteWorldAccount(name: string): Promise<{ ok: true; name: string }> {
   return apiFetch(`/api/world/accounts/${encodeURIComponent(name)}`, {

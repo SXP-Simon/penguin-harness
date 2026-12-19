@@ -599,6 +599,13 @@ export function WorldBindingsView({
                           ? sharedBadgeText
                           : "🔒 独立对话（不串群）"}
                       </Badge>
+                      {b.isPassThrough && (
+                        <span title="精确绑定优先于账号级 Router 默认会话，摘绑后自动回落">
+                          <Badge tone="info" size="sm">
+                            🎯 精确直通 (Pass-Through)
+                          </Badge>
+                        </span>
+                      )}
                       {compat && (
                         <Badge tone={COMPATIBILITY_BADGE_META[compat.status].tone} size="sm">
                           {COMPATIBILITY_BADGE_META[compat.status].label}
@@ -655,6 +662,12 @@ export function WorldBindingsView({
                   {isolation.mode === "shared" && (
                     <div className="rounded-lg border border-amber-500/30 bg-amber-500/8 px-2.5 py-1.5 text-[11px] leading-relaxed text-fg-subtle">
                       {isolation.summary || "共享后这些群互相能看到聊过的内容，如需分开记忆可一键拆成独立对话。"}
+                    </div>
+                  )}
+
+                  {b.isPassThrough && (
+                    <div className="rounded-lg border border-accent/30 bg-accent/6 px-2.5 py-1.5 text-[11px] leading-relaxed text-fg-subtle">
+                      🎯 精确直通：精确绑定优先于账号级 Router 默认会话，摘绑后自动回落。
                     </div>
                   )}
 

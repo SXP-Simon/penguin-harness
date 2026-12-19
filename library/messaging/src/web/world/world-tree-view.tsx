@@ -23,10 +23,12 @@ import type {
   WorldAccountRecord,
   WorldBindingRecord,
   WorldBotInfo,
+  WorldCursorRecord,
   WorldDeliveryRecord,
   WorldDiagnosticResult,
   WorldHistoryAttachment,
   WorldOverviewResponse,
+  WorldPendingOwnerClaim,
   WorldPlatform,
   WorldScopeCapabilityItem,
   WorldScopeIsolationInfo,
@@ -35,6 +37,7 @@ import type {
   WorldSessionGranularity,
 } from "../../world-vocabulary";
 import {
+  claimWorldFirstOwner,
   COMPATIBILITY_BADGE_META,
   DELIVERY_BADGE_META,
   friendlyWorldError,
@@ -47,6 +50,7 @@ import {
   setScopeHistoryPolicy,
   testWorldAccountConnection,
   WORLD_PLATFORM_META,
+  type ClaimWorldFirstOwnerResponse,
   type CreateWorldAccountPayload,
   type CreateWorldBindingPayload,
   type GitHubResourceBadgeMeta,
@@ -251,6 +255,24 @@ function formatAttachmentPill(att: WorldHistoryAttachment): string {
   return `📎 ${att.label || att.fileName || "附件"}`;
 }
 
+function formatPendingOwnerSender(claim: WorldPendingOwnerClaim): string {
+  const label = claim.senderLabel?.trim();
+  if (label) {
+    return label.startsWith("@") ? label : `@${label}`;
+  }
+  return claim.senderId;
+}
+
+function isScopePassThrough(
+  scope: WorldScopeNode,
+  bindings: readonly WorldBindingRecord[],
+): boolean {
+  if (scope.isPassThrough) return true;
+  return bindings.some((b) => b.scopeKey === scope.scopeKey && b.isPassThrough === true);
+}
+
+const PASS_THROUGH_TOOLTIP = "精确绑定优先于账号级 Router 默认会话，摘绑后自动回落";
+
 export function WorldTreeView({
   overview,
   currentSessionId,
@@ -261,6 +283,7 @@ export function WorldTreeView({
   onUpdateAccount,
   onSplitIndependent,
   onRequestCrossGroupShare,
+  onClaimFirstOwner,
   onSelectScopeKey,
   onOpenSession,
   onRefresh,
@@ -277,6 +300,9 @@ export function WorldTreeView({
     scope: WorldScopeNode,
   ) => Promise<{ newSessionId?: string; summary?: string } | void>;
   onRequestCrossGroupShare?: (scope: WorldScopeNode, targetScopeKey?: string) => Promise<void>;
+  onClaimFirstOwner?: (
+    claim: WorldPendingOwnerClaim,
+  ) => Promise<ClaimWorldFirstOwnerResponse | void>;
   onSelectScopeKey?: (scopeKey: string | null) => void;
   onOpenSession?: (sessionId: string) => void;
   onRefresh: () => Promise<void>;
@@ -304,6 +330,15 @@ export function WorldTreeView({
     newSessionId?: string;
     summary: string;
   } | null>(null);
+  const [claimingOwnerKey, setClaimingOwnerKey] = useState<string | null>(null);
+  const [claimSuccessBanner, setClaimSuccessBanner] = useState<{
+    senderDisplay: string;
+    botLabel: string;
+    summary: string;
+    sessionId?: string;
+  } | null>(null);
+
+  const pendingOwners = overview.pendingOwners ?? [];
 
   const selectedScope = useMemo(
     () => overview.scopes.find((s) => s.scopeKey === selectedScopeKey) ?? overview.scopes[0] ?? null,
@@ -377,6 +412,19 @@ export function WorldTreeView({
         : null,
     [overview.bindings, overview.scopes, selectedScope],
   );
+
+  const selectedPassThrough = useMemo(
+    () => (selectedScope ? isScopePassThrough(selectedScope, overview.bindings) : false),
+    [overview.bindings, selectedScope],
+  );
+
+  const selectedCursors = useMemo<WorldCursorRecord[]>(() => {
+    if (!selectedScope) return [];
+    if (selectedScope.cursors && selectedScope.cursors.length > 0) {
+      return selectedScope.cursors;
+    }
+    return (overview.cursors ?? []).filter((c) => c.scopeKey === selectedScope.scopeKey);
+  }, [overview.cursors, selectedScope]);
 
   useEffect(() => {
     if (peerScopes.length === 0) {
@@ -558,9 +606,131 @@ export function WorldTreeView({
     }
   };
 
+  const handleClaimOwner = async (claim: WorldPendingOwnerClaim) => {
+    const key = `${claim.platform}:${claim.botId}:${claim.senderId}`;
+    setClaimingOwnerKey(key);
+    const senderDisplay = formatPendingOwnerSender(claim);
+    try {
+      const res = onClaimFirstOwner
+        ? await onClaimFirstOwner(claim)
+        : await claimWorldFirstOwner({
+            platform: claim.platform,
+            botId: claim.botId,
+            senderId: claim.senderId,
+            ...(claim.senderLabel ? { label: claim.senderLabel } : {}),
+            bindPrivateChat: true,
+          });
+      const summary =
+        res?.summary ||
+        res?.message ||
+        `已确认「${senderDisplay}」为「${claim.botLabel}」的本机可信主人并自动开启私聊`;
+      setClaimSuccessBanner({
+        senderDisplay,
+        botLabel: claim.botLabel,
+        summary,
+        ...(res?.sessionId ? { sessionId: res.sessionId } : {}),
+      });
+      if (!onClaimFirstOwner) {
+        toastSuccess(summary);
+        await onRefresh();
+      }
+    } catch (err) {
+      if (!onClaimFirstOwner) {
+        toastError(friendlyWorldError(err, "确认认主失败，请稍后重试。"));
+      }
+    } finally {
+      setClaimingOwnerKey(null);
+    }
+  };
+
+  const pendingOwnersSection = (
+    <>
+      {claimSuccessBanner && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs">
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <div className="font-semibold text-fg">✅ 已确认可信主人并开启私聊</div>
+            <div className="text-[11px] leading-relaxed text-fg-subtle">
+              {claimSuccessBanner.summary}
+            </div>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {claimSuccessBanner.sessionId && onOpenSession && (
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => onOpenSession(claimSuccessBanner.sessionId!)}
+              >
+                打开私聊对话 →
+              </Button>
+            )}
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => setClaimSuccessBanner(null)}
+            >
+              知道了
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {pendingOwners.length > 0 && (
+        <div className="space-y-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="font-semibold text-fg">👋 收到首次打招呼，确认认主</span>
+              <Badge tone="attention" size="sm">
+                免抄 ID · 一键认主
+              </Badge>
+            </div>
+            {pendingOwners.length > 1 && (
+              <span className="text-[11px] text-fg-muted">待确认 {pendingOwners.length} 位</span>
+            )}
+          </div>
+          <div className="space-y-2">
+            {pendingOwners.map((claim) => {
+              const claimKey = `${claim.platform}:${claim.botId}:${claim.senderId}`;
+              const senderDisplay = formatPendingOwnerSender(claim);
+              const isClaiming = claimingOwnerKey === claimKey;
+              return (
+                <div
+                  key={claimKey}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line/70 bg-surface p-2.5"
+                >
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="text-xs leading-relaxed text-fg">
+                      「<span className="font-semibold">{senderDisplay}</span>」刚给「
+                      <span className="font-semibold">{claim.botLabel}</span>」
+                      <span className="text-fg-muted">（{claim.platformLabel}）</span>
+                      发了消息，确认设为本机可信主人并自动开启私聊吗？
+                    </div>
+                    {claim.firstMessagePreview && (
+                      <div className="truncate text-[11px] text-fg-muted">
+                        打招呼内容：「{claim.firstMessagePreview}」
+                      </div>
+                    )}
+                  </div>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={busy || isClaiming}
+                    onClick={() => void handleClaimOwner(claim)}
+                  >
+                    {isClaiming ? "正在确认…" : "确认认主并开启私聊"}
+                  </Button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </>
+  );
+
   if (overview.bots.length === 0) {
     return (
       <div className="space-y-3">
+        {pendingOwnersSection}
         <EmptyState
           title="还没有添加任何聊天机器人"
           description="点下方按钮，按 3 步引导接入 QQ、微信、飞书、Telegram、Discord 或 GitHub，完全不用敲命令。"
@@ -580,6 +750,7 @@ export function WorldTreeView({
 
   return (
     <div className="space-y-2.5">
+      {pendingOwnersSection}
       {/* Compact switcher & fold bar for split-pane comfort */}
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line/80 bg-surface-subtle/40 px-2.5 py-1.5">
         {treeCollapsed ? (
@@ -738,6 +909,7 @@ export function WorldTreeView({
                               key={scope.scopeKey}
                               scope={scope}
                               isolation={resolveScopeIsolation(scope, overview.bindings, overview.scopes)}
+                              isPassThrough={isScopePassThrough(scope, overview.bindings)}
                               latestDelivery={deliveriesByScope.get(scope.scopeKey)?.[0]}
                               selected={selectedScope?.scopeKey === scope.scopeKey}
                               onSelect={() => setSelectedScopeKey(scope.scopeKey)}
@@ -776,6 +948,7 @@ export function WorldTreeView({
                                     key={scope.scopeKey}
                                     scope={scope}
                                     isolation={resolveScopeIsolation(scope, overview.bindings, overview.scopes)}
+                                    isPassThrough={isScopePassThrough(scope, overview.bindings)}
                                     latestDelivery={deliveriesByScope.get(scope.scopeKey)?.[0]}
                                     nestedTopic
                                     selected={selectedScope?.scopeKey === scope.scopeKey}
@@ -897,6 +1070,13 @@ export function WorldTreeView({
                       </Badge>
                     ) : null;
                   })()}
+                {selectedPassThrough && (
+                  <span title={PASS_THROUGH_TOOLTIP}>
+                    <Badge tone="info" size="sm">
+                      🎯 精确直通 (Pass-Through)
+                    </Badge>
+                  </span>
+                )}
               </div>
               <div className="mt-0.5 text-[11px] text-fg-muted">{selectedScope.hint}</div>
             </div>
@@ -1051,6 +1231,29 @@ export function WorldTreeView({
                   </Badge>
                 )}
               </div>
+
+              {/* Lightweight Pass-Through route hint */}
+              {selectedPassThrough && (
+                <div className="rounded-lg border border-accent/30 bg-accent/6 px-2.5 py-1.5 text-[11px] leading-relaxed text-fg-subtle">
+                  🎯 精确直通 (Pass-Through)：{PASS_THROUGH_TOOLTIP}。
+                </div>
+              )}
+
+              {/* Compact persisted cursor watermark line */}
+              {selectedCursors.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-line/60 bg-surface-subtle/35 px-2.5 py-1.5 text-[11px] text-fg-muted">
+                  <span className="font-medium text-fg-subtle">已读游标：</span>
+                  {selectedCursors.map((cursor) => (
+                    <span
+                      key={`${cursor.consumer}:${cursor.scopeKey}`}
+                      className="rounded bg-surface px-1.5 py-0.5 font-mono text-[11px] text-fg"
+                      title={`最近更新：${cursor.updatedAt}`}
+                    >
+                      {cursor.consumer} #{cursor.cursorSeq}
+                    </span>
+                  ))}
+                </div>
+              )}
 
               {/* Compatibility Notice if degraded / incompatible */}
               {selectedScope.compatibility &&
@@ -1574,6 +1777,7 @@ function BotGranularityRow({
 function ScopeTreeRow({
   scope,
   isolation,
+  isPassThrough = false,
   latestDelivery,
   selected,
   nestedTopic = false,
@@ -1581,6 +1785,7 @@ function ScopeTreeRow({
 }: {
   scope: WorldScopeNode;
   isolation: WorldScopeIsolationInfo;
+  isPassThrough?: boolean;
   latestDelivery?: WorldDeliveryRecord;
   selected: boolean;
   nestedTopic?: boolean;
@@ -1590,6 +1795,7 @@ function ScopeTreeRow({
   const deliveryMeta = latestDelivery ? DELIVERY_BADGE_META[latestDelivery.state] : null;
   const compat = scope.compatibility;
   const isoBadge = formatIsolationBadge(isolation);
+  const passThrough = Boolean(scope.isPassThrough || isPassThrough);
   const ghDisplay = scope.platform === "github" ? formatGitHubScopeDisplay(scope) : null;
   const ghBadge = ghDisplay?.resourceBadge ?? null;
   const rowTitle = (() => {
@@ -1643,6 +1849,13 @@ function ScopeTreeRow({
           <Badge tone={isoBadge.tone} size="sm">
             {isoBadge.text}
           </Badge>
+        )}
+        {passThrough && (
+          <span title={PASS_THROUGH_TOOLTIP}>
+            <Badge tone="info" size="sm">
+              🎯 精确直通 (Pass-Through)
+            </Badge>
+          </span>
         )}
         <Badge tone={cap.observeAll ? "info" : "neutral"} size="sm">
           {cap.observeAll ? "每句都看" : "仅被 @"}

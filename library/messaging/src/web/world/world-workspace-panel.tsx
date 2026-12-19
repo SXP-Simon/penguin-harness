@@ -25,9 +25,11 @@ import type {
   WorldApprovalEffect,
   WorldApprovalKind,
   WorldOverviewResponse,
+  WorldPendingOwnerClaim,
   WorldScopeNode,
 } from "../../world-vocabulary";
 import {
+  claimWorldFirstOwner,
   copyWorldText,
   createWorldAccount,
   createWorldBinding,
@@ -41,6 +43,7 @@ import {
   resolveWorldApproval,
   splitScopeIndependent,
   WORLD_PLATFORM_META,
+  type ClaimWorldFirstOwnerResponse,
   type CreateWorldAccountPayload,
   type CreateWorldBindingPayload,
   type PatchWorldBindingPayload,
@@ -338,6 +341,38 @@ export function WorldWorkspacePanel({
     }
   };
 
+  const handleClaimFirstOwner = async (
+    claim: WorldPendingOwnerClaim,
+  ): Promise<ClaimWorldFirstOwnerResponse> => {
+    setBusy(true);
+    try {
+      const res = await claimWorldFirstOwner({
+        platform: claim.platform,
+        botId: claim.botId,
+        senderId: claim.senderId,
+        ...(claim.senderLabel ? { label: claim.senderLabel } : {}),
+        bindPrivateChat: true,
+      });
+      const senderDisplay = claim.senderLabel?.trim()
+        ? claim.senderLabel.trim().startsWith("@")
+          ? claim.senderLabel.trim()
+          : `@${claim.senderLabel.trim()}`
+        : claim.senderId;
+      toastSuccess(
+        res.summary ||
+          res.message ||
+          `已确认「${senderDisplay}」为「${claim.botLabel}」的可信主人并自动开启私聊`,
+      );
+      await Promise.all([refresh(), refreshSessions()]);
+      return res;
+    } catch (err) {
+      toastError(friendlyWorldError(err, "确认认主失败，请稍后重试。"));
+      throw err;
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleCopyCli = async (key: string, commandText: string) => {
     const ok = await copyWorldText(commandText);
     if (ok) {
@@ -484,6 +519,7 @@ export function WorldWorkspacePanel({
 
   const pendingApprovals =
     (overview?.approvals ?? []).filter((a) => a.status === "pending");
+  const pendingOwners = overview?.pendingOwners ?? [];
   const recentActivity = overview?.recentActivity ?? [];
   const runtime = overview?.runtime;
   const botCount = overview?.bots?.length ?? runtime?.activeReceivers?.length ?? 0;
@@ -561,11 +597,18 @@ export function WorldWorkspacePanel({
               },
             ];
   const cliCommands = [
+    { id: "auth-status", label: "查看全部机器人接入与主人授权状态", cmd: `${cliPrefix} auth status` },
     { id: "ls", label: "查看所有群与机器人", cmd: `${cliPrefix} ls` },
+    { id: "cursor-ls", label: "查看各群持久化已读游标", cmd: `${cliPrefix} cursor ls` },
     {
       id: "history",
       label: "查看最近 20 条记录",
       cmd: `${cliPrefix} history ${sampleScopeKey} --limit 20`,
+    },
+    {
+      id: "call-reply",
+      label: "按消息 ID 显式原路回复",
+      cmd: `${cliPrefix} call reply ${sampleScopeKey} --to <eventId> --text "收到"`,
     },
     ...platformCliCommands,
     {
@@ -583,6 +626,7 @@ export function WorldWorkspacePanel({
       label: "查看待确认本机审批",
       cmd: `${cliPrefix} approvals ls`,
     },
+    { id: "guide", label: "查看多群与 Router-Worker 场景指南", cmd: `${cliPrefix} guide` },
   ];
   const allCliCommandsText = cliCommands.map((c) => c.cmd).join("\n");
 
@@ -829,6 +873,20 @@ export function WorldWorkspacePanel({
         </Notice>
       )}
 
+      {/* Subtle top cue when first-message owner claim awaits confirmation on another sub-tab */}
+      {subView !== "tree" && pendingOwners.length > 0 && (
+        <Notice tone="attention">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span>
+              👋 收到 {pendingOwners.length} 位用户的首次打招呼，正等待你确认设为本机可信主人并开启私聊。
+            </span>
+            <Button variant="primary" size="sm" onClick={() => setSubView("tree")}>
+              前往认主
+            </Button>
+          </div>
+        </Notice>
+      )}
+
       {loadError && <Notice tone="danger">{loadError}</Notice>}
 
       {loading && overview === null ? (
@@ -851,6 +909,7 @@ export function WorldWorkspacePanel({
               onRequestCrossGroupShare={(scope, targetScopeKey) =>
                 handleRequestCrossGroupShare(scope.scopeKey, targetScopeKey)
               }
+              onClaimFirstOwner={handleClaimFirstOwner}
               onSelectScopeKey={setSelectedScopeKey}
               onOpenSession={openSession}
               onRefresh={refresh}

@@ -173,6 +173,32 @@ function buildGitHubExamples(scope?: WorldScopeNode | null): WorldPromptExample[
   ];
 }
 
+function buildRound15PlaybookExamples(
+  chatLabel: string,
+  isGitHub: boolean,
+): WorldPromptExample[] {
+  return [
+    {
+      id: "r15-router-worker",
+      title: "用 Router-Worker 模式接管当前空间",
+      subtitle: isGitHub
+        ? "把当前 PR / Issue 移交给独立 Worker 会话（精确直通），完成后自动回落 Router"
+        : "把当前群聊 / 频道移交给独立 Worker 会话（精确直通），完成后自动回落默认会话",
+      prompt: isGitHub
+        ? `请用 Router-Worker 模式接管「${chatLabel}」：为当前 PR / 讨论派生独立 Worker 会话并配置精确直通（Pass-Through）隔离处理，后续评论直接进 Worker，完成后再摘绑回落给 Router。`
+        : `请用 Router-Worker 模式接管「${chatLabel}」：为当前空间派生独立 Worker 会话并配置精确直通（Pass-Through）隔离处理，完成后再摘绑回落给默认 Router。`,
+      category: "binding",
+    },
+    {
+      id: "r15-cursor-unread",
+      title: "按游标查未读并自主决定是否回复",
+      subtitle: "从已读游标增量拉取未读消息；需要才原路回复，无需打扰则输出 NO_REPLY 保持静默",
+      prompt: `请按「${chatLabel}」的持久化已读游标增量拉取未读消息，判断是否需要回复：若需要就按原消息精准回复并推进游标，若无需打扰请输出 NO_REPLY 保持静默并推进游标。`,
+      category: "history",
+    },
+  ];
+}
+
 function buildRound7ToolExamples(chatLabel: string): WorldPromptExample[] {
   return [
     {
@@ -198,7 +224,11 @@ function buildDefaultExamples(
 ): WorldPromptExample[] {
   const effectivePlatform = platform ?? scope?.platform;
   if (effectivePlatform === "github") {
-    return buildGitHubExamples(scope);
+    const targetLabel = resolveChatLabel(scope, "github");
+    return [
+      ...buildGitHubExamples(scope),
+      ...buildRound15PlaybookExamples(targetLabel, true),
+    ];
   }
   const targetLabel = resolveChatLabel(scope, effectivePlatform);
 
@@ -232,6 +262,7 @@ function buildDefaultExamples(
       category: "share",
     },
     ...buildRound7ToolExamples(targetLabel),
+    ...buildRound15PlaybookExamples(targetLabel, false),
   ];
 }
 
@@ -252,21 +283,25 @@ export function WorldPlaybookCards({
   const [activeCardId, setActiveCardId] = useState<string | null>(null);
 
   const items = useMemo<readonly WorldPromptExample[]>(() => {
-    if (examples && examples.length > 0) return examples.slice(0, 6);
+    if (examples && examples.length > 0) return examples.slice(0, 8);
     const effectivePlatform = platform ?? scope?.platform;
     if (scope?.promptExamples && scope.promptExamples.length > 0) {
       const existing = scope.promptExamples.slice(0, 4);
+      const chatLabel = resolveChatLabel(scope, effectivePlatform);
+      const round15Cards = buildRound15PlaybookExamples(
+        chatLabel,
+        effectivePlatform === "github",
+      ).filter((card) => !existing.some((item) => item.id === card.id || item.title === card.title));
       if (effectivePlatform === "github") {
         const extraGitHubCards = buildGitHubExamples(scope).filter(
           (card) => !existing.some((item) => item.id === card.id || item.title === card.title),
         );
-        return [...existing, ...extraGitHubCards].slice(0, 6);
+        return [...existing, ...extraGitHubCards.slice(0, 4), ...round15Cards].slice(0, 8);
       }
-      const chatLabel = resolveChatLabel(scope, effectivePlatform);
       const round7Cards = buildRound7ToolExamples(chatLabel).filter(
         (card) => !existing.some((item) => item.category === card.category),
       );
-      return [...existing, ...round7Cards].slice(0, 6);
+      return [...existing, ...round7Cards, ...round15Cards].slice(0, 8);
     }
     return buildDefaultExamples(scope, effectivePlatform);
   }, [examples, platform, scope]);

@@ -81,6 +81,9 @@ function stubWorldServer(
     sharedIsolation?: boolean;
     botsOverride?: Array<Record<string, unknown>>;
     scopesOverride?: Array<Record<string, unknown>>;
+    bindingsOverride?: Array<Record<string, unknown>>;
+    cursorsOverride?: Array<Record<string, unknown>>;
+    pendingOwnersOverride?: Array<Record<string, unknown>>;
     historySource?: "remote" | "local_db" | "none";
     historyNotice?: string;
     historyAttachments?: Array<Record<string, unknown>>;
@@ -119,6 +122,10 @@ function stubWorldServer(
   let shareRequestCalls = 0;
   let shareApprovalCreated = false;
   let lastShareTarget: string | undefined;
+  let pendingOwners: Array<Record<string, unknown>> = opts.pendingOwnersOverride
+    ? [...opts.pendingOwnersOverride]
+    : [];
+  let lastClaimOwnerRequest: Record<string, unknown> | null = null;
 
   stubFetch(({ path, method, body }) => {
     if (path === "/api/projects") {
@@ -204,6 +211,29 @@ function stubWorldServer(
           createdAt: "2026-12-18T10:12:00Z",
           updatedAt: "2026-12-18T10:12:00Z",
         },
+      });
+    }
+    if (path === "/api/world/auth/claim-owner" && method === "POST") {
+      const req = (body ?? {}) as {
+        platform?: string;
+        botId?: string;
+        senderId?: string;
+        label?: string;
+        bindPrivateChat?: boolean;
+      };
+      lastClaimOwnerRequest = req as Record<string, unknown>;
+      pendingOwners = pendingOwners.filter(
+        (p) =>
+          !(p.platform === req.platform && p.botId === req.botId && p.senderId === req.senderId),
+      );
+      return json({
+        ok: true,
+        accountName: `${req.platform ?? "telegram"}-${req.botId ?? "bot42"}`,
+        senderId: req.senderId,
+        label: req.label,
+        boundPrivateChat: req.bindPrivateChat !== false,
+        sessionId: "s-private-owner-1",
+        summary: `已确认「@${req.label ?? req.senderId}」为本机可信主人并自动开启私聊。`,
       });
     }
     if (path === "/api/world/overview") {
@@ -369,7 +399,7 @@ function stubWorldServer(
             bindingNames: [],
           },
         ],
-        bindings: [
+        bindings: opts.bindingsOverride ?? [
           {
             name: "tg-release-s1",
             scopeKey: "telegram/bot42/group/-10088/topic/7",
@@ -530,6 +560,8 @@ function stubWorldServer(
             updatedAt: "2026-12-18T10:04:10Z",
           },
         ],
+        ...(opts.cursorsOverride ? { cursors: opts.cursorsOverride } : {}),
+        ...(pendingOwners.length > 0 ? { pendingOwners } : {}),
       });
     }
     if (path === "/api/world/accounts/acc-tg-42/controllers" && method === "POST") {
@@ -828,6 +860,9 @@ function stubWorldServer(
     },
     get lastCreateAccountRequest() {
       return lastCreateAccountRequest;
+    },
+    get lastClaimOwnerRequest() {
+      return lastClaimOwnerRequest;
     },
   };
 }
@@ -1786,5 +1821,158 @@ describe("World Workspace Panel inside MessagingPanel (Round 4)", () => {
     expect(document.body.textContent).toContain("403 Resource not accessible by integration");
     expect(document.body.textContent).toContain("Contents");
     expect(document.body.textContent).toContain("Read and write");
+  });
+
+  it("Round 15: supports first-message one-click owner claim banner, Pass-Through badge, cursor watermark, Round 15 CLI shortcuts, and Router-Worker / Cursor playbook cards", async () => {
+    const prefillComposer = vi.fn();
+    const server = stubWorldServer({
+      pendingOwnersOverride: [
+        {
+          platform: "telegram",
+          platformLabel: "Telegram",
+          botId: "bot42",
+          accountName: "acc-tg-42",
+          botLabel: "研发通知机器人",
+          senderId: "tg_user_9901",
+          senderLabel: "Simon",
+          scopeKey: "telegram/bot42/private/tg_user_9901",
+          chatKind: "private",
+          chatLabel: "Simon",
+          firstMessagePreview: "你好，这是我第一次给你发消息",
+          messageCount: 1,
+          lastSeenAt: "2026-12-19T15:00:00Z",
+        },
+      ],
+      scopesOverride: [
+        {
+          scopeKey: "github/6296498/repo/SXP-Simon/world-sandbox-test/pr/43",
+          botId: "bot42",
+          platform: "telegram",
+          platformLabel: "Telegram",
+          chatKind: "group",
+          chatLabel: "核心研发群",
+          topicLabel: "PR #43 直通专窗",
+          statusLabel: "已挂载",
+          hint: "已配置精确直通 Worker 会话",
+          isPassThrough: true,
+          cursors: [
+            {
+              consumer: "router",
+              scopeKey: "github/6296498/repo/SXP-Simon/world-sandbox-test/pr/43",
+              cursorSeq: 42,
+              updatedAt: "2026-12-19T15:01:00Z",
+            },
+            {
+              consumer: "worker-pr43",
+              scopeKey: "github/6296498/repo/SXP-Simon/world-sandbox-test/pr/43",
+              cursorSeq: 45,
+              updatedAt: "2026-12-19T15:02:00Z",
+            },
+          ],
+          capabilities: {
+            mentionOnly: false,
+            observeAll: true,
+            proactiveSend: true,
+            localHistoryEnabled: true,
+            localHistoryCount: 1,
+          },
+          boundSessionIds: ["s1"],
+          bindingNames: ["pt-pr43-s1"],
+        },
+      ],
+      bindingsOverride: [
+        {
+          name: "pt-pr43-s1",
+          scopeKey: "github/6296498/repo/SXP-Simon/world-sandbox-test/pr/43",
+          sessionId: "s1",
+          botId: "bot42",
+          platform: "telegram",
+          chatKind: "group",
+          chatLabel: "核心研发群",
+          topicLabel: "PR #43 直通专窗",
+          on: "mention",
+          observe: false,
+          back: "reply",
+          emit: "final",
+          split: false,
+          markdown: true,
+          retainHistory: true,
+          enabled: true,
+          isPassThrough: true,
+          createdAt: "2026-12-19T15:00:00Z",
+          updatedAt: "2026-12-19T15:00:00Z",
+        },
+      ],
+    });
+
+    await mount(
+      inProjectWithChatSession(
+        prefillComposer,
+        h(MessagingPanel, { sessionId: "s1", active: false }),
+      ),
+    );
+    await waitFor(() => document.body.textContent?.includes("👋 收到首次打招呼，确认认主") === true);
+
+    // 1. First-message owner claim banner renders warmly with zero ID copy-paste & triggers POST /api/world/auth/claim-owner
+    expect(document.body.textContent).toContain("@Simon");
+    expect(document.body.textContent).toContain("研发通知机器人");
+    expect(document.body.textContent).toContain("你好，这是我第一次给你发消息");
+    await click(button("确认认主并开启私聊"));
+    await waitFor(() => server.lastClaimOwnerRequest !== null);
+    expect(server.lastClaimOwnerRequest).toEqual({
+      platform: "telegram",
+      botId: "bot42",
+      senderId: "tg_user_9901",
+      label: "Simon",
+      bindPrivateChat: true,
+    });
+    await waitFor(
+      () => document.body.textContent?.includes("✅ 已确认可信主人并开启私聊") === true,
+    );
+    expect(document.body.textContent).not.toContain("👋 收到首次打招呼，确认认主");
+
+    // 2. Pass-Through badge & persisted cursor watermark render cleanly in 我的机器人与群
+    expect(document.body.textContent).toContain("🎯 精确直通 (Pass-Through)");
+    expect(document.body.textContent).toContain(
+      "精确绑定优先于账号级 Router 默认会话，摘绑后自动回落",
+    );
+    expect(document.body.textContent).toContain("已读游标：");
+    expect(document.body.textContent).toContain("router #42");
+    expect(document.body.textContent).toContain("worker-pr43 #45");
+
+    // 3. Round 15 playbook cards prefill composer cleanly
+    const routerWorkerCard = [...document.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("用 Router-Worker 模式接管当前空间"),
+    );
+    expect(routerWorkerCard).toBeDefined();
+    await click(routerWorkerCard!);
+    expect(prefillComposer).toHaveBeenCalledWith(expect.stringContaining("Router-Worker"));
+
+    const cursorUnreadCard = [...document.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("按游标查未读并自主决定是否回复"),
+    );
+    expect(cursorUnreadCard).toBeDefined();
+    await click(cursorUnreadCard!);
+    expect(prefillComposer).toHaveBeenCalledWith(expect.stringContaining("NO_REPLY"));
+
+    // 4. Technical Details CLI shortcut card includes Round 15 commands
+    await click(button("技术详情"));
+    expect(document.body.textContent).toContain("auth status");
+    expect(document.body.textContent).toContain("cursor ls");
+    expect(document.body.textContent).toContain("guide");
+    expect(document.body.textContent).toContain(
+      'call reply github/6296498/repo/SXP-Simon/world-sandbox-test/pr/43 --to <eventId> --text "收到"',
+    );
+
+    // 5. 回复规则 view renders Pass-Through badge while keeping strictly the 3 base trigger modes
+    await click(button("回复规则"));
+    await waitFor(() => document.body.textContent?.includes("群里来消息时，何时唤醒 AI") === true);
+    expect(document.body.textContent).toContain("🎯 精确直通 (Pass-Through)");
+    expect(document.body.textContent).toContain(
+      "精确绑定优先于账号级 Router 默认会话，摘绑后自动回落",
+    );
+    expect(document.body.textContent).toContain("仅旁听");
+    expect(document.body.textContent).toContain("被 @ 才回复");
+    expect(document.body.textContent).toContain("每句都回复");
   });
 });
