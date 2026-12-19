@@ -37,6 +37,8 @@ export interface AppendHistoryMessageInput {
 export interface QueryHistoryOptions {
   limit?: number;
   sinceMs?: number;
+  sinceSeq?: number;
+  beforeSeq?: number;
   nowMs?: number;
 }
 
@@ -212,26 +214,56 @@ export class MessagingHistoryRepo implements MessagingHistory {
       this.pruneScope(scopeKey, policy.maxMessages, policy.ttlMs, nowMs);
     }
     const limit = Math.max(1, Math.min(500, Math.floor(options.limit ?? 30)));
-    const rows =
-      options.sinceMs !== undefined
-        ? (this.db
-            .prepare(
-              `SELECT * FROM messaging_history_messages
-               WHERE scope_key = ? AND created_at_ms >= ?
-               ORDER BY created_at_ms DESC, id DESC
-               LIMIT ?`,
-            )
-            .all(scopeKey, options.sinceMs, limit) as Record<string, unknown>[])
-        : (this.db
-            .prepare(
-              `SELECT * FROM messaging_history_messages
-               WHERE scope_key = ?
-               ORDER BY created_at_ms DESC, id DESC
-               LIMIT ?`,
-            )
-            .all(scopeKey, limit) as Record<string, unknown>[]);
+    let rows: Record<string, unknown>[];
+    let alreadyAscending = false;
+    if (options.sinceSeq !== undefined && Number.isFinite(options.sinceSeq)) {
+      const sinceSeq = Math.max(0, Math.floor(options.sinceSeq));
+      rows = this.db
+        .prepare(
+          `SELECT * FROM messaging_history_messages
+           WHERE scope_key = ? AND id > ?
+           ORDER BY id ASC
+           LIMIT ?`,
+        )
+        .all(scopeKey, sinceSeq, limit) as Record<string, unknown>[];
+      alreadyAscending = true;
+    } else if (options.beforeSeq !== undefined && Number.isFinite(options.beforeSeq)) {
+      const beforeSeq = Math.max(1, Math.floor(options.beforeSeq));
+      rows = this.db
+        .prepare(
+          `SELECT * FROM messaging_history_messages
+           WHERE scope_key = ? AND id < ?
+           ORDER BY id DESC
+           LIMIT ?`,
+        )
+        .all(scopeKey, beforeSeq, limit) as Record<string, unknown>[];
+    } else if (options.sinceMs !== undefined) {
+      rows = this.db
+        .prepare(
+          `SELECT * FROM messaging_history_messages
+           WHERE scope_key = ? AND created_at_ms >= ?
+           ORDER BY created_at_ms DESC, id DESC
+           LIMIT ?`,
+        )
+        .all(scopeKey, options.sinceMs, limit) as Record<string, unknown>[];
+    } else {
+      rows = this.db
+        .prepare(
+          `SELECT * FROM messaging_history_messages
+           WHERE scope_key = ?
+           ORDER BY created_at_ms DESC, id DESC
+           LIMIT ?`,
+        )
+        .all(scopeKey, limit) as Record<string, unknown>[];
+    }
 
-    const messages = rows.map(mapMessageRow).reverse();
+    const mapped = rows.map(mapMessageRow);
+    const messages = alreadyAscending ? mapped : mapped.reverse();
+    const maxRow = this.db
+      .prepare("SELECT MAX(id) AS max_id FROM messaging_history_messages WHERE scope_key = ?")
+      .get(scopeKey) as { max_id?: number | null } | undefined;
+    const latestSeq =
+      typeof maxRow?.max_id === "number" && Number.isFinite(maxRow.max_id) ? maxRow.max_id : 0;
     return {
       source: "local_db",
       coverage: "partial",
@@ -239,6 +271,7 @@ export class MessagingHistoryRepo implements MessagingHistory {
       scopeKey,
       retained: policy.retain,
       count: this.countScope(scopeKey),
+      latestSeq,
       messages,
     };
   }

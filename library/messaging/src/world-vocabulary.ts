@@ -487,8 +487,108 @@ export interface WorldScopeMessagesResponse {
   scopeKey: string;
   retained: boolean;
   count: number;
+  /** Highest monotonically increasing local sequence ID for this scope (0 if empty). */
+  latestSeq?: number;
   messages: WorldHistoryMessage[];
   notice?: string;
+}
+
+export interface WorldCursorRecord {
+  consumer: string;
+  scopeKey: string;
+  cursorSeq: number;
+  metadata?: Record<string, unknown>;
+  updatedAt: string;
+}
+
+export type WorldInboundFilterDecision =
+  | { action: "drop"; reason?: string }
+  | { action: "defer"; delayMs: number; reason?: string }
+  | { action: "dispatch"; textOverride?: string; reason?: string };
+
+export interface WorldInboundFilterContext {
+  platform: WorldPlatform;
+  botId: string;
+  scopeKey: string;
+  chatKind: WorldChatKind;
+  chatLabel: string;
+  topicLabel?: string;
+  eventId: string;
+  senderId: string;
+  senderName?: string;
+  text: string;
+  mentioned: boolean;
+  timestampMs: number;
+  attachments?: WorldHistoryAttachment[];
+  quotedMessage?: WorldQuotedMessage;
+  /** Read-only slice of recent local history messages for this scope (if retained). */
+  recentMessages: readonly WorldHistoryMessage[];
+  /** Buffered deferred messages accumulated before this evaluation (if any). */
+  deferredMessages?: ReadonlyArray<{
+    eventId: string;
+    senderId: string;
+    senderName?: string;
+    text: string;
+    timestampMs: number;
+  }>;
+}
+
+export type WorldInboundFilterFn = (
+  ctx: WorldInboundFilterContext,
+) => WorldInboundFilterDecision | Promise<WorldInboundFilterDecision>;
+
+export type WorldAuthChallengeKind = "qr_scan" | "credential_input" | "app_key";
+
+export interface WorldAuthChallenge {
+  platform: WorldPlatform;
+  platformLabel: string;
+  kind: WorldAuthChallengeKind;
+  title: string;
+  summary: string;
+  steps: string[];
+  cliCommand: string;
+  webUrl?: string;
+  qrSupported: boolean;
+  qrEndpoint?: string;
+  fields: Array<{
+    key: string;
+    label: string;
+    required: boolean;
+    secret?: boolean;
+    hint?: string;
+  }>;
+  securityNotice: string;
+}
+
+export interface WorldAuthAccountSummary {
+  name: string;
+  platform: WorldPlatform;
+  platformLabel: string;
+  botId: string;
+  botLabel: string;
+  enabled: boolean;
+  hasCredentials: boolean;
+  connected: boolean;
+  transportState: WorldTransportState;
+  identityLabel?: string;
+  controllerCount: number;
+  sessionGranularity: WorldSessionGranularity;
+}
+
+export interface WorldPendingOwnerClaim {
+  platform: WorldPlatform;
+  platformLabel: string;
+  botId: string;
+  accountName: string;
+  botLabel: string;
+  senderId: string;
+  senderLabel?: string;
+  scopeKey: string;
+  chatKind: WorldChatKind;
+  chatLabel: string;
+  firstMessagePreview?: string;
+  messageCount: number;
+  lastSeenAt: string;
 }
 
 export interface WorldScopeCapabilities {
@@ -650,6 +750,10 @@ export interface WorldScopeNode {
   isolation?: WorldScopeIsolationInfo;
   /** Ready-to-use natural-language prompt examples for this scope. */
   promptExamples?: WorldPromptExample[];
+  /** True when an exact scope binding takes precedence over an account-level `per_account` Router session. */
+  isPassThrough?: boolean;
+  /** Persisted consumer cursors attached to this scope. */
+  cursors?: WorldCursorRecord[];
 }
 
 export interface WorldBindingRecord {
@@ -675,6 +779,8 @@ export interface WorldBindingRecord {
   enabled: boolean;
   compatibility?: WorldCompatibilityResult;
   isolation?: WorldScopeIsolationInfo;
+  /** True when this exact scope binding overrides an account-level `per_account` Router session (Pass-Through). */
+  isPassThrough?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -820,4 +926,6 @@ export interface WorldOverviewResponse {
   discoveredScopes?: WorldDiscoveredScope[];
   diagnosticsByBot?: Record<string, WorldDiagnosticResult>;
   recentActivity?: WorldActivityEntry[];
+  cursors?: WorldCursorRecord[];
+  pendingOwners?: WorldPendingOwnerClaim[];
 }

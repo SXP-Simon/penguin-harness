@@ -14,6 +14,7 @@ import type {
   ResolveApprovalGuardedResult,
   UpsertWorldAccountInput,
   UpsertWorldBindingInput,
+  UpsertWorldCursorInput,
   UpsertWorldDiscoveredScopeInput,
   UpsertWorldRecentSpeakerInput,
 } from "./repos/world-state.js";
@@ -23,6 +24,7 @@ import type {
   WorldApprovalRecord,
   WorldApprovalStatus,
   WorldBindingRecord,
+  WorldCursorRecord,
   WorldDiscoveredScope,
   WorldHistoryPolicy,
   WorldPlatform,
@@ -135,4 +137,8 @@ export abstract class WorldState {
   abstract deleteDiscoveredScope(scopeKey: string): boolean;
   abstract upsertRecentSpeaker(input: UpsertWorldRecentSpeakerInput): WorldRecentSpeakerRecord;
   abstract listRecentSpeakers(filter?: { platform?: WorldPlatform; botId?: string }): WorldRecentSpeakerRecord[];
+  abstract getCursor(consumer: string, scopeKey: string): WorldCursorRecord | null;
+  abstract upsertCursor(input: UpsertWorldCursorInput): WorldCursorRecord;
+  abstract listCursors(filter?: { consumer?: string; scopeKey?: string }): WorldCursorRecord[];
+  abstract deleteCursor(consumer: string, scopeKey: string): boolean;
 }

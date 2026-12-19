@@ -17,6 +17,7 @@ import {
   WorldBackMode,
   WorldBindingRecord,
   WorldChatKind,
+  WorldCursorRecord,
   WorldDiscoveredScope,
   WorldEmitMode,
   WorldOnMode,
@@ -246,6 +247,14 @@ export interface UpsertWorldRecentSpeakerInput {
   seenAt?: string;
 }
 
+export interface UpsertWorldCursorInput {
+  consumer: string;
+  scopeKey: string;
+  cursorSeq: number;
+  metadata?: Record<string, unknown>;
+  updatedAt?: string;
+}
+
 export interface CreateWorldApprovalInput {
   id?: string;
   kind: WorldApprovalKind;
@@ -397,6 +406,16 @@ export class WorldStateRepo implements WorldState {
         PRIMARY KEY (platform, bot_id, sender_id)
       );
       CREATE INDEX IF NOT EXISTS idx_world_recent_speakers_seen ON world_recent_speakers(platform, bot_id, last_seen_at DESC);
+
+      CREATE TABLE IF NOT EXISTS world_cursors (
+        consumer      TEXT NOT NULL,
+        scope_key     TEXT NOT NULL,
+        cursor_seq    INTEGER NOT NULL DEFAULT 0,
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        updated_at    TEXT NOT NULL,
+        PRIMARY KEY (consumer, scope_key)
+      );
+      CREATE INDEX IF NOT EXISTS idx_world_cursors_scope ON world_cursors(scope_key);
     `);
     // Non-breaking additive migration for existing SQLite databases created before Round 3 / Round 7.1.
     try {
@@ -1000,5 +1019,88 @@ export class WorldStateRepo implements WorldState {
       messageCount: Math.max(1, Number(row.message_count ?? 1)),
       lastSeenAt: row.last_seen_at as string,
     }));
+  }
+
+  // ---- Generic Persisted Consumer Cursors (`world_cursors`) ----
+
+  getCursor(consumer: string, scopeKey: string): WorldCursorRecord | null {
+    this.ensureSchema();
+    const c = consumer.trim();
+    const s = scopeKey.trim();
+    if (!c || !s) return null;
+    const row = this.db
+      .prepare("SELECT * FROM world_cursors WHERE consumer = ? AND scope_key = ?")
+      .get(c, s) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const metadata = parseJsonObject(row.metadata_json);
+    return {
+      consumer: row.consumer as string,
+      scopeKey: row.scope_key as string,
+      cursorSeq: Math.max(0, Math.floor(Number(row.cursor_seq ?? 0))),
+      ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
+      updatedAt: row.updated_at as string,
+    };
+  }
+
+  upsertCursor(input: UpsertWorldCursorInput): WorldCursorRecord {
+    this.ensureSchema();
+    const consumer = input.consumer.trim();
+    const scopeKey = input.scopeKey.trim();
+    const cursorSeq = Math.max(0, Math.floor(Number.isFinite(input.cursorSeq) ? input.cursorSeq : 0));
+    const metadataJson = JSON.stringify(input.metadata ?? {});
+    const updatedAt = input.updatedAt ?? new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO world_cursors (consumer, scope_key, cursor_seq, metadata_json, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(consumer, scope_key) DO UPDATE SET
+           cursor_seq = excluded.cursor_seq,
+           metadata_json = excluded.metadata_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(consumer, scopeKey, cursorSeq, metadataJson, updatedAt);
+    return this.getCursor(consumer, scopeKey)!;
+  }
+
+  listCursors(filter?: { consumer?: string; scopeKey?: string }): WorldCursorRecord[] {
+    this.ensureSchema();
+    const consumer = filter?.consumer?.trim();
+    const scopeKey = filter?.scopeKey?.trim();
+    let rows: Record<string, unknown>[];
+    if (consumer && scopeKey) {
+      rows = this.db
+        .prepare("SELECT * FROM world_cursors WHERE consumer = ? AND scope_key = ? ORDER BY updated_at DESC")
+        .all(consumer, scopeKey) as Record<string, unknown>[];
+    } else if (consumer) {
+      rows = this.db
+        .prepare("SELECT * FROM world_cursors WHERE consumer = ? ORDER BY updated_at DESC LIMIT 200")
+        .all(consumer) as Record<string, unknown>[];
+    } else if (scopeKey) {
+      rows = this.db
+        .prepare("SELECT * FROM world_cursors WHERE scope_key = ? ORDER BY updated_at DESC LIMIT 200")
+        .all(scopeKey) as Record<string, unknown>[];
+    } else {
+      rows = this.db
+        .prepare("SELECT * FROM world_cursors ORDER BY updated_at DESC LIMIT 200")
+        .all() as Record<string, unknown>[];
+    }
+    return rows.map((row) => {
+      const metadata = parseJsonObject(row.metadata_json);
+      return {
+        consumer: row.consumer as string,
+        scopeKey: row.scope_key as string,
+        cursorSeq: Math.max(0, Math.floor(Number(row.cursor_seq ?? 0))),
+        ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
+        updatedAt: row.updated_at as string,
+      };
+    });
+  }
+
+  deleteCursor(consumer: string, scopeKey: string): boolean {
+    this.ensureSchema();
+    const res = this.db
+      .prepare("DELETE FROM world_cursors WHERE consumer = ? AND scope_key = ?")
+      .run(consumer.trim(), scopeKey.trim());
+    return Number(res.changes ?? 0) > 0;
   }
 }

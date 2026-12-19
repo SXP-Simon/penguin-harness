@@ -47,6 +47,7 @@ describe("MessagingHistoryRepo", () => {
       scopeKey,
       retained: false,
       count: 0,
+      latestSeq: 0,
       messages: [],
     });
   });
@@ -97,6 +98,14 @@ describe("MessagingHistoryRepo", () => {
     // sinceMs & limit filtering.
     const filtered = repo.query(scopeA, { sinceMs: 16_000, limit: 1, nowMs: 20_000 });
     expect(filtered.messages.map((m) => m.eventId)).toEqual(["a5"]);
+
+    // sinceSeq / beforeSeq cursor pagination & latestSeq watermark.
+    const [m3, m4, m5] = resA.messages;
+    expect(resA.latestSeq).toBe(m5!.id);
+    const afterM3 = repo.query(scopeA, { sinceSeq: m3!.id, limit: 10, nowMs: 20_000 });
+    expect(afterM3.messages.map((m) => m.eventId)).toEqual(["a4", "a5"]);
+    const beforeM5 = repo.query(scopeA, { beforeSeq: m5!.id, limit: 10, nowMs: 20_000 });
+    expect(beforeM5.messages.map((m) => m.eventId)).toEqual(["a3", "a4"]);
 
     // Purging scopeA never touches scopeB.
     expect(repo.purgeScope(scopeA)).toBe(3);
