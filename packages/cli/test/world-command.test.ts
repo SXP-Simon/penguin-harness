@@ -80,6 +80,8 @@ interface MockBinding {
   split: boolean;
   markdown: boolean;
   retainHistory: boolean;
+  allowProactiveTool?: boolean;
+  syncDesktopOutput?: boolean;
   enabled: boolean;
   createdAt: string;
   updatedAt: string;
@@ -211,12 +213,45 @@ describe("penguin world — live Penguin Server sync mode", () => {
         split: false,
         markdown: true,
         retainHistory: true,
+        allowProactiveTool: true,
+        syncDesktopOutput: false,
         enabled: true,
         createdAt: "2026-01-01T00:00:00.000Z",
         updatedAt: "2026-01-01T00:00:00.000Z",
       },
     ];
+    controllers = [];
+    memberToolPolicy = "chat_only";
+    approvals = [
+      {
+        id: "apr_cli_1",
+        kind: "cross_group_share",
+        kindLabel: "跨群信息共享",
+        status: "pending",
+        title: "跨群共享：5人 ↔ 4人",
+        summary: "将 5 人群与 4 人群共享同一对话",
+        viewVersion: 1,
+      },
+    ];
   }
+
+  let controllers: Array<{
+    senderId: string;
+    label?: string;
+    sourceScopeKey?: string;
+    sourceChatLabel?: string;
+    grantedAt: string;
+  }> = [];
+  let memberToolPolicy: "chat_only" | "workspace_readonly" | "inherit" = "chat_only";
+  let approvals: Array<{
+    id: string;
+    kind: string;
+    kindLabel: string;
+    status: "pending" | "approved" | "rejected";
+    title: string;
+    summary: string;
+    viewVersion: number;
+  }> = [];
 
   beforeAll(async () => {
     server = http.createServer(async (req, res) => {
@@ -288,6 +323,7 @@ describe("penguin world — live Penguin Server sync mode", () => {
           bots: [
             {
               botId: "bot-qq",
+              accountName: "qq-main",
               platform: "qq",
               platformLabel: "QQ",
               label: "QQ 助手",
@@ -301,6 +337,8 @@ describe("penguin world — live Penguin Server sync mode", () => {
               autoSession: true,
               agentId: "agent_main",
               scopeCount: 2,
+              memberToolPolicy,
+              controllers,
             },
           ],
           scopes: [
@@ -552,6 +590,159 @@ describe("penguin world — live Penguin Server sync mode", () => {
             { name: "reply", available: true, reason: "被动回复窗口内可用" },
             { name: "send", available: false, reason: "QQ 群不支持主动外发" },
           ],
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/world/runtime/send") {
+        const body = (parsedBody ?? {}) as Record<string, unknown>;
+        if (body.scopeKey === "qq/bot-qq/group/blocked") {
+          sendJson(200, {
+            ok: false,
+            code: "proactive_tool_disabled",
+            reason: "本机规则已关闭主动发送开关。",
+          });
+          return;
+        }
+        sendJson(200, {
+          ok: true,
+          reason: "消息已通过发送前复核并成功投递。",
+          receipt: { id: "out_cli_1", scopeKey: body.scopeKey, remoteMessageId: "ROBOT1.0_cli_msg" },
+          delivery: { state: "delivered", stateLabel: "已送达" },
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/world/runtime/action") {
+        const body = (parsedBody ?? {}) as Record<string, unknown>;
+        if (body.action === "qq.group.state") {
+          sendJson(200, {
+            ok: true,
+            status: "allowed",
+            action: "qq.group.state",
+            scopeKey: body.scopeKey,
+            viaTransport: true,
+            reason: "已通过实时通道查询 QQ 群状态。",
+            result: { recv_msg_setting: "all", allow_proactive_msg: true },
+          });
+          return;
+        }
+        sendJson(200, {
+          ok: false,
+          status: "unsupported",
+          action: body.action,
+          scopeKey: body.scopeKey,
+          reason: "平台不支持该动作。",
+          unlockHint: "请先查看能力矩阵。",
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/world/accounts/qq-main/controllers") {
+        sendJson(200, {
+          accountName: "qq-main",
+          platform: "qq",
+          botId: "bot-qq",
+          controllers,
+          recentSpeakers: [
+            {
+              senderId: "u_owner_1",
+              senderLabel: "Helian Nuits",
+              platform: "qq",
+              botId: "bot-qq",
+              scopeKey: "qq/bot-qq/group/10001",
+              chatLabel: "研发群",
+              messageCount: 3,
+              lastSeenAt: "2026-12-19T08:00:00Z",
+              isTrusted: controllers.some((c) => c.senderId === "u_owner_1"),
+            },
+          ],
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/world/accounts/qq-main/controllers") {
+        const body = (parsedBody ?? {}) as Record<string, unknown>;
+        const sid = String(body.senderId ?? "");
+        controllers = [
+          ...controllers.filter((c) => c.senderId !== sid),
+          {
+            senderId: sid,
+            ...(typeof body.label === "string" ? { label: body.label } : {}),
+            ...(typeof body.sourceScopeKey === "string" ? { sourceScopeKey: body.sourceScopeKey } : {}),
+            ...(typeof body.sourceChatLabel === "string" ? { sourceChatLabel: body.sourceChatLabel } : {}),
+            grantedAt: "2026-12-19T09:00:00Z",
+          },
+        ];
+        sendJson(201, { ok: true, accountName: "qq-main", controllers });
+        return;
+      }
+
+      const delCtrlMatch = /^\/api\/world\/accounts\/qq-main\/controllers\/(.+)$/.exec(pathname);
+      if (method === "DELETE" && delCtrlMatch) {
+        const sid = decodeURIComponent(delCtrlMatch[1]!);
+        const before = controllers.length;
+        controllers = controllers.filter((c) => c.senderId !== sid);
+        sendJson(200, {
+          ok: true,
+          removed: controllers.length !== before,
+          accountName: "qq-main",
+          controllers,
+        });
+        return;
+      }
+
+      if (method === "PATCH" && pathname === "/api/world/accounts/qq-main/security") {
+        const body = (parsedBody ?? {}) as { memberToolPolicy?: "chat_only" | "workspace_readonly" | "inherit" };
+        if (body.memberToolPolicy) memberToolPolicy = body.memberToolPolicy;
+        sendJson(200, { ok: true, accountName: "qq-main", memberToolPolicy });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/world/approvals") {
+        const st = urlObj.searchParams.get("status");
+        const filtered = st ? approvals.filter((a) => a.status === st) : approvals;
+        sendJson(200, {
+          approvals: filtered,
+          pendingCount: approvals.filter((a) => a.status === "pending").length,
+        });
+        return;
+      }
+
+      const resolveAprMatch = /^\/api\/world\/approvals\/([^/]+)\/resolve$/.exec(pathname);
+      if (method === "POST" && resolveAprMatch) {
+        const aprId = decodeURIComponent(resolveAprMatch[1]!);
+        const body = (parsedBody ?? {}) as { decision?: "approve" | "reject"; viewVersion?: number };
+        const apr = approvals.find((a) => a.id === aprId);
+        if (!apr) {
+          sendJson(404, { error: { code: "not_found", message: "未找到审批" } });
+          return;
+        }
+        apr.status = body.decision === "reject" ? "rejected" : "approved";
+        apr.viewVersion += 1;
+        sendJson(200, {
+          approval: apr,
+          effect: {
+            applied: apr.status === "approved",
+            summary:
+              apr.status === "approved"
+                ? "跨群共享已生效：已通知「5人」；「4人」未开启 QQ 群主动发言开关。"
+                : "已拒绝该操作。",
+            ...(apr.status === "approved"
+              ? {
+                  newSessionId: "sess_shared_cli_99",
+                  deliveryResults: [
+                    { scopeKey: "qq/bot-qq/group/5", chatLabel: "5人", delivered: true },
+                    {
+                      scopeKey: "qq/bot-qq/group/4",
+                      chatLabel: "4人",
+                      delivered: false,
+                      reason: "未开启 QQ 群主动发言开关",
+                    },
+                  ],
+                }
+              : {}),
+          },
         });
         return;
       }
@@ -936,5 +1127,139 @@ describe("penguin world — live Penguin Server sync mode", () => {
     const rUnknown = await runBuffered(["--server", baseUrl, "nonexistent-subcmd"]);
     expect(rUnknown.code).toBe(1);
     expect(rUnknown.err).toContain("不支持子命令");
+  });
+
+  it("supports Round 10 live commands: call send/action, controllers ls/grant/revoke, security get/set, approvals ls/approve/reject, binding proactive/broadcast flags, and --cookie auth", async () => {
+    // 1. `call send` (allowed + blocked) with --cookie auth
+    const sendOk = await runBuffered([
+      "--server",
+      baseUrl,
+      "--cookie",
+      "penguin_session=secret_cookie_xyz",
+      "call",
+      "send",
+      "qq/bot-qq/group/10001",
+      "--text",
+      "终端主动发送测试",
+      "--markdown",
+    ]);
+    expect(sendOk.code).toBe(0);
+    expect(sendOk.out).toContain("已发送消息");
+    expect(sendOk.out).toContain("out_cli_1");
+    expect(requests.at(-1)?.headers.cookie).toBe("penguin_session=secret_cookie_xyz");
+
+    const sendDenied = await runBuffered([
+      "--server",
+      baseUrl,
+      "call",
+      "send",
+      "qq/bot-qq/group/blocked",
+      "--text",
+      "被拦截",
+    ]);
+    expect(sendDenied.code).toBe(1);
+    expect(sendDenied.err).toContain("proactive_tool_disabled");
+
+    // 2. `call qq.group.state`
+    const actOk = await runBuffered([
+      "--server",
+      baseUrl,
+      "call",
+      "qq.group.state",
+      "qq/bot-qq/group/10001",
+    ]);
+    expect(actOk.code).toBe(0);
+    expect(actOk.out).toContain("qq.group.state");
+    expect(actOk.out).toContain("allow_proactive_msg");
+
+    // 3. `controllers ls` -> `grant` -> `revoke`
+    const ctrlBefore = await runBuffered(["--server", baseUrl, "controllers", "ls", "qq-main"]);
+    expect(ctrlBefore.code).toBe(0);
+    expect(ctrlBefore.out).toContain("Helian Nuits");
+
+    const ctrlGrant = await runBuffered([
+      "--server",
+      baseUrl,
+      "controllers",
+      "grant",
+      "qq-main",
+      "u_owner_1",
+      "--label",
+      "Helian Nuits",
+      "--chat",
+      "研发群",
+    ]);
+    expect(ctrlGrant.code).toBe(0);
+    expect(ctrlGrant.out).toContain("可信主人");
+
+    const ctrlRevoke = await runBuffered([
+      "--server",
+      baseUrl,
+      "controllers",
+      "revoke",
+      "qq-main",
+      "u_owner_1",
+    ]);
+    expect(ctrlRevoke.code).toBe(0);
+    expect(ctrlRevoke.out).toContain("已撤销");
+
+    // 4. `security get` & `security set`
+    const secGet = await runBuffered(["--server", baseUrl, "security", "get", "qq-main"]);
+    expect(secGet.code).toBe(0);
+    expect(secGet.out).toContain("chat_only");
+
+    const secSet = await runBuffered([
+      "--server",
+      baseUrl,
+      "security",
+      "set",
+      "qq-main",
+      "--policy",
+      "workspace_readonly",
+    ]);
+    expect(secSet.code).toBe(0);
+    expect(secSet.out).toContain("workspace_readonly");
+
+    // 5. `approvals ls` & `approvals approve` (with per-group deliveryResults!)
+    const aprLs = await runBuffered(["--server", baseUrl, "approvals", "ls", "--status", "pending"]);
+    expect(aprLs.code).toBe(0);
+    expect(aprLs.out).toContain("apr_cli_1");
+
+    const aprApprove = await runBuffered([
+      "--server",
+      baseUrl,
+      "approvals",
+      "approve",
+      "apr_cli_1",
+      "--version",
+      "1",
+      "--note",
+      "CLI 确认",
+    ]);
+    expect(aprApprove.code).toBe(0);
+    expect(aprApprove.out).toContain("sess_shared_cli_99");
+    expect(aprApprove.out).toContain("✅ 已通知「5人」");
+    expect(aprApprove.out).toContain("⚠️ 未发进群通知「4人」");
+
+    // 6. `binding set` supports `--no-allow-proactive-tool` & `--sync-desktop-output`
+    const bindRes = await runBuffered([
+      "--server",
+      baseUrl,
+      "binding",
+      "set",
+      "--name",
+      "qq-flags-test",
+      "--scope",
+      "qq/bot-qq/group/20002",
+      "--session",
+      "sess_flags",
+      "--no-allow-proactive-tool",
+      "--sync-desktop-output",
+      "--json",
+    ]);
+    expect(bindRes.code).toBe(0);
+    const lastBindBody = requests.at(-1)?.body as Record<string, unknown>;
+    expect(lastBindBody.allowProactiveTool).toBe(false);
+    expect(lastBindBody.syncDesktopOutput).toBe(true);
   });
 });
