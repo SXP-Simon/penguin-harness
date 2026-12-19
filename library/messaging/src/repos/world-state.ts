@@ -8,6 +8,7 @@ import { Component, Use } from "@prismshadow/penguin-core/kernel";
 import type { Db } from "@prismshadow/penguin-library-db";
 import type { WorldState } from "../messaging.js";
 import {
+  normalizeWorldGroupJoinPolicy,
   normalizeWorldSessionGranularity,
   type WorldAccountRecord,
   type WorldApprovalEffect,
@@ -20,9 +21,13 @@ import {
   WorldCursorRecord,
   WorldDiscoveredScope,
   WorldEmitMode,
+  type WorldInboundFilterKind,
+  type WorldInboundFilterRule,
   WorldOnMode,
   WorldPlatform,
   WorldRecentSpeakerRecord,
+  type WorldWorkerRunRecord,
+  type WorldWorkerRunStatus,
 } from "../world-vocabulary.js";
 
 const APPROVAL_KIND_LABELS: Readonly<Record<WorldApprovalKind, string>> = {
@@ -79,6 +84,7 @@ function mapBindingRow(r: Record<string, unknown>): WorldBindingRecord {
 function mapAccountRow(r: Record<string, unknown>): WorldAccountRecord {
   const config = parseJsonObject(r.config_json);
   const sessionGranularity = normalizeWorldSessionGranularity(config.sessionGranularity);
+  const groupJoinPolicy = normalizeWorldGroupJoinPolicy(config.groupJoinPolicy);
   const accountSessionId =
     typeof config.accountSessionId === "string" && config.accountSessionId.trim() !== ""
       ? config.accountSessionId.trim()
@@ -91,6 +97,7 @@ function mapAccountRow(r: Record<string, unknown>): WorldAccountRecord {
     agentId: r.agent_id as string,
     autoSession: Number(r.auto_session) === 1,
     sessionGranularity,
+    groupJoinPolicy,
     ...(accountSessionId ? { accountSessionId } : {}),
     defaultOn: (r.default_on_mode === "off" || r.default_on_mode === "all"
       ? r.default_on_mode
@@ -255,6 +262,30 @@ export interface UpsertWorldCursorInput {
   updatedAt?: string;
 }
 
+export interface UpsertWorldInboundFilterInput {
+  name: string;
+  scopeKey: string;
+  kind: WorldInboundFilterKind;
+  config?: Record<string, unknown>;
+  enabled?: boolean;
+}
+
+export interface UpsertWorldWorkerRunInput {
+  sessionId: string;
+  scopeKey: string;
+  parentSessionId?: string;
+  notifyScopeKey?: string;
+  repoPath?: string;
+  worktreePath?: string;
+  branch?: string;
+  promptPreview?: string;
+  status?: WorldWorkerRunStatus;
+  summary?: string;
+  prUrl?: string;
+  startedAt?: string;
+  updatedAt?: string;
+}
+
 export interface CreateWorldApprovalInput {
   id?: string;
   kind: WorldApprovalKind;
@@ -416,6 +447,34 @@ export class WorldStateRepo implements WorldState {
         PRIMARY KEY (consumer, scope_key)
       );
       CREATE INDEX IF NOT EXISTS idx_world_cursors_scope ON world_cursors(scope_key);
+
+      CREATE TABLE IF NOT EXISTS world_inbound_filters (
+        name        TEXT PRIMARY KEY,
+        scope_key   TEXT NOT NULL,
+        kind        TEXT NOT NULL,
+        config_json TEXT NOT NULL DEFAULT '{}',
+        enabled     INTEGER NOT NULL DEFAULT 1,
+        created_at  TEXT NOT NULL,
+        updated_at  TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_world_inbound_filters_scope ON world_inbound_filters(scope_key);
+
+      CREATE TABLE IF NOT EXISTS world_worker_runs (
+        session_id        TEXT PRIMARY KEY,
+        scope_key         TEXT NOT NULL,
+        parent_session_id TEXT,
+        notify_scope_key  TEXT,
+        repo_path         TEXT,
+        worktree_path     TEXT,
+        branch            TEXT,
+        prompt_preview    TEXT,
+        status            TEXT NOT NULL DEFAULT 'running',
+        summary           TEXT,
+        pr_url            TEXT,
+        started_at        TEXT NOT NULL,
+        updated_at        TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_world_worker_runs_scope ON world_worker_runs(scope_key, updated_at DESC);
     `);
     // Non-breaking additive migration for existing SQLite databases created before Round 3 / Round 7.1.
     try {
@@ -1101,6 +1160,212 @@ export class WorldStateRepo implements WorldState {
     const res = this.db
       .prepare("DELETE FROM world_cursors WHERE consumer = ? AND scope_key = ?")
       .run(consumer.trim(), scopeKey.trim());
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  // ---- Persisted Runtime Inbound Filters (`world_inbound_filters`) ----
+
+  listInboundFilters(): WorldInboundFilterRule[] {
+    this.ensureSchema();
+    const rows = this.db
+      .prepare("SELECT * FROM world_inbound_filters ORDER BY created_at ASC, name ASC")
+      .all() as Record<string, unknown>[];
+    return rows.map((row) => ({
+      name: row.name as string,
+      scopeKey: row.scope_key as string,
+      kind: (row.kind === "command" ? "command" : "debounce") as WorldInboundFilterKind,
+      config: parseJsonObject(row.config_json),
+      enabled: Number(row.enabled) === 1,
+      createdAt: row.created_at as string,
+      updatedAt: row.updated_at as string,
+    }));
+  }
+
+  findInboundFilter(name: string): WorldInboundFilterRule | null {
+    this.ensureSchema();
+    const row = this.db
+      .prepare("SELECT * FROM world_inbound_filters WHERE name = ?")
+      .get(name.trim()) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      name: row.name as string,
+      scopeKey: row.scope_key as string,
+      kind: (row.kind === "command" ? "command" : "debounce") as WorldInboundFilterKind,
+      config: parseJsonObject(row.config_json),
+      enabled: Number(row.enabled) === 1,
+      createdAt: row.created_at as string,
+      updatedAt: row.updated_at as string,
+    };
+  }
+
+  upsertInboundFilter(input: UpsertWorldInboundFilterInput): WorldInboundFilterRule {
+    this.ensureSchema();
+    const name = input.name.trim();
+    const scopeKey = input.scopeKey.trim() || "*";
+    const kind: WorldInboundFilterKind = input.kind === "command" ? "command" : "debounce";
+    const configJson = JSON.stringify(input.config ?? {});
+    const enabled = input.enabled === false ? 0 : 1;
+    const now = new Date().toISOString();
+    const existing = this.findInboundFilter(name);
+    if (!existing) {
+      this.db
+        .prepare(
+          `INSERT INTO world_inbound_filters (name, scope_key, kind, config_json, enabled, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(name, scopeKey, kind, configJson, enabled, now, now);
+    } else {
+      this.db
+        .prepare(
+          `UPDATE world_inbound_filters
+             SET scope_key = ?, kind = ?, config_json = ?, enabled = ?, updated_at = ?
+           WHERE name = ?`,
+        )
+        .run(scopeKey, kind, configJson, enabled, now, name);
+    }
+    return this.findInboundFilter(name)!;
+  }
+
+  deleteInboundFilter(name: string): boolean {
+    this.ensureSchema();
+    const res = this.db
+      .prepare("DELETE FROM world_inbound_filters WHERE name = ?")
+      .run(name.trim());
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  // ---- Persisted Worker Runs (`world_worker_runs`) ----
+
+  private mapWorkerRunRow(row: Record<string, unknown>): WorldWorkerRunRecord {
+    const rawStatus = row.status as string;
+    const status: WorldWorkerRunStatus =
+      rawStatus === "completed" || rawStatus === "failed" || rawStatus === "awaiting_human"
+        ? rawStatus
+        : "running";
+    return {
+      sessionId: row.session_id as string,
+      scopeKey: row.scope_key as string,
+      ...(typeof row.parent_session_id === "string" && row.parent_session_id.trim()
+        ? { parentSessionId: row.parent_session_id.trim() }
+        : {}),
+      ...(typeof row.notify_scope_key === "string" && row.notify_scope_key.trim()
+        ? { notifyScopeKey: row.notify_scope_key.trim() }
+        : {}),
+      ...(typeof row.repo_path === "string" && row.repo_path.trim()
+        ? { repoPath: row.repo_path.trim() }
+        : {}),
+      ...(typeof row.worktree_path === "string" && row.worktree_path.trim()
+        ? { worktreePath: row.worktree_path.trim() }
+        : {}),
+      ...(typeof row.branch === "string" && row.branch.trim()
+        ? { branch: row.branch.trim() }
+        : {}),
+      ...(typeof row.prompt_preview === "string" && row.prompt_preview.trim()
+        ? { promptPreview: row.prompt_preview.trim() }
+        : {}),
+      status,
+      ...(typeof row.summary === "string" && row.summary.trim()
+        ? { summary: row.summary.trim() }
+        : {}),
+      ...(typeof row.pr_url === "string" && row.pr_url.trim()
+        ? { prUrl: row.pr_url.trim() }
+        : {}),
+      startedAt: row.started_at as string,
+      updatedAt: row.updated_at as string,
+    };
+  }
+
+  listWorkerRuns(filter?: { scopeKey?: string; status?: string }): WorldWorkerRunRecord[] {
+    this.ensureSchema();
+    const scopeKey = filter?.scopeKey?.trim();
+    const status = filter?.status?.trim();
+    let rows: Record<string, unknown>[];
+    if (scopeKey && status) {
+      rows = this.db
+        .prepare("SELECT * FROM world_worker_runs WHERE scope_key = ? AND status = ? ORDER BY updated_at DESC LIMIT 100")
+        .all(scopeKey, status) as Record<string, unknown>[];
+    } else if (scopeKey) {
+      rows = this.db
+        .prepare("SELECT * FROM world_worker_runs WHERE scope_key = ? ORDER BY updated_at DESC LIMIT 100")
+        .all(scopeKey) as Record<string, unknown>[];
+    } else if (status) {
+      rows = this.db
+        .prepare("SELECT * FROM world_worker_runs WHERE status = ? ORDER BY updated_at DESC LIMIT 100")
+        .all(status) as Record<string, unknown>[];
+    } else {
+      rows = this.db
+        .prepare("SELECT * FROM world_worker_runs ORDER BY updated_at DESC LIMIT 100")
+        .all() as Record<string, unknown>[];
+    }
+    return rows.map((r) => this.mapWorkerRunRow(r));
+  }
+
+  findWorkerRun(sessionId: string): WorldWorkerRunRecord | null {
+    this.ensureSchema();
+    const row = this.db
+      .prepare("SELECT * FROM world_worker_runs WHERE session_id = ?")
+      .get(sessionId.trim()) as Record<string, unknown> | undefined;
+    return row ? this.mapWorkerRunRow(row) : null;
+  }
+
+  upsertWorkerRun(input: UpsertWorldWorkerRunInput): WorldWorkerRunRecord {
+    this.ensureSchema();
+    const sessionId = input.sessionId.trim();
+    const existing = this.findWorkerRun(sessionId);
+    const now = input.updatedAt ?? new Date().toISOString();
+    const startedAt = input.startedAt ?? existing?.startedAt ?? now;
+    const scopeKey = input.scopeKey.trim() || existing?.scopeKey || "";
+    const parentSessionId = input.parentSessionId ?? existing?.parentSessionId ?? null;
+    const notifyScopeKey = input.notifyScopeKey ?? existing?.notifyScopeKey ?? null;
+    const repoPath = input.repoPath ?? existing?.repoPath ?? null;
+    const worktreePath = input.worktreePath ?? existing?.worktreePath ?? null;
+    const branch = input.branch ?? existing?.branch ?? null;
+    const promptPreview = input.promptPreview ?? existing?.promptPreview ?? null;
+    const status: WorldWorkerRunStatus = input.status ?? existing?.status ?? "running";
+    const summary = input.summary ?? existing?.summary ?? null;
+    const prUrl = input.prUrl ?? existing?.prUrl ?? null;
+
+    this.db
+      .prepare(
+        `INSERT INTO world_worker_runs
+           (session_id, scope_key, parent_session_id, notify_scope_key, repo_path, worktree_path, branch, prompt_preview, status, summary, pr_url, started_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(session_id) DO UPDATE SET
+           scope_key = excluded.scope_key,
+           parent_session_id = excluded.parent_session_id,
+           notify_scope_key = excluded.notify_scope_key,
+           repo_path = excluded.repo_path,
+           worktree_path = excluded.worktree_path,
+           branch = excluded.branch,
+           prompt_preview = excluded.prompt_preview,
+           status = excluded.status,
+           summary = excluded.summary,
+           pr_url = excluded.pr_url,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        sessionId,
+        scopeKey,
+        parentSessionId,
+        notifyScopeKey,
+        repoPath,
+        worktreePath,
+        branch,
+        promptPreview,
+        status,
+        summary,
+        prUrl,
+        startedAt,
+        now,
+      );
+    return this.findWorkerRun(sessionId)!;
+  }
+
+  deleteWorkerRun(sessionId: string): boolean {
+    this.ensureSchema();
+    const res = this.db
+      .prepare("DELETE FROM world_worker_runs WHERE session_id = ?")
+      .run(sessionId.trim());
     return Number(res.changes ?? 0) > 0;
   }
 }

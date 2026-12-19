@@ -16,7 +16,9 @@ import type {
   UpsertWorldBindingInput,
   UpsertWorldCursorInput,
   UpsertWorldDiscoveredScopeInput,
+  UpsertWorldInboundFilterInput,
   UpsertWorldRecentSpeakerInput,
+  UpsertWorldWorkerRunInput,
 } from "./repos/world-state.js";
 import type {
   WorldAccountRecord,
@@ -27,9 +29,11 @@ import type {
   WorldCursorRecord,
   WorldDiscoveredScope,
   WorldHistoryPolicy,
+  WorldInboundFilterRule,
   WorldPlatform,
   WorldRecentSpeakerRecord,
   WorldScopeMessagesResponse,
+  WorldWorkerRunRecord,
 } from "./world-vocabulary.js";
 
 /** MessagingBindings: the mechanism MessagingBindingsRepo implements. */
@@ -141,4 +145,12 @@ export abstract class WorldState {
   abstract upsertCursor(input: UpsertWorldCursorInput): WorldCursorRecord;
   abstract listCursors(filter?: { consumer?: string; scopeKey?: string }): WorldCursorRecord[];
   abstract deleteCursor(consumer: string, scopeKey: string): boolean;
+  abstract listInboundFilters(): WorldInboundFilterRule[];
+  abstract findInboundFilter(name: string): WorldInboundFilterRule | null;
+  abstract upsertInboundFilter(input: UpsertWorldInboundFilterInput): WorldInboundFilterRule;
+  abstract deleteInboundFilter(name: string): boolean;
+  abstract listWorkerRuns(filter?: { scopeKey?: string; status?: string }): WorldWorkerRunRecord[];
+  abstract findWorkerRun(sessionId: string): WorldWorkerRunRecord | null;
+  abstract upsertWorkerRun(input: UpsertWorldWorkerRunInput): WorldWorkerRunRecord;
+  abstract deleteWorkerRun(sessionId: string): boolean;
 }

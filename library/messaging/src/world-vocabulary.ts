@@ -11,6 +11,52 @@ export function normalizeWorldSessionGranularity(raw: unknown): WorldSessionGran
   return raw === "per_account" ? "per_account" : "per_channel";
 }
 
+export type WorldGroupJoinPolicy = "discover_only" | "auto_session";
+
+export function normalizeWorldGroupJoinPolicy(raw: unknown): WorldGroupJoinPolicy {
+  return raw === "discover_only" ? "discover_only" : "auto_session";
+}
+
+export type WorldInboundFilterKind = "debounce" | "command";
+
+export interface WorldInboundFilterRule {
+  name: string;
+  /** Exact scopeKey or `*` wildcard (or platform prefix like `telegram/*`). */
+  scopeKey: string;
+  kind: WorldInboundFilterKind;
+  config: Record<string, unknown>;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type WorldWorkerRunStatus = "running" | "completed" | "failed" | "awaiting_human";
+
+export interface WorldWorkerRunRecord {
+  sessionId: string;
+  scopeKey: string;
+  parentSessionId?: string;
+  notifyScopeKey?: string;
+  repoPath?: string;
+  worktreePath?: string;
+  branch?: string;
+  promptPreview?: string;
+  status: WorldWorkerRunStatus;
+  summary?: string;
+  prUrl?: string;
+  startedAt: string;
+  updatedAt: string;
+}
+
+export interface WorldOneTimeAuthSubmit {
+  code: string;
+  platform: WorldPlatform;
+  platformLabel: string;
+  url: string;
+  expiresAt: string;
+  securityNotice: string;
+}
+
 export interface WorldOutboundButton {
   label: string;
   callbackData: string;
@@ -698,6 +744,8 @@ export interface WorldBotInfo {
   sessionGranularity?: WorldSessionGranularity;
   /** Persisted shared session ID when sessionGranularity === "per_account". */
   accountSessionId?: string;
+  /** Policy when bot receives a first message from an unbound group (`discover_only` vs `auto_session`). */
+  groupJoinPolicy?: WorldGroupJoinPolicy;
   agentId?: string;
   scopeCount: number;
   hasCredentials?: boolean;
@@ -796,6 +844,8 @@ export interface WorldAccountRecord {
   sessionGranularity?: WorldSessionGranularity;
   /** Shared session ID when sessionGranularity === "per_account". */
   accountSessionId?: string;
+  /** Policy for newly encountered unbound groups (`discover_only` prevents unsolicited replies). */
+  groupJoinPolicy?: WorldGroupJoinPolicy;
   defaultOn: WorldOnMode;
   defaultBack: WorldBackMode;
   retainHistory: boolean;
@@ -928,4 +978,6 @@ export interface WorldOverviewResponse {
   recentActivity?: WorldActivityEntry[];
   cursors?: WorldCursorRecord[];
   pendingOwners?: WorldPendingOwnerClaim[];
+  filters?: WorldInboundFilterRule[];
+  workers?: WorldWorkerRunRecord[];
 }
