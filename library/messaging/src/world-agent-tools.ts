@@ -45,6 +45,7 @@ import type {
   WorldScopeCapabilities,
   WorldScopeCapabilityItem,
   WorldScopeMessagesResponse,
+  WorldSessionTriggerOrigin,
 } from "./world-vocabulary.js";
 
 export interface WorldProactiveSendResult {
@@ -139,6 +140,7 @@ export interface WorldAgentToolsController {
     receiveScope?: string;
     adminPermissions?: Record<string, boolean>;
   } | undefined;
+  getActiveTriggerOrigin?(sessionId?: string): WorldSessionTriggerOrigin;
   manageScopeBinding(args: WorldAgentManageBindingArgs): WorldAgentManageBindingResult;
   callScopeAction(args: WorldAgentScopeActionArgs): Promise<WorldAgentScopeActionResult>;
 }
@@ -151,6 +153,18 @@ export interface WorldAgentToolsDeps {
 
 const UNRETAINED_HISTORY_NOTICE =
   "当前空间未开启本机聊天记录，无法查看历史消息，请勿编造。";
+
+const READ_ONLY_WORLD_ACTIONS = new Set(["qq.group.state", "qq.group.info"]);
+
+function resolveTriggerOrigin(
+  controller: WorldAgentToolsController,
+  sessionId?: string,
+): WorldSessionTriggerOrigin {
+  return controller.getActiveTriggerOrigin?.(sessionId) ?? {
+    tier: "local_desktop",
+    startedAtMs: 0,
+  };
+}
 
 const PLATFORM_LABELS: Readonly<Record<WorldPlatform, string>> = {
   qq: "QQ",
@@ -1011,6 +1025,17 @@ export function createWorldAgentTools(
       },
     },
     async *execute(args, execCtx) {
+      const trigger = resolveTriggerOrigin(controller, ctx.sessionId);
+      if (trigger.tier === "untrusted_member") {
+        return yield* emitJsonResult(execCtx, {
+          ok: false,
+          code: "untrusted_member_denied",
+          triggerTier: trigger.tier,
+          reason:
+            "权限不足：当前消息来自未授权的普通群成员，无权让 AI 发起重开会话、跨群共享或外发本地文件等高危申请。请由获授权的可信主人或在电脑端操作。",
+        });
+      }
+
       const action = asNonEmptyString(args["action"]);
       if (
         action !== "group_reopen" &&
@@ -1154,6 +1179,17 @@ export function createWorldAgentTools(
       },
     },
     async *execute(args, execCtx) {
+      const trigger = resolveTriggerOrigin(controller, ctx.sessionId);
+      if (trigger.tier === "untrusted_member") {
+        return yield* emitJsonResult(execCtx, {
+          ok: false,
+          code: "untrusted_member_denied",
+          triggerTier: trigger.tier,
+          reason:
+            "权限不足：当前消息来自未授权的普通群成员，无权指挥机器人主动向群聊或其他空间发送消息。需要获授权的可信主人或在电脑端操作。",
+        });
+      }
+
       const text = asNonEmptyString(args["text"]);
       if (!text) {
         return yield* emitJsonResult(
@@ -1295,6 +1331,18 @@ export function createWorldAgentTools(
       },
     },
     async *execute(args, execCtx) {
+      const trigger = resolveTriggerOrigin(controller, ctx.sessionId);
+      if (trigger.tier === "untrusted_member") {
+        return yield* emitJsonResult(execCtx, {
+          ok: false,
+          operation: asNonEmptyString(args["operation"]) ?? "update",
+          code: "untrusted_member_denied",
+          triggerTier: trigger.tier,
+          reason:
+            "权限不足：当前消息来自未授权的普通群成员，无权修改机器人的唤醒、回复、历史、播报或解绑规则。请由获授权的可信主人或在电脑端「回复规则」中修改。",
+        });
+      }
+
       const op = asNonEmptyString(args["operation"]);
       if (
         op !== "upsert" &&
@@ -1487,6 +1535,18 @@ export function createWorldAgentTools(
           },
           "fatal",
         );
+      }
+
+      const trigger = resolveTriggerOrigin(controller, ctx.sessionId);
+      if (trigger.tier === "untrusted_member" && !READ_ONLY_WORLD_ACTIONS.has(action)) {
+        return yield* emitJsonResult(execCtx, {
+          ok: false,
+          status: "locked",
+          action,
+          code: "untrusted_member_denied",
+          triggerTier: trigger.tier,
+          reason: `权限不足：当前消息来自未授权的普通群成员，无权调用写类平台动作（${action}）。仅获授权的可信主人或电脑端可调用。`,
+        });
       }
 
       const resolved = resolveScopeTarget(

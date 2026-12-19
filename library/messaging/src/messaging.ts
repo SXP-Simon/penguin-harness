@@ -15,6 +15,7 @@ import type {
   UpsertWorldAccountInput,
   UpsertWorldBindingInput,
   UpsertWorldDiscoveredScopeInput,
+  UpsertWorldRecentSpeakerInput,
 } from "./repos/world-state.js";
 import type {
   WorldAccountRecord,
@@ -24,6 +25,8 @@ import type {
   WorldBindingRecord,
   WorldDiscoveredScope,
   WorldHistoryPolicy,
+  WorldPlatform,
+  WorldRecentSpeakerRecord,
   WorldScopeMessagesResponse,
 } from "./world-vocabulary.js";
 
@@ -130,4 +133,6 @@ export abstract class WorldState {
   abstract upsertDiscoveredScope(input: UpsertWorldDiscoveredScopeInput): WorldDiscoveredScope;
   abstract listDiscoveredScopes(): WorldDiscoveredScope[];
   abstract deleteDiscoveredScope(scopeKey: string): boolean;
+  abstract upsertRecentSpeaker(input: UpsertWorldRecentSpeakerInput): WorldRecentSpeakerRecord;
+  abstract listRecentSpeakers(filter?: { platform?: WorldPlatform; botId?: string }): WorldRecentSpeakerRecord[];
 }

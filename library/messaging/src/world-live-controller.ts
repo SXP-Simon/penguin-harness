@@ -48,21 +48,26 @@ import {
   type WorldTransportOutboundRequest,
   type WorldTransportProbeResult,
 } from "./world-transports/index.js";
-import type {
-  WorldAccountRecord,
-  WorldAccountTestRequest,
-  WorldActivityEntry,
-  WorldActivityKind,
-  WorldApprovalEffect,
-  WorldApprovalRecord,
-  WorldBackMode,
-  WorldBindingRecord,
-  WorldChatKind,
-  WorldCompatibilityResult,
-  WorldDeliveryRecord,
-  WorldDeliveryState,
-  WorldDiagnosticResult,
-  WorldDiagnosticStage,
+import {
+  normalizeWorldControllers,
+  type WorldAccountRecord,
+  type WorldAccountTestRequest,
+  type WorldActivityEntry,
+  type WorldActivityKind,
+  type WorldApprovalEffect,
+  type WorldApprovalRecord,
+  type WorldBackMode,
+  type WorldBindingRecord,
+  type WorldChatKind,
+  type WorldCompatibilityResult,
+  type WorldDeliveryRecord,
+  type WorldDeliveryState,
+  type WorldDiagnosticResult,
+  type WorldDiagnosticStage,
+  type WorldRecentSpeakerRecord,
+  type WorldSenderTrustTier,
+  type WorldSessionTriggerOrigin,
+  type WorldTrustedControllerRecord,
   WorldDiagnosticStep,
   WorldDiscoveredScope,
   WorldEmitMode,
@@ -226,6 +231,7 @@ export interface WorldIngestResult {
     | "observed"
     | "duplicate"
     | "ignored"
+    | "denied"
     | "discovered_unbound"
     | "rotated"
     | "approval_requested"
@@ -867,7 +873,7 @@ function normalizePlatformFrame(
       chatLabel: asNonEmptyString(d.group_name) ?? (isPrivate ? "QQ 私聊" : `QQ 群 ${chatId.slice(-6)}`),
       eventId,
       senderId,
-      senderLabel: asNonEmptyString(author.username ?? author.nick),
+      senderLabel: asNonEmptyString(author.username ?? author.nick ?? author.nickname),
       mentioned,
       text: cleanText,
       ...(parts ? { parts } : {}),
@@ -1293,6 +1299,7 @@ export class WorldLiveController {
   private readonly activeWatchers = new Set<() => void>();
   private readonly outputHookUnsubs = new Map<string, () => void>();
   private readonly activeInboundSessions = new Map<string, number>();
+  private readonly activeTriggerBySession = new Map<string, WorldSessionTriggerOrigin>();
   private readonly botCredentialPresence = new Map<string, boolean>();
   private readonly botDiagnostics = new Map<string, WorldDiagnosticResult>();
   private readonly scopePlatformPermissions = new Map<
@@ -1597,6 +1604,220 @@ export class WorldLiveController {
     adminPermissions?: Record<string, boolean>;
   } | undefined {
     return this.scopePlatformPermissions.get(scopeKey);
+  }
+
+  // ---- 3-Tier Trusted Identity & Controller Management ----
+
+  /**
+   * Returns the trigger origin for the currently executing run on `sessionId`.
+   * Defaults to `{ tier: "local_desktop" }` whenever the run was initiated locally from desktop/web.
+   */
+  getActiveTriggerOrigin(sessionId?: string): WorldSessionTriggerOrigin {
+    if (sessionId) {
+      const active = this.activeTriggerBySession.get(sessionId);
+      if (active) return { ...active };
+    }
+    return { tier: "local_desktop", startedAtMs: this.now() };
+  }
+
+  /** Lists normalized trusted controller records for a bot (supports legacy `string[]` & rich objects). */
+  listBotControllers(platform: WorldPlatform, botId: string): WorldTrustedControllerRecord[] {
+    const accounts = this.deps.worldState
+      .listAccounts()
+      .filter((a) => a.platform === platform && a.botId === botId);
+    const seen = new Set<string>();
+    const out: WorldTrustedControllerRecord[] = [];
+    for (const acc of accounts) {
+      for (const rec of normalizeWorldControllers(acc.config.controllers)) {
+        if (seen.has(rec.senderId)) continue;
+        seen.add(rec.senderId);
+        out.push(rec);
+      }
+    }
+    return out;
+  }
+
+  /** Checks whether `senderId` is currently an authorized trusted controller for `(platform, botId)`. */
+  isTrustedController(platform: WorldPlatform, botId: string, senderId?: string): boolean {
+    const id = senderId?.trim();
+    if (!id) return false;
+    return this.listBotControllers(platform, botId).some((c) => c.senderId === id);
+  }
+
+  /**
+   * Lists recently observed real human speakers for `(platform, botId)`, merging persisted
+   * `world_recent_speakers` rows with any inbound speakers already retained in `messaging_history`.
+   */
+  listBotRecentSpeakers(platform: WorldPlatform, botId: string): WorldRecentSpeakerRecord[] {
+    const trustedIds = new Set(this.listBotControllers(platform, botId).map((c) => c.senderId));
+    const merged = new Map<string, WorldRecentSpeakerRecord>();
+
+    for (const sp of this.deps.worldState.listRecentSpeakers({ platform, botId })) {
+      merged.set(sp.senderId, { ...sp, isTrusted: trustedIds.has(sp.senderId) });
+    }
+
+    // Also harvest real inbound speakers already stored in local history for this bot's scopes
+    const scopeBindings = this.deps.worldState
+      .listBindings()
+      .filter((b) => b.platform === platform && b.botId === botId);
+    const seenScopes = new Set<string>();
+    for (const b of scopeBindings) {
+      if (seenScopes.has(b.scopeKey)) continue;
+      seenScopes.add(b.scopeKey);
+      const hist = this.deps.messagingHistory.query(b.scopeKey, { limit: 50 });
+      for (const msg of hist.messages) {
+        if (msg.direction !== "inbound") continue;
+        const sid = msg.senderId?.trim();
+        if (!sid || sid.startsWith("bot:") || sid === "system") continue;
+        const seenIso = new Date(msg.createdAtMs).toISOString();
+        const existing = merged.get(sid);
+        if (!existing) {
+          merged.set(sid, {
+            platform,
+            botId,
+            senderId: sid,
+            ...(msg.senderLabel?.trim() ? { senderLabel: msg.senderLabel.trim() } : {}),
+            scopeKey: b.scopeKey,
+            chatLabel: b.chatLabel,
+            messageCount: 1,
+            lastSeenAt: seenIso,
+            isTrusted: trustedIds.has(sid),
+          });
+        } else {
+          if (!existing.senderLabel && msg.senderLabel?.trim()) {
+            existing.senderLabel = msg.senderLabel.trim();
+          }
+          if (seenIso > existing.lastSeenAt) {
+            existing.lastSeenAt = seenIso;
+            existing.scopeKey = b.scopeKey;
+            existing.chatLabel = b.chatLabel;
+          }
+        }
+      }
+    }
+
+    return [...merged.values()].sort((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt)).slice(0, 30);
+  }
+
+  /** Persists a trusted controller onto a World account (immediate effect, survives restart). */
+  grantAccountController(
+    accountName: string,
+    input: {
+      senderId: string;
+      label?: string;
+      sourceScopeKey?: string;
+      sourceChatLabel?: string;
+    },
+  ): { account: WorldAccountRecord; controllers: WorldTrustedControllerRecord[] } {
+    const account = this.deps.worldState.findAccount(accountName);
+    if (!account) {
+      throw new WorldControllerError(404, "world_account_not_found", `未找到机器人账号「${accountName}」。`);
+    }
+    const senderId = input.senderId.trim();
+    if (!senderId) {
+      throw new WorldControllerError(400, "invalid_sender_id", "请提供有效的用户 ID（senderId）。");
+    }
+    const existing = normalizeWorldControllers(account.config.controllers);
+    const nowIso = new Date(this.now()).toISOString();
+    const label = input.label?.trim() || existing.find((c) => c.senderId === senderId)?.label;
+    const sourceScopeKey =
+      input.sourceScopeKey?.trim() ||
+      existing.find((c) => c.senderId === senderId)?.sourceScopeKey;
+    const sourceChatLabel =
+      input.sourceChatLabel?.trim() ||
+      existing.find((c) => c.senderId === senderId)?.sourceChatLabel;
+
+    const nextRecord: WorldTrustedControllerRecord = {
+      senderId,
+      ...(label ? { label } : {}),
+      ...(sourceScopeKey ? { sourceScopeKey } : {}),
+      ...(sourceChatLabel ? { sourceChatLabel } : {}),
+      grantedAt: existing.find((c) => c.senderId === senderId)?.grantedAt || nowIso,
+    };
+    const nextControllers = [
+      ...existing.filter((c) => c.senderId !== senderId),
+      nextRecord,
+    ];
+
+    const updated = this.deps.worldState.upsertAccount({
+      name: account.name,
+      platform: account.platform,
+      botId: account.botId,
+      botLabel: account.botLabel,
+      agentId: account.agentId,
+      autoSession: account.autoSession,
+      defaultOn: account.defaultOn,
+      defaultBack: account.defaultBack,
+      retainHistory: account.retainHistory,
+      enabled: account.enabled,
+      config: {
+        ...account.config,
+        controllers: nextControllers,
+      },
+    });
+
+    const displayName = label ? `${label} (${senderId.slice(0, 12)})` : senderId.slice(0, 16);
+    this.recordActivity({
+      kind: "approval",
+      status: "ok",
+      platform: account.platform,
+      chatLabel: account.botLabel,
+      summary: `已授予「${displayName}」可信主人权限（${account.botLabel}）`,
+      detail: "该账号现在可在群内 /new 重开对话、调整单群安全规则，并在私聊中 /confirm 确认审批。",
+    });
+    return { account: updated, controllers: nextControllers };
+  }
+
+  /** Immediately revokes a trusted controller from a World account (immediate effect, survives restart). */
+  revokeAccountController(
+    accountName: string,
+    senderId: string,
+  ): {
+    account: WorldAccountRecord;
+    controllers: WorldTrustedControllerRecord[];
+    removed: boolean;
+  } {
+    const account = this.deps.worldState.findAccount(accountName);
+    if (!account) {
+      throw new WorldControllerError(404, "world_account_not_found", `未找到机器人账号「${accountName}」。`);
+    }
+    const targetId = senderId.trim();
+    const existing = normalizeWorldControllers(account.config.controllers);
+    const removedEntry = existing.find((c) => c.senderId === targetId);
+    const nextControllers = existing.filter((c) => c.senderId !== targetId);
+    const removed = nextControllers.length !== existing.length;
+
+    const updated = this.deps.worldState.upsertAccount({
+      name: account.name,
+      platform: account.platform,
+      botId: account.botId,
+      botLabel: account.botLabel,
+      agentId: account.agentId,
+      autoSession: account.autoSession,
+      defaultOn: account.defaultOn,
+      defaultBack: account.defaultBack,
+      retainHistory: account.retainHistory,
+      enabled: account.enabled,
+      config: {
+        ...account.config,
+        controllers: nextControllers,
+      },
+    });
+
+    if (removed) {
+      const displayName = removedEntry?.label
+        ? `${removedEntry.label} (${targetId.slice(0, 12)})`
+        : targetId.slice(0, 16);
+      this.recordActivity({
+        kind: "approval",
+        status: "warning",
+        platform: account.platform,
+        chatLabel: account.botLabel,
+        summary: `已撤销「${displayName}」的可信主人权限（${account.botLabel}）`,
+        detail: "撤权立即生效：该账号后续将按普通成员处理，无法再直接重开群会话或确认审批。",
+      });
+    }
+    return { account: updated, controllers: nextControllers, removed };
   }
 
   /** Returns natural-language prompt examples for a scope, preferring loaded `world-im` manifests. */
@@ -3531,6 +3752,26 @@ export class WorldLiveController {
     this.inboundCount += 1;
     this.lastEventAt = new Date(nowMs).toISOString();
 
+    // Record real human speaker cleanly for one-click trusted-controller granting (ZERO secrets).
+    const trimmedSender = normalized.senderId.trim();
+    if (trimmedSender && !trimmedSender.startsWith("bot:") && trimmedSender !== "system") {
+      try {
+        const speakerBotId = initialBindings[0]?.botId ?? normalized.botId;
+        const speakerChatLabel = initialBindings[0]?.chatLabel ?? normalized.chatLabel;
+        this.deps.worldState.upsertRecentSpeaker({
+          platform: normalized.platform,
+          botId: speakerBotId,
+          senderId: trimmedSender,
+          ...(normalized.senderLabel?.trim() ? { senderLabel: normalized.senderLabel.trim() } : {}),
+          scopeKey,
+          chatLabel: speakerChatLabel,
+          seenAt: this.lastEventAt,
+        });
+      } catch {
+        // Non-blocking: never fail inbound delivery if speaker index write fails.
+      }
+    }
+
     // 2. Match existing bindings OR trigger autoSession if an enabled World account qualifies.
     let bindings = initialBindings;
     let autoCreatedSession = false;
@@ -3622,26 +3863,107 @@ export class WorldLiveController {
     const activePrimary = wakingBindings[0]!;
     const trimmedText = normalized.text.trim();
 
-    // 5b. Text fallback approval commands (`/confirm`, `/approve`, `/reject`) routed through
-    //     the EXACT same idempotency + viewVersion guard as structured button clicks!
+    // 5b. Text fallback approval commands (`/confirm`, `/approve`, `/reject`):
+    //     STRICT SECURITY BOUNDARY:
+    //     - Group chat `/confirm` is ALWAYS hard-denied (prevents group members from self-approving!).
+    //     - Private DM `/confirm` is ONLY allowed for authorized trusted controllers!
     const textApprovalCmd = /^\/(confirm|approve|reject)(?:\s+(apr_[A-Za-z0-9_-]+))?(?:\s+v(\d+))?(?:\s+(.*))?$/i.exec(
       trimmedText,
     );
     if (textApprovalCmd) {
+      const senderIsTrusted = this.isTrustedController(
+        activePrimary.platform,
+        activePrimary.botId,
+        normalized.senderId,
+      );
+
+      if (activePrimary.chatKind !== "private") {
+        const denyMsg =
+          "为防止群内越权，审批不能在群聊里直接通过 /confirm 确认。请由获授权的主人在电脑端「本机审批」弹窗点击，或私聊机器人发送 /confirm 确认。";
+        this.recordActivity({
+          kind: "approval",
+          status: "warning",
+          platform: activePrimary.platform,
+          scopeKey,
+          chatLabel: activePrimary.chatLabel,
+          sessionId: activePrimary.sessionId,
+          summary: `已拦截群内越权审批指令（${normalized.senderLabel || normalized.senderId}）`,
+          detail: denyMsg,
+        });
+        const receipt = await this.deliverOutbound({
+          binding: activePrimary,
+          chatId: normalized.chatId,
+          threadId: normalized.threadId,
+          replyToMessageId: normalized.eventId,
+          text: denyMsg,
+          markdown: activePrimary.markdown,
+          lease,
+        });
+        return {
+          outcome: "denied",
+          reason: "approval_group_forbidden",
+          scopeKey,
+          eventId: normalized.eventId,
+          viaWorldRuntime,
+          receipts: [receipt],
+        };
+      }
+
+      if (!senderIsTrusted) {
+        const denyMsg =
+          "权限不足：你当前不是获授权的可信主人，无法通过私聊确认审批。请在电脑端「本机审批」处理，或先在「我的机器人与群 → 谁可以指挥机器人」中授予可信主人权限。";
+        this.recordActivity({
+          kind: "approval",
+          status: "warning",
+          platform: activePrimary.platform,
+          scopeKey,
+          chatLabel: activePrimary.chatLabel,
+          sessionId: activePrimary.sessionId,
+          summary: `已拦截未授权私聊审批指令（${normalized.senderLabel || normalized.senderId}）`,
+          detail: denyMsg,
+        });
+        const receipt = await this.deliverOutbound({
+          binding: activePrimary,
+          chatId: normalized.chatId,
+          threadId: normalized.threadId,
+          replyToMessageId: normalized.eventId,
+          text: denyMsg,
+          markdown: activePrimary.markdown,
+          lease,
+        });
+        return {
+          outcome: "denied",
+          reason: "approval_untrusted_sender",
+          scopeKey,
+          eventId: normalized.eventId,
+          viaWorldRuntime,
+          receipts: [receipt],
+        };
+      }
+
       const cmdVerb = textApprovalCmd[1]!.toLowerCase();
       const decision: "approved" | "rejected" = cmdVerb === "reject" ? "rejected" : "approved";
       const explicitId = textApprovalCmd[2];
       const explicitVersion = textApprovalCmd[3] ? Number(textApprovalCmd[3]) : undefined;
       const note = textApprovalCmd[4]?.trim() || undefined;
       const allApprovals = this.deps.worldState.listApprovals();
+      const botPrefix = `${activePrimary.platform}/${activePrimary.botId}/`;
       const targetApproval = explicitId
         ? this.deps.worldState.findApproval(explicitId)
         : (allApprovals.find(
             (a) =>
               a.status === "pending" &&
-              (a.sourceScopeKey === scopeKey || a.targetScopeKey === scopeKey),
+              (a.sourceScopeKey === scopeKey ||
+                a.targetScopeKey === scopeKey ||
+                a.sourceScopeKey?.startsWith(botPrefix) ||
+                a.targetScopeKey?.startsWith(botPrefix)),
           ) ??
-          allApprovals.find((a) => a.sourceScopeKey === scopeKey || a.targetScopeKey === scopeKey) ??
+          allApprovals.find(
+            (a) =>
+              a.sourceScopeKey === scopeKey ||
+              a.targetScopeKey === scopeKey ||
+              a.sourceScopeKey?.startsWith(botPrefix),
+          ) ??
           null);
 
       if (!targetApproval) {
@@ -3767,7 +4089,7 @@ export class WorldLiveController {
       };
     }
 
-    // 7. Natural sensitive / approval triggers (ZERO fake DB seeding!).
+    // 7. Natural sensitive / approval triggers (ZERO fake DB seeding; deduped to prevent untrusted queue spam).
     const approvalKind = detectApprovalIntent(
       trimmedText,
       activePrimary.chatKind,
@@ -3775,13 +4097,23 @@ export class WorldLiveController {
       isAuthorizedReopen,
     );
     if (approvalKind !== null) {
-      const approval = this.createNaturalApproval(approvalKind, activePrimary, normalized);
+      const existingPending = this.deps.worldState
+        .listApprovals("pending")
+        .find((a) => a.kind === approvalKind && a.sourceScopeKey === scopeKey);
+      const approval =
+        existingPending ?? this.createNaturalApproval(approvalKind, activePrimary, normalized);
+      const replyText =
+        approvalKind === "group_reopen" && !isAuthorizedReopen
+          ? existingPending
+            ? "权限不足：普通群成员无法直接重开群会话。当前已有待确认的单群重开申请，请等待获授权的主人在电脑端「本机审批」或私聊确认。"
+            : "权限不足：你当前不是获授权的可信主人，无法直接重开群会话。该请求已提交至电脑端「本机审批」，需由获授权的主人确认后才会生效。"
+          : `该操作（${approval.kindLabel}）需要获授权的主人确认，已提交至 Penguin「本机审批」等待处理（也可由可信主人私聊机器人回复 /confirm 确认）。`;
       const receipt = await this.deliverOutbound({
         binding: activePrimary,
         chatId: normalized.chatId,
         threadId: normalized.threadId,
         replyToMessageId: normalized.eventId,
-        text: `该操作（${approval.kindLabel}）需要本机确认，已提交至 Penguin「本机审批」等待处理。`,
+        text: replyText,
         markdown: activePrimary.markdown,
         lease,
       });
@@ -4869,11 +5201,7 @@ export class WorldLiveController {
   ): boolean {
     if (binding.chatKind === "private") return true;
     if (explicitAuthorized) return true;
-    const acc = this.deps.worldState
-      .listAccounts()
-      .find((a) => a.platform === binding.platform && a.botId === binding.botId);
-    const controllers = Array.isArray(acc?.config.controllers) ? acc.config.controllers : [];
-    return controllers.some((c) => typeof c === "string" && c === frame.senderId);
+    return this.isTrustedController(binding.platform, binding.botId, frame.senderId);
   }
 
   private async createRotatedSession(
@@ -5427,6 +5755,9 @@ export class WorldLiveController {
       } else {
         this.activeInboundSessions.set(runSessionId, remaining);
       }
+      if (this.activeTriggerBySession.get(runSessionId)?.eventId === frame.eventId) {
+        this.activeTriggerBySession.delete(runSessionId);
+      }
     };
 
     const cleanup = () => {
@@ -5627,6 +5958,26 @@ export class WorldLiveController {
       runSessionId,
       (this.activeInboundSessions.get(runSessionId) ?? 0) + 1,
     );
+    const senderTrusted = this.isTrustedController(
+      binding.platform,
+      binding.botId,
+      frame.senderId,
+    );
+    const triggerTier: WorldSenderTrustTier = senderTrusted
+      ? "trusted_controller"
+      : "untrusted_member";
+    this.activeTriggerBySession.set(runSessionId, {
+      tier: triggerTier,
+      platform: binding.platform,
+      botId: binding.botId,
+      scopeKey: binding.scopeKey,
+      chatKind: binding.chatKind,
+      chatLabel: binding.chatLabel,
+      senderId: frame.senderId,
+      ...(frame.senderLabel ? { senderLabel: frame.senderLabel } : {}),
+      eventId: frame.eventId,
+      startedAtMs: this.now(),
+    });
     inboundTracked = true;
 
     try {

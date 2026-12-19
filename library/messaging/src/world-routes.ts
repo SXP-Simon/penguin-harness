@@ -35,26 +35,27 @@ import {
   getSetupGuides,
   type BindingCompatibilityInput,
 } from "./world-capabilities.js";
-import type {
-  WorldAccountTestRequest,
-  WorldApprovalKind,
-  WorldApprovalStatus,
-  WorldBackMode,
-  WorldBindingRecord,
-  WorldBotInfo,
-  WorldChatKind,
-  WorldCompatibilityResult,
-  WorldDeliveryState,
-  WorldDiagnosticResult,
-  WorldEmitMode,
-  WorldExplainPreset,
-  WorldExplainRequest,
-  WorldMessagePart,
-  WorldOnMode,
-  WorldOverviewResponse,
-  WorldPlatform,
-  WorldRuntimeStatus,
-  WorldScopeNode,
+import {
+  normalizeWorldControllers,
+  type WorldAccountTestRequest,
+  type WorldApprovalKind,
+  type WorldApprovalStatus,
+  type WorldBackMode,
+  type WorldBindingRecord,
+  type WorldBotInfo,
+  type WorldChatKind,
+  type WorldCompatibilityResult,
+  type WorldDeliveryState,
+  type WorldDiagnosticResult,
+  type WorldEmitMode,
+  type WorldExplainPreset,
+  type WorldExplainRequest,
+  type WorldMessagePart,
+  type WorldOnMode,
+  type WorldOverviewResponse,
+  type WorldPlatform,
+  type WorldRuntimeStatus,
+  type WorldScopeNode,
 } from "./world-vocabulary.js";
 
 export interface WorldRouteDeps {
@@ -312,8 +313,20 @@ function buildOverview(
 
   for (const acc of accounts) {
     const key = botKey(acc.platform, acc.botId);
+    const controllers = deps.controller
+      ? deps.controller.listBotControllers(acc.platform, acc.botId)
+      : normalizeWorldControllers(acc.config.controllers);
+    const recentSpeakers = deps.controller
+      ? deps.controller.listBotRecentSpeakers(acc.platform, acc.botId)
+      : deps.worldState
+          .listRecentSpeakers({ platform: acc.platform, botId: acc.botId })
+          .map((sp) => ({
+            ...sp,
+            isTrusted: controllers.some((c) => c.senderId === sp.senderId),
+          }));
     botMap.set(key, {
       botId: acc.botId,
+      accountName: acc.name,
       platform: acc.platform,
       platformLabel: PLATFORM_LABELS[acc.platform],
       label: acc.botLabel || `${PLATFORM_LABELS[acc.platform]} 机器人`,
@@ -325,6 +338,8 @@ function buildOverview(
       autoSession: acc.autoSession,
       agentId: acc.agentId,
       scopeCount: 0,
+      controllers,
+      recentSpeakers,
     });
   }
 
@@ -1486,6 +1501,162 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
       await deps.controller.syncAsync();
     }
     return c.json({ ok: true, name });
+  });
+
+  // ---- Trusted Controllers (Human Owners / Revoke) ----
+
+  app.get("/accounts/:name/controllers", (c) => {
+    const name = safeDecodeParam(c.req.param("name")).trim();
+    const account = deps.worldState.findAccount(name);
+    if (!account) {
+      throw new HttpError(404, "world_account_not_found", `未找到机器人账号「${name}」。`);
+    }
+    const controllers = deps.controller
+      ? deps.controller.listBotControllers(account.platform, account.botId)
+      : normalizeWorldControllers(account.config.controllers);
+    const recentSpeakers = deps.controller
+      ? deps.controller.listBotRecentSpeakers(account.platform, account.botId)
+      : deps.worldState
+          .listRecentSpeakers({ platform: account.platform, botId: account.botId })
+          .map((sp) => ({
+            ...sp,
+            isTrusted: controllers.some((ctrl) => ctrl.senderId === sp.senderId),
+          }));
+    return c.json({
+      accountName: account.name,
+      platform: account.platform,
+      botId: account.botId,
+      controllers,
+      recentSpeakers,
+    });
+  });
+
+  app.post("/accounts/:name/controllers", async (c) => {
+    const name = safeDecodeParam(c.req.param("name")).trim();
+    const body = await readJson(c);
+    const senderId = requireString(body, "senderId", { minLen: 1, maxLen: 200 }).trim();
+    const label = optionalString(body, "label", { maxLen: 120 })?.trim();
+    const sourceScopeKey = optionalString(body, "sourceScopeKey", { maxLen: 240 })?.trim();
+    const sourceChatLabel = optionalString(body, "sourceChatLabel", { maxLen: 120 })?.trim();
+
+    if (deps.controller) {
+      try {
+        const res = deps.controller.grantAccountController(name, {
+          senderId,
+          ...(label ? { label } : {}),
+          ...(sourceScopeKey ? { sourceScopeKey } : {}),
+          ...(sourceChatLabel ? { sourceChatLabel } : {}),
+        });
+        return c.json(
+          {
+            ok: true,
+            accountName: res.account.name,
+            controllers: res.controllers,
+            recentSpeakers: deps.controller.listBotRecentSpeakers(
+              res.account.platform,
+              res.account.botId,
+            ),
+          },
+          201,
+        );
+      } catch (err) {
+        if (err instanceof WorldControllerError) {
+          throw new HttpError(err.statusCode, err.code, err.message);
+        }
+        throw err;
+      }
+    }
+
+    const account = deps.worldState.findAccount(name);
+    if (!account) {
+      throw new HttpError(404, "world_account_not_found", `未找到机器人账号「${name}」。`);
+    }
+    const existing = normalizeWorldControllers(account.config.controllers);
+    const nextControllers = [
+      ...existing.filter((item) => item.senderId !== senderId),
+      {
+        senderId,
+        ...(label ? { label } : {}),
+        ...(sourceScopeKey ? { sourceScopeKey } : {}),
+        ...(sourceChatLabel ? { sourceChatLabel } : {}),
+        grantedAt: new Date().toISOString(),
+      },
+    ];
+    deps.worldState.upsertAccount({
+      name: account.name,
+      platform: account.platform,
+      botId: account.botId,
+      botLabel: account.botLabel,
+      agentId: account.agentId,
+      autoSession: account.autoSession,
+      defaultOn: account.defaultOn,
+      defaultBack: account.defaultBack,
+      retainHistory: account.retainHistory,
+      enabled: account.enabled,
+      config: { ...account.config, controllers: nextControllers },
+    });
+    const recentSpeakers = deps.worldState
+      .listRecentSpeakers({ platform: account.platform, botId: account.botId })
+      .map((sp) => ({
+        ...sp,
+        isTrusted: nextControllers.some((ctrl) => ctrl.senderId === sp.senderId),
+      }));
+    return c.json({ ok: true, accountName: account.name, controllers: nextControllers, recentSpeakers }, 201);
+  });
+
+  app.delete("/accounts/:name/controllers/:senderId", (c) => {
+    const name = safeDecodeParam(c.req.param("name")).trim();
+    const senderId = safeDecodeParam(c.req.param("senderId")).trim();
+    if (!senderId) throw badRequest("senderId 不能为空。");
+
+    if (deps.controller) {
+      try {
+        const res = deps.controller.revokeAccountController(name, senderId);
+        return c.json({
+          ok: true,
+          removed: res.removed,
+          accountName: res.account.name,
+          controllers: res.controllers,
+          recentSpeakers: deps.controller.listBotRecentSpeakers(
+            res.account.platform,
+            res.account.botId,
+          ),
+        });
+      } catch (err) {
+        if (err instanceof WorldControllerError) {
+          throw new HttpError(err.statusCode, err.code, err.message);
+        }
+        throw err;
+      }
+    }
+
+    const account = deps.worldState.findAccount(name);
+    if (!account) {
+      throw new HttpError(404, "world_account_not_found", `未找到机器人账号「${name}」。`);
+    }
+    const existing = normalizeWorldControllers(account.config.controllers);
+    const nextControllers = existing.filter((item) => item.senderId !== senderId);
+    const removed = nextControllers.length !== existing.length;
+    deps.worldState.upsertAccount({
+      name: account.name,
+      platform: account.platform,
+      botId: account.botId,
+      botLabel: account.botLabel,
+      agentId: account.agentId,
+      autoSession: account.autoSession,
+      defaultOn: account.defaultOn,
+      defaultBack: account.defaultBack,
+      retainHistory: account.retainHistory,
+      enabled: account.enabled,
+      config: { ...account.config, controllers: nextControllers },
+    });
+    const recentSpeakers = deps.worldState
+      .listRecentSpeakers({ platform: account.platform, botId: account.botId })
+      .map((sp) => ({
+        ...sp,
+        isTrusted: nextControllers.some((ctrl) => ctrl.senderId === sp.senderId),
+      }));
+    return c.json({ ok: true, removed, accountName: account.name, controllers: nextControllers, recentSpeakers });
   });
 
   // ---- Local Visual Approvals ----

@@ -1143,17 +1143,21 @@ describe("WorldLiveController end-to-end closed loop", () => {
     expect(secondUser.conflictCode).toBe("already_resolved");
     expect(secondUser.reason).toContain("已批准");
 
-    // 5. Text fallback parity: create a second approval and resolve it with `/confirm <id>`, then race a 2nd user!
+    // 5. Text fallback security & parity:
+    //    - Group chat `/confirm` is ALWAYS hard-denied (prevents group members from self-approving!).
+    //    - Untrusted private DM `/confirm` is ALSO hard-denied!
+    //    - Authorized trusted controller in private DM resolves `/confirm <id>`, and a 2nd trusted controller hits `already_resolved`!
     const apr2 = worldState.createApproval({
       kind: "file_send",
       title: "文本回退审批测试",
       summary: "测试 /confirm 文本回退指令",
-      impact: "仅用于验证文本指令与按钮走同一状态机。",
+      impact: "仅用于验证文本指令与按钮走同一状态机且严防群内越权。",
       sourceScopeKey: "discord/998877665544/group/112233445588",
       targetScopeKey: "discord/998877665544/group/112233445588",
     });
 
-    const txtConfirm1 = await client.post("/api/world/runtime/ingest", {
+    // 5a. Group chat `/confirm` -> HARD DENIED!
+    const groupConfirmDeny = await client.post("/api/world/runtime/ingest", {
       platform: "discord",
       botId: "998877665544",
       frame: {
@@ -1168,24 +1172,91 @@ describe("WorldLiveController end-to-end closed loop", () => {
         },
       },
     });
+    const groupDenyOut = (await groupConfirmDeny.json()) as { outcome: string; reason: string };
+    expect(groupDenyOut.outcome).toBe("denied");
+    expect(groupDenyOut.reason).toBe("approval_group_forbidden");
+    expect(worldState.findApproval(apr2.id)?.status).toBe("pending");
+
+    // Seed Discord bot account & DM binding for trusted vs untrusted DM `/confirm` verification
+    worldState.upsertAccount({
+      name: "dc-sec-acc",
+      platform: "discord",
+      botId: "998877665544",
+      botLabel: "Discord 安全测试机",
+      agentId: "agent-default",
+      autoSession: false,
+      defaultOn: "mention",
+      defaultBack: "reply",
+      retainHistory: false,
+      enabled: true,
+      config: {
+        controllers: [
+          { senderId: "660011220002", label: "Owner Bob", grantedAt: "2026-12-19T00:00:00Z" },
+          { senderId: "660011220003", label: "Owner Carol", grantedAt: "2026-12-19T00:00:00Z" },
+        ],
+      },
+    });
+    worldState.upsertBinding({
+      name: "dc-dm-owner",
+      scopeKey: "discord/998877665544/private/dm_chan_1",
+      sessionId: "sess-main",
+      botId: "998877665544",
+      platform: "discord",
+      chatKind: "private",
+      chatLabel: "私聊频道",
+      on: "all",
+      back: "reply",
+    });
+
+    // 5b. Untrusted sender in private DM `/confirm` -> HARD DENIED!
+    const untrustedDmDeny = await client.post("/api/world/runtime/ingest", {
+      platform: "discord",
+      botId: "998877665544",
+      frame: {
+        t: "MESSAGE_CREATE",
+        d: {
+          id: "880011220002_untrusted",
+          channel_id: "dm_chan_1",
+          author: { id: "stranger_999", username: "stranger", bot: false },
+          content: `/confirm ${apr2.id}`,
+        },
+      },
+    });
+    const untrustedDmOut = (await untrustedDmDeny.json()) as { outcome: string; reason: string };
+    expect(untrustedDmOut.outcome).toBe("denied");
+    expect(untrustedDmOut.reason).toBe("approval_untrusted_sender");
+    expect(worldState.findApproval(apr2.id)?.status).toBe("pending");
+
+    // 5c. Trusted controller in private DM `/confirm` -> APPROVED!
+    const txtConfirm1 = await client.post("/api/world/runtime/ingest", {
+      platform: "discord",
+      botId: "998877665544",
+      frame: {
+        t: "MESSAGE_CREATE",
+        d: {
+          id: "880011220002_dm",
+          channel_id: "dm_chan_1",
+          author: { id: "660011220002", username: "bob", bot: false },
+          content: `/confirm ${apr2.id}`,
+        },
+      },
+    });
     const txtOut1 = (await txtConfirm1.json()) as { outcome: string; approval: WorldApprovalRecord };
     expect(txtOut1.outcome).toBe("approval_resolved");
     expect(txtOut1.approval.status).toBe("approved");
     expect(txtOut1.approval.viewVersion).toBe(2);
 
-    // Second user sends `/confirm <apr2.id>` -> hits the EXACT SAME already_resolved conflict guard!
+    // 5d. Second trusted controller sends `/confirm <apr2.id>` in DM -> hits the EXACT SAME already_resolved guard!
     const txtConfirm2 = await client.post("/api/world/runtime/ingest", {
       platform: "discord",
       botId: "998877665544",
       frame: {
         t: "MESSAGE_CREATE",
         d: {
-          id: "880011220003",
-          guild_id: "770011223344",
-          channel_id: "112233445588",
+          id: "880011220003_dm",
+          channel_id: "dm_chan_1",
           author: { id: "660011220003", username: "carol", bot: false },
-          content: `<@998877665544> /confirm ${apr2.id}`,
-          mentions: [{ id: "998877665544" }],
+          content: `/confirm ${apr2.id}`,
         },
       },
     });
@@ -2711,5 +2782,176 @@ describe("Round 7: WorldLiveController real 5-platform transport integration (Mo
     });
     expect(proactiveDenied.ok).toBe(false);
     expect(proactiveDenied.code).toBe("platform_proactive_denied");
+  });
+
+  it("enforces Round 8 3-tier trusted identity: recent speakers auto-capture, grant -> direct /new & DM /confirm -> revoke immediately denies -> re-grant restores -> persists across restart", async () => {
+    const { client, controller, buildController, worldState, seedSession } = await createLiveHarness();
+    seedSession("sess-grp");
+    seedSession("sess-dm");
+
+    const botId = "1906706705";
+    worldState.upsertAccount({
+      name: "qq-main-bot",
+      platform: "qq",
+      botId,
+      botLabel: "阿卡林酱",
+      agentId: "default_agent",
+      autoSession: false,
+      defaultOn: "mention",
+      defaultBack: "reply",
+      retainHistory: true,
+      enabled: true,
+      config: {},
+    });
+    worldState.upsertBinding({
+      name: "qq-grp-5",
+      scopeKey: `qq/${botId}/group/grp_5`,
+      sessionId: "sess-grp",
+      botId,
+      platform: "qq",
+      chatKind: "group",
+      chatLabel: "5人",
+      on: "mention",
+      back: "reply",
+      retainHistory: true,
+    });
+    worldState.upsertBinding({
+      name: "qq-dm-owner",
+      scopeKey: `qq/${botId}/private/u_owner`,
+      sessionId: "sess-dm",
+      botId,
+      platform: "qq",
+      chatKind: "private",
+      chatLabel: "主人私聊",
+      on: "all",
+      back: "reply",
+    });
+
+    // 1. Ordinary group member speaks -> auto-captured in recentSpeakers, untrusted `/new` cannot rotate directly!
+    await client.post("/api/world/runtime/ingest", {
+      platform: "qq",
+      botId,
+      waitForReplyMs: 1_000,
+      frame: {
+        t: "GROUP_AT_MESSAGE_CREATE",
+        d: {
+          id: "ev-chat-1",
+          group_openid: "grp_5",
+          content: "你好",
+          author: { member_openid: "u_owner", nickname: "Helian Nuits" },
+        },
+      },
+    });
+    const listBefore = (await (await client.get("/api/world/accounts/qq-main-bot/controllers")).json()) as {
+      controllers: Array<{ senderId: string }>;
+      recentSpeakers: Array<{ senderId: string; senderLabel?: string; isTrusted?: boolean }>;
+    };
+    expect(listBefore.controllers).toHaveLength(0);
+    expect(
+      listBefore.recentSpeakers.some(
+        (s) => s.senderId === "u_owner" && s.senderLabel === "Helian Nuits" && !s.isTrusted,
+      ),
+    ).toBe(true);
+
+    // Before grant: `/new` in group does NOT rotate directly (creates pending approval)
+    const beforeGrantNew = (await (
+      await client.post("/api/world/runtime/ingest", {
+        platform: "qq",
+        botId,
+        frame: {
+          t: "GROUP_AT_MESSAGE_CREATE",
+          d: { id: "ev-new-1", group_openid: "grp_5", content: "/new", author: { member_openid: "u_owner" } },
+        },
+      })
+    ).json()) as { outcome: string; approval?: { id: string } };
+    expect(beforeGrantNew.outcome).toBe("approval_requested");
+    const pendingAprId = beforeGrantNew.approval!.id;
+
+    // Group `/confirm` is HARD DENIED even before grant!
+    const grpConfirm = (await (
+      await client.post("/api/world/runtime/ingest", {
+        platform: "qq",
+        botId,
+        frame: {
+          t: "GROUP_AT_MESSAGE_CREATE",
+          d: {
+            id: "ev-cfm-grp",
+            group_openid: "grp_5",
+            content: `/confirm ${pendingAprId}`,
+            author: { member_openid: "u_owner" },
+          },
+        },
+      })
+    ).json()) as { outcome: string; reason: string };
+    expect(grpConfirm.outcome).toBe("denied");
+    expect(grpConfirm.reason).toBe("approval_group_forbidden");
+
+    // 2. Grant `u_owner` as trusted controller via REST API!
+    const grantRes = await client.post("/api/world/accounts/qq-main-bot/controllers", {
+      senderId: "u_owner",
+      label: "Helian Nuits",
+      sourceScopeKey: `qq/${botId}/group/grp_5`,
+      sourceChatLabel: "5人",
+    });
+    expect(grantRes.status).toBe(201);
+
+    // Now trusted `u_owner` confirms pending group approval from private DM with `/confirm` (no explicit id needed!)
+    const dmConfirm = (await (
+      await client.post("/api/world/runtime/ingest", {
+        platform: "qq",
+        botId,
+        frame: {
+          t: "C2C_MESSAGE_CREATE",
+          d: { id: "ev-cfm-dm", content: "/confirm", author: { user_openid: "u_owner" } },
+        },
+      })
+    ).json()) as { outcome: string; approval?: { id: string; status: string } };
+    expect(dmConfirm.outcome).toBe("approval_resolved");
+    expect(dmConfirm.approval?.id).toBe(pendingAprId);
+    expect(dmConfirm.approval?.status).toBe("approved");
+
+    // Trusted `u_owner` can now directly `/new` in group -> rotates immediately!
+    const directNew = (await (
+      await client.post("/api/world/runtime/ingest", {
+        platform: "qq",
+        botId,
+        frame: {
+          t: "GROUP_AT_MESSAGE_CREATE",
+          d: { id: "ev-new-trusted", group_openid: "grp_5", content: "/new", author: { member_openid: "u_owner" } },
+        },
+      })
+    ).json()) as { outcome: string; newSessionId?: string };
+    expect(directNew.outcome).toBe("rotated");
+    expect(directNew.newSessionId).toBeTruthy();
+
+    // 3. Revoke `u_owner` -> IMMEDIATELY takes effect!
+    const revokeRes = await client.delete("/api/world/accounts/qq-main-bot/controllers/u_owner");
+    expect(revokeRes.status).toBe(200);
+    const afterRevokeNew = (await (
+      await client.post("/api/world/runtime/ingest", {
+        platform: "qq",
+        botId,
+        frame: {
+          t: "GROUP_AT_MESSAGE_CREATE",
+          d: { id: "ev-new-revoked", group_openid: "grp_5", content: "/new", author: { member_openid: "u_owner" } },
+        },
+      })
+    ).json()) as { outcome: string };
+    expect(afterRevokeNew.outcome).toBe("approval_requested");
+
+    // 4. Re-grant `u_owner` and verify persistence across controller restart!
+    await client.post("/api/world/accounts/qq-main-bot/controllers", {
+      senderId: "u_owner",
+      label: "Helian Nuits",
+    });
+    await controller.stopAsync();
+
+    const restarted = buildController();
+    closers.push(() => restarted.stopAsync());
+    await restarted.start();
+    expect(restarted.isTrustedController("qq", botId, "u_owner")).toBe(true);
+    expect(
+      restarted.listBotRecentSpeakers("qq", botId).some((s) => s.senderId === "u_owner" && s.isTrusted),
+    ).toBe(true);
   });
 });

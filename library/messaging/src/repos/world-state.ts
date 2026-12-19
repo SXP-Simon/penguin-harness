@@ -20,6 +20,7 @@ import type {
   WorldEmitMode,
   WorldOnMode,
   WorldPlatform,
+  WorldRecentSpeakerRecord,
 } from "../world-vocabulary.js";
 
 const APPROVAL_KIND_LABELS: Readonly<Record<WorldApprovalKind, string>> = {
@@ -221,6 +222,16 @@ export interface UpsertWorldDiscoveredScopeInput {
   seenAt?: string;
 }
 
+export interface UpsertWorldRecentSpeakerInput {
+  platform: WorldPlatform;
+  botId: string;
+  senderId: string;
+  senderLabel?: string;
+  scopeKey: string;
+  chatLabel: string;
+  seenAt?: string;
+}
+
 export interface CreateWorldApprovalInput {
   id?: string;
   kind: WorldApprovalKind;
@@ -359,6 +370,19 @@ export class WorldStateRepo implements WorldState {
         last_seen_at          TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_world_discovered_scopes_seen ON world_discovered_scopes(last_seen_at DESC);
+
+      CREATE TABLE IF NOT EXISTS world_recent_speakers (
+        platform      TEXT NOT NULL,
+        bot_id        TEXT NOT NULL,
+        sender_id     TEXT NOT NULL,
+        sender_label  TEXT,
+        scope_key     TEXT NOT NULL,
+        chat_label    TEXT NOT NULL,
+        message_count INTEGER NOT NULL DEFAULT 1,
+        last_seen_at  TEXT NOT NULL,
+        PRIMARY KEY (platform, bot_id, sender_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_world_recent_speakers_seen ON world_recent_speakers(platform, bot_id, last_seen_at DESC);
     `);
     // Non-breaking additive migration for existing SQLite databases created before Round 3 / Round 7.1.
     try {
@@ -886,5 +910,81 @@ export class WorldStateRepo implements WorldState {
       .prepare("DELETE FROM world_discovered_scopes WHERE scope_key = ?")
       .run(scopeKey);
     return Number(res.changes ?? 0) > 0;
+  }
+
+  // ---- Recent Observed Speakers (Sanitized, Zero Secrets) ----
+
+  upsertRecentSpeaker(input: UpsertWorldRecentSpeakerInput): WorldRecentSpeakerRecord {
+    this.ensureSchema();
+    const senderId = input.senderId.trim();
+    const senderLabel = input.senderLabel?.trim() || null;
+    const now = input.seenAt ?? new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO world_recent_speakers
+           (platform, bot_id, sender_id, sender_label, scope_key, chat_label, message_count, last_seen_at)
+         VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+         ON CONFLICT(platform, bot_id, sender_id) DO UPDATE SET
+           sender_label = COALESCE(excluded.sender_label, world_recent_speakers.sender_label),
+           scope_key = excluded.scope_key,
+           chat_label = excluded.chat_label,
+           message_count = world_recent_speakers.message_count + 1,
+           last_seen_at = excluded.last_seen_at`,
+      )
+      .run(
+        input.platform,
+        input.botId,
+        senderId,
+        senderLabel,
+        input.scopeKey,
+        input.chatLabel,
+        now,
+      );
+    const row = this.db
+      .prepare(
+        "SELECT * FROM world_recent_speakers WHERE platform = ? AND bot_id = ? AND sender_id = ?",
+      )
+      .get(input.platform, input.botId, senderId) as Record<string, unknown>;
+    return {
+      platform: row.platform as WorldPlatform,
+      botId: row.bot_id as string,
+      senderId: row.sender_id as string,
+      ...(typeof row.sender_label === "string" && row.sender_label.trim()
+        ? { senderLabel: row.sender_label.trim() }
+        : {}),
+      scopeKey: row.scope_key as string,
+      chatLabel: row.chat_label as string,
+      messageCount: Math.max(1, Number(row.message_count ?? 1)),
+      lastSeenAt: row.last_seen_at as string,
+    };
+  }
+
+  listRecentSpeakers(filter?: {
+    platform?: WorldPlatform;
+    botId?: string;
+  }): WorldRecentSpeakerRecord[] {
+    this.ensureSchema();
+    const rows =
+      filter?.platform && filter?.botId
+        ? (this.db
+            .prepare(
+              "SELECT * FROM world_recent_speakers WHERE platform = ? AND bot_id = ? ORDER BY last_seen_at DESC LIMIT 50",
+            )
+            .all(filter.platform, filter.botId) as Record<string, unknown>[])
+        : (this.db
+            .prepare("SELECT * FROM world_recent_speakers ORDER BY last_seen_at DESC LIMIT 100")
+            .all() as Record<string, unknown>[]);
+    return rows.map((row) => ({
+      platform: row.platform as WorldPlatform,
+      botId: row.bot_id as string,
+      senderId: row.sender_id as string,
+      ...(typeof row.sender_label === "string" && row.sender_label.trim()
+        ? { senderLabel: row.sender_label.trim() }
+        : {}),
+      scopeKey: row.scope_key as string,
+      chatLabel: row.chat_label as string,
+      messageCount: Math.max(1, Number(row.message_count ?? 1)),
+      lastSeenAt: row.last_seen_at as string,
+    }));
   }
 }

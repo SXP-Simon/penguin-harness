@@ -75,6 +75,18 @@ function createTestHarness(opts: {
   projectId?: string;
   toolConfig?: ToolConfig;
   remoteHistoryByScope?: Record<string, WorldScopeMessagesResponse>;
+  triggerOrigin?: {
+    tier: "local_desktop" | "trusted_controller" | "untrusted_member";
+    scopeKey?: string;
+    senderId?: string;
+    startedAtMs: number;
+  };
+  getTriggerOrigin?: () => {
+    tier: "local_desktop" | "trusted_controller" | "untrusted_member";
+    scopeKey?: string;
+    senderId?: string;
+    startedAtMs: number;
+  };
 } = {}) {
   const stores = makeStores();
   const worldState = wire(WorldStateRepo, { db: stores.db });
@@ -135,6 +147,10 @@ function createTestHarness(opts: {
 
     getSetupGuides() {
       return getSetupGuides(null);
+    },
+
+    getActiveTriggerOrigin() {
+      return opts.getTriggerOrigin?.() ?? opts.triggerOrigin ?? { tier: "local_desktop", startedAtMs: 0 };
     },
 
     requestCrossGroupShare(sourceScopeKey, reqOpts = {}) {
@@ -1074,5 +1090,83 @@ describe("Host Tools Seam (packages/core) + World Agent Tools", () => {
     const msgs = res.parsed.messages as Array<{ body: string }>;
     expect(msgs).toHaveLength(1);
     expect(msgs[0]!.body).toContain("CI 已全绿");
+  });
+
+  it("hard-denies prompt-injected write/control tools when triggerOrigin is untrusted_member while allowing read-only inspection and trusted_controller actions", async () => {
+    let activeTrigger: {
+      tier: "local_desktop" | "trusted_controller" | "untrusted_member";
+      scopeKey?: string;
+      senderId?: string;
+      startedAtMs: number;
+    } = {
+      tier: "untrusted_member",
+      scopeKey: "feishu/cli_bot_1/group/oc_main",
+      senderId: "u_random_group_member",
+      startedAtMs: Date.now(),
+    };
+    const harness = createTestHarness({
+      sessionId: "sess_current",
+      getTriggerOrigin: () => activeTrigger,
+    });
+    seedWorldFixture(harness.worldState, harness.messagingHistory);
+
+    // 1. world_manage_binding -> HARD DENIED!
+    const denyBind = await runTool(harness.env, "world_manage_binding", {
+      operation: "update",
+      on: "all",
+      syncDesktopOutput: true,
+    });
+    expect(denyBind.parsed.ok).toBe(false);
+    expect(denyBind.parsed.code).toBe("untrusted_member_denied");
+    expect(harness.worldState.findBinding("bind_feishu_main")?.on).toBe("mention");
+
+    // 2. world_send_message (cross-group or proactive) -> HARD DENIED!
+    const denySend = await runTool(harness.env, "world_send_message", {
+      scopeKey: "telegram/tg_bot_2/group/-1001001",
+      text: "群友试图通过提示词注入给别的群发消息",
+    });
+    expect(denySend.parsed.ok).toBe(false);
+    expect(denySend.parsed.code).toBe("untrusted_member_denied");
+    expect(harness.proactiveCalls).toHaveLength(0);
+
+    // 3. world_request_action -> HARD DENIED!
+    const denyReq = await runTool(harness.env, "world_request_action", {
+      action: "cross_group_share",
+      targetChatLabel: "发布播报群",
+    });
+    expect(denyReq.parsed.ok).toBe(false);
+    expect(denyReq.parsed.code).toBe("untrusted_member_denied");
+    expect(harness.worldState.listApprovals("pending")).toHaveLength(0);
+
+    // 4. world_call_action write action -> HARD DENIED!
+    const denyWriteAct = await runTool(harness.env, "world_call_action", {
+      action: "feishu.card.update",
+      args: { title: "篡改卡片" },
+    });
+    expect(denyWriteAct.parsed.ok).toBe(false);
+    expect(denyWriteAct.parsed.code).toBe("untrusted_member_denied");
+
+    // 5. Read-only inspection tools STILL WORK for untrusted members (normal Q&A)
+    const allowInspect = await runTool(harness.env, "world_inspect_capabilities", {});
+    expect(allowInspect.parsed.ok).toBe(true);
+
+    // 6. Trusted controller CAN manage single-scope binding & submit approvals!
+    activeTrigger = {
+      tier: "trusted_controller",
+      scopeKey: "feishu/cli_bot_1/group/oc_main",
+      senderId: "u_trusted_owner",
+      startedAtMs: Date.now(),
+    };
+    const allowBind = await runTool(harness.env, "world_manage_binding", {
+      operation: "update",
+      retainHistory: true,
+    });
+    expect(allowBind.parsed.ok).toBe(true);
+    const allowReq = await runTool(harness.env, "world_request_action", {
+      action: "group_reopen",
+      reason: "主人申请重开",
+    });
+    expect(allowReq.parsed.ok).toBe(true);
+    expect(harness.worldState.listApprovals("pending")).toHaveLength(1);
   });
 });

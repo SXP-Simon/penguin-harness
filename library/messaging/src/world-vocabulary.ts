@@ -399,8 +399,85 @@ export interface WorldScopeCapabilities {
   localHistoryCount: number;
 }
 
+export type WorldSenderTrustTier = "local_desktop" | "trusted_controller" | "untrusted_member";
+
+export interface WorldTrustedControllerRecord {
+  senderId: string;
+  label?: string;
+  sourceScopeKey?: string;
+  sourceChatLabel?: string;
+  grantedAt: string;
+}
+
+export interface WorldRecentSpeakerRecord {
+  senderId: string;
+  senderLabel?: string;
+  platform: WorldPlatform;
+  botId: string;
+  scopeKey: string;
+  chatLabel: string;
+  messageCount: number;
+  lastSeenAt: string;
+  isTrusted?: boolean;
+}
+
+export interface WorldSessionTriggerOrigin {
+  tier: WorldSenderTrustTier;
+  platform?: WorldPlatform;
+  botId?: string;
+  scopeKey?: string;
+  chatKind?: WorldChatKind;
+  chatLabel?: string;
+  senderId?: string;
+  senderLabel?: string;
+  eventId?: string;
+  startedAtMs: number;
+}
+
+/**
+ * Normalizes `account.config.controllers` (supports both legacy `string[]` and rich
+ * `WorldTrustedControllerRecord[]` entries without losing backwards compatibility).
+ */
+export function normalizeWorldControllers(raw: unknown): WorldTrustedControllerRecord[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: WorldTrustedControllerRecord[] = [];
+  for (const item of raw) {
+    if (typeof item === "string") {
+      const id = item.trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      out.push({ senderId: id, grantedAt: "" });
+    } else if (item && typeof item === "object" && !Array.isArray(item)) {
+      const obj = item as Record<string, unknown>;
+      const id = typeof obj.senderId === "string" ? obj.senderId.trim() : "";
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const label = typeof obj.label === "string" && obj.label.trim() ? obj.label.trim() : undefined;
+      const sourceScopeKey =
+        typeof obj.sourceScopeKey === "string" && obj.sourceScopeKey.trim()
+          ? obj.sourceScopeKey.trim()
+          : undefined;
+      const sourceChatLabel =
+        typeof obj.sourceChatLabel === "string" && obj.sourceChatLabel.trim()
+          ? obj.sourceChatLabel.trim()
+          : undefined;
+      const grantedAt = typeof obj.grantedAt === "string" ? obj.grantedAt : "";
+      out.push({
+        senderId: id,
+        ...(label ? { label } : {}),
+        ...(sourceScopeKey ? { sourceScopeKey } : {}),
+        ...(sourceChatLabel ? { sourceChatLabel } : {}),
+        grantedAt,
+      });
+    }
+  }
+  return out;
+}
+
 export interface WorldBotInfo {
   botId: string;
+  accountName?: string;
   platform: WorldPlatform;
   platformLabel: string;
   label: string;
@@ -418,6 +495,10 @@ export interface WorldBotInfo {
   reconnectAttempts?: number;
   identityLabel?: string;
   lastTransportError?: string;
+  /** Authorized trusted controllers (human owners) who may manage this bot from IM. */
+  controllers?: WorldTrustedControllerRecord[];
+  /** Recently observed real speakers for this bot (sanitized, zero secrets) for one-click trust grant. */
+  recentSpeakers?: WorldRecentSpeakerRecord[];
 }
 
 export interface WorldScopePlatformPermissions {
