@@ -8,6 +8,7 @@
  */
 import fs from "node:fs/promises";
 import path from "node:path";
+import { telegramHtmlOf } from "../telegram-html.js";
 import type {
   WorldChatKind,
   WorldHistoryAttachment,
@@ -37,6 +38,73 @@ import {
 
 const CALL_TIMEOUT_MS = 15_000;
 const TRANSFER_TIMEOUT_MS = 60_000;
+const TELEGRAM_MAX_TEXT_CHARS = 4_096;
+const TELEGRAM_DEFAULT_CHUNK_LIMIT = 3_800;
+
+/**
+ * Splits a Telegram outbound message safely under Telegram's 4096-character limit
+ * (leaving headroom for HTML entity expansion), preserving paragraph/line boundaries
+ * and balanced fenced code blocks.
+ */
+export function splitTelegramMessage(
+  rawText: string,
+  maxChunkLen = TELEGRAM_DEFAULT_CHUNK_LIMIT,
+): string[] {
+  const text = rawText.replace(/\r\n/g, "\n");
+  const limit = Math.max(200, Math.min(TELEGRAM_MAX_TEXT_CHARS, Math.floor(maxChunkLen)));
+  if (text.length <= limit) return [text];
+
+  const chunks: string[] = [];
+  let remaining = text;
+  let openFenceLang: string | null = null;
+
+  const updateFenceState = (segment: string, initialLang: string | null): string | null => {
+    let lang = initialLang;
+    for (const line of segment.split("\n")) {
+      const m = /^\s*```([a-zA-Z0-9_+-]*)\s*$/.exec(line);
+      if (m) {
+        lang = lang === null ? (m[1] ?? "") : null;
+      }
+    }
+    return lang;
+  };
+
+  while (remaining.length > 0) {
+    const prefix = openFenceLang !== null ? `\`\`\`${openFenceLang}\n` : "";
+    const closeReserve = 6;
+    if (prefix.length + remaining.length <= limit) {
+      chunks.push(prefix + remaining);
+      break;
+    }
+
+    const bodyBudget = Math.max(64, limit - prefix.length - closeReserve);
+    const windowStr = remaining.slice(0, bodyBudget);
+    let cut = -1;
+
+    const paraIdx = windowStr.lastIndexOf("\n\n");
+    if (paraIdx >= Math.floor(bodyBudget * 0.4)) cut = paraIdx;
+    if (cut < 0) {
+      const nlIdx = windowStr.lastIndexOf("\n");
+      if (nlIdx >= Math.floor(bodyBudget * 0.3)) cut = nlIdx;
+    }
+    if (cut < 0) {
+      const spIdx = windowStr.lastIndexOf(" ");
+      if (spIdx >= Math.floor(bodyBudget * 0.5)) cut = spIdx;
+    }
+    if (cut <= 0) cut = bodyBudget;
+
+    const slice = remaining.slice(0, cut).replace(/\s+$/, "");
+    const effectiveSlice = slice.length > 0 ? slice : remaining.slice(0, cut);
+    const nextFenceLang = updateFenceState(effectiveSlice, openFenceLang);
+    const suffix = nextFenceLang !== null ? "\n```" : "";
+    chunks.push(prefix + effectiveSlice + suffix);
+
+    openFenceLang = nextFenceLang;
+    remaining = remaining.slice(cut).replace(/^\n+/, "");
+  }
+
+  return chunks.length > 0 ? chunks : [""];
+}
 
 interface TelegramEnvelope<T> {
   ok?: boolean;
@@ -65,8 +133,14 @@ export class TelegramWorldTransport implements WorldPlatformTransport {
   private readonly apiBaseUrl: string;
   private readonly secrets: string[];
   private readonly pollIntervalMs: number;
+  private readonly isOfficialApi: boolean;
+  private readonly explicitPollInterval: boolean;
   private readonly reconnectBaseMs: number;
   private readonly reconnectMaxMs: number;
+
+  private selfId: string | null = null;
+  private selfUsername: string | null = null;
+  private readonly topicNameCache = new Map<string, string>();
 
   private stopped = true;
   private pollAbort: AbortController | null = null;
@@ -79,8 +153,10 @@ export class TelegramWorldTransport implements WorldPlatformTransport {
     this.botId = opts.botId;
     this.botToken = (opts.credentials.botToken ?? opts.credentials.token ?? "").trim();
     this.apiBaseUrl = normalizeBaseUrl(opts.endpoints?.apiBaseUrl, OFFICIAL_API_BASE_URLS.telegram);
+    this.isOfficialApi = this.apiBaseUrl === OFFICIAL_API_BASE_URLS.telegram;
+    this.explicitPollInterval = typeof opts.endpoints?.pollIntervalMs === "number";
     this.secrets = collectCredentialSecrets(opts.credentials);
-    this.pollIntervalMs = Math.max(20, opts.endpoints?.pollIntervalMs ?? 50);
+    this.pollIntervalMs = Math.max(20, opts.endpoints?.pollIntervalMs ?? 150);
     this.reconnectBaseMs = opts.endpoints?.reconnectBaseMs ?? 200;
     this.reconnectMaxMs = opts.endpoints?.reconnectMaxMs ?? 30_000;
 
@@ -189,6 +265,10 @@ export class TelegramWorldTransport implements WorldPlatformTransport {
         };
       }
 
+      if (me.result.id !== undefined) this.selfId = String(me.result.id);
+      if (typeof me.result.username === "string" && me.result.username.trim()) {
+        this.selfUsername = me.result.username.trim();
+      }
       const identityLabel = me.result.username
         ? `@${me.result.username}`
         : `Telegram Bot #${me.result.id ?? this.botId}`;
@@ -231,6 +311,10 @@ export class TelegramWorldTransport implements WorldPlatformTransport {
     if (this.stopped) return;
 
     if (me?.ok && me.result) {
+      if (me.result.id !== undefined) this.selfId = String(me.result.id);
+      if (typeof me.result.username === "string" && me.result.username.trim()) {
+        this.selfUsername = me.result.username.trim();
+      }
       const identityLabel = me.result.username
         ? `@${me.result.username}`
         : `Telegram Bot #${me.result.id ?? this.botId}`;
@@ -264,7 +348,10 @@ export class TelegramWorldTransport implements WorldPlatformTransport {
   }
 
   private async runPollLoop(): Promise<void> {
-    const pollTimeoutSec = Math.max(1, Math.min(25, Math.ceil(this.pollIntervalMs / 1000)));
+    const pollTimeoutSec =
+      this.isOfficialApi && !this.explicitPollInterval
+        ? 20
+        : Math.max(1, Math.min(25, Math.ceil(this.pollIntervalMs / 1000)));
     while (!this.stopped) {
       const signal = this.pollAbort?.signal;
       if (!signal || signal.aborted) break;
@@ -273,7 +360,7 @@ export class TelegramWorldTransport implements WorldPlatformTransport {
           "getUpdates",
           {
             timeout: pollTimeoutSec,
-            allowed_updates: ["message"],
+            allowed_updates: ["message", "callback_query"],
             ...(this.nextOffset !== undefined ? { offset: this.nextOffset } : {}),
           },
           { signal, timeoutMs: (pollTimeoutSec + 10) * 1000 },
@@ -303,6 +390,8 @@ export class TelegramWorldTransport implements WorldPlatformTransport {
           }
           if (isRecord(item.message)) {
             await this.dispatchInboundUpdate(item, item.message);
+          } else if (isRecord(item.callback_query)) {
+            await this.dispatchCallbackQuery(item, item.callback_query);
           }
         }
 
@@ -323,10 +412,70 @@ export class TelegramWorldTransport implements WorldPlatformTransport {
     }
   }
 
+  private extractAndCacheTopicName(
+    chatId: string,
+    threadId: string | undefined,
+    message: Record<string, unknown>,
+  ): string | undefined {
+    if (!threadId) return undefined;
+    const key = `${chatId}:${threadId}`;
+    const created = isRecord(message.forum_topic_created) ? message.forum_topic_created : null;
+    const edited = isRecord(message.forum_topic_edited) ? message.forum_topic_edited : null;
+    const replyMsg = isRecord(message.reply_to_message) ? message.reply_to_message : null;
+    const replyCreated = replyMsg && isRecord(replyMsg.forum_topic_created) ? replyMsg.forum_topic_created : null;
+    const replyEdited = replyMsg && isRecord(replyMsg.forum_topic_edited) ? replyMsg.forum_topic_edited : null;
+    const candidate =
+      (typeof edited?.name === "string" && edited.name.trim()) ||
+      (typeof created?.name === "string" && created.name.trim()) ||
+      (typeof replyEdited?.name === "string" && replyEdited.name.trim()) ||
+      (typeof replyCreated?.name === "string" && replyCreated.name.trim()) ||
+      "";
+    if (candidate) {
+      this.topicNameCache.set(key, candidate);
+      return candidate;
+    }
+    return this.topicNameCache.get(key);
+  }
+
+  private async dispatchCallbackQuery(
+    update: Record<string, unknown>,
+    cq: Record<string, unknown>,
+  ): Promise<void> {
+    const cqId = cq.id !== undefined && cq.id !== null ? String(cq.id) : "";
+    const msg = isRecord(cq.message) ? cq.message : {};
+    const chat = isRecord(msg.chat) ? msg.chat : {};
+    const chatType = typeof chat.type === "string" ? chat.type : "group";
+    const chatKind: WorldChatKind = chatType === "private" ? "private" : "group";
+    const chatId = chat.id !== undefined && chat.id !== null ? String(chat.id) : "0";
+    const threadRaw = msg.message_thread_id;
+    const threadId = threadRaw !== undefined && threadRaw !== null ? String(threadRaw) : undefined;
+    const scopeKey = threadId
+      ? `telegram/${this.botId}/${chatKind}/${chatId}/topic/${threadId}`
+      : `telegram/${this.botId}/${chatKind}/${chatId}`;
+
+    if (cqId) {
+      void this.callMethod("answerCallbackQuery", { callback_query_id: cqId }, { timeoutMs: 5_000 }).catch(() => {});
+    }
+
+    await this.opts.callbacks.onInbound({
+      platform: "telegram",
+      botId: this.botId,
+      scopeKey,
+      ...(cqId ? { interactionId: cqId } : {}),
+      frame: update,
+    });
+  }
+
   private async dispatchInboundUpdate(
     update: Record<string, unknown>,
     message: Record<string, unknown>,
   ): Promise<void> {
+    const from = isRecord(message.from) ? message.from : {};
+    const fromId = from.id !== undefined && from.id !== null ? String(from.id) : "";
+    if (from.is_bot === true || (this.selfId !== null && fromId === this.selfId)) {
+      return;
+    }
+
     const chat = isRecord(message.chat) ? message.chat : {};
     const chatType = typeof chat.type === "string" ? chat.type : "group";
     const chatKind: WorldChatKind = chatType === "private" ? "private" : "group";
@@ -336,6 +485,7 @@ export class TelegramWorldTransport implements WorldPlatformTransport {
     const scopeKey = threadId
       ? `telegram/${this.botId}/${chatKind}/${chatId}/topic/${threadId}`
       : `telegram/${this.botId}/${chatKind}/${chatId}`;
+    const topicName = this.extractAndCacheTopicName(chatId, threadId, message);
 
     const attachments: WorldHistoryAttachment[] = [];
     const retain = this.opts.mediaStager?.shouldRetainScopeMedia(scopeKey) ?? true;
@@ -372,11 +522,47 @@ export class TelegramWorldTransport implements WorldPlatformTransport {
       if (staged) attachments.push(staged);
     }
 
+    if (isRecord(message.voice) && typeof message.voice.file_id === "string") {
+      const staged = await this.downloadAttachment({
+        scopeKey,
+        mediaId: message.voice.file_id,
+        fileName: `voice_${message.voice.file_id.slice(-8)}.ogg`,
+        kind: "voice",
+        retain,
+      }).catch(() => null);
+      if (staged) attachments.push(staged);
+    }
+
+    if (isRecord(message.audio) && typeof message.audio.file_id === "string") {
+      const audioName =
+        typeof message.audio.file_name === "string"
+          ? message.audio.file_name
+          : `audio_${message.audio.file_id.slice(-8)}.mp3`;
+      const staged = await this.downloadAttachment({
+        scopeKey,
+        mediaId: message.audio.file_id,
+        fileName: audioName,
+        kind: "voice",
+        retain,
+      }).catch(() => null);
+      if (staged) attachments.push(staged);
+    }
+
+    const enrichedUpdate: Record<string, unknown> = topicName
+      ? {
+          ...update,
+          message: {
+            ...message,
+            _world_topic_name: topicName,
+          },
+        }
+      : update;
+
     await this.opts.callbacks.onInbound({
       platform: "telegram",
       botId: this.botId,
       scopeKey,
-      frame: update,
+      frame: enrichedUpdate,
       ...(attachments.length > 0 ? { attachments } : {}),
     });
   }
@@ -426,6 +612,69 @@ export class TelegramWorldTransport implements WorldPlatformTransport {
       sizeBytes: data.length,
       ...(req.mediaId ? { mediaId: req.mediaId } : {}),
     };
+  }
+
+  async sendTyping(req: {
+    scopeKey: string;
+    chatId: string;
+    chatKind: WorldChatKind;
+    threadId?: string;
+  }): Promise<void> {
+    if (!this.botToken) return;
+    const chatIdWire = wireChatId(req.chatId);
+    const threadIdNum = parseOptionalInt(req.threadId);
+    try {
+      await this.callMethod(
+        "sendChatAction",
+        {
+          chat_id: chatIdWire,
+          action: "typing",
+          ...(threadIdNum !== undefined ? { message_thread_id: threadIdNum } : {}),
+        },
+        { timeoutMs: 5_000 },
+      );
+    } catch {
+      // Best-effort typing indicator
+    }
+  }
+
+  private async sendFormattedTextChunk(args: {
+    chatIdWire: number | string;
+    text: string;
+    markdown: boolean;
+    threadIdNum?: number;
+    replyToNum?: number;
+  }): Promise<{ ok: boolean; status: number; result?: { message_id?: number }; errorCode?: number; description?: string }> {
+    const basePayload = {
+      chat_id: args.chatIdWire,
+      ...(args.threadIdNum !== undefined ? { message_thread_id: args.threadIdNum } : {}),
+      ...(args.replyToNum !== undefined ? { reply_to_message_id: args.replyToNum } : {}),
+    };
+
+    if (args.markdown) {
+      let renderedHtml = "";
+      try {
+        renderedHtml = telegramHtmlOf(args.text);
+      } catch {
+        renderedHtml = "";
+      }
+      if (renderedHtml && renderedHtml.length <= TELEGRAM_MAX_TEXT_CHARS) {
+        const htmlRes = await this.callMethod<{ message_id?: number }>("sendMessage", {
+          ...basePayload,
+          text: renderedHtml,
+          parse_mode: "HTML",
+        });
+        if (htmlRes.ok) return htmlRes;
+        if (htmlRes.status !== 400 && htmlRes.errorCode !== 400) {
+          return htmlRes;
+        }
+      }
+    }
+
+    return this.callMethod<{ message_id?: number }>("sendMessage", {
+      ...basePayload,
+      text: args.text.slice(0, TELEGRAM_MAX_TEXT_CHARS),
+    });
   }
 
   async sendMessage(req: WorldTransportOutboundRequest): Promise<WorldTransportOutboundResult> {
@@ -482,25 +731,29 @@ export class TelegramWorldTransport implements WorldPlatformTransport {
       }
 
       if (req.text.trim() !== "") {
-        const res = await this.callMethod<{ message_id?: number }>("sendMessage", {
-          chat_id: chatIdWire,
-          text: req.text,
-          ...(req.markdown ? { parse_mode: "Markdown" } : {}),
-          ...(threadIdNum !== undefined ? { message_thread_id: threadIdNum } : {}),
-          ...(replyToNum !== undefined ? { reply_to_message_id: replyToNum } : {}),
-        });
-        if (!res.ok) {
-          return {
-            ok: false,
-            errorCode: `telegram_send_${res.errorCode ?? res.status}`,
-            errorMessage: redactSecrets(
-              res.description ?? `Telegram 消息发送失败 (HTTP ${res.status})`,
-              this.secrets,
-            ),
-          };
-        }
-        if (res.result?.message_id !== undefined) {
-          lastMessageId = String(res.result.message_id);
+        const chunks = splitTelegramMessage(req.text, TELEGRAM_DEFAULT_CHUNK_LIMIT);
+        for (let idx = 0; idx < chunks.length; idx++) {
+          const chunk = chunks[idx]!;
+          const res = await this.sendFormattedTextChunk({
+            chatIdWire,
+            text: chunk,
+            markdown: req.markdown !== false,
+            ...(threadIdNum !== undefined ? { threadIdNum } : {}),
+            ...(idx === 0 && replyToNum !== undefined ? { replyToNum } : {}),
+          });
+          if (!res.ok) {
+            return {
+              ok: false,
+              errorCode: `telegram_send_${res.errorCode ?? res.status}`,
+              errorMessage: redactSecrets(
+                res.description ?? `Telegram 消息发送失败 (HTTP ${res.status})`,
+                this.secrets,
+              ),
+            };
+          }
+          if (res.result?.message_id !== undefined) {
+            lastMessageId = String(res.result.message_id);
+          }
         }
       }
 
@@ -545,11 +798,72 @@ export class TelegramWorldTransport implements WorldPlatformTransport {
     eventId?: string;
   }): Promise<WorldTransportActionResult> {
     try {
+      if (req.action === "telegram.chat.info") {
+        const chatIdWire = wireChatId(req.chatId);
+        const chatRes = await this.callMethod<Record<string, unknown>>("getChat", {
+          chat_id: chatIdWire,
+        });
+        if (!chatRes.ok || !chatRes.result) {
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: `telegram_chat_info_${chatRes.errorCode ?? chatRes.status}`,
+            errorMessage: redactSecrets(
+              chatRes.description ?? `查询 Telegram 聊天信息失败 (HTTP ${chatRes.status})`,
+              this.secrets,
+            ),
+          };
+        }
+        let botMember: Record<string, unknown> | undefined;
+        let selfIdNum = parseOptionalInt(this.selfId ?? undefined);
+        if (selfIdNum === undefined) {
+          const me = await this.callMethod<{ id?: number; username?: string }>("getMe", undefined, {
+            httpMethod: "GET",
+          }).catch(() => null);
+          if (me?.ok && me.result?.id !== undefined) {
+            this.selfId = String(me.result.id);
+            selfIdNum = me.result.id;
+            if (typeof me.result.username === "string") this.selfUsername = me.result.username;
+          }
+        }
+        if (selfIdNum !== undefined) {
+          const memRes = await this.callMethod<Record<string, unknown>>("getChatMember", {
+            chat_id: chatIdWire,
+            user_id: selfIdNum,
+          }).catch(() => null);
+          if (memRes?.ok && memRes.result) {
+            botMember = memRes.result;
+          }
+        }
+        const chatObj = chatRes.result;
+        return {
+          ok: true,
+          action: req.action,
+          result: {
+            chatId: String(chatObj.id ?? req.chatId),
+            type: typeof chatObj.type === "string" ? chatObj.type : req.chatKind,
+            ...(typeof chatObj.title === "string" ? { title: chatObj.title } : {}),
+            ...(typeof chatObj.username === "string" ? { username: chatObj.username } : {}),
+            isForum: Boolean(chatObj.is_forum),
+            ...(botMember
+              ? {
+                  botStatus: typeof botMember.status === "string" ? botMember.status : undefined,
+                  canManageTopics: Boolean(botMember.can_manage_topics),
+                  canDeleteMessages: Boolean(botMember.can_delete_messages),
+                  canManageChat: Boolean(botMember.can_manage_chat),
+                  canPinMessages: Boolean(botMember.can_pin_messages),
+                }
+              : {}),
+            scopeKey: req.scopeKey,
+          },
+        };
+      }
+
       if (req.action === "telegram.topic.create") {
         const name = String(req.args?.name ?? req.args?.title ?? "新话题").trim() || "新话题";
         const res = await this.callMethod<Record<string, unknown>>("createForumTopic", {
           chat_id: wireChatId(req.chatId),
-          name,
+          name: name.slice(0, 128),
         });
         if (!res.ok) {
           return {
@@ -562,10 +876,154 @@ export class TelegramWorldTransport implements WorldPlatformTransport {
             ),
           };
         }
+        const createdThreadId =
+          res.result?.message_thread_id !== undefined && res.result?.message_thread_id !== null
+            ? String(res.result.message_thread_id)
+            : undefined;
+        const resolvedName = typeof res.result?.name === "string" ? res.result.name : name;
+        if (createdThreadId) {
+          this.topicNameCache.set(`${req.chatId}:${createdThreadId}`, resolvedName);
+        }
         return {
           ok: true,
           action: req.action,
-          result: res.result ?? { name },
+          result: {
+            ...(res.result ?? { name: resolvedName }),
+            ...(createdThreadId
+              ? {
+                  threadId: createdThreadId,
+                  scopeKey: `telegram/${this.botId}/group/${req.chatId}/topic/${createdThreadId}`,
+                }
+              : {}),
+          },
+        };
+      }
+
+      if (req.action === "telegram.callback.answer") {
+        const callbackQueryId = String(
+          req.args?.callbackQueryId ?? req.args?.callback_query_id ?? req.eventId ?? "",
+        ).trim();
+        if (!callbackQueryId) {
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: "missing_callback_query_id",
+            errorMessage: "缺少 callbackQueryId，无法应答 Telegram 内联按钮回调。",
+          };
+        }
+        const text = typeof req.args?.text === "string" ? req.args.text.trim() : undefined;
+        const showAlert = req.args?.showAlert === true || req.args?.show_alert === true;
+        const res = await this.callMethod<unknown>("answerCallbackQuery", {
+          callback_query_id: callbackQueryId,
+          ...(text ? { text: text.slice(0, 200) } : {}),
+          ...(showAlert ? { show_alert: true } : {}),
+        });
+        if (!res.ok) {
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: `telegram_callback_${res.errorCode ?? res.status}`,
+            errorMessage: redactSecrets(
+              res.description ?? `应答 Telegram 回调失败 (HTTP ${res.status})`,
+              this.secrets,
+            ),
+          };
+        }
+        return {
+          ok: true,
+          action: req.action,
+          result: { callbackQueryId, answered: true },
+        };
+      }
+
+      if (req.action === "telegram.message.edit") {
+        const messageId = parseOptionalInt(String(req.args?.messageId ?? req.eventId ?? ""));
+        const text = String(req.args?.text ?? req.args?.content ?? "").trim();
+        if (messageId === undefined) {
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: "missing_message_id",
+            errorMessage: "缺少有效的 Telegram 数字消息 ID，无法编辑消息。",
+          };
+        }
+        if (!text) {
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: "missing_content",
+            errorMessage: "缺少修改后的消息内容（text / content）。",
+          };
+        }
+        const chatIdWire = wireChatId(req.chatId);
+        let htmlText = "";
+        try {
+          htmlText = telegramHtmlOf(text);
+        } catch {
+          htmlText = "";
+        }
+        let res = htmlText
+          ? await this.callMethod<Record<string, unknown>>("editMessageText", {
+              chat_id: chatIdWire,
+              message_id: messageId,
+              text: htmlText.slice(0, TELEGRAM_MAX_TEXT_CHARS),
+              parse_mode: "HTML",
+            })
+          : null;
+        if (!res || (!res.ok && (res.status === 400 || res.errorCode === 400))) {
+          res = await this.callMethod<Record<string, unknown>>("editMessageText", {
+            chat_id: chatIdWire,
+            message_id: messageId,
+            text: text.slice(0, TELEGRAM_MAX_TEXT_CHARS),
+          });
+        }
+        if (!res.ok) {
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: `telegram_edit_${res.errorCode ?? res.status}`,
+            errorMessage: redactSecrets(
+              res.description ?? `编辑 Telegram 消息失败 (HTTP ${res.status})`,
+              this.secrets,
+            ),
+          };
+        }
+        return {
+          ok: true,
+          action: req.action,
+          result: { chatId: req.chatId, messageId, edited: true, text },
+        };
+      }
+
+      if (req.action === "telegram.message.delete") {
+        const messageId = parseOptionalInt(String(req.args?.messageId ?? req.eventId ?? ""));
+        if (messageId === undefined) {
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: "missing_message_id",
+            errorMessage: "缺少有效的 Telegram 数字消息 ID，无法撤回消息。",
+          };
+        }
+        const res = await this.callMethod<unknown>("deleteMessage", {
+          chat_id: wireChatId(req.chatId),
+          message_id: messageId,
+        });
+        if (!res.ok) {
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: `telegram_delete_${res.errorCode ?? res.status}`,
+            errorMessage: redactSecrets(
+              res.description ?? `撤回 Telegram 消息失败 (HTTP ${res.status})`,
+              this.secrets,
+            ),
+          };
+        }
+        return {
+          ok: true,
+          action: req.action,
+          result: { chatId: req.chatId, messageId, deleted: true },
         };
       }
 
