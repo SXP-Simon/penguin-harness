@@ -10,6 +10,7 @@
  * - Stale-binding reply suppression when rotated mid-run
  * - Stop + fresh restart on the same SQLite DB proving restart self-healing
  */
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
@@ -34,6 +35,7 @@ import {
 import {
   createDebounceInboundFilter,
   isNoReplyText,
+  matchesFilterScope,
   WorldControllerError,
   WorldLiveController,
   type WorldSessionRecord,
@@ -4736,5 +4738,516 @@ describe("Round 7: WorldLiveController real 5-platform transport integration (Mo
     expect(controller.isTrustedController("telegram", "987654321", "777001")).toBe(true);
     // Account now has a trusted controller -> no longer listed in pending owner claims
     expect(controller.listPendingOwnerClaims().filter((c) => c.botId === "987654321")).toEqual([]);
+  });
+
+  it("Round 16 Gap 2: persisted world_inbound_filters (debounce + real node command VIP-image filter + timeout safety + restart hydration)", async () => {
+    expect(matchesFilterScope("*", "telegram/b1/group/1")).toBe(true);
+    expect(matchesFilterScope("telegram/*", "telegram/b1/group/1")).toBe(true);
+    expect(matchesFilterScope("telegram/*", "discord/b1/group/1")).toBe(false);
+    expect(matchesFilterScope("telegram/b1/group/1", "telegram/b1/group/1")).toBe(true);
+    expect(matchesFilterScope("telegram/b1/group/1", "telegram/b1/group/2")).toBe(false);
+
+    const stores = makeStores();
+    closers.push(stores.close);
+    const messagingHistory = wire(MessagingHistoryRepo, { db: stores.db });
+    const worldState = wire(WorldStateRepo, { db: stores.db });
+    const channels = new FakeChannelHub();
+    const taskCalls: FakeTaskCall[] = [];
+
+    const makeController = () =>
+      new WorldLiveController({
+        worldState,
+        messagingHistory,
+        runner: {
+          statusOf: () => "idle",
+          async startTask(sessionId, input) {
+            taskCalls.push({ sessionId, input });
+            queueMicrotask(() => channels.emitAssistantTurn(sessionId, ["ok"]));
+            return { sessionId, queued: false };
+          },
+          keepLoaded: () => {},
+          preload: async () => {},
+        },
+        channels,
+      });
+
+    const controller = makeController();
+    await controller.start();
+    closers.push(() => controller.stopAsync());
+
+    const tgScope = "telegram/tg-f1/group/-100555";
+    const dcScope = "discord/dc-f1/group/999";
+    worldState.upsertBinding({
+      name: "tg-filter-bind",
+      scopeKey: tgScope,
+      sessionId: "sess-tg-filter",
+      botId: "tg-f1",
+      platform: "telegram",
+      chatKind: "group",
+      chatLabel: "测试滤镜群",
+      on: "all",
+      back: "reply",
+      enabled: true,
+    });
+    worldState.upsertBinding({
+      name: "dc-filter-bind",
+      scopeKey: dcScope,
+      sessionId: "sess-dc-filter",
+      botId: "dc-f1",
+      platform: "discord",
+      chatKind: "group",
+      chatLabel: "Discord 频道",
+      on: "all",
+      back: "reply",
+      enabled: true,
+    });
+    controller.sync();
+
+    // Register a programmatic filter to verify persisted hydration never disturbs it
+    let programmaticCalls = 0;
+    controller.registerInboundFilter("prog-pass", () => {
+      programmaticCalls += 1;
+      return { action: "dispatch" };
+    });
+
+    // 1. Persisted debounce filter scoped to telegram/*
+    const debounceRule = controller.upsertPersistedInboundFilter({
+      name: "tg-debounce",
+      scopeKey: "telegram/*",
+      kind: "debounce",
+      config: { windowMs: 60, maxWaitMs: 300 },
+      enabled: true,
+    });
+    expect(debounceRule.kind).toBe("debounce");
+    expect(controller.listInboundFilters()).toContain("prog-pass");
+    expect(controller.listInboundFilters()).toContain("persisted:tg-debounce");
+
+    // Non-matching scope (discord) dispatches immediately without waiting
+    const dcRes = await controller.ingestFrame({
+      platform: "discord",
+      botId: "dc-f1",
+      waitForReplyMs: 1_000,
+      frame: {
+        t: "MESSAGE_CREATE",
+        d: {
+          id: "dc_m1",
+          channel_id: "999",
+          guild_id: "g1",
+          content: "discord immediate",
+          author: { id: "u1", username: "Bob" },
+        },
+      },
+    });
+    expect(dcRes.outcome).toBe("dispatched");
+    expect(taskCalls.filter((c) => c.sessionId === "sess-dc-filter")).toHaveLength(1);
+
+    // Rapid Telegram burst coalesces into a single dispatch
+    const tgB1 = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-f1",
+      frame: {
+        message: {
+          message_id: 11,
+          chat: { id: -100555, type: "supergroup", title: "测试滤镜群" },
+          from: { id: 101, first_name: "Alice" },
+          text: "第一句",
+        },
+      },
+    });
+    expect(tgB1.pending).toBe(true);
+    const tgB2 = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-f1",
+      frame: {
+        message: {
+          message_id: 12,
+          chat: { id: -100555, type: "supergroup", title: "测试滤镜群" },
+          from: { id: 101, first_name: "Alice" },
+          text: "第二句",
+        },
+      },
+    });
+    expect(tgB2.pending).toBe(true);
+
+    await waitForCondition(() => taskCalls.filter((c) => c.sessionId === "sess-tg-filter").length === 1, 2_000);
+    const coalescedPayload = JSON.stringify(taskCalls.find((c) => c.sessionId === "sess-tg-filter")!.input);
+    expect(coalescedPayload).toContain("第一句");
+    expect(coalescedPayload).toContain("第二句");
+    expect(programmaticCalls).toBeGreaterThan(0);
+
+    // 2. Delete debounce filter & add real `node -e` command filter (VIP image dispatch / non-VIP drop)
+    expect(controller.deletePersistedInboundFilter("tg-debounce")).toBe(true);
+    expect(controller.listInboundFilters()).not.toContain("persisted:tg-debounce");
+    expect(controller.listInboundFilters()).toContain("prog-pass");
+
+    const vipScript = `
+      let buf = "";
+      process.stdin.on("data", (c) => (buf += c));
+      process.stdin.on("end", () => {
+        const ctx = JSON.parse(buf);
+        const hasImg = Array.isArray(ctx.attachments) && ctx.attachments.some((a) => a.kind === "image");
+        if (ctx.senderId === "8888" && hasImg) {
+          console.log(JSON.stringify({ action: "dispatch", textOverride: "[VIP_IMAGE] " + ctx.text, reason: "vip_image_ok" }));
+        } else {
+          console.log(JSON.stringify({ action: "drop", reason: "non_vip_filtered" }));
+        }
+      });
+    `;
+    controller.upsertPersistedInboundFilter({
+      name: "vip-image-gate",
+      scopeKey: tgScope,
+      kind: "command",
+      config: {
+        command: process.execPath,
+        args: ["-e", vipScript],
+        timeoutMs: 3_000,
+      },
+      enabled: true,
+    });
+
+    // Non-VIP message -> dropped
+    const dropRes = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-f1",
+      frame: {
+        message: {
+          message_id: 21,
+          chat: { id: -100555, type: "supergroup", title: "测试滤镜群" },
+          from: { id: 9999, first_name: "路人" },
+          text: "普通闲聊",
+        },
+      },
+    });
+    expect(dropRes.outcome).toBe("ignored");
+    expect(dropRes.reason).toBe("non_vip_filtered");
+
+    // VIP with image -> dispatched with textOverride
+    const vipRes = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-f1",
+      waitForReplyMs: 2_000,
+      stagedAttachments: [{ kind: "image", label: "设计稿", mimeType: "image/png" }],
+      frame: {
+        message: {
+          message_id: 22,
+          chat: { id: -100555, type: "supergroup", title: "测试滤镜群" },
+          from: { id: 8888, first_name: "VIP客户" },
+          text: "帮我看下这张图",
+        },
+      },
+    });
+    expect(vipRes.outcome).toBe("dispatched");
+    const lastTgCall = taskCalls.filter((c) => c.sessionId === "sess-tg-filter").at(-1)!;
+    expect(JSON.stringify(lastTgCall.input)).toContain("[VIP_IMAGE] 帮我看下这张图");
+
+    // 3. Restart hydration: fresh controller on same SQLite DB auto-hydrates persisted command filter!
+    await controller.stopAsync();
+    const restarted = makeController();
+    await restarted.start();
+    closers.push(() => restarted.stopAsync());
+
+    expect(restarted.listInboundFilters()).toContain("persisted:vip-image-gate");
+    const dropAfterRestart = await restarted.ingestFrame({
+      platform: "telegram",
+      botId: "tg-f1",
+      frame: {
+        message: {
+          message_id: 23,
+          chat: { id: -100555, type: "supergroup", title: "测试滤镜群" },
+          from: { id: 9999, first_name: "路人" },
+          text: "重启后仍应拦截",
+        },
+      },
+    });
+    expect(dropAfterRestart.outcome).toBe("ignored");
+    expect(dropAfterRestart.reason).toBe("non_vip_filtered");
+
+    // 4. Timeout safety: hung command filter times out, logs warning activity, and safely falls back to dispatch
+    restarted.deletePersistedInboundFilter("vip-image-gate");
+    restarted.upsertPersistedInboundFilter({
+      name: "slow-timeout-filter",
+      scopeKey: tgScope,
+      kind: "command",
+      config: {
+        command: process.execPath,
+        args: ["-e", "setTimeout(() => {}, 10000);"],
+        timeoutMs: 150,
+      },
+      enabled: true,
+    });
+    const timeoutRes = await restarted.ingestFrame({
+      platform: "telegram",
+      botId: "tg-f1",
+      waitForReplyMs: 2_000,
+      frame: {
+        message: {
+          message_id: 24,
+          chat: { id: -100555, type: "supergroup", title: "测试滤镜群" },
+          from: { id: 1234, first_name: "用户" },
+          text: "超时兜底放行",
+        },
+      },
+    });
+    expect(timeoutRes.outcome).toBe("dispatched");
+    expect(
+      restarted
+        .getRecentActivity({ limit: 10 })
+        .some((a) => a.kind === "skipped" && a.status === "warning" && a.summary.includes("slow-timeout-filter")),
+    ).toBe(true);
+  });
+
+  it("Round 16 Gap 3: handoverScope with real Git Worktree + prompt dispatch + PR Pass-Through auto-bind + notifyScopeKey + worker status + cleanupWorktree", async () => {
+    // Create a real temporary Git repository on disk
+    const tempBase = fs.mkdtempSync(path.join(os.tmpdir(), "world-r16-wt-"));
+    closers.push(() => {
+      try {
+        fs.rmSync(tempBase, { recursive: true, force: true });
+      } catch {
+        // ignore cleanup race on windows
+      }
+    });
+    const repoDir = path.join(tempBase, "demo-repo");
+    fs.mkdirSync(repoDir, { recursive: true });
+    execFileSync("git", ["init"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "worker@example.com"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "World Worker"], { cwd: repoDir, stdio: "ignore" });
+    fs.writeFileSync(path.join(repoDir, "README.md"), "# Demo Repo\n", "utf8");
+    execFileSync("git", ["add", "README.md"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir, stdio: "ignore" });
+
+    const createdSessions: Array<{ sessionId: string; workspace?: string }> = [];
+    const stores = makeStores();
+    closers.push(stores.close);
+    const messagingHistory = wire(MessagingHistoryRepo, { db: stores.db });
+    const worldState = wire(WorldStateRepo, { db: stores.db });
+    const channels = new FakeChannelHub();
+    const taskCalls: FakeTaskCall[] = [];
+    let seq = 1;
+
+    const controller = new WorldLiveController({
+      worldState,
+      messagingHistory,
+      runner: {
+        statusOf: () => "idle",
+        async startTask(sessionId, input) {
+          taskCalls.push({ sessionId, input });
+          const text = JSON.stringify(input);
+          if (text.includes("请修复边界")) {
+            queueMicrotask(() =>
+              channels.emitAssistantTurn(sessionId, [
+                "已在独立分支修复边界校验并提交 PR：https://github.com/SXP-Simon/world-sandbox-test/pull/77",
+              ]),
+            );
+          } else {
+            queueMicrotask(() => channels.emitAssistantTurn(sessionId, ["收到 PR review 评论，正在跟进"]));
+          }
+          return { sessionId, queued: false };
+        },
+        keepLoaded: () => {},
+        preload: async () => {},
+      },
+      channels,
+      createSession: async (args) => {
+        const rec = {
+          sessionId: `sess-worker-wt-${seq++}`,
+          projectId: args.projectId,
+          agentId: args.agentId,
+          ...(args.workspace ? { workspace: args.workspace } : {}),
+          title: args.title ?? null,
+        };
+        createdSessions.push({ sessionId: rec.sessionId, workspace: rec.workspace });
+        return rec;
+      },
+    });
+    await controller.start();
+    closers.push(() => controller.stopAsync());
+
+    // Seed GitHub per_account Router + Telegram account for owner milestone notification
+    worldState.upsertAccount({
+      name: "gh-router-r16",
+      platform: "github",
+      botId: "6296498",
+      botLabel: "GitHub Router",
+      agentId: "agent-dev",
+      autoSession: true,
+      defaultOn: "all",
+      defaultBack: "reply",
+      retainHistory: false,
+      enabled: true,
+      config: {
+        sessionGranularity: "per_account",
+        accountSessionId: "sess-gh-router",
+      },
+    });
+    worldState.upsertAccount({
+      name: "tg-notify-r16",
+      platform: "telegram",
+      botId: "tg-notify",
+      botLabel: "通知助手",
+      agentId: "agent-dev",
+      autoSession: false,
+      defaultOn: "mention",
+      defaultBack: "reply",
+      retainHistory: false,
+      enabled: true,
+    });
+    controller.sync();
+
+    const issueScope = "github/6296498/repo/SXP-Simon/world-sandbox-test/issue/12";
+    const ownerNotifyScope = "telegram/tg-notify/private/owner-99";
+
+    const handover = await controller.handoverScope({
+      scopeKey: issueScope,
+      action: "handover",
+      prompt: "请修复边界 bug 并提交 PR",
+      repoPath: repoDir,
+      branch: "feat/fix-issue-12",
+      notifyScopeKey: ownerNotifyScope,
+      parentSessionId: "sess-gh-router",
+    });
+
+    expect(handover.ok).toBe(true);
+    expect(handover.dispatched).toBe(true);
+    expect(handover.branch).toBe("feat/fix-issue-12");
+    expect(handover.worktreePath).toBeTruthy();
+    expect(fs.existsSync(handover.worktreePath!)).toBe(true);
+    expect(fs.existsSync(path.join(handover.worktreePath!, "README.md"))).toBe(true);
+
+    // Verify createSession received the isolated worktree as workspace
+    const workerSessionId = handover.sessionId!;
+    expect(createdSessions.find((s) => s.sessionId === workerSessionId)?.workspace).toBe(handover.worktreePath);
+
+    // Wait for Worker completion -> PR URL detected, auto-bound, and owner notified
+    await waitForCondition(() => controller.getWorkerRun(workerSessionId)?.status === "completed", 3_000);
+    const worker = controller.getWorkerRun(workerSessionId)!;
+    expect(worker.prUrl).toBe("https://github.com/SXP-Simon/world-sandbox-test/pull/77");
+    expect(worker.branch).toBe("feat/fix-issue-12");
+    expect(worker.notifyScopeKey).toBe(ownerNotifyScope);
+
+    // Verify PR #77 was auto-bound directly to Worker session (Pass-Through!)
+    const pr77Scope = "github/6296498/repo/SXP-Simon/world-sandbox-test/pr/77";
+    const prBinding = worldState.listBindings().find((b) => b.scopeKey === pr77Scope && b.enabled);
+    expect(prBinding?.sessionId).toBe(workerSessionId);
+
+    // Ingesting a PR #77 comment goes straight to Worker session (not Router!)
+    const prEv = await controller.ingestFrame({
+      platform: "github",
+      botId: "6296498",
+      waitForReplyMs: 2_000,
+      frame: {
+        eventId: "gh_pr77_comment_1",
+        owner: "SXP-Simon",
+        repo: "world-sandbox-test",
+        resourceKind: "pr",
+        number: 77,
+        senderId: "reviewer",
+        text: "请补充单测",
+      },
+    });
+    expect(prEv.outcome).toBe("dispatched");
+    expect(prEv.sessionId).toBe(workerSessionId);
+
+    // Verify owner received proactive milestone notification with PR link
+    await waitForCondition(
+      () => controller.getOutbox({ scopeKey: ownerNotifyScope }).some((r) => r.text.includes("pull/77")),
+      3_000,
+    );
+    const ownerReceipt = controller.getOutbox({ scopeKey: ownerNotifyScope }).find((r) => r.text.includes("pull/77"))!;
+    expect(ownerReceipt.text).toContain("Worker 任务已完成");
+    expect(ownerReceipt.text).toContain("feat/fix-issue-12");
+
+    // Pending approval on workerSessionId elevates live status to awaiting_human
+    worldState.createApproval({
+      kind: "github_pr_merge",
+      title: "合并 PR #77",
+      summary: "等待人工审批合并",
+      impact: "合并到主分支",
+      sessionId: workerSessionId,
+    });
+    const awaiting = controller.listWorkerRuns({ status: "awaiting_human" });
+    expect(awaiting.some((w) => w.sessionId === workerSessionId && w.pendingApprovalCount === 1)).toBe(true);
+
+    // Release with cleanupWorktree: true removes binding and cleans up git worktree on disk
+    const released = await controller.handoverScope({
+      scopeKey: issueScope,
+      action: "release",
+      cleanupWorktree: true,
+    });
+    expect(released.ok).toBe(true);
+    expect(released.cleanedWorktree).toBe(true);
+    expect(fs.existsSync(handover.worktreePath!)).toBe(false);
+  });
+
+  it("Round 16 Gap 4: groupJoinPolicy discover_only silences unbound groups even on @mention and notifies trusted owner once", async () => {
+    const { controller, worldState, taskCalls } = await createLiveHarness();
+    await controller.start();
+
+    const ownerPrivateScope = "telegram/tg-silent/private/owner-777";
+    worldState.upsertAccount({
+      name: "tg-silent-acc",
+      platform: "telegram",
+      botId: "tg-silent",
+      botLabel: "礼貌助手",
+      agentId: "agent-main",
+      autoSession: true,
+      defaultOn: "all",
+      defaultBack: "reply",
+      retainHistory: false,
+      enabled: true,
+      config: {
+        groupJoinPolicy: "discover_only",
+        controllers: [
+          {
+            senderId: "owner-777",
+            label: "Simon",
+            sourceScopeKey: ownerPrivateScope,
+            grantedAt: new Date().toISOString(),
+          },
+        ],
+      },
+    });
+    controller.sync();
+
+    // First message in an unbound group WITH explicit @mention -> still silent!
+    const first = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-silent",
+      frame: {
+        message: {
+          message_id: 901,
+          chat: { id: -100777888, type: "supergroup", title: "新品讨论群" },
+          from: { id: 55501, first_name: "群友A" },
+          text: "@bot 大家好",
+          entities: [{ type: "mention", offset: 0, length: 4 }],
+        },
+      },
+    });
+    expect(first.outcome).toBe("discovered_unbound");
+    expect(taskCalls).toHaveLength(0);
+    // Zero replies sent into the group!
+    expect(controller.getOutbox({ scopeKey: "telegram/tg-silent/group/-100777888" })).toHaveLength(0);
+    // Exactly ONE concise DM notice sent to trusted owner!
+    const ownerNotices = controller.getOutbox({ scopeKey: ownerPrivateScope });
+    expect(ownerNotices).toHaveLength(1);
+    expect(ownerNotices[0]!.text).toContain("新品讨论群");
+    expect(ownerNotices[0]!.text).toContain("静默保护中");
+
+    // Second message in the same unbound group -> still silent, NO duplicate owner DM!
+    const second = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-silent",
+      frame: {
+        message: {
+          message_id: 902,
+          chat: { id: -100777888, type: "supergroup", title: "新品讨论群" },
+          from: { id: 55502, first_name: "群友B" },
+          text: "@bot 再问一次",
+          entities: [{ type: "mention", offset: 0, length: 4 }],
+        },
+      },
+    });
+    expect(second.outcome).toBe("discovered_unbound");
+    expect(taskCalls).toHaveLength(0);
+    expect(controller.getOutbox({ scopeKey: ownerPrivateScope })).toHaveLength(1);
   });
 });

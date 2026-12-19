@@ -8,7 +8,8 @@
  * 3. Real Penguin Task execution (`MessagingTaskRunner` + `MessagingChannels`) with stale-binding
  *    suppression, live `world-im` delivery, structured outbox receipts, and real approval side effects.
  */
-import { createHash, randomUUID } from "node:crypto";
+import { execFile, spawn } from "node:child_process";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -28,7 +29,10 @@ import {
 } from "./bridge.js";
 import type { MessagingChannels } from "./ports.js";
 import type { MessagingHistory, WorldState } from "./messaging.js";
-import type { ResolveApprovalGuardedResult } from "./repos/world-state.js";
+import type {
+  ResolveApprovalGuardedResult,
+  UpsertWorldInboundFilterInput,
+} from "./repos/world-state.js";
 import {
   buildScopeCapabilityMatrix,
   checkBindingCompatibility,
@@ -57,6 +61,7 @@ import {
 import {
   buildGitHubScopeKey,
   normalizeWorldControllers,
+  normalizeWorldGroupJoinPolicy,
   normalizeWorldMemberToolPolicy,
   normalizeWorldSessionGranularity,
   parseGitHubScopePath,
@@ -80,11 +85,15 @@ import {
   type WorldDiagnosticResult,
   type WorldDiagnosticStage,
   type WorldGitHubResourceKind,
+  type WorldGroupJoinPolicy,
   type WorldHistoryMessage,
   type WorldInboundFilterContext,
   type WorldInboundFilterDecision,
   type WorldInboundFilterFn,
+  type WorldInboundFilterKind,
+  type WorldInboundFilterRule,
   type WorldMemberToolPolicy,
+  type WorldOneTimeAuthSubmit,
   type WorldOutboundButton,
   type WorldPendingOwnerClaim,
   type WorldQuotedMessage,
@@ -93,6 +102,8 @@ import {
   type WorldSessionGranularity,
   type WorldSessionTriggerOrigin,
   type WorldTrustedControllerRecord,
+  type WorldWorkerRunRecord,
+  type WorldWorkerRunStatus,
   WorldDiagnosticStep,
   WorldDiscoveredScope,
   WorldEmitMode,
@@ -144,6 +155,12 @@ const PLATFORM_LABELS: Readonly<Record<WorldPlatform, string>> = {
 
 const MAX_INBOUND_VISION_IMAGE_BYTES = 10 * 1024 * 1024; // 10MB
 const MAX_INBOUND_TEXT_PREVIEW_BYTES = 16 * 1024; // 16KB
+const PERSISTED_FILTER_PREFIX = "persisted:";
+const DEFAULT_COMMAND_FILTER_TIMEOUT_MS = 5_000;
+const MAX_COMMAND_FILTER_TIMEOUT_MS = 15_000;
+const MAX_COMMAND_FILTER_STDIO_BYTES = 256 * 1024;
+const ONETIME_AUTH_TTL_MS = 5 * 60_000;
+const GITHUB_PR_URL_RE = /https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/(\d+)/i;
 
 interface WorldImProtocol {
   major: number;
@@ -440,6 +457,22 @@ export interface WorldHandoverScopeArgs {
   back?: WorldBackMode;
   retainHistory?: boolean;
   requestedBy?: string;
+  /** Optional initial task prompt immediately dispatched into the Worker Session. */
+  prompt?: string;
+  /** Optional local Git repository path from which to create an isolated Git Worktree for the Worker. */
+  repoPath?: string;
+  /** Optional branch name for the isolated Git Worktree (auto-generated if omitted). */
+  branch?: string;
+  /** Optional World scopeKey (e.g. human owner Telegram/Discord DM) notified upon Worker completion/PR creation. */
+  notifyScopeKey?: string;
+  /** Optional parent Router sessionId that initiated this Worker handover. */
+  parentSessionId?: string;
+  /** When `action === "release"`, best-effort removes the Worker's isolated Git Worktree if true. */
+  cleanupWorktree?: boolean;
+}
+
+export interface WorldWorkerRunView extends WorldWorkerRunRecord {
+  pendingApprovalCount?: number;
 }
 
 export interface WorldHandoverScopeResult {
@@ -454,6 +487,11 @@ export interface WorldHandoverScopeResult {
   fallbackSessionId?: string;
   isPassThrough: boolean;
   summary: string;
+  worker?: WorldWorkerRunRecord;
+  worktreePath?: string;
+  branch?: string;
+  dispatched?: boolean;
+  cleanedWorktree?: boolean;
   [key: string]: unknown;
 }
 
@@ -881,6 +919,114 @@ export function createDebounceInboundFilter(opts?: {
       reason: "debounce_wait",
     };
   };
+}
+
+/**
+ * Matches a persisted InboundFilter rule's `scopeKey` pattern against an event `scopeKey`.
+ * Supports `"*"`, exact equality, or prefix wildcards ending with `"*"` (e.g. `"telegram/*"`).
+ */
+export function matchesFilterScope(ruleScopeKey: string, eventScopeKey: string): boolean {
+  const rule = ruleScopeKey.trim();
+  const event = eventScopeKey.trim();
+  if (!rule || rule === "*") return true;
+  if (rule === event) return true;
+  if (rule.endsWith("*")) {
+    const prefix = rule.slice(0, -1);
+    return event.startsWith(prefix);
+  }
+  return false;
+}
+
+function sanitizeGitBranchName(raw?: string): string {
+  const fallback = `world-worker-${Date.now().toString(36)}`;
+  if (!raw || !raw.trim()) return fallback;
+  const cleaned = raw
+    .trim()
+    .replace(/[^A-Za-z0-9._/-]+/g, "-")
+    .replace(/\.{2,}/g, "-")
+    .replace(/\/{2,}/g, "/")
+    .replace(/^[-./]+|[-./]+$/g, "")
+    .slice(0, 120);
+  return cleaned || fallback;
+}
+
+function runGitCommand(
+  cwd: string,
+  args: string[],
+  timeoutMs = 30_000,
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      "git",
+      args,
+      {
+        cwd,
+        timeout: timeoutMs,
+        windowsHide: true,
+        maxBuffer: 2 * 1024 * 1024,
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          const detail = (typeof stderr === "string" ? stderr : String(stderr ?? "")).trim() || err.message;
+          reject(new Error(detail || `git ${args[0] ?? ""} failed`));
+          return;
+        }
+        resolve({
+          stdout: typeof stdout === "string" ? stdout : String(stdout ?? ""),
+          stderr: typeof stderr === "string" ? stderr : String(stderr ?? ""),
+        });
+      },
+    );
+  });
+}
+
+function parseCommandFilterOutput(stdout: string): WorldInboundFilterDecision | null {
+  const trimmed = stdout.trim();
+  if (!trimmed) return null;
+
+  const tryParse = (raw: string): Record<string, unknown> | null => {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      return isRecord(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  };
+
+  let obj = tryParse(trimmed);
+  if (!obj) {
+    const lines = trimmed
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+    if (lines.length > 0) {
+      obj = tryParse(lines[lines.length - 1]!);
+    }
+  }
+  if (!obj) return null;
+
+  const action = obj.action;
+  const reason = asNonEmptyString(obj.reason);
+  if (action === "drop") {
+    return { action: "drop", ...(reason ? { reason } : {}) };
+  }
+  if (action === "defer") {
+    const rawDelay = Number(obj.delayMs);
+    const delayMs =
+      Number.isFinite(rawDelay) && rawDelay > 0
+        ? Math.max(1, Math.min(60_000, Math.floor(rawDelay)))
+        : 1_000;
+    return { action: "defer", delayMs, ...(reason ? { reason } : {}) };
+  }
+  if (action === "dispatch") {
+    const textOverride = typeof obj.textOverride === "string" ? obj.textOverride : undefined;
+    return {
+      action: "dispatch",
+      ...(textOverride !== undefined ? { textOverride } : {}),
+      ...(reason ? { reason } : {}),
+    };
+  }
+  return null;
 }
 
 const WORLD_AUTH_PLATFORMS: readonly WorldPlatform[] = [
@@ -2312,7 +2458,12 @@ export class WorldLiveController {
   private readonly wechatContextTokens = new Map<string, string>();
   private readonly approvalCardMessages = new Map<string, TrackedApprovalCard[]>();
   private readonly inboundFilters = new Map<string, WorldInboundFilterFn>();
+  private readonly persistedFilterKeys = new Set<string>();
   private readonly deferredScopes = new Map<string, DeferredScopeBuffer>();
+  private readonly oneTimeAuthTokens = new Map<
+    string,
+    { platform: WorldPlatform; createdAtMs: number; expiresAtMs: number }
+  >();
 
   constructor(private readonly deps: WorldLiveControllerDeps) {
     this.now = deps.now ?? (() => Date.now());
@@ -2341,10 +2492,11 @@ export class WorldLiveController {
     this.online = true;
     this.startedAtMs = this.now();
     this.startedAtIso = new Date(this.startedAtMs).toISOString();
+    this.hydratePersistedInboundFilters();
     await this.syncAsync();
     this.syncOutputHooks();
     this.log(
-      `[world] live controller started (protocol=${this.worldProtocolMajor ?? "fallback"}, receivers=${this.mounted.size}, outputHooks=${this.outputHookUnsubs.size})`,
+      `[world] live controller started (protocol=${this.worldProtocolMajor ?? "fallback"}, receivers=${this.mounted.size}, outputHooks=${this.outputHookUnsubs.size}, filters=${this.persistedFilterKeys.size})`,
     );
   }
 
@@ -2783,14 +2935,596 @@ export class WorldLiveController {
     return [...this.inboundFilters.keys()];
   }
 
-  // ---- Atomic Scope Handover / Release (Pass-Through over Account Router) ----
+  /**
+   * Hydrates all enabled persisted `world_inbound_filters` from SQLite onto the live
+   * runtime filter map without disturbing programmatic filters registered via `registerInboundFilter`.
+   */
+  hydratePersistedInboundFilters(): void {
+    for (const key of this.persistedFilterKeys) {
+      this.inboundFilters.delete(key);
+    }
+    this.persistedFilterKeys.clear();
+
+    const rules = this.deps.worldState.listInboundFilters();
+    for (const rule of rules) {
+      if (!rule.enabled) continue;
+      const internalKey = `${PERSISTED_FILTER_PREFIX}${rule.name}`;
+      this.inboundFilters.set(internalKey, this.buildPersistedInboundFilterFn(rule));
+      this.persistedFilterKeys.add(internalKey);
+    }
+  }
+
+  /** Lists all persisted inbound filter rules from SQLite. */
+  listPersistedInboundFilters(): WorldInboundFilterRule[] {
+    return this.deps.worldState.listInboundFilters();
+  }
+
+  /** Persists an inbound filter rule to SQLite and immediately re-hydrates live filters. */
+  upsertPersistedInboundFilter(input: UpsertWorldInboundFilterInput): WorldInboundFilterRule {
+    const name = input.name.trim();
+    if (!name) {
+      throw new WorldControllerError(400, "invalid_filter_name", "前置过滤器名称不能为空。");
+    }
+    if (input.kind !== "debounce" && input.kind !== "command") {
+      throw new WorldControllerError(
+        400,
+        "invalid_filter_kind",
+        '前置过滤器类型必须为 "debounce" 或 "command"。',
+      );
+    }
+    const config = isRecord(input.config) ? input.config : {};
+    if (input.kind === "command") {
+      const command = asNonEmptyString(config.command);
+      if (!command) {
+        throw new WorldControllerError(
+          400,
+          "invalid_filter_config",
+          'command 类型过滤器必须在 config 中提供非空 "command"。',
+        );
+      }
+    }
+    const rule = this.deps.worldState.upsertInboundFilter({
+      name,
+      scopeKey: input.scopeKey.trim() || "*",
+      kind: input.kind,
+      config,
+      enabled: input.enabled ?? true,
+    });
+    this.hydratePersistedInboundFilters();
+    this.recordActivity({
+      kind: "action",
+      status: "ok",
+      ...(rule.scopeKey !== "*" ? { scopeKey: rule.scopeKey } : {}),
+      summary: `已更新持久化入站过滤器「${rule.name}」（${rule.kind}，范围 ${rule.scopeKey}，${rule.enabled ? "已启用" : "已停用"}）`,
+    });
+    return rule;
+  }
+
+  /** Deletes a persisted inbound filter rule from SQLite and immediately unmounts it. */
+  deletePersistedInboundFilter(name: string): boolean {
+    const trimmed = name.trim();
+    if (!trimmed) return false;
+    const deleted = this.deps.worldState.deleteInboundFilter(trimmed);
+    this.hydratePersistedInboundFilters();
+    if (deleted) {
+      this.recordActivity({
+        kind: "action",
+        status: "ok",
+        summary: `已移除持久化入站过滤器「${trimmed}」`,
+      });
+    }
+    return deleted;
+  }
+
+  private buildPersistedInboundFilterFn(rule: WorldInboundFilterRule): WorldInboundFilterFn {
+    if (rule.kind === "debounce") {
+      const rawWindow = Number(rule.config.windowMs);
+      const windowMs = Number.isFinite(rawWindow) && rawWindow > 0 ? Math.floor(rawWindow) : 4_000;
+      const rawMaxWait = Number(rule.config.maxWaitMs);
+      const maxWaitMs =
+        Number.isFinite(rawMaxWait) && rawMaxWait > 0 ? Math.floor(rawMaxWait) : undefined;
+      const debounceFn = createDebounceInboundFilter({
+        windowMs,
+        ...(maxWaitMs !== undefined ? { maxWaitMs } : {}),
+      });
+      return (ctx) => {
+        if (!matchesFilterScope(rule.scopeKey, ctx.scopeKey)) {
+          return { action: "dispatch" };
+        }
+        return debounceFn(ctx);
+      };
+    }
+
+    return async (ctx) => {
+      if (!matchesFilterScope(rule.scopeKey, ctx.scopeKey)) {
+        return { action: "dispatch" };
+      }
+      return await this.runCommandInboundFilter(rule, ctx);
+    };
+  }
+
+  private runCommandInboundFilter(
+    rule: WorldInboundFilterRule,
+    ctx: WorldInboundFilterContext,
+  ): Promise<WorldInboundFilterDecision> {
+    const command = asNonEmptyString(rule.config.command);
+    if (!command) {
+      return Promise.resolve({ action: "dispatch" });
+    }
+    const rawArgs = Array.isArray(rule.config.args) ? rule.config.args : [];
+    const args = rawArgs.map((item) => String(item));
+    const rawTimeout = Number(rule.config.timeoutMs);
+    const timeoutMs =
+      Number.isFinite(rawTimeout) && rawTimeout > 0
+        ? Math.max(100, Math.min(MAX_COMMAND_FILTER_TIMEOUT_MS, Math.floor(rawTimeout)))
+        : DEFAULT_COMMAND_FILTER_TIMEOUT_MS;
+    const cwd = asNonEmptyString(rule.config.cwd);
+
+    return new Promise<WorldInboundFilterDecision>((resolve) => {
+      let settled = false;
+      let timedOut = false;
+      let stdout = "";
+      let stderr = "";
+      let timer: ReturnType<typeof setTimeout> | null = null;
+
+      const finish = (decision: WorldInboundFilterDecision, warningDetail?: string) => {
+        if (settled) return;
+        settled = true;
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (warningDetail) {
+          this.recordActivity({
+            kind: "skipped",
+            status: "warning",
+            platform: ctx.platform,
+            scopeKey: ctx.scopeKey,
+            chatLabel: ctx.chatLabel,
+            summary: `入站命令过滤器「${rule.name}」执行异常，已安全放行`,
+            detail: warningDetail.slice(0, 300),
+          });
+        }
+        resolve(decision);
+      };
+
+      let child: ReturnType<typeof spawn>;
+      try {
+        child = spawn(command, args, {
+          stdio: ["pipe", "pipe", "pipe"],
+          windowsHide: true,
+          ...(cwd ? { cwd } : {}),
+        });
+      } catch (err) {
+        finish(
+          { action: "dispatch" },
+          `spawn_failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        return;
+      }
+
+      timer = setTimeout(() => {
+        timedOut = true;
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          try {
+            child.kill();
+          } catch {
+            // ignore
+          }
+        }
+        finish({ action: "dispatch" }, `timeout after ${timeoutMs}ms`);
+      }, timeoutMs);
+
+      child.stdout?.on("data", (chunk: Buffer | string) => {
+        if (stdout.length < MAX_COMMAND_FILTER_STDIO_BYTES) {
+          stdout += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+        }
+      });
+
+      child.stderr?.on("data", (chunk: Buffer | string) => {
+        if (stderr.length < MAX_COMMAND_FILTER_STDIO_BYTES) {
+          stderr += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+        }
+      });
+
+      child.stdin?.on("error", () => {
+        // Ignore EPIPE when filter exits before reading stdin completely.
+      });
+
+      child.on("error", (err) => {
+        finish({ action: "dispatch" }, `process_error: ${err.message}`);
+      });
+
+      child.on("close", (code, signal) => {
+        if (timedOut) {
+          finish({ action: "dispatch" }, `timeout after ${timeoutMs}ms`);
+          return;
+        }
+        if (code !== 0) {
+          const errSnippet = stderr.trim().slice(0, 180);
+          finish(
+            { action: "dispatch" },
+            `exit_code=${code ?? "null"}${signal ? ` signal=${signal}` : ""}${errSnippet ? ` stderr=${errSnippet}` : ""}`,
+          );
+          return;
+        }
+        const parsed = parseCommandFilterOutput(stdout);
+        if (!parsed) {
+          finish({ action: "dispatch" }, "invalid_json_decision");
+          return;
+        }
+        finish(parsed);
+      });
+
+      try {
+        child.stdin?.end(JSON.stringify(ctx));
+      } catch {
+        // Ignore stdin write errors; process close/error handler will settle.
+      }
+    });
+  }
+
+  // ---- Atomic Scope Handover / Release (Pass-Through over Account Router + Worker Lifecycle) ----
+
+  private enrichWorkerRun(record: WorldWorkerRunRecord): WorldWorkerRunView {
+    const pendingCount = this.deps.worldState
+      .listApprovals("pending")
+      .filter((a) => a.sessionId === record.sessionId).length;
+    if (pendingCount > 0) {
+      return {
+        ...record,
+        status: "awaiting_human",
+        pendingApprovalCount: pendingCount,
+      };
+    }
+    return { ...record };
+  }
+
+  /** Lists persisted Worker runs enriched with live pending-approval status. */
+  listWorkerRuns(filter?: { scopeKey?: string; status?: string }): WorldWorkerRunView[] {
+    const scopeKey = filter?.scopeKey?.trim() || undefined;
+    const status = filter?.status?.trim() || undefined;
+    const raw = this.deps.worldState.listWorkerRuns({
+      ...(scopeKey ? { scopeKey } : {}),
+    });
+    const enriched = raw.map((r) => this.enrichWorkerRun(r));
+    if (status) {
+      return enriched.filter((r) => r.status === status);
+    }
+    return enriched;
+  }
+
+  /** Returns one persisted Worker run enriched with live pending-approval status. */
+  getWorkerRun(sessionId: string): WorldWorkerRunView | null {
+    const trimmed = sessionId.trim();
+    if (!trimmed) return null;
+    const raw = this.deps.worldState.findWorkerRun(trimmed);
+    return raw ? this.enrichWorkerRun(raw) : null;
+  }
+
+  private async createIsolatedGitWorktree(
+    repoPath: string,
+    rawBranch?: string,
+  ): Promise<{ resolvedRepo: string; branch: string; worktreePath: string }> {
+    const resolvedRepo = path.resolve(repoPath.trim());
+    if (!fs.existsSync(resolvedRepo) || !fs.statSync(resolvedRepo).isDirectory()) {
+      throw new WorldControllerError(
+        400,
+        "invalid_repo_path",
+        `指定的仓库目录不存在：${resolvedRepo}`,
+      );
+    }
+    try {
+      const check = await runGitCommand(resolvedRepo, ["rev-parse", "--is-inside-work-tree"]);
+      if (check.stdout.trim() !== "true") {
+        throw new Error("not inside git work tree");
+      }
+    } catch (err) {
+      throw new WorldControllerError(
+        400,
+        "invalid_git_repo",
+        `指定目录不是有效的 Git 仓库：${resolvedRepo}（${err instanceof Error ? err.message : String(err)}）`,
+      );
+    }
+
+    const branch = sanitizeGitBranchName(rawBranch);
+    const worktreeBase = path.join(path.dirname(resolvedRepo), ".world-worktrees");
+    fs.mkdirSync(worktreeBase, { recursive: true });
+    const safeDirName = `${sanitizeSlug(path.basename(resolvedRepo))}-${sanitizeSlug(branch)}-${Date.now().toString(36).slice(-4)}-${randomUUID().slice(0, 4)}`;
+    const worktreePath = path.join(worktreeBase, safeDirName);
+
+    let branchExists = false;
+    try {
+      await runGitCommand(resolvedRepo, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`]);
+      branchExists = true;
+    } catch {
+      branchExists = false;
+    }
+
+    try {
+      if (branchExists) {
+        await runGitCommand(resolvedRepo, ["worktree", "add", worktreePath, branch]);
+      } else {
+        await runGitCommand(resolvedRepo, ["worktree", "add", "-b", branch, worktreePath]);
+      }
+    } catch (err) {
+      throw new WorldControllerError(
+        500,
+        "git_worktree_failed",
+        `创建隔离 Git Worktree 失败（分支 ${branch}）：${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    return { resolvedRepo, branch, worktreePath };
+  }
+
+  private autoBindWorkerPrScope(input: {
+    owner: string;
+    repo: string;
+    prNumber: number;
+    sessionId: string;
+  }): WorldBindingRecord | null {
+    const ghAccount = this.deps.worldState
+      .listAccounts()
+      .find((a) => a.enabled && a.platform === "github");
+    if (!ghAccount) return null;
+
+    const prScopeKey = buildGitHubScopeKey({
+      botId: ghAccount.botId,
+      owner: input.owner,
+      repo: input.repo,
+      resourceKind: "pr",
+      number: input.prNumber,
+    });
+    const accountSessionId =
+      ghAccount.accountSessionId ?? asNonEmptyString(ghAccount.config.accountSessionId);
+    const existingForPr = this.deps.worldState
+      .listBindings()
+      .filter((b) => b.scopeKey === prScopeKey);
+
+    const existingReusableName = existingForPr.find(
+      (b) => b.sessionId === input.sessionId || (!accountSessionId || b.sessionId !== accountSessionId),
+    )?.name;
+    for (const b of existingForPr) {
+      if (
+        b.name !== existingReusableName &&
+        accountSessionId &&
+        b.sessionId === accountSessionId &&
+        b.sessionId !== input.sessionId
+      ) {
+        this.deps.worldState.deleteBinding(b.name);
+      }
+    }
+
+    const bindingName =
+      existingReusableName ??
+      sanitizeSlug(`worker-pr-${input.owner}-${input.repo}-${input.prNumber}-${input.sessionId.slice(-6)}`);
+    const binding = this.deps.worldState.upsertBinding({
+      name: bindingName,
+      scopeKey: prScopeKey,
+      sessionId: input.sessionId,
+      botId: ghAccount.botId,
+      platform: "github",
+      chatKind: "group",
+      chatLabel: `${input.owner}/${input.repo}`,
+      topicLabel: `#${input.prNumber}`,
+      on: "all",
+      observe: false,
+      back: "reply",
+      emit: "final",
+      split: false,
+      markdown: true,
+      retainHistory: ghAccount.retainHistory,
+      allowProactiveTool: true,
+      enabled: true,
+    });
+    this.deps.worldState.deleteDiscoveredScope(prScopeKey);
+    this.sync();
+    this.recordActivity({
+      kind: "isolation",
+      status: "ok",
+      platform: "github",
+      scopeKey: prScopeKey,
+      chatLabel: `${input.owner}/${input.repo}`,
+      sessionId: input.sessionId,
+      summary: `已自动将新创建的 PR ${input.owner}/${input.repo}#${input.prNumber} 直通绑定至 Worker 会话（${input.sessionId}）`,
+    });
+    return binding;
+  }
+
+  private async startWorkerTaskAndWatch(args: {
+    sessionId: string;
+    scopeKey: string;
+    prompt: string;
+    notifyScopeKey?: string;
+    branch?: string;
+  }): Promise<void> {
+    const { sessionId, scopeKey, prompt, notifyScopeKey, branch } = args;
+    let settled = false;
+    let inCompaction = false;
+    let sawRunning = false;
+    let lastAssistantText: string | null = null;
+    const assistantTexts: string[] = [];
+    let capturedError: string | null = null;
+    let unsubscribe: (() => void) | null = null;
+    let safetyTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const detach = () => {
+      if (safetyTimer) {
+        clearTimeout(safetyTimer);
+        safetyTimer = null;
+      }
+      if (unsubscribe) {
+        const unsub = unsubscribe;
+        unsubscribe = null;
+        this.activeWatchers.delete(detach);
+        try {
+          unsub();
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    const finalize = async (failed: boolean, errorDetail?: string) => {
+      if (settled) return;
+      settled = true;
+      detach();
+
+      const combinedText = assistantTexts.join("\n").trim();
+      const prMatch = GITHUB_PR_URL_RE.exec(combinedText);
+      const prUrl = prMatch ? prMatch[0] : undefined;
+
+      let prBound = false;
+      if (prMatch) {
+        try {
+          const bound = this.autoBindWorkerPrScope({
+            owner: prMatch[1]!,
+            repo: prMatch[2]!,
+            prNumber: Number(prMatch[3]),
+            sessionId,
+          });
+          prBound = Boolean(bound);
+        } catch {
+          // Best-effort PR auto-binding; never crash worker completion.
+        }
+      }
+
+      const pendingApprovals = this.deps.worldState
+        .listApprovals("pending")
+        .filter((a) => a.sessionId === sessionId);
+      const status: WorldWorkerRunStatus = failed
+        ? "failed"
+        : pendingApprovals.length > 0
+          ? "awaiting_human"
+          : "completed";
+      const summary = failed
+        ? (errorDetail || capturedError || lastAssistantText || "Worker 任务执行失败。").slice(0, 600)
+        : (lastAssistantText || "Worker 任务已完成。").slice(0, 600);
+
+      this.deps.worldState.upsertWorkerRun({
+        sessionId,
+        scopeKey,
+        status,
+        summary,
+        ...(prUrl ? { prUrl } : {}),
+      });
+
+      this.recordActivity({
+        kind: "action",
+        status: failed ? "error" : status === "awaiting_human" ? "warning" : "ok",
+        scopeKey,
+        sessionId,
+        summary: failed
+          ? `Worker 会话（${sessionId}）执行失败`
+          : status === "awaiting_human"
+            ? `Worker 会话（${sessionId}）正在等待人工确认`
+            : `Worker 会话（${sessionId}）已完成任务${prUrl ? `并产出 ${prUrl}` : ""}`,
+        detail: summary.slice(0, 240),
+      });
+
+      if (notifyScopeKey) {
+        const header =
+          status === "failed"
+            ? "❌ Worker 任务执行失败"
+            : status === "awaiting_human"
+              ? "⚠️ Worker 任务等待人工确认"
+              : "✅ Worker 任务已完成";
+        const lines = [
+          header,
+          `会话：${sessionId}`,
+          ...(branch ? [`分支：${branch}`] : []),
+          ...(prUrl
+            ? [`PR：${prUrl}${prBound ? "（已自动直通绑定 PR 评论）" : ""}`]
+            : []),
+          `摘要：${summary.slice(0, 400)}`,
+        ];
+        try {
+          await this.sendProactiveMessage({
+            scopeKey: notifyScopeKey,
+            text: lines.join("\n"),
+            allowUnbound: true,
+          });
+        } catch {
+          // Best-effort milestone notification; never throw.
+        }
+      }
+    };
+
+    const channel = this.deps.channels.get(sessionId);
+    unsubscribe = channel.subscribe((evt: ChannelEvent) => {
+      if (settled) return;
+      let data: unknown;
+      try {
+        data = JSON.parse(evt.data);
+      } catch {
+        return;
+      }
+
+      if (evt.event === "server_event") {
+        const ev = data as { type?: string; state?: string; message?: string; error?: string };
+        if (ev.type === "error") {
+          capturedError = asNonEmptyString(ev.message) ?? asNonEmptyString(ev.error) ?? "task_error";
+          void finalize(true, capturedError);
+          return;
+        }
+        if (ev.type === "task_state" && typeof ev.state === "string") {
+          if (ev.state === "running") {
+            sawRunning = true;
+          } else if (ev.state === "error" || ev.state === "failed") {
+            capturedError = asNonEmptyString(ev.message) ?? asNonEmptyString(ev.error) ?? "task_failed";
+            void finalize(true, capturedError);
+          } else if (ev.state === "idle" && (sawRunning || lastAssistantText !== null || capturedError !== null)) {
+            void finalize(capturedError !== null, capturedError ?? undefined);
+          }
+        }
+        return;
+      }
+
+      const msg = data as AmspRecord;
+      if (msg.origin !== undefined && msg.origin.length > 0) return;
+      const payload = msg.payload as { type?: string; role?: string; text?: string; message?: string };
+      if (msg.type === "event_msg") {
+        if (payload.type === "compaction_begin") inCompaction = true;
+        else if (payload.type === "compaction_end") inCompaction = false;
+        else if (payload.type === "error") {
+          capturedError = asNonEmptyString(payload.message) ?? asNonEmptyString(payload.text) ?? "event_error";
+        }
+        return;
+      }
+      if (msg.type !== "model_msg" || inCompaction) return;
+      if (payload.type === "text" && payload.role === "assistant" && typeof payload.text === "string") {
+        const body = toFallbackMarkdown(payload.text).trim();
+        if (!body) return;
+        lastAssistantText = body;
+        assistantTexts.push(body);
+      }
+    });
+
+    this.activeWatchers.add(detach);
+    safetyTimer = setTimeout(() => {
+      detach();
+    }, WATCHER_SAFETY_TTL_MS);
+
+    try {
+      await this.deps.runner.startTask(sessionId, [userText(prompt)], { queueIfBusy: true });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await finalize(true, msg);
+      throw err;
+    }
+  }
 
   /**
    * Thin atomic composition for Router -> Worker Pass-Through:
-   * - `handover`: resolves or creates an isolated Worker Session and upserts an enabled exact binding
-   *   for `scopeKey` (which strictly overrides any account-level `per_account` Router session).
-   * - `release`: removes exact binding(s) for `scopeKey` so future events seamlessly fall back
-   *   to the account-level Router session (or normal autoSession).
+   * - `handover`: resolves or creates an isolated Worker Session (optionally inside its own
+   *   isolated Git Worktree), upserts an enabled exact binding for `scopeKey`, persists a
+   *   `world_worker_runs` record, and when `prompt` is supplied immediately dispatches the task
+   *   and watches for completion / PR creation / milestone callback notification.
+   * - `release`: removes exact binding(s) for `scopeKey`, marks worker run completed, and when
+   *   `cleanupWorktree === true` best-effort removes the isolated Git Worktree.
    */
   async handoverScope(args: WorldHandoverScopeArgs): Promise<WorldHandoverScopeResult> {
     const scopeKey = args.scopeKey.trim();
@@ -2825,6 +3559,35 @@ export class WorldLiveController {
         const deleted = this.deps.worldState.deleteBinding(b.name);
         if (deleted) removedBindings.push(deleted.name);
       }
+
+      const targetWorkers = args.sessionId?.trim()
+        ? [this.deps.worldState.findWorkerRun(args.sessionId.trim())].filter(
+            (w): w is WorldWorkerRunRecord => w !== null,
+          )
+        : this.deps.worldState.listWorkerRuns({ scopeKey });
+
+      let cleanedWorktree = false;
+      for (const worker of targetWorkers) {
+        if (worker.status !== "completed") {
+          this.deps.worldState.upsertWorkerRun({
+            sessionId: worker.sessionId,
+            scopeKey: worker.scopeKey,
+            status: "completed",
+            ...(worker.summary ? {} : { summary: "已释放 Worker 直通绑定。" }),
+          });
+        }
+        if (args.cleanupWorktree === true && worker.worktreePath && worker.repoPath) {
+          try {
+            if (fs.existsSync(worker.worktreePath)) {
+              await runGitCommand(worker.repoPath, ["worktree", "remove", "--force", worker.worktreePath]);
+              cleanedWorktree = true;
+            }
+          } catch {
+            // Best-effort cleanup; never fail release.
+          }
+        }
+      }
+
       this.sync();
       const summary =
         removedBindings.length > 0
@@ -2845,6 +3608,7 @@ export class WorldLiveController {
         removedBindings,
         ...(removedBindings[0] ? { removedBindingName: removedBindings[0] } : {}),
         ...(accountSessionId ? { fallbackSessionId: accountSessionId } : {}),
+        ...(args.cleanupWorktree ? { cleanedWorktree } : {}),
         isPassThrough: false,
         summary,
       };
@@ -2876,6 +3640,16 @@ export class WorldLiveController {
           : parsed.threadId
         : undefined);
 
+    let resolvedRepo: string | undefined;
+    let worktreePath: string | undefined;
+    let branch: string | undefined;
+    if (args.repoPath?.trim()) {
+      const wt = await this.createIsolatedGitWorktree(args.repoPath.trim(), args.branch);
+      resolvedRepo = wt.resolvedRepo;
+      worktreePath = wt.worktreePath;
+      branch = wt.branch;
+    }
+
     let targetSessionId = args.sessionId?.trim();
     if (!targetSessionId) {
       if (!this.deps.createSession) {
@@ -2891,13 +3665,14 @@ export class WorldLiveController {
       const title =
         args.title?.trim() ||
         `${PLATFORM_LABELS[parsed.platform]} Worker · ${chatLabel}${topicLabel ? ` / ${topicLabel}` : ""}`;
+      const effectiveWorkspace = worktreePath ?? defaults?.workspace;
       const created = await this.deps.createSession({
         projectId,
         agentId,
         ...(defaults?.provider && defaults?.modelId
           ? { provider: defaults.provider, modelId: defaults.modelId }
           : {}),
-        ...(defaults?.workspace ? { workspace: defaults.workspace } : {}),
+        ...(effectiveWorkspace ? { workspace: effectiveWorkspace } : {}),
         title,
       });
       if (this.deps.sessions?.updateTitle) {
@@ -2952,6 +3727,34 @@ export class WorldLiveController {
     }
     this.sync();
 
+    const trimmedPrompt = args.prompt?.trim();
+    const notifyScopeKey = args.notifyScopeKey?.trim() || undefined;
+    const parentSessionId = args.parentSessionId?.trim() || previousSessionId || undefined;
+    const workerRun = this.deps.worldState.upsertWorkerRun({
+      sessionId: targetSessionId,
+      scopeKey,
+      ...(parentSessionId ? { parentSessionId } : {}),
+      ...(notifyScopeKey ? { notifyScopeKey } : {}),
+      ...(resolvedRepo ? { repoPath: resolvedRepo } : {}),
+      ...(worktreePath ? { worktreePath } : {}),
+      ...(branch ? { branch } : {}),
+      ...(trimmedPrompt ? { promptPreview: trimmedPrompt.slice(0, 240) } : {}),
+      status: trimmedPrompt ? "running" : "completed",
+    });
+
+    let dispatched = false;
+    if (trimmedPrompt) {
+      await this.startWorkerTaskAndWatch({
+        sessionId: targetSessionId,
+        scopeKey,
+        prompt: trimmedPrompt,
+        ...(notifyScopeKey ? { notifyScopeKey } : {}),
+        ...(branch ? { branch } : {}),
+      });
+      dispatched = true;
+    }
+
+    const latestWorker = this.getWorkerRun(targetSessionId) ?? workerRun;
     const isPassThrough = Boolean(
       account &&
         accountGranularity === "per_account" &&
@@ -2962,8 +3765,8 @@ export class WorldLiveController {
       ? { ...binding, isPassThrough: true }
       : binding;
     const summary = isPassThrough
-      ? `已将「${chatLabel}${topicLabel ? ` / ${topicLabel}` : ""}」精确直通移交至隔离 Worker 会话（${targetSessionId}），后续事件将跳过账号级 Router 直接送达该会话。`
-      : `已将「${chatLabel}${topicLabel ? ` / ${topicLabel}` : ""}」绑定至目标会话（${targetSessionId}）。`;
+      ? `已将「${chatLabel}${topicLabel ? ` / ${topicLabel}` : ""}」精确直通移交至隔离 Worker 会话（${targetSessionId}）${branch ? `（分支 ${branch}）` : ""}${dispatched ? "，并已立即派发执行任务" : ""}，后续事件将跳过账号级 Router 直接送达该会话。`
+      : `已将「${chatLabel}${topicLabel ? ` / ${topicLabel}` : ""}」绑定至目标会话（${targetSessionId}）${branch ? `（分支 ${branch}）` : ""}${dispatched ? "，并已立即派发执行任务" : ""}。`;
 
     this.recordActivity({
       kind: "isolation",
@@ -2982,9 +3785,88 @@ export class WorldLiveController {
       sessionId: targetSessionId,
       binding: enrichedBinding,
       ...(previousSessionId ? { previousSessionId } : {}),
+      worker: latestWorker,
+      ...(worktreePath ? { worktreePath } : {}),
+      ...(branch ? { branch } : {}),
+      dispatched,
       isPassThrough,
       summary,
     };
+  }
+
+  // ---- One-Time Local Secure Auth Submit Links (ZERO secrets stored in token map) ----
+
+  private purgeExpiredOneTimeAuthTokens(): void {
+    const nowMs = this.now();
+    for (const [code, entry] of this.oneTimeAuthTokens.entries()) {
+      if (nowMs >= entry.expiresAtMs) {
+        this.oneTimeAuthTokens.delete(code);
+      }
+    }
+  }
+
+  /**
+   * Issues a short-lived (5-minute TTL) one-time local secure auth submit URL for `platform`.
+   * Zero secrets are stored in memory or returned in the descriptor.
+   */
+  createOneTimeAuthSubmit(
+    platform: WorldPlatform,
+    opts?: { serverUrl?: string },
+  ): WorldOneTimeAuthSubmit {
+    if (!isWorldPlatform(platform)) {
+      throw new WorldControllerError(
+        400,
+        "invalid_platform",
+        "platform 必须为 qq、feishu、telegram、discord、wechat 或 github 之一。",
+      );
+    }
+    this.purgeExpiredOneTimeAuthTokens();
+    const code = randomBytes(24).toString("base64url");
+    const createdAtMs = this.now();
+    const expiresAtMs = createdAtMs + ONETIME_AUTH_TTL_MS;
+    this.oneTimeAuthTokens.set(code, { platform, createdAtMs, expiresAtMs });
+    const base = (opts?.serverUrl?.trim() || "http://127.0.0.1:4096").replace(/\/+$/, "");
+    return {
+      code,
+      platform,
+      platformLabel: PLATFORM_LABELS[platform],
+      url: `${base}/api/world/auth/onetime/${code}`,
+      expiresAt: new Date(expiresAtMs).toISOString(),
+      securityNotice:
+        "一次性本机安全提交链接（5 分钟内有效，提交一次后立即失效）。凭证将直接写入本机保险库，绝不经过聊天记录或大模型上下文。",
+    };
+  }
+
+  /** Validates an active one-time auth code without consuming it. */
+  peekOneTimeAuthToken(
+    code: string,
+  ): { platform: WorldPlatform; createdAtMs: number; expiresAtMs: number } | null {
+    this.purgeExpiredOneTimeAuthTokens();
+    const trimmed = code.trim();
+    if (!trimmed) return null;
+    const entry = this.oneTimeAuthTokens.get(trimmed);
+    if (!entry) return null;
+    if (this.now() >= entry.expiresAtMs) {
+      this.oneTimeAuthTokens.delete(trimmed);
+      return null;
+    }
+    return entry;
+  }
+
+  /** Atomically validates and immediately deletes a one-time auth code so it cannot be reused. */
+  consumeOneTimeAuthToken(
+    code: string,
+  ): { platform: WorldPlatform; createdAtMs: number; expiresAtMs: number } | null {
+    this.purgeExpiredOneTimeAuthTokens();
+    const trimmed = code.trim();
+    if (!trimmed) return null;
+    const entry = this.oneTimeAuthTokens.get(trimmed);
+    if (!entry) return null;
+    this.oneTimeAuthTokens.delete(trimmed);
+    if (this.now() >= entry.expiresAtMs) {
+      return null;
+    }
+    return entry;
   }
 
   // ---- CLI-First Unified `world auth` & First-Message Owner Claim ----
@@ -6117,6 +6999,9 @@ export class WorldLiveController {
             summary: `发现新聊天待绑定：${PLATFORM_LABELS[normalized.platform]}「${discovered.chatLabel}」`,
             ...(discovered.firstMessagePreview ? { detail: discovered.firstMessagePreview } : {}),
           });
+          if (normalized.chatKind === "group" && discovered.messageCount === 1) {
+            await this.notifyTrustedOwnerOfNewGroup(discovered, normalized);
+          }
           return {
             outcome: "discovered_unbound",
             reason: "unbound_whitelist_default",
@@ -8199,6 +9084,70 @@ export class WorldLiveController {
     });
   }
 
+  private async notifyTrustedOwnerOfNewGroup(
+    discovered: WorldDiscoveredScope,
+    frame: NormalizedFrame,
+  ): Promise<void> {
+    const accounts = this.deps.worldState.listAccounts();
+    const account =
+      accounts.find(
+        (a) =>
+          a.enabled &&
+          a.platform === frame.platform &&
+          (a.botId === frame.botId || frame.botId === "default"),
+      ) ??
+      accounts.find(
+        (a) => a.platform === frame.platform && (a.botId === frame.botId || frame.botId === "default"),
+      );
+    if (!account) return;
+    const groupJoinPolicy = normalizeWorldGroupJoinPolicy(
+      account.groupJoinPolicy ?? account.config.groupJoinPolicy,
+    );
+    if (groupJoinPolicy !== "discover_only") return;
+
+    const controllers = this.listBotControllers(account.platform, account.botId);
+    if (controllers.length === 0) return;
+
+    const owner = controllers[0]!;
+    let ownerPrivateScopeKey: string | undefined;
+    if (owner.sourceScopeKey) {
+      const parsedSource = parseScopeKey(owner.sourceScopeKey, account.platform, account.botId);
+      if (parsedSource.chatKind === "private") {
+        ownerPrivateScopeKey = owner.sourceScopeKey;
+      }
+    }
+    if (!ownerPrivateScopeKey) {
+      const existingPrivate = this.deps.worldState
+        .listBindings()
+        .find(
+          (b) =>
+            b.enabled &&
+            b.platform === account.platform &&
+            b.botId === account.botId &&
+            b.chatKind === "private" &&
+            b.scopeKey.endsWith(`/${owner.senderId}`),
+        );
+      if (existingPrivate) {
+        ownerPrivateScopeKey = existingPrivate.scopeKey;
+      }
+    }
+    if (!ownerPrivateScopeKey && owner.senderId.trim()) {
+      ownerPrivateScopeKey = `${account.platform}/${account.botId}/private/${owner.senderId.trim()}`;
+    }
+    if (!ownerPrivateScopeKey) return;
+
+    const text = `👋 机器人刚被拉进新群「${discovered.chatLabel}」（目前静默保护中，不会乱插嘴）。想让我在这个群怎么配合，直接回复一句即可设定规则。`;
+    try {
+      await this.sendProactiveMessage({
+        scopeKey: ownerPrivateScopeKey,
+        text,
+        allowUnbound: true,
+      });
+    } catch {
+      // Best-effort owner private notification; never fail group discovery.
+    }
+  }
+
   private async tryAutoSession(
     scopeKey: string,
     frame: NormalizedFrame,
@@ -8212,6 +9161,15 @@ export class WorldLiveController {
         (a.botId === frame.botId || frame.botId === "default"),
     );
     if (!account) return null;
+
+    // First-time group join zero-spam protection: when groupJoinPolicy === "discover_only",
+    // NEVER auto-create a session or reply in an unbound group (even on @mention or defaultOn === "all").
+    const groupJoinPolicy = normalizeWorldGroupJoinPolicy(
+      account.groupJoinPolicy ?? account.config.groupJoinPolicy,
+    );
+    if (frame.chatKind === "group" && groupJoinPolicy === "discover_only") {
+      return null;
+    }
 
     // Auto-session activates on DM, explicit @mention, or when defaultOn === 'all'.
     const qualifies =

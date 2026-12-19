@@ -11,7 +11,7 @@
  * - `POST /api/world/accounts`, `DELETE /api/world/accounts/:name`
  * - `GET /api/world/approvals`, `POST /api/world/approvals`, `POST /api/world/approvals/:id/resolve`
  */
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { Hono, type Context } from "hono";
 import type { AppEnv } from "@prismshadow/penguin-library-http";
@@ -41,10 +41,12 @@ import {
   evaluateExplain,
   getScopePromptExamples,
   getSetupGuides,
+  PLATFORM_SETUP_GUIDES,
   type BindingCompatibilityInput,
 } from "./world-capabilities.js";
 import {
   normalizeWorldControllers,
+  normalizeWorldGroupJoinPolicy,
   normalizeWorldMemberToolPolicy,
   normalizeWorldSessionGranularity,
   parseGitHubScopePath,
@@ -64,9 +66,12 @@ import {
   type WorldEmitMode,
   type WorldExplainPreset,
   type WorldExplainRequest,
+  type WorldGroupJoinPolicy,
+  type WorldInboundFilterKind,
   type WorldMemberToolPolicy,
   type WorldMessagePart,
   type WorldOnMode,
+  type WorldOneTimeAuthSubmit,
   type WorldOverviewResponse,
   type WorldPendingOwnerClaim,
   type WorldPlatform,
@@ -86,6 +91,140 @@ export interface WorldRouteDeps {
 interface RouteFallbackState {
   credentialPresence: Map<string, boolean>;
   diagnostics: Map<string, WorldDiagnosticResult>;
+  oneTimeAuthTokens: Map<string, { platform: WorldPlatform; createdAtMs: number; expiresAtMs: number }>;
+}
+
+const FALLBACK_ONETIME_AUTH_TTL_MS = 5 * 60_000;
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function renderOneTimeAuthFormHtml(
+  code: string,
+  platform: WorldPlatform,
+  expiresAtIso: string,
+): string {
+  const guide = PLATFORM_SETUP_GUIDES[platform];
+  const platformLabel = PLATFORM_LABELS[platform];
+  const fields = guide?.fields ?? [];
+  const fieldBlocks = fields
+    .map((f) => {
+      const inputType = f.secret ? "password" : "text";
+      const requiredAttr = f.required ? "required" : "";
+      return `
+        <div class="field">
+          <label for="f_${escapeHtml(f.key)}">${escapeHtml(f.label)}${f.required ? " *" : ""}</label>
+          <input id="f_${escapeHtml(f.key)}" name="${escapeHtml(f.key)}" type="${inputType}" placeholder="${escapeHtml(f.placeholder)}" autocomplete="off" ${requiredAttr} />
+          ${f.hint ? `<p class="hint">${escapeHtml(f.hint)}</p>` : ""}
+        </div>`;
+    })
+    .join("\n");
+  const extraBotIdField =
+    platform === "wechat"
+      ? `
+        <div class="field">
+          <label for="f_botId">机器人标识（botId，可选）</label>
+          <input id="f_botId" name="botId" type="text" placeholder="例如 wx-bot-1（留空自动生成）" autocomplete="off" />
+        </div>`
+      : "";
+
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>本机安全提交凭证 · ${escapeHtml(platformLabel)}</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 32px 16px; }
+    .card { max-width: 520px; margin: 0 auto; background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 24px; box-shadow: 0 12px 32px rgba(0,0,0,0.35); }
+    h1 { font-size: 20px; margin: 0 0 8px; }
+    .notice { background: #172554; border: 1px solid #1d4ed8; color: #bfdbfe; border-radius: 8px; padding: 12px; font-size: 13px; line-height: 1.5; margin: 14px 0 18px; }
+    .field { margin-bottom: 14px; }
+    label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 6px; color: #f8fafc; }
+    input { width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; font-size: 14px; }
+    .hint { font-size: 12px; color: #94a3b8; margin: 5px 0 0; }
+    button { width: 100%; padding: 11px 16px; border: 0; border-radius: 8px; background: #2563eb; color: #fff; font-size: 15px; font-weight: 600; cursor: pointer; margin-top: 8px; }
+    button:hover { background: #1d4ed8; }
+    .meta { font-size: 12px; color: #94a3b8; margin-top: 12px; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>本机安全提交 ${escapeHtml(platformLabel)} 凭证</h1>
+    <div class="notice">
+      <strong>安全保证：</strong>此处填写的密钥仅会直接写入本机凭证保险库，绝不会进入聊天记录或大模型上下文。本一次性链接提交一次后立即失效。
+    </div>
+    <form method="POST" action="/api/world/auth/onetime/${encodeURIComponent(code)}" autocomplete="off">
+      ${fieldBlocks}
+      ${extraBotIdField}
+      <div class="field">
+        <label for="f_botLabel">机器人显示名称（可选）</label>
+        <input id="f_botLabel" name="botLabel" type="text" placeholder="例如 我的 ${escapeHtml(platformLabel)} 助手" autocomplete="off" />
+      </div>
+      <button type="submit">安全写入本机保险库并启用</button>
+    </form>
+    <p class="meta">链接有效期至：${escapeHtml(expiresAtIso)}</p>
+  </main>
+</body>
+</html>`;
+}
+
+function renderOneTimeAuthGoneHtml(): string {
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>一次性链接已失效</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 32px 16px; }
+    .card { max-width: 480px; margin: 0 auto; background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 24px; }
+    h1 { font-size: 18px; margin: 0 0 10px; color: #fca5a5; }
+    p { font-size: 14px; line-height: 1.6; color: #cbd5e1; margin: 0; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>一次性安全链接已过期或已使用</h1>
+    <p>出于安全保护，每个一次性提交链接仅可使用一次且 5 分钟内有效。如需重新配置，请在终端或对话中重新生成新的提交链接。</p>
+  </main>
+</body>
+</html>`;
+}
+
+function renderOneTimeAuthResultHtml(input: {
+  ok: boolean;
+  platformLabel: string;
+  botId?: string;
+  title: string;
+  summary: string;
+}): string {
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>${escapeHtml(input.title)}</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 32px 16px; }
+    .card { max-width: 500px; margin: 0 auto; background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 24px; }
+    h1 { font-size: 19px; margin: 0 0 10px; color: ${input.ok ? "#86efac" : "#fca5a5"}; }
+    p { font-size: 14px; line-height: 1.6; color: #cbd5e1; margin: 0 0 8px; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>${escapeHtml(input.title)}</h1>
+    <p>平台：${escapeHtml(input.platformLabel)}${input.botId ? `（Bot ID: ${escapeHtml(input.botId)}）` : ""}</p>
+    <p>${escapeHtml(input.summary)}</p>
+    <p>本一次性链接已立即销毁，页面不回显任何原始密钥，您可以安全关闭此窗口。</p>
+  </main>
+</body>
+</html>`;
 }
 
 function parseReposList(raw: unknown): string[] | undefined {
@@ -500,6 +639,8 @@ function buildOverview(
           }));
     const sessionGranularity =
       acc.sessionGranularity ?? normalizeWorldSessionGranularity(acc.config.sessionGranularity);
+    const groupJoinPolicy: WorldGroupJoinPolicy =
+      acc.groupJoinPolicy ?? normalizeWorldGroupJoinPolicy(acc.config.groupJoinPolicy);
     const accountSessionId =
       acc.accountSessionId ??
       (typeof acc.config.accountSessionId === "string" && acc.config.accountSessionId.trim() !== ""
@@ -520,6 +661,7 @@ function buildOverview(
         : PLATFORM_HINTS[acc.platform],
       autoSession: acc.autoSession,
       sessionGranularity,
+      groupJoinPolicy,
       ...(accountSessionId ? { accountSessionId } : {}),
       agentId: acc.agentId,
       scopeCount: 0,
@@ -868,6 +1010,12 @@ function buildOverview(
   const pendingOwners = deps.controller
     ? deps.controller.listPendingOwnerClaims()
     : computeFallbackPendingOwnerClaims(deps.worldState);
+  const filters = deps.controller
+    ? deps.controller.listPersistedInboundFilters()
+    : deps.worldState.listInboundFilters();
+  const workers = deps.controller
+    ? deps.controller.listWorkerRuns()
+    : deps.worldState.listWorkerRuns();
 
   return {
     bots: [...botMap.values()],
@@ -883,6 +1031,8 @@ function buildOverview(
     recentActivity,
     cursors,
     pendingOwners,
+    filters,
+    workers,
   };
 }
 
@@ -892,6 +1042,7 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
   const fallbackState: RouteFallbackState = {
     credentialPresence: new Map(),
     diagnostics: new Map(),
+    oneTimeAuthTokens: new Map(),
   };
 
   app.get("/overview", (c) => c.json(buildOverview(deps, fallbackState)));
@@ -1240,6 +1391,12 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
       throw badRequest("back 必须为 off、reply 或 send。");
     }
     const retainHistory = optionalBoolean(body, "retainHistory");
+    const prompt = optionalString(body, "prompt", { maxLen: 20_000 })?.trim();
+    const repoPath = optionalString(body, "repoPath", { maxLen: 1_000 })?.trim();
+    const branch = optionalString(body, "branch", { maxLen: 160 })?.trim();
+    const notifyScopeKey = optionalString(body, "notifyScopeKey", { maxLen: 240 })?.trim();
+    const parentSessionId = optionalString(body, "parentSessionId", { maxLen: 200 })?.trim();
+    const cleanupWorktree = optionalBoolean(body, "cleanupWorktree");
     try {
       const result = await deps.controller.handoverScope({
         scopeKey,
@@ -1251,11 +1408,103 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
         ...(onRaw !== undefined ? { on: onRaw } : {}),
         ...(backRaw !== undefined ? { back: backRaw } : {}),
         ...(retainHistory !== undefined ? { retainHistory } : {}),
+        ...(prompt ? { prompt } : {}),
+        ...(repoPath ? { repoPath } : {}),
+        ...(branch ? { branch } : {}),
+        ...(notifyScopeKey ? { notifyScopeKey } : {}),
+        ...(parentSessionId ? { parentSessionId } : {}),
+        ...(cleanupWorktree !== undefined ? { cleanupWorktree } : {}),
       });
       return c.json(result, 200);
     } catch (err) {
       rethrowControllerError(err);
     }
+  });
+
+  app.get("/runtime/workers", (c) => {
+    const scopeKey = c.req.query("scopeKey")?.trim() || undefined;
+    const status = c.req.query("status")?.trim() || undefined;
+    const filter = {
+      ...(scopeKey ? { scopeKey } : {}),
+      ...(status ? { status } : {}),
+    };
+    const workers = deps.controller
+      ? deps.controller.listWorkerRuns(filter)
+      : deps.worldState.listWorkerRuns(filter);
+    return c.json({ workers });
+  });
+
+  app.get("/runtime/workers/:sessionId", (c) => {
+    const sessionId = safeDecodeParam(c.req.param("sessionId")).trim();
+    if (!sessionId) throw badRequest("sessionId 不能为空。");
+    const worker = deps.controller
+      ? deps.controller.getWorkerRun(sessionId)
+      : deps.worldState.findWorkerRun(sessionId);
+    if (!worker) {
+      throw new HttpError(404, "world_worker_not_found", "未找到对应的 Worker 运行记录。");
+    }
+    return c.json({ worker });
+  });
+
+  // ---- Persisted Runtime Inbound Filters (`world_inbound_filters`) ----
+
+  app.get("/filters", (c) => {
+    const filters = deps.controller
+      ? deps.controller.listPersistedInboundFilters()
+      : deps.worldState.listInboundFilters();
+    return c.json({ filters });
+  });
+
+  app.post("/filters", async (c) => {
+    const body = await readJson(c);
+    const name = requireString(body, "name", { minLen: 1, maxLen: 120 }).trim();
+    const scopeKey = optionalString(body, "scopeKey", { maxLen: 240 })?.trim() || "*";
+    const rawKind = (body as { kind?: unknown }).kind;
+    if (rawKind !== "debounce" && rawKind !== "command") {
+      throw badRequest('kind 必须为 "debounce" 或 "command"。');
+    }
+    const kind: WorldInboundFilterKind = rawKind;
+    const rawConfig = (body as { config?: unknown }).config;
+    if (rawConfig !== undefined && (rawConfig === null || typeof rawConfig !== "object" || Array.isArray(rawConfig))) {
+      throw badRequest("config 必须为 JSON 对象。");
+    }
+    const config = (rawConfig as Record<string, unknown> | undefined) ?? {};
+    const enabled = optionalBoolean(body, "enabled") ?? true;
+
+    if (deps.controller) {
+      try {
+        const filter = deps.controller.upsertPersistedInboundFilter({
+          name,
+          scopeKey,
+          kind,
+          config,
+          enabled,
+        });
+        return c.json({ filter }, 201);
+      } catch (err) {
+        rethrowControllerError(err);
+      }
+    }
+    if (kind === "command" && (typeof config.command !== "string" || config.command.trim() === "")) {
+      throw badRequest('command 类型过滤器必须在 config 中提供非空 "command"。');
+    }
+    const filter = deps.worldState.upsertInboundFilter({
+      name,
+      scopeKey,
+      kind,
+      config,
+      enabled,
+    });
+    return c.json({ filter }, 201);
+  });
+
+  app.delete("/filters/:name", (c) => {
+    const name = safeDecodeParam(c.req.param("name")).trim();
+    if (!name) throw badRequest("name 不能为空。");
+    const deleted = deps.controller
+      ? deps.controller.deletePersistedInboundFilter(name)
+      : deps.worldState.deleteInboundFilter(name);
+    return c.json({ deleted, name }, 200);
   });
 
   // ---- Local / remote message history per scope (with monotonic seq cursor pagination) ----
@@ -1427,6 +1676,276 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
     const challenge = buildWorldAuthChallenge(rawPlatform, { serverUrl });
     const existingAccounts = buildFallbackAuthAccounts().filter((a) => a.platform === rawPlatform);
     return c.json({ challenge, existingAccounts });
+  });
+
+  // ---- One-Time Local Secure Auth Submit Links (5-minute TTL, single-use, ZERO secret echo) ----
+
+  const purgeFallbackOneTimeTokens = () => {
+    const now = Date.now();
+    for (const [k, v] of fallbackState.oneTimeAuthTokens.entries()) {
+      if (now >= v.expiresAtMs) fallbackState.oneTimeAuthTokens.delete(k);
+    }
+  };
+
+  app.post("/auth/onetime", async (c) => {
+    const body = await readJson(c);
+    const rawPlatform = (body as { platform?: unknown }).platform;
+    if (!isWorldPlatform(rawPlatform)) {
+      throw badRequest("platform 必须为 qq、feishu、telegram、discord、wechat 或 github 之一。");
+    }
+    const explicitServerUrl = optionalString(body, "serverUrl", { maxLen: 400 })?.trim();
+    let defaultOrigin = "http://127.0.0.1:4096";
+    try {
+      defaultOrigin = new URL(c.req.url).origin;
+    } catch {
+      // fallback defaultOrigin
+    }
+    const serverUrl = (explicitServerUrl || defaultOrigin).replace(/\/+$/, "");
+
+    if (deps.controller) {
+      try {
+        const submit = deps.controller.createOneTimeAuthSubmit(rawPlatform, { serverUrl });
+        return c.json({ submit }, 201);
+      } catch (err) {
+        rethrowControllerError(err);
+      }
+    }
+
+    purgeFallbackOneTimeTokens();
+    const code = randomBytes(24).toString("base64url");
+    const createdAtMs = Date.now();
+    const expiresAtMs = createdAtMs + FALLBACK_ONETIME_AUTH_TTL_MS;
+    fallbackState.oneTimeAuthTokens.set(code, { platform: rawPlatform, createdAtMs, expiresAtMs });
+    const submit: WorldOneTimeAuthSubmit = {
+      code,
+      platform: rawPlatform,
+      platformLabel: PLATFORM_LABELS[rawPlatform],
+      url: `${serverUrl}/api/world/auth/onetime/${code}`,
+      expiresAt: new Date(expiresAtMs).toISOString(),
+      securityNotice:
+        "一次性本机安全提交链接（5 分钟内有效，提交一次后立即失效）。凭证将直接写入本机保险库，绝不经过聊天记录或大模型上下文。",
+    };
+    return c.json({ submit }, 201);
+  });
+
+  app.get("/auth/onetime/:code", (c) => {
+    const code = safeDecodeParam(c.req.param("code")).trim();
+    let entry: { platform: WorldPlatform; expiresAtMs: number } | null = null;
+    if (deps.controller) {
+      entry = deps.controller.peekOneTimeAuthToken(code);
+    } else {
+      purgeFallbackOneTimeTokens();
+      const found = fallbackState.oneTimeAuthTokens.get(code);
+      entry = found && Date.now() < found.expiresAtMs ? found : null;
+    }
+    c.header("Cache-Control", "no-store");
+    if (!entry) {
+      return c.html(renderOneTimeAuthGoneHtml(), 410);
+    }
+    return c.html(
+      renderOneTimeAuthFormHtml(code, entry.platform, new Date(entry.expiresAtMs).toISOString()),
+      200,
+    );
+  });
+
+  app.post("/auth/onetime/:code", async (c) => {
+    const code = safeDecodeParam(c.req.param("code")).trim();
+    const accept = (c.req.header("accept") ?? "").toLowerCase();
+    const wantsHtml = accept.includes("text/html") && !accept.includes("application/json");
+    c.header("Cache-Control", "no-store");
+
+    // Immediately consume & delete code (strict single-use!).
+    let entry: { platform: WorldPlatform; expiresAtMs: number } | null = null;
+    if (deps.controller) {
+      entry = deps.controller.consumeOneTimeAuthToken(code);
+    } else {
+      purgeFallbackOneTimeTokens();
+      const found = fallbackState.oneTimeAuthTokens.get(code);
+      if (found) {
+        fallbackState.oneTimeAuthTokens.delete(code);
+        if (Date.now() < found.expiresAtMs) {
+          entry = found;
+        }
+      }
+    }
+
+    if (!entry) {
+      if (wantsHtml) {
+        return c.html(renderOneTimeAuthGoneHtml(), 410);
+      }
+      return c.json(
+        {
+          error: {
+            code: "onetime_token_expired",
+            message: "该一次性安全提交链接已过期或已被使用，请重新生成。",
+          },
+        },
+        410,
+      );
+    }
+
+    const platform = entry.platform;
+    const contentType = (c.req.header("content-type") ?? "").toLowerCase();
+    let body: Record<string, unknown> = {};
+    if (contentType.includes("application/x-www-form-urlencoded")) {
+      const rawText = await c.req.text();
+      const params = new URLSearchParams(rawText);
+      const parsed: Record<string, unknown> = {};
+      for (const [k, v] of params.entries()) {
+        if (v !== "") parsed[k] = v;
+      }
+      body = parsed;
+    } else {
+      const rawText = await c.req.text();
+      if (rawText.trim() !== "") {
+        try {
+          const parsed: unknown = JSON.parse(rawText);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            body = parsed as Record<string, unknown>;
+          } else {
+            throw new Error("not an object");
+          }
+        } catch {
+          const params = new URLSearchParams(rawText);
+          const parsed: Record<string, unknown> = {};
+          for (const [k, v] of params.entries()) {
+            if (v !== "") parsed[k] = v;
+          }
+          body = parsed;
+        }
+      }
+    }
+
+    const credentials =
+      parseCredentialsInput((body as { credentials?: unknown }).credentials) ??
+      parseCredentialsInput(body);
+    const rawBotId = typeof body.botId === "string" ? body.botId.trim() : "";
+    const topAppId = typeof body.appId === "string" ? body.appId.trim() : undefined;
+    const botId =
+      rawBotId ||
+      deriveBotIdFromCredentials(platform, credentials) ||
+      (platform === "github" ? topAppId : undefined) ||
+      (platform === "wechat" && hasSecretCredential(credentials)
+        ? `wechat-${Date.now().toString(36)}`
+        : "");
+
+    if (!botId || !credentials || !hasSecretCredential(credentials)) {
+      const errMsg = "缺少必要凭证或机器人标识（botId / Token / Secret / 私钥路径），请重新生成一次性链接并完整填写。";
+      if (wantsHtml) {
+        return c.html(
+          renderOneTimeAuthResultHtml({
+            ok: false,
+            platformLabel: PLATFORM_LABELS[platform],
+            title: "凭证提交未完成",
+            summary: errMsg,
+          }),
+          400,
+        );
+      }
+      return c.json({ error: { code: "invalid_credentials", message: errMsg } }, 400);
+    }
+
+    const existingAccount = deps.worldState
+      .listAccounts()
+      .find((a) => a.platform === platform && a.botId === botId);
+    const name = existingAccount?.name ?? sanitizeSlug(`${platform}-${botId}`);
+    const agentId =
+      (typeof body.agentId === "string" && body.agentId.trim()) ||
+      existingAccount?.agentId ||
+      "default";
+    const botLabel =
+      (typeof body.botLabel === "string" && body.botLabel.trim()) ||
+      existingAccount?.botLabel ||
+      `${PLATFORM_LABELS[platform]} 机器人 (${botId})`;
+    const apiBaseUrl =
+      typeof body.apiBaseUrl === "string" && body.apiBaseUrl.trim() ? body.apiBaseUrl.trim() : undefined;
+    const gatewayUrl =
+      typeof body.gatewayUrl === "string" && body.gatewayUrl.trim() ? body.gatewayUrl.trim() : undefined;
+    const liveProbe =
+      typeof body.liveProbe === "boolean"
+        ? body.liveProbe
+        : body.liveProbe === "true"
+          ? true
+          : body.liveProbe === "false"
+            ? false
+            : undefined;
+
+    const existingSafeConfig: Record<string, unknown> = existingAccount
+      ? Object.fromEntries(
+          Object.entries(existingAccount.config ?? {}).filter(
+            ([k]) => !/secret|token|password|key|pem/i.test(k),
+          ),
+        )
+      : {};
+    const safeConfig: Record<string, unknown> = { ...existingSafeConfig };
+    if (credentials.appId) safeConfig.appId = credentials.appId;
+    if (credentials.installationId) safeConfig.installationId = credentials.installationId;
+    if (credentials.repos) safeConfig.repos = credentials.repos;
+    if (apiBaseUrl) safeConfig.apiBaseUrl = apiBaseUrl;
+    if (gatewayUrl) safeConfig.gatewayUrl = gatewayUrl;
+
+    const key = `${platform}:${botId}`;
+    fallbackState.credentialPresence.set(key, true);
+    deps.controller?.saveBotCredentials(platform, botId, credentials);
+
+    const account = deps.worldState.upsertAccount({
+      name,
+      platform,
+      botId,
+      botLabel,
+      agentId,
+      autoSession: existingAccount?.autoSession ?? true,
+      defaultOn: existingAccount?.defaultOn ?? "mention",
+      defaultBack: existingAccount?.defaultBack ?? "reply",
+      retainHistory: existingAccount?.retainHistory ?? false,
+      enabled: true,
+      config: safeConfig,
+    });
+    if (deps.controller) {
+      await deps.controller.syncAsync();
+    }
+
+    const testReq: WorldAccountTestRequest = {
+      platform,
+      botId,
+      botLabel,
+      agentId,
+      credentials,
+      ...(liveProbe !== undefined ? { liveProbe } : {}),
+      ...(apiBaseUrl ? { apiBaseUrl } : {}),
+      ...(gatewayUrl ? { gatewayUrl } : {}),
+    };
+    const diagnostic = deps.controller
+      ? await deps.controller.testAccountConnectionLive(testReq)
+      : diagnoseBotSetupFallback(testReq, { hasCredentials: true, receiverReady: true });
+    if (!deps.controller) {
+      fallbackState.diagnostics.set(key, diagnostic);
+    }
+
+    if (wantsHtml) {
+      return c.html(
+        renderOneTimeAuthResultHtml({
+          ok: true,
+          platformLabel: PLATFORM_LABELS[platform],
+          botId,
+          title: "凭证已安全写入本机保险库",
+          summary: `${diagnostic.title}：${diagnostic.summary}`,
+        }),
+        200,
+      );
+    }
+
+    return c.json(
+      {
+        ok: true,
+        platform,
+        botId,
+        account,
+        hasCredentials: true,
+        diagnostic,
+      },
+      200,
+    );
   });
 
   app.get("/auth/pending-owners", (c) => {
@@ -2065,6 +2584,14 @@ function deriveBotIdFromCredentials(
     ) {
       throw badRequest('sessionGranularity 必须为 "per_channel" 或 "per_account"。');
     }
+    const rawGroupJoinPolicy = (body as { groupJoinPolicy?: unknown }).groupJoinPolicy;
+    if (
+      rawGroupJoinPolicy !== undefined &&
+      rawGroupJoinPolicy !== "discover_only" &&
+      rawGroupJoinPolicy !== "auto_session"
+    ) {
+      throw badRequest('groupJoinPolicy 必须为 "discover_only" 或 "auto_session"。');
+    }
 
     const autoSession = optionalBoolean(body, "autoSession") ?? true;
     const retainHistory = optionalBoolean(body, "retainHistory") ?? false;
@@ -2101,6 +2628,10 @@ function deriveBotIdFromCredentials(
     if (rawGranularity !== undefined) safeConfig.sessionGranularity = rawGranularity;
     else if (typeof safeConfig.sessionGranularity === "string") {
       safeConfig.sessionGranularity = normalizeWorldSessionGranularity(safeConfig.sessionGranularity);
+    }
+    if (rawGroupJoinPolicy !== undefined) safeConfig.groupJoinPolicy = rawGroupJoinPolicy;
+    else if (typeof safeConfig.groupJoinPolicy === "string") {
+      safeConfig.groupJoinPolicy = normalizeWorldGroupJoinPolicy(safeConfig.groupJoinPolicy);
     }
     const effectiveAppId = credentials?.appId ?? topAppId;
     if (effectiveAppId) safeConfig.appId = effectiveAppId;

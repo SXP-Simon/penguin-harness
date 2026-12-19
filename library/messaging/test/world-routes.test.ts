@@ -19,10 +19,13 @@ import type {
   WorldCursorRecord,
   WorldDiagnosticResult,
   WorldExplainResponse,
+  WorldInboundFilterRule,
+  WorldOneTimeAuthSubmit,
   WorldOverviewResponse,
   WorldPendingOwnerClaim,
   WorldResolveApprovalResponse,
   WorldScopeMessagesResponse,
+  WorldWorkerRunRecord,
 } from "../src/world-vocabulary.js";
 import { DEFAULT_MOCK_CREDENTIALS, MockPlatformGateways } from "./helpers/mock-platform-gateways.js";
 import { makeStores, stubBridge, testClient, TestIdentities } from "./routes-helpers.js";
@@ -1409,5 +1412,189 @@ describe("World Management HTTP API (/api/world/...)", () => {
     expect(releaseBody.isPassThrough).toBe(false);
     expect(releaseBody.fallbackSessionId).toBe("sess-dc-router");
     expect(releaseBody.removedBindings?.length).toBe(1);
+  });
+
+  it("Round 16 HTTP routes: /filters CRUD, /runtime/workers, groupJoinPolicy on /accounts & /overview, and /auth/onetime single-use secure flow", async () => {
+    const stores = makeStores();
+    closers.push(stores.close);
+    const messagingHistory = wire(MessagingHistoryRepo, { db: stores.db });
+    const worldState = wire(WorldStateRepo, { db: stores.db });
+    const controller = new WorldLiveController({
+      worldState,
+      messagingHistory,
+      runner: {
+        statusOf: () => "idle",
+        async startTask(sessionId) {
+          return { sessionId, queued: false };
+        },
+        keepLoaded: () => {},
+        preload: async () => {},
+      },
+      channels: {
+        get: () => ({ subscribe: () => () => {} }),
+      },
+      createSession: async (args) => ({
+        sessionId: "sess-r16-worker-1",
+        projectId: args.projectId,
+        agentId: args.agentId,
+        title: args.title ?? null,
+      }),
+    });
+    await controller.start();
+    closers.push(() => controller.stopAsync());
+
+    const identities = new TestIdentities();
+    const user = identities.add("owner-r16", true);
+    const app = new Hono<AppEnv>();
+    app.onError(handleError);
+    app.use("*", identities.middleware());
+    app.route(
+      "/api/world",
+      worldRoutes({
+        worldState,
+        messagingHistory,
+        messagingRepo: stores.messagingRepo,
+        messaging: stubBridge(),
+        controller,
+      }),
+    );
+    const client = testClient(app, user);
+
+    // 1. Account creation with groupJoinPolicy: "discover_only" exposed on overview.bots
+    const accRes = await client.post("/api/world/accounts", {
+      platform: "telegram",
+      botId: "tg-r16-bot",
+      botLabel: "R16 机器人",
+      agentId: "agent-main",
+      autoSession: true,
+      groupJoinPolicy: "discover_only",
+    });
+    expect(accRes.status).toBe(201);
+    const accBody = (await accRes.json()) as { account: WorldAccountRecord };
+    expect(accBody.account.groupJoinPolicy).toBe("discover_only");
+
+    // 2. Persisted Inbound Filters CRUD (/api/world/filters)
+    const createFilterRes = await client.post("/api/world/filters", {
+      name: "tg-debounce-r16",
+      scopeKey: "telegram/*",
+      kind: "debounce",
+      config: { windowMs: 2500 },
+      enabled: true,
+    });
+    expect(createFilterRes.status).toBe(201);
+    const { filter } = (await createFilterRes.json()) as { filter: WorldInboundFilterRule };
+    expect(filter.name).toBe("tg-debounce-r16");
+    expect(filter.scopeKey).toBe("telegram/*");
+    expect(controller.listInboundFilters()).toContain("persisted:tg-debounce-r16");
+
+    const listFiltersRes = await client.get("/api/world/filters");
+    expect(listFiltersRes.status).toBe(200);
+    const listFiltersBody = (await listFiltersRes.json()) as { filters: WorldInboundFilterRule[] };
+    expect(listFiltersBody.filters).toHaveLength(1);
+
+    // 3. Handover creates worker run visible on /api/world/runtime/workers, /:sessionId, and /overview
+    const hoRes = await client.post("/api/world/runtime/handover", {
+      scopeKey: "telegram/tg-r16-bot/group/-1001",
+      action: "handover",
+      title: "R16 Worker",
+    });
+    expect(hoRes.status).toBe(200);
+
+    const workersRes = await client.get("/api/world/runtime/workers");
+    expect(workersRes.status).toBe(200);
+    const workersBody = (await workersRes.json()) as { workers: WorldWorkerRunRecord[] };
+    expect(workersBody.workers.some((w) => w.sessionId === "sess-r16-worker-1")).toBe(true);
+
+    const singleWorkerRes = await client.get("/api/world/runtime/workers/sess-r16-worker-1");
+    expect(singleWorkerRes.status).toBe(200);
+    const singleWorkerBody = (await singleWorkerRes.json()) as { worker: WorldWorkerRunRecord };
+    expect(singleWorkerBody.worker.sessionId).toBe("sess-r16-worker-1");
+
+    const ovRes = await client.get("/api/world/overview");
+    expect(ovRes.status).toBe(200);
+    const ov = (await ovRes.json()) as WorldOverviewResponse;
+    expect(ov.bots.find((b) => b.botId === "tg-r16-bot")?.groupJoinPolicy).toBe("discover_only");
+    expect(ov.filters?.some((f) => f.name === "tg-debounce-r16")).toBe(true);
+    expect(ov.workers?.some((w) => w.sessionId === "sess-r16-worker-1")).toBe(true);
+
+    // Delete filter
+    const delFilterRes = await client.delete("/api/world/filters/tg-debounce-r16");
+    expect(delFilterRes.status).toBe(200);
+    const delFilterBody = (await delFilterRes.json()) as { deleted: boolean; name: string };
+    expect(delFilterBody.deleted).toBe(true);
+    expect(controller.listInboundFilters()).not.toContain("persisted:tg-debounce-r16");
+
+    // 4. One-Time Local Secure Auth Submit Link (/api/world/auth/onetime)
+    const createOneTimeRes = await client.post("/api/world/auth/onetime", {
+      platform: "telegram",
+      serverUrl: "http://127.0.0.1:4096",
+    });
+    expect(createOneTimeRes.status).toBe(201);
+    const { submit } = (await createOneTimeRes.json()) as { submit: WorldOneTimeAuthSubmit };
+    expect(submit.platform).toBe("telegram");
+    expect(submit.code.length).toBeGreaterThanOrEqual(24);
+    expect(submit.url).toBe(`http://127.0.0.1:4096/api/world/auth/onetime/${submit.code}`);
+    expect(submit.securityNotice).toContain("保险库");
+
+    const testUserHeader = JSON.stringify(user);
+    // GET renders standalone HTML form with password-masked token field & zero secrets
+    const formRes = await app.request(`/api/world/auth/onetime/${submit.code}`, {
+      method: "GET",
+      headers: { "x-test-user": testUserHeader },
+    });
+    expect(formRes.status).toBe(200);
+    const formHtml = await formRes.text();
+    expect(formHtml).toContain('type="password"');
+    expect(formHtml).toContain('name="botToken"');
+    expect(formHtml).toContain("本机凭证保险库");
+
+    // POST submits form-urlencoded credentials once -> saves to vault, enables account, ZERO secret echo
+    const secretToken = "55667788:SUPER_SECRET_ONETIME_TOKEN_ABC999";
+    const submitRes = await app.request(`/api/world/auth/onetime/${submit.code}`, {
+      method: "POST",
+      headers: {
+        "x-test-user": testUserHeader,
+        "Content-Type": "application/x-www-form-urlencoded",
+        Accept: "application/json",
+      },
+      body: new URLSearchParams({
+        botToken: secretToken,
+        botLabel: "一次性安全接入 Bot",
+      }).toString(),
+    });
+    expect(submitRes.status).toBe(200);
+    const submitRawText = await submitRes.text();
+    expect(submitRawText).not.toContain(secretToken);
+    expect(submitRawText).not.toContain("SUPER_SECRET_ONETIME_TOKEN_ABC999");
+    const submitJson = JSON.parse(submitRawText) as {
+      ok: boolean;
+      platform: string;
+      botId: string;
+      hasCredentials: boolean;
+      diagnostic: WorldDiagnosticResult;
+    };
+    expect(submitJson.ok).toBe(true);
+    expect(submitJson.platform).toBe("telegram");
+    expect(submitJson.botId).toBe("55667788");
+    expect(submitJson.hasCredentials).toBe(true);
+    expect(controller.hasBotCredentials("telegram", "55667788")).toBe(true);
+
+    // Second GET and second POST on the consumed code MUST return 410 Gone!
+    const replayGet = await app.request(`/api/world/auth/onetime/${submit.code}`, {
+      method: "GET",
+      headers: { "x-test-user": testUserHeader },
+    });
+    expect(replayGet.status).toBe(410);
+
+    const replayPost = await app.request(`/api/world/auth/onetime/${submit.code}`, {
+      method: "POST",
+      headers: {
+        "x-test-user": testUserHeader,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({ botToken: secretToken }),
+    });
+    expect(replayPost.status).toBe(410);
   });
 });
