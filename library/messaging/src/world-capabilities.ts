@@ -655,6 +655,13 @@ export const PLATFORM_SETUP_GUIDES: Readonly<Record<WorldPlatform, WorldPlatform
         description: "撤回机器人已发出的消息（拥有 Manage Messages 时也可按需清理）。",
         unlockSteps: "关联 AI 对话后即可调用。",
       },
+      {
+        key: "discord.commands.sync",
+        label: "同步 Discord 原生斜杠命令",
+        category: "platform",
+        description: "将机器人支持的斜杠命令（Slash Commands）同步到服务器或全局，成员输入 / 即可呼出提示与快捷操作。",
+        unlockSteps: "确认机器人在服务器拥有 applications.commands 权限并关联 AI 对话即可同步。",
+      },
     ],
     promptExamples: [
       {
@@ -801,15 +808,15 @@ export const PLATFORM_SETUP_GUIDES: Readonly<Record<WorldPlatform, WorldPlatform
   },
   github: {
     displayName: "GitHub 机器人",
-    tagline: "填入 GitHub App ID、Installation ID 和 .pem 私钥路径，自动监听仓库 Issue / PR 评论并协同回复",
+    tagline: "填入 GitHub App ID、Installation ID 和 .pem 私钥路径，变身全能仓库协作者与维护者（Issue / PR 代码行评 / Discussions）",
     helpUrl: "https://github.com/settings/apps",
     helpLabel: "打开 GitHub Apps 设置页",
     supportsQrScan: false,
     quickstartSteps: [
       "打开 GitHub Settings → Developer settings → GitHub Apps 创建一个应用，记下顶部的 App ID，并点击「Generate a private key」下载 .pem 私钥文件到本地安全目录。",
-      "在 Permissions & events 中把 Issues 和 Pull requests 都设为 Read and write，然后点左侧 Install App 安装到目标仓库，浏览器地址栏末尾的 .../installations/数字 就是 Installation ID。",
+      "在 Permissions & events 中将 Issues、Pull requests 设为 Read and write（如需合并 PR 请开启 Contents: Read and write；如需协作 Discussions 请开启 Discussions: Read and write），然后安装到目标仓库，地址栏末尾 .../installations/数字 就是 Installation ID。",
       "在下方填入 App ID、Installation ID、监听仓库（格式 owner/repo）和 .pem 私钥文件路径，先点「测试连接」验证，再点击保存。",
-      "去目标仓库的任意 Issue 或 PR 下发表评论（例如 @机器人名 帮我看看这个问题），该 Issue 会自动出现在「我的机器人与群」里，按 Issue 独立隔离上下文。",
+      "去目标仓库的任意 Issue、PR（包括代码行评）或 Discussion 下发表评论（例如 @机器人名 帮我审查这个 PR），该空间会自动出现在「我的机器人与群」里，独立隔离上下文。",
     ],
     fields: [
       {
@@ -856,8 +863,8 @@ export const PLATFORM_SETUP_GUIDES: Readonly<Record<WorldPlatform, WorldPlatform
     checklist: [
       {
         id: "gh-perms",
-        title: "已开通 Issues 与 Pull requests 读写权限",
-        detail: "在 GitHub App → Permissions & events 中，将 Repository permissions 下的 Issues 和 Pull requests 设为 Read and write。",
+        title: "已开通 Issues、Pull requests 与可选维护者权限",
+        detail: "在 GitHub App → Permissions & events 中，将 Issues 和 Pull requests 设为 Read and write；如需审批后合并 PR 请同时开启 Contents: Read and write，如需 Discussions 协作请开启 Discussions: Read and write。",
       },
       {
         id: "gh-install",
@@ -882,88 +889,172 @@ export const PLATFORM_SETUP_GUIDES: Readonly<Record<WorldPlatform, WorldPlatform
         fix: "打开 GitHub Settings → Applications → Installed GitHub Apps 检查安装编号，并在 Repository access 中勾选目标仓库。",
       },
       {
-        symptom: "在 Issue 下评论后机器人没有反应",
-        cause: "机器人刚启动时不会重放历史旧评论；或该 Issue 尚未关联对话且默认规则为仅 @ 唤醒。",
-        fix: "在 Issue 下发一条包含 @机器人slug 或 @penguin 的新评论，再到「我的机器人与群」确认该 Issue 已关联 AI 对话。",
+        symptom: "在 Issue / PR 下评论后机器人没有反应",
+        cause: "机器人刚启动时不会重放历史旧评论；或该空间尚未关联对话且默认规则为仅 @ 唤醒。",
+        fix: "在 Issue / PR / Discussion 下发一条包含 @机器人slug 或 @penguin 的新评论，再到「我的机器人与群」确认已关联 AI 对话。",
       },
     ],
-    friendlyHint: "使用 ETag 增量轮询（无新评论时 304 零配额消耗），并自动过滤机器人自己的回复，绝不会出现无限自回声循环！",
+    friendlyHint: "使用 ETag 增量轮询（无新评论时 304 零配额消耗），支持 Issue、PR 代码行评与 Discussions 三类资源，并自动过滤机器人自回声！",
     capabilitiesSummary: [
-      "监听仓库 Issue / PR 新评论",
-      "每个 Issue / PR 拥有独立上下文空间",
-      "支持拉取完整远端讨论、贴标签与表情回应",
+      "监听 Issue、PR 评论、PR 代码行评与 Discussions",
+      "支持读取 PR Diff、CI 检查与提交代码审查评审",
+      "支持仓库维护治理：建单、开关状态、增删标签、指派与审批后合并 PR",
     ],
     capabilityCatalog: [
       {
         key: "receive",
-        label: "监听仓库 Issue / PR 评论",
+        label: "监听 Issue / PR 代码行评 / Discussions",
         category: "core",
-        description: "通过 ETag（If-None-Match）零配额增量轮询实时感知仓库 Issue 与 PR 的新人类评论，自动忽略机器人自回声。",
-        unlockSteps: "填好 GitHub App 凭据并配置监听仓库（owner/repo），再为目标 Issue 关联 AI 对话。",
+        description: "通过 ETag（304）增量轮询实时感知仓库 Issue、PR 评论、PR 代码行内评审以及 Discussions 新发言，自动过滤机器人自回声。",
+        unlockSteps: "填好 GitHub App 凭据并配置监听仓库（owner/repo），再为目标空间关联 AI 对话。",
       },
       {
         key: "reply",
-        label: "自动在 Issue / PR 下发表评论回复",
+        label: "原处回复（含 PR 代码行内回复与 Discussion 回复）",
         category: "core",
-        description: "AI 生成回复后直接通过 GitHub App Installation Token 发回对应 Issue 或 PR 评论区，支持完整 Markdown。",
-        unlockSteps: "确保 GitHub App 拥有 Issues Read & Write 权限，且回复规则为「回复原处」。",
+        description: "AI 生成回复后精准发回原 Issue / PR 评论区、对应 PR 代码行评子串或 Discussion 讨论串，支持完整 Markdown。",
+        unlockSteps: "确保 GitHub App 拥有对应读写权限，且回复规则为「回复原处」。",
       },
       {
         key: "send",
-        label: "主动向指定 Issue / PR 发送进展播报",
+        label: "主动向指定 Issue / PR / Discussion 发送进展播报",
         category: "optional",
-        description: "支持 AI 按你的指令主动在指定 Issue / PR 下发表排查总结、发布清单或进度更新。",
+        description: "支持 AI 按你的指令主动发表排查总结、发布清单或代码评审进度。",
         unlockSteps: "在「回复规则」中开启允许 AI 按指令主动发送。",
       },
       {
         key: "history",
-        label: "拉取 GitHub 远端完整 Issue 讨论历史",
+        label: "拉取远端完整讨论历史（含 PR 行评与 Discussions）",
         category: "optional",
-        description: "直接从 GitHub API 按时间顺序读取 Issue 主楼正文与全部历史评论，自动区分人类与机器人发言。",
+        description: "直接从 GitHub REST/GraphQL API 按时间顺序读取主楼、评论、PR 代码行评或 Discussion 全量上下文。",
         unlockSteps: "接入 GitHub App 后自动支持，无需额外开启。",
       },
       {
         key: "local_history",
         label: "本机聊天记录",
         category: "optional",
-        description: "按 Issue 自愿开启本机缓存，便于快速回溯讨论上下文。",
+        description: "按 Issue / PR / Discussion 自愿开启本机缓存，便于快速回溯讨论上下文。",
         unlockSteps: "在「本机记录」打开开关即可记录。",
       },
       {
         key: "github.issue.info",
-        label: "查询 Issue / PR 详情与状态",
+        label: "查询 Issue / PR 详情与状态（只读）",
         category: "platform",
         description: "实时查询目标 Issue / PR 的标题、开关状态、是否 PR、标签列表、负责人与评论数。",
         unlockSteps: "关联 AI 对话后即可随时查询。",
+      },
+      {
+        key: "github.pr.files",
+        label: "读取 PR 代码改动与 Diff 补丁（只读）",
+        category: "platform",
+        description: "拉取 PR 改动文件清单、增删行数统计与安全截断后的 Diff 补丁，辅助深度代码审查。",
+        unlockSteps: "确保 GitHub App 具备 Pull requests: Read 权限并关联对话即可调用。",
+      },
+      {
+        key: "github.pr.checks",
+        label: "查看 PR CI 检查与状态汇总（只读）",
+        category: "platform",
+        description: "汇总当前 PR 最新提交的 Check Runs 与 Commit Status，快速判断通过/失败/等待中的检查项。",
+        unlockSteps: "确保 GitHub App 具备 Checks: Read 与 Commit statuses: Read 权限并关联对话。",
+      },
+      {
+        key: "github.issue.create",
+        label: "创建仓库新 Issue",
+        category: "platform",
+        description: "在目标仓库直接新建 Issue，支持指定标题、正文、初始标签与负责人，并返回标准空间路径。",
+        unlockSteps: "确保 GitHub App 具备 Issues: Read and write 权限并关联对话即可调用。",
+      },
+      {
+        key: "github.issue.state",
+        label: "打开或关闭 Issue / PR",
+        category: "platform",
+        description: "修改 Issue 或 PR 的开关状态（open / closed），关闭 Issue 时支持标注 completed 或 not_planned。",
+        unlockSteps: "确保 GitHub App 具备 Issues / Pull requests: Read and write 权限。",
       },
       {
         key: "github.label.add",
         label: "为 Issue / PR 添加标签",
         category: "platform",
         description: "自动给 Issue / PR 贴上分类标签（如 bug、enhancement、world-triaged），辅助团队分诊。",
-        unlockSteps: "确保 GitHub App 具备 Issues Write 权限并关联对话即可调用。",
+        unlockSteps: "确保 GitHub App 具备 Issues: Read and write 权限并关联对话即可调用。",
+      },
+      {
+        key: "github.label.remove",
+        label: "移除 Issue / PR 标签",
+        category: "platform",
+        description: "按名称批量或单个移除过时标签，标签不存在时自动平滑跳过不报错。",
+        unlockSteps: "确保 GitHub App 具备 Issues: Read and write 权限并关联对话即可调用。",
+      },
+      {
+        key: "github.assignees.set",
+        label: "设置或清空 Issue / PR 负责人",
+        category: "platform",
+        description: "为 Issue / PR 指派一位或多位仓库负责人，传空列表即可清空当前指派。",
+        unlockSteps: "确保 GitHub App 具备 Issues: Read and write 权限并关联对话即可调用。",
+      },
+      {
+        key: "github.pr.review",
+        label: "提交 PR 代码审查评审",
+        category: "platform",
+        description: "以 COMMENT、APPROVE 或 REQUEST_CHANGES 正式提交 PR 代码评审意见，并支持附带行级评审建议。",
+        unlockSteps: "确保 GitHub App 具备 Pull requests: Read and write 权限并关联对话。",
+      },
+      {
+        key: "github.pr.reviewers.request",
+        label: "邀请 PR 代码审查人",
+        category: "platform",
+        description: "为 PR 指派个人或团队代码审查人（reviewers / team_reviewers）。",
+        unlockSteps: "确保 GitHub App 具备 Pull requests: Read and write 权限并关联对话。",
+      },
+      {
+        key: "github.pr.merge",
+        label: "合并 Pull Request（需审批 + Contents 写权限）",
+        category: "platform",
+        description: "支持以 squash / merge / rebase 方式合并 PR；属于高风险写操作，必须经过本机或 IM 审批确认，且自动识别权限缺失与分支冲突。",
+        unlockSteps: "需先通过本机审批面板或 IM /confirm 确认，且 GitHub App 必须开通 Contents: Read and write 与 Pull requests: Read and write 权限。",
+      },
+      {
+        key: "github.discussion.answer",
+        label: "标记 Discussion 最佳答案",
+        category: "platform",
+        description: "在支持 Q&A 的 GitHub Discussion 中将指定评论标记为已采纳的最佳答案。",
+        unlockSteps: "确认仓库已开启 Discussions 且 GitHub App 具备 Discussions: Read and write 权限。",
       },
       {
         key: "reaction.add",
         label: "GitHub 评论与 Issue 表情回应",
         category: "platform",
-        description: "对评论或主楼贴上 👍(+1)、👀(eyes)、🚀(rocket)、❤️(heart) 等 GitHub 原生表情回应。",
+        description: "对普通评论、PR 代码行评或主楼贴上 👍(+1)、👀(eyes)、🚀(rocket)、❤️(heart) 等原生表情回应。",
         unlockSteps: "关联 AI 对话后即可自动或按指令贴表情回应。",
       },
     ],
     promptExamples: [
       {
+        id: "gh-pr-review",
+        title: "审查这个 PR 的代码改动并给出建议",
+        subtitle: "读取 PR Diff 与 CI 检查状态，提出结构化评审意见",
+        prompt: "帮我审查这个 PR 的代码改动并给出建议，顺便查一下 CI 检查项有没有失败。",
+        category: "action",
+      },
+      {
+        id: "gh-maintainer-governance",
+        title: "仓库维护分诊与治理操作",
+        subtitle: "新建/关闭 Issue、增删标签、指派负责人或申请审批合并 PR",
+        prompt: "帮我处理这个仓库的维护分诊：给当前 Issue 移除待确认标签、指派负责人；如果 PR 检查全部通过，帮我发起本机审批准备合并。",
+        category: "action",
+      },
+      {
         id: "gh-history",
-        title: "总结这个 Issue 的全部讨论",
-        subtitle: "拉取远端主楼与评论并提炼核心结论",
-        prompt: "帮我拉取并总结这个群对应的 GitHub Issue 到目前为止的所有讨论要点和待办项。",
+        title: "总结这个 Issue / PR 的全部讨论",
+        subtitle: "拉取远端主楼、评论与 PR 代码行评并提炼结论",
+        prompt: "帮我拉取并总结这个群对应的 GitHub Issue/PR 到目前为止的所有讨论要点和待办项。",
         category: "history",
       },
       {
         id: "gh-info",
-        title: "查看当前 Issue 状态与标签",
+        title: "查看当前 Issue / PR 状态与标签",
         subtitle: "查询标题、负责人、是否 PR 以及现有标签",
-        prompt: "帮我查一下这个群对应的 Issue 详情，看看目前是什么状态、打了哪些标签、有没有负责人。",
+        prompt: "帮我查一下这个群对应的 Issue/PR 详情，看看目前是什么状态、打了哪些标签、有没有负责人。",
         category: "capabilities",
       },
       {
@@ -975,7 +1066,7 @@ export const PLATFORM_SETUP_GUIDES: Readonly<Record<WorldPlatform, WorldPlatform
       },
       {
         id: "gh-reopen",
-        title: "为这个 Issue 重开新对话",
+        title: "为这个空间重开新对话",
         subtitle: "切到全新独立上下文，保留历史记录",
         prompt: "帮这个群重开一个新的独立 AI 对话，之前的讨论记录留着别删。",
         category: "reopen",
@@ -1118,6 +1209,7 @@ export const BUILTIN_PLATFORM_MANIFESTS: Readonly<Record<string, WorldPlatformMa
       "discord.thread.create",
       "discord.message.edit",
       "discord.message.delete",
+      "discord.commands.sync",
     ],
     dynamicConditions: {
       observe: "群聊全量观察需开启 Message Content Intent",
@@ -1154,7 +1246,7 @@ export const BUILTIN_PLATFORM_MANIFESTS: Readonly<Record<string, WorldPlatformMa
     adapter: "github-app-poller",
     readOnly: false,
     supportedResources: [
-      { kind: "repo", maxDepth: 2, segmentKinds: ["issue", "pr"] },
+      { kind: "repo", maxDepth: 2, segmentKinds: ["issue", "pr", "discussion"] },
     ],
     supportedEvents: [
       {
@@ -1166,10 +1258,25 @@ export const BUILTIN_PLATFORM_MANIFESTS: Readonly<Record<string, WorldPlatformMa
     ],
     requiredActions: ["reply"],
     optionalActions: ["send", "history"],
-    platformSpecificActions: ["github.issue.info", "github.label.add", "reaction.add"],
+    platformSpecificActions: [
+      "github.issue.info",
+      "github.pr.files",
+      "github.pr.checks",
+      "github.issue.create",
+      "github.issue.state",
+      "github.label.add",
+      "github.label.remove",
+      "github.assignees.set",
+      "github.pr.review",
+      "github.pr.reviewers.request",
+      "github.pr.merge",
+      "github.discussion.answer",
+      "reaction.add",
+    ],
     dynamicConditions: {
-      reply: "通过 GitHub App Installation Token 发表 Issue / PR 评论，已内置防机器人自回声保护",
-      send: "支持向目标 Issue / PR 主动发表评论，并采用 ETag（304）增量轮询节省 API 配额",
+      reply: "支持 Issue / PR 评论、PR 代码行内回复与 Discussions GraphQL 评论，已内置防机器人自回声保护",
+      send: "支持向目标 Issue / PR / Discussion 主动发表评论，并采用 ETag（304）增量轮询节省 API 配额",
+      "github.pr.merge": "合并 PR 需经过本机或 IM 审批确认，且 GitHub App 须开通 Contents: Read and write + Pull requests: Read and write 权限",
     },
     setupGuide: PLATFORM_SETUP_GUIDES.github,
   },
@@ -1282,6 +1389,13 @@ export const PENGUIN_IM_CONSUMER_MANIFEST: WorldConsumerManifest = {
       versions: [1, 2],
       fields: ["text", "mentioned", "sender", "parts", "media"],
     },
+    {
+      kind: "repo",
+      segments: ["discussion", "*"],
+      eventType: "message.created",
+      versions: [1, 2],
+      fields: ["text", "mentioned", "sender", "parts", "media"],
+    },
   ],
   supportsInteractions: true,
   supportsParts: true,
@@ -1335,6 +1449,13 @@ export const PENGUIN_TEXT_ONLY_CONSUMER_MANIFEST: WorldConsumerManifest = {
     {
       kind: "repo",
       segments: ["pr", "*"],
+      eventType: "message.created",
+      versions: [1, 2],
+      fields: ["text", "mentioned", "sender"],
+    },
+    {
+      kind: "repo",
+      segments: ["discussion", "*"],
       eventType: "message.created",
       versions: [1, 2],
       fields: ["text", "mentioned", "sender"],
@@ -2076,11 +2197,12 @@ export function checkBindingCompatibility(
         (input.scopeKey.includes("/topic/") ||
           input.scopeKey.includes("/thread/") ||
           input.scopeKey.includes("/issue/") ||
-          input.scopeKey.includes("/pr/"))),
+          input.scopeKey.includes("/pr/") ||
+          input.scopeKey.includes("/discussion/"))),
   );
   const segments: string[] | null = (() => {
     if (!hasTopic) return null;
-    const issuePrMatch = /\/(issue|pr)\/([^/]+)(?:\/|$)/.exec(input.scopeKey ?? "");
+    const issuePrMatch = /\/(issue|pr|discussion)\/([^/]+)(?:\/|$)/.exec(input.scopeKey ?? "");
     if (issuePrMatch) {
       return [issuePrMatch[1]!, issuePrMatch[2]!];
     }
@@ -3191,13 +3313,13 @@ export function buildScopeCapabilityMatrix(
     items.push(
       makeCapabilityItem({
         key: "topic",
-        label: platform === "github" ? "Issue / PR 独立上下文隔离" : "话题 / 子区隔离",
+        label: platform === "github" ? "Issue / PR / Discussion 独立上下文隔离" : "话题 / 子区隔离",
         category: "optional",
         status: "allowed",
         reason: topicLabel
           ? `当前已定位到独立子话题「${topicLabel}」，上下文与主群天然隔离。`
           : platform === "github"
-            ? "支持将同一仓库下的不同 Issue / PR 分别绑定到独立 AI 对话，互不串题。"
+            ? "支持将同一仓库下的不同 Issue、PR 与 Discussion 分别绑定到独立 AI 对话，互不串题。"
             : platform === "telegram"
               ? "支持将 Telegram 超级群中的不同 Forum 话题分别绑定到独立 AI 对话。"
               : platform === "feishu"
@@ -3467,6 +3589,18 @@ export function buildScopeCapabilityMatrix(
         ...(isBound ? {} : { unlockHint: "先为该频道关联 AI 对话即可启用。" }),
       }),
     );
+    items.push(
+      makeCapabilityItem({
+        key: "discord.commands.sync",
+        label: "同步 Discord 原生斜杠命令",
+        category: "platform",
+        status: isBound ? "allowed" : "locked",
+        reason: isBound
+          ? "可将机器人支持的斜杠命令（Slash Commands）同步注册到服务器或全局，成员输入 / 即可呼出提示。"
+          : "关联对话后可同步注册 Discord 原生斜杠命令。",
+        ...(isBound ? {} : { unlockHint: "确认机器人具备 applications.commands 权限并关联 AI 对话。" }),
+      }),
+    );
   } else if (platform === "wechat") {
     items.push(
       makeCapabilityItem({
@@ -3496,6 +3630,54 @@ export function buildScopeCapabilityMatrix(
     );
     items.push(
       makeCapabilityItem({
+        key: "github.pr.files",
+        label: "读取 PR 代码改动与 Diff 补丁",
+        category: "platform",
+        status: isBound ? "allowed" : "locked",
+        reason: isBound
+          ? "可只读拉取 PR 改动文件清单、增删统计与安全截断后的 Diff 补丁，辅助代码审查。"
+          : "关联对话后可拉取 PR 改动文件与 Diff 补丁。",
+        ...(isBound ? {} : { unlockHint: "确认 GitHub App 具备 Pull requests: Read 权限并关联 AI 对话。" }),
+      }),
+    );
+    items.push(
+      makeCapabilityItem({
+        key: "github.pr.checks",
+        label: "查看 PR CI 检查与状态汇总",
+        category: "platform",
+        status: isBound ? "allowed" : "locked",
+        reason: isBound
+          ? "可汇总 PR 最新提交的 Check Runs 与 Commit Status，快速定位失败或等待中的检查。"
+          : "关联对话后可实时查看 PR 的 CI 检查结果。",
+        ...(isBound ? {} : { unlockHint: "确认 GitHub App 具备 Checks: Read 权限并关联 AI 对话。" }),
+      }),
+    );
+    items.push(
+      makeCapabilityItem({
+        key: "github.issue.create",
+        label: "创建仓库新 Issue",
+        category: "platform",
+        status: isBound ? "allowed" : "locked",
+        reason: isBound
+          ? "支持在目标仓库直接创建新 Issue（含标题、正文、标签与负责人）并返回新空间路径。"
+          : "关联对话后可按指令在仓库中创建新 Issue。",
+        ...(isBound ? {} : { unlockHint: "确认 GitHub App 具备 Issues: Read and write 权限并关联 AI 对话。" }),
+      }),
+    );
+    items.push(
+      makeCapabilityItem({
+        key: "github.issue.state",
+        label: "打开或关闭 Issue / PR",
+        category: "platform",
+        status: isBound ? "allowed" : "locked",
+        reason: isBound
+          ? "支持修改当前 Issue / PR 的 open / closed 状态（可选 completed / not_planned / reopened 原因）。"
+          : "关联对话后可按指令打开或关闭 Issue / PR。",
+        ...(isBound ? {} : { unlockHint: "确认 GitHub App 具备 Issues / Pull requests: Read and write 权限并关联 AI 对话。" }),
+      }),
+    );
+    items.push(
+      makeCapabilityItem({
         key: "github.label.add",
         label: "为 Issue / PR 添加标签",
         category: "platform",
@@ -3503,7 +3685,79 @@ export function buildScopeCapabilityMatrix(
         reason: isBound
           ? "支持自动或按指令为当前 Issue / PR 添加分类标签（如 world-triaged、bug）。"
           : "关联对话后可调用标签能力辅助自动分诊。",
-        ...(isBound ? {} : { unlockHint: "确认 GitHub App 具备 Issues Write 权限并关联 AI 对话。" }),
+        ...(isBound ? {} : { unlockHint: "确认 GitHub App 具备 Issues: Read and write 权限并关联 AI 对话。" }),
+      }),
+    );
+    items.push(
+      makeCapabilityItem({
+        key: "github.label.remove",
+        label: "移除 Issue / PR 标签",
+        category: "platform",
+        status: isBound ? "allowed" : "locked",
+        reason: isBound
+          ? "支持单个或批量移除当前 Issue / PR 上已过时的标签。"
+          : "关联对话后可按指令移除标签。",
+        ...(isBound ? {} : { unlockHint: "确认 GitHub App 具备 Issues: Read and write 权限并关联 AI 对话。" }),
+      }),
+    );
+    items.push(
+      makeCapabilityItem({
+        key: "github.assignees.set",
+        label: "设置或清空 Issue / PR 负责人",
+        category: "platform",
+        status: isBound ? "allowed" : "locked",
+        reason: isBound
+          ? "支持为当前 Issue / PR 指派或清空仓库负责人（assignees）。"
+          : "关联对话后可按指令指派负责人。",
+        ...(isBound ? {} : { unlockHint: "确认 GitHub App 具备 Issues: Read and write 权限并关联 AI 对话。" }),
+      }),
+    );
+    items.push(
+      makeCapabilityItem({
+        key: "github.pr.review",
+        label: "提交 PR 代码审查评审",
+        category: "platform",
+        status: isBound ? "allowed" : "locked",
+        reason: isBound
+          ? "支持提交 COMMENT / APPROVE / REQUEST_CHANGES 正式 PR 代码评审并附带行级建议。"
+          : "关联对话后可提交 PR 代码评审。",
+        ...(isBound ? {} : { unlockHint: "确认 GitHub App 具备 Pull requests: Read and write 权限并关联 AI 对话。" }),
+      }),
+    );
+    items.push(
+      makeCapabilityItem({
+        key: "github.pr.reviewers.request",
+        label: "邀请 PR 代码审查人",
+        category: "platform",
+        status: isBound ? "allowed" : "locked",
+        reason: isBound
+          ? "支持为 PR 指派个人或团队代码审查人（reviewers / team_reviewers）。"
+          : "关联对话后可按指令邀请 PR 审查人。",
+        ...(isBound ? {} : { unlockHint: "确认 GitHub App 具备 Pull requests: Read and write 权限并关联 AI 对话。" }),
+      }),
+    );
+    items.push(
+      makeCapabilityItem({
+        key: "github.pr.merge",
+        label: "合并 Pull Request（需审批 + Contents 写权限）",
+        category: "platform",
+        status: isBound ? "allowed" : "locked",
+        reason: isBound
+          ? "支持 squash / merge / rebase 合并 PR；执行前必须经过本机或 IM 审批确认，且要求 GitHub App 已开通 Contents: Read and write 与 Pull requests: Read and write 权限。"
+          : "关联对话并经过本机/IM 审批且开通 Contents: Read and write 权限后方可合并 PR。",
+        unlockHint: "执行合并前需先通过本机审批面板或 IM /confirm 确认，并确保 GitHub App 已开通 Contents: Read and write 与 Pull requests: Read and write 权限。",
+      }),
+    );
+    items.push(
+      makeCapabilityItem({
+        key: "github.discussion.answer",
+        label: "标记 Discussion 最佳答案",
+        category: "platform",
+        status: isBound ? "allowed" : "locked",
+        reason: isBound
+          ? "支持在 Q&A 类型的 GitHub Discussion 中将指定评论标记为已采纳的最佳答案。"
+          : "关联对话后可标记 Discussion 最佳答案。",
+        ...(isBound ? {} : { unlockHint: "确认仓库已开启 Discussions 且 GitHub App 具备 Discussions: Read and write 权限。" }),
       }),
     );
     items.push(
@@ -3513,8 +3767,8 @@ export function buildScopeCapabilityMatrix(
         category: "platform",
         status: isBound ? "allowed" : "locked",
         reason: isBound
-          ? "支持对评论或主楼添加 👍(+1)、👀(eyes)、🚀(rocket)、❤️(heart) 等原生表情回应。"
-          : "关联对话后可对 Issue 评论添加表情回应。",
+          ? "支持对普通评论、PR 代码行评或主楼添加 👍(+1)、👀(eyes)、🚀(rocket)、❤️(heart) 等原生表情回应。"
+          : "关联对话后可对 Issue / PR 评论添加表情回应。",
         ...(isBound ? {} : { unlockHint: "先为该 Issue / PR 关联 AI 对话即可启用。" }),
       }),
     );

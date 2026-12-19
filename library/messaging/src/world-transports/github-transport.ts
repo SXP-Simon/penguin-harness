@@ -16,10 +16,13 @@ import { createSign } from "node:crypto";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type {
-  WorldChatKind,
-  WorldHistoryMessage,
-  WorldTransportStatusInfo,
+import {
+  buildGitHubScopeKey,
+  parseGitHubScopePath,
+  type WorldChatKind,
+  type WorldGitHubResourceKind,
+  type WorldHistoryMessage,
+  type WorldTransportStatusInfo,
 } from "../world-vocabulary.js";
 import {
   OFFICIAL_API_BASE_URLS,
@@ -48,6 +51,13 @@ const DEFAULT_TOKEN_TTL_MS = 55 * 60_000;
 const MAX_SEEN_IDS = 5_000;
 const GITHUB_API_VERSION = "2022-11-28";
 const GITHUB_USER_AGENT = "penguin-world-github";
+const MAX_DIFF_HUNK_CHARS = 600;
+const MAX_PR_FILE_PATCH_CHARS = 1_500;
+const MAX_PR_TOTAL_PATCH_CHARS = 18_000;
+
+const VALID_PR_REVIEW_EVENTS = new Set(["COMMENT", "APPROVE", "REQUEST_CHANGES"]);
+const VALID_PR_MERGE_METHODS = new Set(["merge", "squash", "rebase"]);
+const VALID_ISSUE_STATE_REASONS = new Set(["completed", "not_planned", "reopened"]);
 
 const VALID_GITHUB_REACTIONS = new Set([
   "+1",
@@ -180,19 +190,31 @@ function parseIssueNumber(raw: unknown): number | null {
   return null;
 }
 
-/** Parses `{ owner, repo, issueNumber }` from `args`, `chatId`/`threadId`, or `scopeKey`. */
-export function parseGitHubTarget(input: {
+export interface ParsedGitHubTarget {
+  owner: string;
+  repo: string;
+  issueNumber: number;
+  number: number;
+  resourceKind: WorldGitHubResourceKind;
+}
+
+function normalizeGitHubResourceKind(raw: unknown): WorldGitHubResourceKind | null {
+  if (typeof raw !== "string") return null;
+  const lower = raw.trim().toLowerCase();
+  if (lower === "pr" || lower === "pull" || lower === "pull_request") return "pr";
+  if (lower === "discussion") return "discussion";
+  if (lower === "issue") return "issue";
+  return null;
+}
+
+/** Parses `{ owner, repo }` without requiring a specific Issue/PR/Discussion number. */
+export function parseGitHubRepoTarget(input: {
   scopeKey?: string;
   chatId?: string;
-  threadId?: string;
   args?: Record<string, unknown>;
-}): { owner: string; repo: string; issueNumber: number } | null {
+}): { owner: string; repo: string } | null {
   let owner = typeof input.args?.owner === "string" ? input.args.owner.trim() : "";
   let repo = typeof input.args?.repo === "string" ? input.args.repo.trim() : "";
-  let issueNumber =
-    parseIssueNumber(input.args?.issueNumber) ??
-    parseIssueNumber(input.args?.number) ??
-    parseIssueNumber(input.threadId);
 
   if ((!owner || !repo) && typeof input.args?.repository === "string") {
     const parsed = parseRepoSlug(input.args.repository);
@@ -202,41 +224,170 @@ export function parseGitHubTarget(input: {
     }
   }
 
-  if (input.chatId) {
-    const hashMatch = /^([^/#]+\/[^/#]+)#(\d+)$/.exec(input.chatId.trim());
-    if (hashMatch) {
-      const parsed = parseRepoSlug(hashMatch[1]!);
-      if (parsed && (!owner || !repo)) {
-        owner = parsed.owner;
-        repo = parsed.repo;
+  if ((!owner || !repo) && input.scopeKey) {
+    const parsedScope = parseGitHubScopePath(input.scopeKey);
+    if (parsedScope) {
+      owner = owner || parsedScope.owner;
+      repo = repo || parsedScope.repo;
+    } else {
+      const repoMatch = /\/repo\/([^/]+)\/([^/]+)(?:\/|$)/i.exec(input.scopeKey);
+      if (repoMatch) {
+        owner = owner || repoMatch[1]!;
+        repo = repo || repoMatch[2]!;
       }
-      if (!issueNumber) issueNumber = parseIssueNumber(hashMatch[2]);
-    } else if (!owner || !repo) {
-      const parsed = parseRepoSlug(input.chatId);
+    }
+  }
+
+  if ((!owner || !repo) && input.chatId) {
+    const trimmed = input.chatId.trim();
+    const hashMatch = /^([^/#]+\/[^/#]+)#(\d+)$/.exec(trimmed);
+    const slugSource = hashMatch ? hashMatch[1]! : trimmed;
+    const pathMatch = /^([^/]+)\/([^/]+)\/(?:issue|pr|discussion)\/\d+$/i.exec(trimmed);
+    if (pathMatch) {
+      owner = owner || pathMatch[1]!;
+      repo = repo || pathMatch[2]!;
+    } else {
+      const parsed = parseRepoSlug(slugSource);
       if (parsed) {
-        owner = parsed.owner;
-        repo = parsed.repo;
+        owner = owner || parsed.owner;
+        repo = repo || parsed.repo;
       }
+    }
+  }
+
+  if (!owner || !repo) return null;
+  return { owner, repo };
+}
+
+/** Parses `{ owner, repo, issueNumber, number, resourceKind }` from `args`, `chatId`/`threadId`, or `scopeKey`. */
+export function parseGitHubTarget(input: {
+  scopeKey?: string;
+  chatId?: string;
+  threadId?: string;
+  args?: Record<string, unknown>;
+}): ParsedGitHubTarget | null {
+  let owner = typeof input.args?.owner === "string" ? input.args.owner.trim() : "";
+  let repo = typeof input.args?.repo === "string" ? input.args.repo.trim() : "";
+  let resourceKind: WorldGitHubResourceKind | null = normalizeGitHubResourceKind(
+    input.args?.resourceKind,
+  );
+  const prArgNum = parseIssueNumber(input.args?.prNumber);
+  const discArgNum = parseIssueNumber(input.args?.discussionNumber);
+  let issueNumber =
+    parseIssueNumber(input.args?.issueNumber) ??
+    prArgNum ??
+    discArgNum ??
+    parseIssueNumber(input.args?.number) ??
+    parseIssueNumber(input.threadId);
+
+  if (!resourceKind && prArgNum) resourceKind = "pr";
+  if (!resourceKind && discArgNum) resourceKind = "discussion";
+
+  if ((!owner || !repo) && typeof input.args?.repository === "string") {
+    const parsed = parseRepoSlug(input.args.repository);
+    if (parsed) {
+      owner = parsed.owner;
+      repo = parsed.repo;
     }
   }
 
   if (input.scopeKey) {
-    const scopeMatch = /\/repo\/([^/]+)\/([^/]+)\/(?:issue|pr)\/(\d+)(?:\/|$)/.exec(input.scopeKey);
-    if (scopeMatch) {
-      if (!owner) owner = scopeMatch[1]!;
-      if (!repo) repo = scopeMatch[2]!;
-      if (!issueNumber) issueNumber = parseIssueNumber(scopeMatch[3]);
+    const parsedScope = parseGitHubScopePath(input.scopeKey);
+    if (parsedScope) {
+      if (!owner) owner = parsedScope.owner;
+      if (!repo) repo = parsedScope.repo;
+      if (!issueNumber) issueNumber = parsedScope.number;
+      if (!resourceKind) resourceKind = parsedScope.resourceKind;
+    } else {
+      const scopeMatch = /\/repo\/([^/]+)\/([^/]+)\/(issue|pr|discussion)\/(\d+)(?:\/|$)/i.exec(
+        input.scopeKey,
+      );
+      if (scopeMatch) {
+        if (!owner) owner = scopeMatch[1]!;
+        if (!repo) repo = scopeMatch[2]!;
+        if (!issueNumber) issueNumber = parseIssueNumber(scopeMatch[4]);
+        if (!resourceKind) {
+          resourceKind = normalizeGitHubResourceKind(scopeMatch[3]);
+        }
+      }
+    }
+  }
+
+  if (input.chatId) {
+    const trimmed = input.chatId.trim();
+    const pathMatch = /^([^/]+)\/([^/]+)\/(issue|pr|discussion)\/(\d+)$/i.exec(trimmed);
+    if (pathMatch) {
+      if (!owner) owner = pathMatch[1]!;
+      if (!repo) repo = pathMatch[2]!;
+      if (!issueNumber) issueNumber = parseIssueNumber(pathMatch[4]);
+      if (!resourceKind) resourceKind = normalizeGitHubResourceKind(pathMatch[3]);
+    } else {
+      const hashMatch = /^([^/#]+\/[^/#]+)#(\d+)$/.exec(trimmed);
+      if (hashMatch) {
+        const parsed = parseRepoSlug(hashMatch[1]!);
+        if (parsed && (!owner || !repo)) {
+          owner = parsed.owner;
+          repo = parsed.repo;
+        }
+        if (!issueNumber) issueNumber = parseIssueNumber(hashMatch[2]);
+      } else if (!owner || !repo) {
+        const parsed = parseRepoSlug(trimmed);
+        if (parsed) {
+          owner = parsed.owner;
+          repo = parsed.repo;
+        }
+      }
     }
   }
 
   if (!owner || !repo || !issueNumber) return null;
-  return { owner, repo, issueNumber };
+  const finalKind: WorldGitHubResourceKind = resourceKind ?? "issue";
+  return { owner, repo, issueNumber, number: issueNumber, resourceKind: finalKind };
 }
 
 function extractIssueNumberFromUrl(issueUrl: unknown): number | null {
   if (typeof issueUrl !== "string") return null;
-  const m = /\/(?:issues|pulls)\/(\d+)(?:[/?#]|$)/.exec(issueUrl);
+  const m = /\/(?:issues|pulls|pull)\/(\d+)(?:[/?#]|$)/.exec(issueUrl);
   return m ? parseIssueNumber(m[1]) : null;
+}
+
+function extractReviewCommentReplyId(req: WorldTransportOutboundRequest): string | null {
+  const metaVal = req.metadata?.reviewCommentId;
+  if (typeof metaVal === "number" && Number.isInteger(metaVal) && metaVal > 0) {
+    return String(metaVal);
+  }
+  if (typeof metaVal === "string" && metaVal.trim() !== "") {
+    const cleaned = metaVal.trim().replace(/^pr_review_comment:/i, "").trim();
+    if (/^\d+$/.test(cleaned)) return cleaned;
+  }
+  const replyTo = typeof req.replyToMessageId === "string" ? req.replyToMessageId.trim() : "";
+  if (/^pr_review_comment:/i.test(replyTo)) {
+    const cleaned = replyTo.replace(/^pr_review_comment:/i, "").trim();
+    if (/^\d+$/.test(cleaned)) return cleaned;
+  }
+  return null;
+}
+
+function formatPrReviewCommentBody(input: {
+  path?: string;
+  line?: number;
+  diffHunk?: string;
+  body: string;
+  prNumber: number;
+}): string {
+  const location = input.path
+    ? input.line !== undefined
+      ? `${input.path}:${input.line}`
+      : input.path
+    : `PR #${input.prNumber}`;
+  const parts = [`[PR 代码行评 ${location}]`];
+  if (input.diffHunk) {
+    parts.push(`\`\`\`diff\n${input.diffHunk}\n\`\`\``);
+  }
+  if (input.body) {
+    parts.push(input.body);
+  }
+  return parts.join("\n");
 }
 
 function detectGitHubMention(body: string, selfSlug?: string): boolean {
@@ -294,10 +445,16 @@ export class GitHubWorldTransport implements WorldPlatformTransport {
   private watchedRepos: string[] = [];
   private readonly seenCommentIds = new Set<string>();
   private readonly seenIssueIds = new Set<string>();
+  private readonly seenReviewCommentIds = new Set<string>();
+  private readonly seenDiscussionIds = new Set<string>();
+  private readonly seenDiscussionCommentIds = new Set<string>();
   private readonly commentEtagByRepo = new Map<string, string>();
   private readonly issueEtagByRepo = new Map<string, string>();
+  private readonly reviewCommentEtagByRepo = new Map<string, string>();
   private readonly lastPollSinceByRepo = new Map<string, string>();
   private readonly issueMetaCache = new Map<string, CachedIssueMeta>();
+  private readonly discussionNodeIdCache = new Map<string, string>();
+  private readonly discussionsUnavailableByRepo = new Map<string, string>();
 
   private stopped = true;
   private pollAbort: AbortController | null = null;
@@ -343,6 +500,11 @@ export class GitHubWorldTransport implements WorldPlatformTransport {
 
   getStatus(): WorldTransportStatusInfo {
     return { ...this.status };
+  }
+
+  /** Returns clean diagnostic notes for repos where GitHub Discussions are disabled or lack permission. */
+  getDiscussionsDiagnostics(): Record<string, string> {
+    return Object.fromEntries(this.discussionsUnavailableByRepo.entries());
   }
 
   private getSecrets(): string[] {
@@ -532,7 +694,12 @@ export class GitHubWorldTransport implements WorldPlatformTransport {
 
   private isBotOrSelfUser(user: unknown): boolean {
     if (!isRecord(user)) return false;
-    const userType = typeof user.type === "string" ? user.type : "";
+    const userType =
+      typeof user.type === "string"
+        ? user.type
+        : typeof user.__typename === "string"
+          ? user.__typename
+          : "";
     if (userType === "Bot") return true;
     const login = typeof user.login === "string" ? user.login.trim().toLowerCase() : "";
     if (!login) return false;
@@ -542,6 +709,102 @@ export class GitHubWorldTransport implements WorldPlatformTransport {
     }
     if (login.endsWith("[bot]")) return true;
     return false;
+  }
+
+  private async callGitHubGraphQL<T = Record<string, unknown>>(
+    query: string,
+    variables: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<{
+    ok: boolean;
+    httpStatus: number;
+    data?: T;
+    errors?: Array<{ type?: string; message: string }>;
+    errorCode?: string;
+    errorMessage?: string;
+  }> {
+    const res = await this.fetchWithAuth(`${this.apiBaseUrl}/graphql`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ query, variables }),
+      signal,
+    });
+    const raw = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!res.ok) {
+      const rawMsg =
+        typeof raw?.message === "string"
+          ? raw.message
+          : Array.isArray(raw?.errors) && isRecord(raw.errors[0]) && typeof raw.errors[0].message === "string"
+            ? raw.errors[0].message
+            : `HTTP ${res.status}`;
+      const errorCode =
+        res.status === 403 ? "FORBIDDEN" : res.status === 404 ? "NOT_FOUND" : `HTTP_${res.status}`;
+      return {
+        ok: false,
+        httpStatus: res.status,
+        errorCode,
+        errorMessage: redactSecrets(rawMsg, this.getSecrets()),
+      };
+    }
+
+    const rawErrors = Array.isArray(raw?.errors) ? raw.errors : [];
+    const parsedErrors = rawErrors
+      .filter((e): e is Record<string, unknown> => isRecord(e))
+      .map((e) => ({
+        ...(typeof e.type === "string" ? { type: e.type } : {}),
+        message: redactSecrets(
+          typeof e.message === "string" ? e.message : "GraphQL error",
+          this.getSecrets(),
+        ),
+      }));
+
+    if (parsedErrors.length > 0) {
+      const first = parsedErrors[0]!;
+      return {
+        ok: false,
+        httpStatus: res.status,
+        ...(raw && "data" in raw ? { data: raw.data as T } : {}),
+        errors: parsedErrors,
+        errorCode: first.type || "GRAPHQL_ERROR",
+        errorMessage: first.message,
+      };
+    }
+
+    return {
+      ok: true,
+      httpStatus: res.status,
+      ...(raw && "data" in raw ? { data: raw.data as T } : {}),
+    };
+  }
+
+  private isDiscussionsUnavailableError(res: {
+    httpStatus: number;
+    errorCode?: string;
+    errorMessage?: string;
+    errors?: Array<{ type?: string; message: string }>;
+  }): boolean {
+    if (res.httpStatus === 403 || res.httpStatus === 404) return true;
+    const code = (res.errorCode ?? "").toUpperCase();
+    if (code === "FORBIDDEN" || code === "NOT_FOUND" || code === "INSUFFICIENT_SCOPES") {
+      return true;
+    }
+    const allMsgs = [
+      res.errorMessage ?? "",
+      ...(res.errors ?? []).map((e) => `${e.type ?? ""} ${e.message}`),
+    ].join(" ");
+    return /discussions?.*(?:disabled|not enabled)|resource not accessible|forbidden|not_found|insufficient|could not resolve to a repository|lack.*permission/i.test(
+      allMsgs,
+    );
+  }
+
+  private markDiscussionsUnavailable(repoFullName: string, note: string): void {
+    const cleanNote = redactSecrets(note, this.getSecrets());
+    if (!this.discussionsUnavailableByRepo.has(repoFullName)) {
+      this.discussionsUnavailableByRepo.set(repoFullName, cleanNote);
+      this.opts.callbacks.log?.(
+        `[github:${this.botId}] Discussions unavailable for ${repoFullName}: ${cleanNote}`,
+      );
+    }
   }
 
   private async fetchAppIdentity(jwt: string, signal?: AbortSignal): Promise<{
@@ -848,6 +1111,114 @@ export class GitHubWorldTransport implements WorldPlatformTransport {
     } catch {
       // Best-effort baseline issue scan
     }
+
+    // 3. Seed PR inline code review comments so startup NEVER replays old review comments
+    try {
+      const reviewRes = await this.fetchWithAuth(
+        `${this.apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/comments?sort=updated&direction=desc&per_page=30`,
+        { signal },
+      );
+      if (reviewRes.ok) {
+        const etag = reviewRes.headers.get("etag");
+        if (etag) this.reviewCommentEtagByRepo.set(repoFullName, etag);
+        const items = (await reviewRes.json().catch(() => null)) as unknown;
+        if (Array.isArray(items)) {
+          for (const item of items) {
+            if (!isRecord(item) || item.id === undefined || item.id === null) continue;
+            this.seenReviewCommentIds.add(String(item.id));
+          }
+          pruneSet(this.seenReviewCommentIds);
+        }
+      }
+    } catch {
+      // Best-effort baseline PR review comment scan
+    }
+
+    // 4. Seed GitHub Discussions via GraphQL (gracefully marks unavailable if disabled or 403)
+    await this.seedDiscussionsBaselineForRepo(owner, repo, repoFullName, signal);
+  }
+
+  private async seedDiscussionsBaselineForRepo(
+    owner: string,
+    repo: string,
+    repoFullName: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (this.discussionsUnavailableByRepo.has(repoFullName)) return;
+    try {
+      const gql = await this.callGitHubGraphQL<{
+        repository?: {
+          hasDiscussionsEnabled?: boolean;
+          discussions?: {
+            nodes?: Array<Record<string, unknown>>;
+          };
+        };
+      }>(
+        `query SeedRepoDiscussions($owner: String!, $repo: String!) {
+          repository(owner: $owner, name: $repo) {
+            hasDiscussionsEnabled
+            discussions(first: 15, orderBy: { field: UPDATED_AT, direction: DESC }) {
+              nodes {
+                id
+                number
+                comments(last: 20) {
+                  nodes {
+                    id
+                  }
+                }
+              }
+            }
+          }
+        }`,
+        { owner, repo },
+        signal,
+      );
+
+      if (!gql.ok) {
+        if (this.isDiscussionsUnavailableError(gql)) {
+          this.markDiscussionsUnavailable(
+            repoFullName,
+            `仓库 ${repoFullName} 的 Discussions 不可用或缺少 Discussions 权限（${gql.errorCode ?? gql.httpStatus}：${gql.errorMessage ?? "unavailable"}）`,
+          );
+        }
+        return;
+      }
+
+      const repoData = gql.data?.repository;
+      if (!repoData || repoData.hasDiscussionsEnabled === false) {
+        this.markDiscussionsUnavailable(
+          repoFullName,
+          `仓库 ${repoFullName} 未启用 GitHub Discussions，已自动跳过 Discussions 轮询。`,
+        );
+        return;
+      }
+
+      const discussions = Array.isArray(repoData.discussions?.nodes)
+        ? repoData.discussions!.nodes!
+        : [];
+      for (const d of discussions) {
+        if (!isRecord(d)) continue;
+        const dId = typeof d.id === "string" ? d.id : "";
+        const num = parseIssueNumber(d.number);
+        if (dId) {
+          this.seenDiscussionIds.add(dId);
+          if (num) {
+            this.discussionNodeIdCache.set(`${owner}/${repo}#${num}`, dId);
+          }
+        }
+        const commentsObj = isRecord(d.comments) ? d.comments : null;
+        const cNodes = Array.isArray(commentsObj?.nodes) ? commentsObj!.nodes : [];
+        for (const c of cNodes) {
+          if (isRecord(c) && typeof c.id === "string" && c.id) {
+            this.seenDiscussionCommentIds.add(c.id);
+          }
+        }
+      }
+      pruneSet(this.seenDiscussionIds);
+      pruneSet(this.seenDiscussionCommentIds);
+    } catch {
+      // Best-effort baseline Discussions scan — never blocks Issue/PR startup
+    }
   }
 
   private async getOrFetchIssueMeta(
@@ -998,7 +1369,14 @@ export class GitHubWorldTransport implements WorldPlatformTransport {
             user.id !== undefined && user.id !== null ? String(user.id) : authorLogin;
           const bodyText = typeof comment.body === "string" ? comment.body : "";
           const mentioned = detectGitHubMention(bodyText, this.selfSlug ?? undefined);
-          const scopeKey = `github/${this.botId}/repo/${owner}/${repo}/issue/${issueNumber}`;
+          const resourceKind: WorldGitHubResourceKind = meta.isPullRequest ? "pr" : "issue";
+          const scopeKey = buildGitHubScopeKey({
+            botId: this.botId,
+            owner,
+            repo,
+            resourceKind,
+            number: issueNumber,
+          });
 
           await this.opts.callbacks.onInbound({
             platform: "github",
@@ -1009,6 +1387,7 @@ export class GitHubWorldTransport implements WorldPlatformTransport {
               owner,
               repo,
               number: issueNumber,
+              resourceKind,
               isPullRequest: meta.isPullRequest,
               issueTitle: meta.title,
               commentId,
@@ -1073,7 +1452,14 @@ export class GitHubWorldTransport implements WorldPlatformTransport {
             const rawBody = typeof issue.body === "string" ? issue.body : "";
             const combinedBody = rawBody || title;
             const mentioned = detectGitHubMention(`${title}\n${rawBody}`, this.selfSlug ?? undefined);
-            const scopeKey = `github/${this.botId}/repo/${owner}/${repo}/issue/${num}`;
+            const resourceKind: WorldGitHubResourceKind = isPullRequest ? "pr" : "issue";
+            const scopeKey = buildGitHubScopeKey({
+              botId: this.botId,
+              owner,
+              repo,
+              resourceKind,
+              number: num,
+            });
 
             await this.opts.callbacks.onInbound({
               platform: "github",
@@ -1084,6 +1470,7 @@ export class GitHubWorldTransport implements WorldPlatformTransport {
                 owner,
                 repo,
                 number: num,
+                resourceKind,
                 isPullRequest,
                 issueTitle: title,
                 commentId: `issue_${issueId}`,
@@ -1103,6 +1490,304 @@ export class GitHubWorldTransport implements WorldPlatformTransport {
       }
     } catch {
       // Non-fatal: issues list endpoint failure should never break comment polling
+    }
+
+    // 3. Incremental PR Inline Code Review Comments poll with separate ETag
+    await this.pollPrReviewCommentsOnce(owner, repo, repoFullName, signal);
+
+    // 4. Incremental GitHub Discussions poll via GraphQL (gracefully skipped if unavailable)
+    await this.pollRepoDiscussionsOnce(owner, repo, repoFullName, signal);
+  }
+
+  private async pollPrReviewCommentsOnce(
+    owner: string,
+    repo: string,
+    repoFullName: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const headers: Record<string, string> = {};
+    const prevEtag = this.reviewCommentEtagByRepo.get(repoFullName);
+    if (prevEtag) {
+      headers["If-None-Match"] = prevEtag;
+    }
+    const url =
+      `${this.apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}` +
+      `/pulls/comments?sort=updated&direction=desc&per_page=30`;
+    try {
+      const res = await this.fetchWithAuth(url, { headers, signal });
+      if (res.status === 304 || !res.ok) return;
+      const nextEtag = res.headers.get("etag");
+      if (nextEtag) this.reviewCommentEtagByRepo.set(repoFullName, nextEtag);
+      const rawComments = (await res.json().catch(() => null)) as unknown;
+      if (!Array.isArray(rawComments)) return;
+
+      // Process oldest-first so chronological order is preserved
+      const ordered = [...rawComments].reverse();
+      for (const comment of ordered) {
+        if (this.stopped || signal.aborted) break;
+        if (!isRecord(comment) || comment.id === undefined || comment.id === null) continue;
+        const reviewCommentId = String(comment.id);
+        if (this.seenReviewCommentIds.has(reviewCommentId)) continue;
+        this.seenReviewCommentIds.add(reviewCommentId);
+        pruneSet(this.seenReviewCommentIds);
+
+        if (this.isBotOrSelfUser(comment.user)) continue;
+
+        const prNumber =
+          extractIssueNumberFromUrl(comment.pull_request_url) ??
+          extractIssueNumberFromUrl(comment.html_url);
+        if (!prNumber) continue;
+
+        const meta = await this.getOrFetchIssueMeta(owner, repo, prNumber, signal);
+        const user = isRecord(comment.user) ? comment.user : {};
+        const authorLogin = typeof user.login === "string" ? user.login : "unknown";
+        const authorId =
+          user.id !== undefined && user.id !== null ? String(user.id) : authorLogin;
+        const filePath = typeof comment.path === "string" ? comment.path : "";
+        const line =
+          typeof comment.line === "number"
+            ? comment.line
+            : typeof comment.original_line === "number"
+              ? comment.original_line
+              : undefined;
+        const rawDiffHunk = typeof comment.diff_hunk === "string" ? comment.diff_hunk : "";
+        const diffHunk =
+          rawDiffHunk.length > MAX_DIFF_HUNK_CHARS
+            ? `${rawDiffHunk.slice(0, MAX_DIFF_HUNK_CHARS)}…`
+            : rawDiffHunk;
+        const rawBody = typeof comment.body === "string" ? comment.body : "";
+        const formattedText = formatPrReviewCommentBody({
+          ...(filePath ? { path: filePath } : {}),
+          ...(line !== undefined ? { line } : {}),
+          ...(diffHunk ? { diffHunk } : {}),
+          body: rawBody,
+          prNumber,
+        });
+        const mentioned = detectGitHubMention(rawBody, this.selfSlug ?? undefined);
+        const scopeKey = buildGitHubScopeKey({
+          botId: this.botId,
+          owner,
+          repo,
+          resourceKind: "pr",
+          number: prNumber,
+        });
+
+        await this.opts.callbacks.onInbound({
+          platform: "github",
+          botId: this.botId,
+          scopeKey,
+          chatLabel: `${owner}/${repo}`,
+          frame: {
+            owner,
+            repo,
+            number: prNumber,
+            prNumber,
+            resourceKind: "pr",
+            isPullRequest: true,
+            isReviewComment: true,
+            issueTitle: meta.title,
+            commentId: `pr_review_comment:${reviewCommentId}`,
+            reviewCommentId,
+            path: filePath,
+            ...(line !== undefined ? { line } : {}),
+            ...(diffHunk ? { diffHunk } : {}),
+            authorLogin,
+            authorId,
+            body: formattedText,
+            text: formattedText,
+            rawBody,
+            mentioned,
+            url: typeof comment.html_url === "string" ? comment.html_url : "",
+            createdAt:
+              typeof comment.created_at === "string"
+                ? comment.created_at
+                : new Date().toISOString(),
+          },
+        });
+      }
+    } catch {
+      // Non-fatal: PR review comment failure must never interrupt Issue/PR polling
+    }
+  }
+
+  private async pollRepoDiscussionsOnce(
+    owner: string,
+    repo: string,
+    repoFullName: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (this.discussionsUnavailableByRepo.has(repoFullName)) return;
+    try {
+      const gql = await this.callGitHubGraphQL<{
+        repository?: {
+          hasDiscussionsEnabled?: boolean;
+          discussions?: {
+            nodes?: Array<Record<string, unknown>>;
+          };
+        };
+      }>(
+        `query PollRepoDiscussions($owner: String!, $repo: String!) {
+          repository(owner: $owner, name: $repo) {
+            hasDiscussionsEnabled
+            discussions(first: 15, orderBy: { field: UPDATED_AT, direction: DESC }) {
+              nodes {
+                id
+                number
+                title
+                body
+                url
+                createdAt
+                updatedAt
+                author {
+                  login
+                  __typename
+                }
+                comments(last: 20) {
+                  nodes {
+                    id
+                    body
+                    url
+                    createdAt
+                    author {
+                      login
+                      __typename
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }`,
+        { owner, repo },
+        signal,
+      );
+
+      if (!gql.ok) {
+        if (this.isDiscussionsUnavailableError(gql)) {
+          this.markDiscussionsUnavailable(
+            repoFullName,
+            `仓库 ${repoFullName} 的 Discussions 不可用或缺少 Discussions 权限（${gql.errorCode ?? gql.httpStatus}：${gql.errorMessage ?? "unavailable"}）`,
+          );
+        }
+        return;
+      }
+
+      const repoData = gql.data?.repository;
+      if (!repoData || repoData.hasDiscussionsEnabled === false) {
+        this.markDiscussionsUnavailable(
+          repoFullName,
+          `仓库 ${repoFullName} 未启用 GitHub Discussions，已自动跳过 Discussions 轮询。`,
+        );
+        return;
+      }
+
+      const discussions = Array.isArray(repoData.discussions?.nodes)
+        ? [...repoData.discussions!.nodes!].reverse()
+        : [];
+      for (const d of discussions) {
+        if (this.stopped || signal.aborted) break;
+        if (!isRecord(d)) continue;
+        const dId = typeof d.id === "string" ? d.id : "";
+        const num = parseIssueNumber(d.number);
+        if (!dId || !num) continue;
+        this.discussionNodeIdCache.set(`${owner}/${repo}#${num}`, dId);
+
+        const title = typeof d.title === "string" ? d.title : "";
+        const scopeKey = buildGitHubScopeKey({
+          botId: this.botId,
+          owner,
+          repo,
+          resourceKind: "discussion",
+          number: num,
+        });
+
+        if (!this.seenDiscussionIds.has(dId)) {
+          this.seenDiscussionIds.add(dId);
+          pruneSet(this.seenDiscussionIds);
+          if (!this.isBotOrSelfUser(d.author)) {
+            const author = isRecord(d.author) ? d.author : {};
+            const authorLogin = typeof author.login === "string" ? author.login : "unknown";
+            const rawBody = typeof d.body === "string" ? d.body : "";
+            const combinedBody = rawBody || title;
+            const mentioned = detectGitHubMention(`${title}\n${rawBody}`, this.selfSlug ?? undefined);
+            await this.opts.callbacks.onInbound({
+              platform: "github",
+              botId: this.botId,
+              scopeKey,
+              chatLabel: `${owner}/${repo}`,
+              frame: {
+                owner,
+                repo,
+                number: num,
+                discussionNumber: num,
+                discussionId: dId,
+                resourceKind: "discussion",
+                isPullRequest: false,
+                isDiscussion: true,
+                issueTitle: title,
+                title,
+                commentId: dId,
+                authorLogin,
+                authorId: authorLogin,
+                body: combinedBody,
+                text: combinedBody,
+                mentioned,
+                url: typeof d.url === "string" ? d.url : "",
+                createdAt:
+                  typeof d.createdAt === "string" ? d.createdAt : new Date().toISOString(),
+              },
+            });
+          }
+        }
+
+        const commentsObj = isRecord(d.comments) ? d.comments : null;
+        const cNodes = Array.isArray(commentsObj?.nodes) ? commentsObj!.nodes : [];
+        for (const c of cNodes) {
+          if (this.stopped || signal.aborted) break;
+          if (!isRecord(c) || typeof c.id !== "string" || !c.id) continue;
+          const cId = c.id;
+          if (this.seenDiscussionCommentIds.has(cId)) continue;
+          this.seenDiscussionCommentIds.add(cId);
+          pruneSet(this.seenDiscussionCommentIds);
+
+          if (this.isBotOrSelfUser(c.author)) continue;
+          const author = isRecord(c.author) ? c.author : {};
+          const authorLogin = typeof author.login === "string" ? author.login : "unknown";
+          const bodyText = typeof c.body === "string" ? c.body : "";
+          const mentioned = detectGitHubMention(bodyText, this.selfSlug ?? undefined);
+
+          await this.opts.callbacks.onInbound({
+            platform: "github",
+            botId: this.botId,
+            scopeKey,
+            chatLabel: `${owner}/${repo}`,
+            frame: {
+              owner,
+              repo,
+              number: num,
+              discussionNumber: num,
+              discussionId: dId,
+              discussionCommentId: cId,
+              resourceKind: "discussion",
+              isPullRequest: false,
+              isDiscussion: true,
+              issueTitle: title,
+              title,
+              commentId: cId,
+              authorLogin,
+              authorId: authorLogin,
+              body: bodyText,
+              text: bodyText,
+              mentioned,
+              url: typeof c.url === "string" ? c.url : "",
+              createdAt:
+                typeof c.createdAt === "string" ? c.createdAt : new Date().toISOString(),
+            },
+          });
+        }
+      }
+    } catch {
+      // Non-fatal: Discussions GraphQL failure must NEVER interrupt Issue/PR polling
     }
   }
 
@@ -1150,6 +1835,57 @@ export class GitHubWorldTransport implements WorldPlatformTransport {
     }
   }
 
+  private async resolveDiscussionNodeId(
+    owner: string,
+    repo: string,
+    discussionNumber: number,
+    metadata?: Record<string, unknown>,
+  ): Promise<{ ok: boolean; nodeId?: string; errorCode?: string; errorMessage?: string }> {
+    const metaId =
+      typeof metadata?.discussionId === "string" && metadata.discussionId.trim() !== ""
+        ? metadata.discussionId.trim()
+        : undefined;
+    if (metaId) return { ok: true, nodeId: metaId };
+
+    const cacheKey = `${owner}/${repo}#${discussionNumber}`;
+    const cached = this.discussionNodeIdCache.get(cacheKey);
+    if (cached) return { ok: true, nodeId: cached };
+
+    const gql = await this.callGitHubGraphQL<{
+      repository?: {
+        discussion?: { id?: string } | null;
+      } | null;
+    }>(
+      `query ResolveDiscussionNodeId($owner: String!, $repo: String!, $number: Int!) {
+        repository(owner: $owner, name: $repo) {
+          discussion(number: $number) {
+            id
+          }
+        }
+      }`,
+      { owner, repo, number: discussionNumber },
+    );
+
+    if (!gql.ok) {
+      return {
+        ok: false,
+        errorCode: gql.errorCode ?? `github_graphql_${gql.httpStatus}`,
+        errorMessage: gql.errorMessage ?? `HTTP ${gql.httpStatus}`,
+      };
+    }
+
+    const nodeId = gql.data?.repository?.discussion?.id;
+    if (typeof nodeId !== "string" || nodeId.trim() === "") {
+      return {
+        ok: false,
+        errorCode: "discussion_not_found",
+        errorMessage: `未找到仓库 ${owner}/${repo} 的 Discussion #${discussionNumber}。`,
+      };
+    }
+    this.discussionNodeIdCache.set(cacheKey, nodeId);
+    return { ok: true, nodeId };
+  }
+
   async sendMessage(req: WorldTransportOutboundRequest): Promise<WorldTransportOutboundResult> {
     const target = parseGitHubTarget({
       scopeKey: req.scopeKey,
@@ -1160,14 +1896,108 @@ export class GitHubWorldTransport implements WorldPlatformTransport {
       return {
         ok: false,
         errorCode: "invalid_github_target",
-        errorMessage: "无法解析 GitHub 仓库与 Issue/PR 编号，请提供 owner/repo 与 Issue 编号。",
+        errorMessage: "无法解析 GitHub 仓库与 Issue/PR/Discussion 编号，请提供 owner/repo 与编号。",
       };
     }
 
-    const { owner, repo, issueNumber } = target;
+    const { owner, repo, number: num, resourceKind } = target;
     try {
+      // 1. GitHub Discussion comment via GraphQL `addDiscussionComment`
+      if (resourceKind === "discussion") {
+        const resolved = await this.resolveDiscussionNodeId(owner, repo, num, req.metadata);
+        if (!resolved.ok || !resolved.nodeId) {
+          return {
+            ok: false,
+            errorCode: resolved.errorCode ?? "discussion_resolve_failed",
+            errorMessage: resolved.errorMessage ?? "无法解析 Discussion 节点 ID。",
+          };
+        }
+        const replyToId =
+          typeof req.metadata?.replyToId === "string" && req.metadata.replyToId.trim() !== ""
+            ? req.metadata.replyToId.trim()
+            : undefined;
+        const mutation = replyToId
+          ? `mutation AddDiscussionComment($discussionId: ID!, $body: String!, $replyToId: ID!) {
+              addDiscussionComment(input: { discussionId: $discussionId, body: $body, replyToId: $replyToId }) {
+                comment {
+                  id
+                  url
+                }
+              }
+            }`
+          : `mutation AddDiscussionComment($discussionId: ID!, $body: String!) {
+              addDiscussionComment(input: { discussionId: $discussionId, body: $body }) {
+                comment {
+                  id
+                  url
+                }
+              }
+            }`;
+        const gql = await this.callGitHubGraphQL<{
+          addDiscussionComment?: {
+            comment?: { id?: string; url?: string } | null;
+          } | null;
+        }>(mutation, {
+          discussionId: resolved.nodeId,
+          body: req.text,
+          ...(replyToId ? { replyToId } : {}),
+        });
+
+        if (!gql.ok) {
+          return {
+            ok: false,
+            errorCode: gql.errorCode ?? `github_discussion_send_${gql.httpStatus}`,
+            errorMessage: gql.errorMessage ?? `HTTP ${gql.httpStatus}`,
+          };
+        }
+        const remoteMessageId = gql.data?.addDiscussionComment?.comment?.id;
+        if (typeof remoteMessageId !== "string" || remoteMessageId.trim() === "") {
+          return {
+            ok: false,
+            errorCode: "github_discussion_send_empty",
+            errorMessage: "GitHub GraphQL 未返回新建 Discussion 评论 ID。",
+          };
+        }
+        this.seenDiscussionCommentIds.add(remoteMessageId);
+        pruneSet(this.seenDiscussionCommentIds);
+        return {
+          ok: true,
+          remoteMessageId,
+        };
+      }
+
+      // 2. PR Inline Code Review Comment reply
+      const reviewCommentReplyId = extractReviewCommentReplyId(req);
+      if (reviewCommentReplyId) {
+        const res = await this.fetchWithAuth(
+          `${this.apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${num}/comments/${encodeURIComponent(reviewCommentReplyId)}/replies`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ body: req.text }),
+          },
+        );
+        const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+        if (!res.ok || !body || body.id === undefined || body.id === null) {
+          const msg = typeof body?.message === "string" ? body.message : `HTTP ${res.status}`;
+          return {
+            ok: false,
+            errorCode: `github_review_reply_${res.status}`,
+            errorMessage: redactSecrets(msg, this.getSecrets()),
+          };
+        }
+        const remoteMessageId = String(body.id);
+        this.seenReviewCommentIds.add(remoteMessageId);
+        pruneSet(this.seenReviewCommentIds);
+        return {
+          ok: true,
+          remoteMessageId,
+        };
+      }
+
+      // 3. Regular Issue / PR comment
       const res = await this.fetchWithAuth(
-        `${this.apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${issueNumber}/comments`,
+        `${this.apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${num}/comments`,
         {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -1220,13 +2050,145 @@ export class GitHubWorldTransport implements WorldPlatformTransport {
         source: "none",
         messages: [],
         errorCode: "invalid_github_target",
-        notice: "无法解析 GitHub 仓库与 Issue/PR 编号，无法拉取远端讨论记录。",
+        notice: "无法解析 GitHub 仓库与 Issue/PR/Discussion 编号，无法拉取远端讨论记录。",
       };
     }
 
-    const { owner, repo, issueNumber } = target;
+    const { owner, repo, number: issueNumber, resourceKind } = target;
     const safeLimit = Math.max(1, Math.min(100, Math.floor(req.limit || 30)));
     try {
+      // Discussion history via GraphQL
+      if (resourceKind === "discussion") {
+        const gql = await this.callGitHubGraphQL<{
+          repository?: {
+            discussion?: {
+              id?: string;
+              number?: number;
+              title?: string;
+              body?: string;
+              createdAt?: string;
+              author?: Record<string, unknown>;
+              comments?: {
+                nodes?: Array<Record<string, unknown>>;
+              };
+            } | null;
+          } | null;
+        }>(
+          `query GetDiscussionHistory($owner: String!, $repo: String!, $number: Int!, $limit: Int!) {
+            repository(owner: $owner, name: $repo) {
+              discussion(number: $number) {
+                id
+                number
+                title
+                body
+                createdAt
+                author {
+                  login
+                  __typename
+                }
+                comments(last: $limit) {
+                  nodes {
+                    id
+                    body
+                    createdAt
+                    isAnswer
+                    author {
+                      login
+                      __typename
+                    }
+                  }
+                }
+              }
+            }
+          }`,
+          { owner, repo, number: issueNumber, limit: safeLimit },
+        );
+
+        if (!gql.ok) {
+          return {
+            ok: false,
+            supported: true,
+            source: "none",
+            messages: [],
+            errorCode: gql.errorCode ?? `github_discussion_history_${gql.httpStatus}`,
+            notice: `拉取 GitHub Discussion #${issueNumber} 历史失败：${gql.errorMessage ?? `HTTP ${gql.httpStatus}`}`,
+          };
+        }
+
+        const disc = gql.data?.repository?.discussion;
+        if (!disc) {
+          return {
+            ok: false,
+            supported: true,
+            source: "none",
+            messages: [],
+            errorCode: "discussion_not_found",
+            notice: `未找到仓库 ${owner}/${repo} 的 Discussion #${issueNumber}。`,
+          };
+        }
+        if (typeof disc.id === "string" && disc.id) {
+          this.discussionNodeIdCache.set(`${owner}/${repo}#${issueNumber}`, disc.id);
+        }
+
+        const mapped: WorldHistoryMessage[] = [];
+        let seqId = 1;
+        const title = typeof disc.title === "string" ? disc.title.trim() : "";
+        const rawBody = typeof disc.body === "string" ? disc.body.trim() : "";
+        const opBody = title && rawBody ? `${title}\n\n${rawBody}` : rawBody || title;
+        const opAuthor = isRecord(disc.author) ? disc.author : {};
+        const opLogin = typeof opAuthor.login === "string" ? opAuthor.login : "unknown";
+        const opTsMs =
+          typeof disc.createdAt === "string" && Number.isFinite(Date.parse(disc.createdAt))
+            ? Date.parse(disc.createdAt)
+            : Date.now();
+        if (opBody) {
+          mapped.push({
+            id: seqId++,
+            scopeKey: req.scopeKey,
+            eventId: typeof disc.id === "string" && disc.id ? disc.id : `discussion_${issueNumber}`,
+            platform: "github",
+            senderId: opLogin,
+            senderLabel: opLogin,
+            direction: this.isBotOrSelfUser(opAuthor) ? "outbound" : "inbound",
+            body: opBody,
+            createdAtMs: opTsMs,
+          });
+        }
+
+        const cNodes = Array.isArray(disc.comments?.nodes) ? disc.comments!.nodes! : [];
+        for (const item of cNodes) {
+          if (!isRecord(item)) continue;
+          const author = isRecord(item.author) ? item.author : {};
+          const login = typeof author.login === "string" ? author.login : "unknown";
+          const tsMs =
+            typeof item.createdAt === "string" && Number.isFinite(Date.parse(item.createdAt))
+              ? Date.parse(item.createdAt)
+              : Date.now();
+          const answerPrefix = item.isAnswer === true ? "[最佳答案] " : "";
+          mapped.push({
+            id: seqId++,
+            scopeKey: req.scopeKey,
+            eventId: typeof item.id === "string" && item.id ? item.id : `gh_disc_hist_${seqId}`,
+            platform: "github",
+            senderId: login,
+            senderLabel: login,
+            direction: this.isBotOrSelfUser(author) ? "outbound" : "inbound",
+            body: `${answerPrefix}${typeof item.body === "string" ? item.body : ""}`,
+            createdAtMs: tsMs,
+          });
+        }
+
+        mapped.sort((a, b) => a.createdAtMs - b.createdAtMs);
+        const trimmed = mapped.length > safeLimit ? mapped.slice(mapped.length - safeLimit) : mapped;
+        return {
+          ok: true,
+          supported: true,
+          source: "remote",
+          messages: trimmed,
+        };
+      }
+
+      // Issue / PR history via REST (include PR inline review comments for PR scopes!)
       const [issueRes, commentsRes] = await Promise.all([
         this.fetchWithAuth(
           `${this.apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${issueNumber}`,
@@ -1249,10 +2211,12 @@ export class GitHubWorldTransport implements WorldPlatformTransport {
 
       const mapped: WorldHistoryMessage[] = [];
       let seqId = 1;
+      let isPullRequest = resourceKind === "pr";
 
       if (issueRes.ok) {
         const issue = (await issueRes.json().catch(() => null)) as Record<string, unknown> | null;
         if (issue) {
+          if (issue.pull_request) isPullRequest = true;
           const title = typeof issue.title === "string" ? issue.title.trim() : "";
           const rawBody = typeof issue.body === "string" ? issue.body.trim() : "";
           const opBody = title && rawBody ? `${title}\n\n${rawBody}` : rawBody || title;
@@ -1308,6 +2272,61 @@ export class GitHubWorldTransport implements WorldPlatformTransport {
         }
       }
 
+      // Include PR inline review comments chronologically when this is a PR scope
+      if (isPullRequest) {
+        try {
+          const reviewRes = await this.fetchWithAuth(
+            `${this.apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${issueNumber}/comments?per_page=${safeLimit}`,
+          );
+          if (reviewRes.ok) {
+            const reviewComments = (await reviewRes.json().catch(() => null)) as unknown;
+            if (Array.isArray(reviewComments)) {
+              for (const item of reviewComments) {
+                if (!isRecord(item)) continue;
+                const user = isRecord(item.user) ? item.user : {};
+                const authorLogin = typeof user.login === "string" ? user.login : "unknown";
+                const authorId =
+                  user.id !== undefined && user.id !== null ? String(user.id) : authorLogin;
+                const tsMs =
+                  typeof item.created_at === "string" && Number.isFinite(Date.parse(item.created_at))
+                    ? Date.parse(item.created_at)
+                    : Date.now();
+                const filePath = typeof item.path === "string" ? item.path : "";
+                const line =
+                  typeof item.line === "number"
+                    ? item.line
+                    : typeof item.original_line === "number"
+                      ? item.original_line
+                      : undefined;
+                const rawBody = typeof item.body === "string" ? item.body : "";
+                const body = formatPrReviewCommentBody({
+                  ...(filePath ? { path: filePath } : {}),
+                  ...(line !== undefined ? { line } : {}),
+                  body: rawBody,
+                  prNumber: issueNumber,
+                });
+                mapped.push({
+                  id: seqId++,
+                  scopeKey: req.scopeKey,
+                  eventId:
+                    item.id !== undefined && item.id !== null
+                      ? `pr_review_comment:${String(item.id)}`
+                      : `gh_pr_rev_${seqId}`,
+                  platform: "github",
+                  senderId: authorId,
+                  senderLabel: authorLogin,
+                  direction: this.isBotOrSelfUser(user) ? "outbound" : "inbound",
+                  body,
+                  createdAtMs: tsMs,
+                });
+              }
+            }
+          }
+        } catch {
+          // Best-effort PR review comments merge
+        }
+      }
+
       mapped.sort((a, b) => a.createdAtMs - b.createdAtMs);
       const trimmed = mapped.length > safeLimit ? mapped.slice(mapped.length - safeLimit) : mapped;
 
@@ -1338,23 +2357,183 @@ export class GitHubWorldTransport implements WorldPlatformTransport {
     args?: Record<string, unknown>;
     eventId?: string;
   }): Promise<WorldTransportActionResult> {
-    const target = parseGitHubTarget({
-      scopeKey: req.scopeKey,
-      chatId: req.chatId,
-      threadId: req.threadId,
-      args: req.args,
-    });
-    if (!target) {
-      return {
-        ok: false,
-        action: req.action,
-        errorCode: "invalid_github_target",
-        errorMessage: "无法解析 GitHub 仓库与 Issue/PR 编号。",
-      };
-    }
-    const { owner, repo, issueNumber } = target;
-
     try {
+      // Actions that do NOT require an existing issue/PR number
+      if (req.action === "github.issue.create") {
+        const repoTarget = parseGitHubRepoTarget({
+          scopeKey: req.scopeKey,
+          chatId: req.chatId,
+          args: req.args,
+        });
+        if (!repoTarget) {
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: "invalid_github_target",
+            errorMessage: "无法解析 GitHub 目标仓库（请提供 owner/repo 或 repository 参数）。",
+          };
+        }
+        const title = typeof req.args?.title === "string" ? req.args.title.trim() : "";
+        if (!title) {
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: "invalid_args",
+            errorMessage: "创建 Issue 必须提供非空标题（title）。",
+          };
+        }
+        const payload: Record<string, unknown> = { title };
+        if (typeof req.args?.body === "string") payload.body = req.args.body;
+        if (Array.isArray(req.args?.labels)) {
+          payload.labels = req.args.labels.map((l) => String(l).trim()).filter(Boolean);
+        }
+        if (Array.isArray(req.args?.assignees)) {
+          payload.assignees = req.args.assignees.map((a) => String(a).trim()).filter(Boolean);
+        }
+
+        const { owner, repo } = repoTarget;
+        const res = await this.fetchWithAuth(
+          `${this.apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(payload),
+          },
+        );
+        const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+        if (!res.ok || !body) {
+          const msg = typeof body?.message === "string" ? body.message : `HTTP ${res.status}`;
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: `github_issue_create_${res.status}`,
+            errorMessage: redactSecrets(msg, this.getSecrets()),
+          };
+        }
+        const createdNumber = parseIssueNumber(body.number) ?? 0;
+        if (body.id !== undefined && body.id !== null) {
+          this.seenIssueIds.add(String(body.id));
+          pruneSet(this.seenIssueIds);
+        }
+        const createdTitle = typeof body.title === "string" ? body.title : title;
+        const url = typeof body.html_url === "string" ? body.html_url : "";
+        const state = typeof body.state === "string" ? body.state : "open";
+        const scopeKey = buildGitHubScopeKey({
+          botId: this.botId,
+          owner,
+          repo,
+          resourceKind: "issue",
+          number: createdNumber,
+        });
+        if (createdNumber > 0) {
+          this.issueMetaCache.set(`${owner}/${repo}#${createdNumber}`, {
+            title: createdTitle,
+            isPullRequest: false,
+            ...(url ? { htmlUrl: url } : {}),
+          });
+        }
+        return {
+          ok: true,
+          action: req.action,
+          result: {
+            owner,
+            repo,
+            number: createdNumber,
+            url,
+            title: createdTitle,
+            state,
+            scopeKey,
+          },
+        };
+      }
+
+      if (req.action === "github.discussion.answer") {
+        const rawCommentNodeId = String(
+          req.args?.commentNodeId ?? req.args?.commentId ?? req.args?.id ?? req.eventId ?? "",
+        ).trim();
+        if (!rawCommentNodeId) {
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: "invalid_args",
+            errorMessage: "请提供要标记为最佳答案的 Discussion 评论节点 ID（commentNodeId / commentId）。",
+          };
+        }
+        const gql = await this.callGitHubGraphQL<{
+          markDiscussionCommentAsAnswer?: {
+            discussion?: {
+              id?: string;
+              number?: number;
+              url?: string;
+              isAnswered?: boolean;
+            } | null;
+          } | null;
+        }>(
+          `mutation MarkDiscussionCommentAsAnswer($id: ID!) {
+            markDiscussionCommentAsAnswer(input: { id: $id }) {
+              discussion {
+                id
+                number
+                url
+                isAnswered
+              }
+            }
+          }`,
+          { id: rawCommentNodeId },
+        );
+        if (!gql.ok) {
+          const msg = gql.errorMessage ?? `HTTP ${gql.httpStatus}`;
+          const isPerm =
+            gql.httpStatus === 403 ||
+            (gql.errorCode ?? "").toUpperCase() === "FORBIDDEN" ||
+            /forbidden|permission|not authorized|resource not accessible/i.test(msg);
+          const isCategory =
+            /answerable|category|cannot be marked|not support answers/i.test(msg);
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: isPerm
+              ? "permission_denied"
+              : isCategory
+                ? "discussion_not_answerable"
+                : gql.errorCode ?? `github_discussion_answer_${gql.httpStatus}`,
+            errorMessage: isPerm
+              ? `无权限标记 Discussion 最佳答案：请确认 GitHub App 具备 Discussions: Read and write 权限。(${msg})`
+              : isCategory
+                ? `当前 Discussion 分类不支持标记最佳答案（仅 Q&A 类型分类支持）：${msg}`
+                : msg,
+          };
+        }
+        const disc = gql.data?.markDiscussionCommentAsAnswer?.discussion;
+        return {
+          ok: true,
+          action: req.action,
+          result: {
+            commentNodeId: rawCommentNodeId,
+            isAnswered: disc?.isAnswered ?? true,
+            ...(typeof disc?.number === "number" ? { number: disc.number } : {}),
+            ...(typeof disc?.url === "string" ? { url: disc.url } : {}),
+          },
+        };
+      }
+
+      // Actions requiring `{ owner, repo, number }`
+      const target = parseGitHubTarget({
+        scopeKey: req.scopeKey,
+        chatId: req.chatId,
+        threadId: req.threadId,
+        args: req.args,
+      });
+      if (!target) {
+        return {
+          ok: false,
+          action: req.action,
+          errorCode: "invalid_github_target",
+          errorMessage: "无法解析 GitHub 仓库与 Issue/PR 编号。",
+        };
+      }
+      const { owner, repo, issueNumber } = target;
+
       if (req.action === "github.issue.info") {
         const res = await this.fetchWithAuth(
           `${this.apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${issueNumber}`,
@@ -1407,7 +2586,76 @@ export class GitHubWorldTransport implements WorldPlatformTransport {
             author,
             commentsCount,
             htmlUrl,
-            scopeKey: `github/${this.botId}/repo/${owner}/${repo}/issue/${issueNumber}`,
+            scopeKey: buildGitHubScopeKey({
+              botId: this.botId,
+              owner,
+              repo,
+              resourceKind: isPullRequest ? "pr" : "issue",
+              number: issueNumber,
+            }),
+          },
+        };
+      }
+
+      if (req.action === "github.issue.state") {
+        const rawState = typeof req.args?.state === "string" ? req.args.state.trim().toLowerCase() : "";
+        if (rawState !== "open" && rawState !== "closed") {
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: "invalid_args",
+            errorMessage: 'state 参数必须为 "open" 或 "closed"。',
+          };
+        }
+        const rawReason = req.args?.state_reason ?? req.args?.stateReason;
+        let stateReason: string | undefined;
+        if (rawReason !== undefined && rawReason !== null && String(rawReason).trim() !== "") {
+          const normalizedReason = String(rawReason).trim().toLowerCase();
+          if (!VALID_ISSUE_STATE_REASONS.has(normalizedReason)) {
+            return {
+              ok: false,
+              action: req.action,
+              errorCode: "invalid_args",
+              errorMessage: 'state_reason 必须为 "completed"、"not_planned" 或 "reopened"。',
+            };
+          }
+          stateReason = normalizedReason;
+        }
+        const res = await this.fetchWithAuth(
+          `${this.apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${issueNumber}`,
+          {
+            method: "PATCH",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              state: rawState,
+              ...(stateReason ? { state_reason: stateReason } : {}),
+            }),
+          },
+        );
+        const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+        if (!res.ok || !body) {
+          const msg = typeof body?.message === "string" ? body.message : `HTTP ${res.status}`;
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: `github_issue_state_${res.status}`,
+            errorMessage: redactSecrets(msg, this.getSecrets()),
+          };
+        }
+        return {
+          ok: true,
+          action: req.action,
+          result: {
+            owner,
+            repo,
+            number: issueNumber,
+            state: typeof body.state === "string" ? body.state : rawState,
+            ...(typeof body.state_reason === "string"
+              ? { stateReason: body.state_reason }
+              : stateReason
+                ? { stateReason }
+                : {}),
+            htmlUrl: typeof body.html_url === "string" ? body.html_url : "",
           },
         };
       }
@@ -1454,17 +2702,538 @@ export class GitHubWorldTransport implements WorldPlatformTransport {
         };
       }
 
+      if (req.action === "github.label.remove") {
+        const labelsToRemove = Array.isArray(req.args?.labels)
+          ? req.args.labels.map((l) => String(l).trim()).filter(Boolean)
+          : typeof req.args?.label === "string" && req.args.label.trim()
+            ? [req.args.label.trim()]
+            : [];
+        if (labelsToRemove.length === 0) {
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: "invalid_args",
+            errorMessage: "请提供要移除的标签名称（label 或 labels）。",
+          };
+        }
+        const removed: string[] = [];
+        const notFound: string[] = [];
+        let remainingLabels: string[] | undefined;
+
+        for (const labelName of labelsToRemove) {
+          const res = await this.fetchWithAuth(
+            `${this.apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${issueNumber}/labels/${encodeURIComponent(labelName)}`,
+            { method: "DELETE" },
+          );
+          if (res.status === 404) {
+            notFound.push(labelName);
+            continue;
+          }
+          const body = (await res.json().catch(() => null)) as unknown;
+          if (!res.ok) {
+            const msg =
+              isRecord(body) && typeof body.message === "string" ? body.message : `HTTP ${res.status}`;
+            return {
+              ok: false,
+              action: req.action,
+              errorCode: `github_label_remove_${res.status}`,
+              errorMessage: redactSecrets(msg, this.getSecrets()),
+            };
+          }
+          removed.push(labelName);
+          if (Array.isArray(body)) {
+            remainingLabels = body
+              .map((l) => (isRecord(l) && typeof l.name === "string" ? l.name : typeof l === "string" ? l : ""))
+              .filter(Boolean);
+          }
+        }
+        return {
+          ok: true,
+          action: req.action,
+          result: {
+            owner,
+            repo,
+            number: issueNumber,
+            removed,
+            notFound,
+            ...(remainingLabels !== undefined ? { labels: remainingLabels } : {}),
+          },
+        };
+      }
+
+      if (req.action === "github.assignees.set") {
+        let assignees: string[];
+        if (Array.isArray(req.args?.assignees)) {
+          assignees = req.args.assignees.map((a) => String(a).trim()).filter(Boolean);
+        } else if (typeof req.args?.assignee === "string") {
+          const single = req.args.assignee.trim();
+          assignees = single ? [single] : [];
+        } else {
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: "invalid_args",
+            errorMessage: "请提供 assignees 数组（传空数组 [] 可清空负责人）。",
+          };
+        }
+        const res = await this.fetchWithAuth(
+          `${this.apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${issueNumber}`,
+          {
+            method: "PATCH",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ assignees }),
+          },
+        );
+        const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+        if (!res.ok || !body) {
+          const msg = typeof body?.message === "string" ? body.message : `HTTP ${res.status}`;
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: `github_assignees_set_${res.status}`,
+            errorMessage: redactSecrets(msg, this.getSecrets()),
+          };
+        }
+        const returnedAssignees = Array.isArray(body.assignees)
+          ? body.assignees
+              .map((a) => (isRecord(a) && typeof a.login === "string" ? a.login : typeof a === "string" ? a : ""))
+              .filter(Boolean)
+          : assignees;
+        return {
+          ok: true,
+          action: req.action,
+          result: {
+            owner,
+            repo,
+            number: issueNumber,
+            assignees: returnedAssignees,
+          },
+        };
+      }
+
+      if (req.action === "github.pr.files") {
+        const res = await this.fetchWithAuth(
+          `${this.apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${issueNumber}/files?per_page=100`,
+        );
+        const body = (await res.json().catch(() => null)) as unknown;
+        if (!res.ok || !Array.isArray(body)) {
+          const msg =
+            isRecord(body) && typeof body.message === "string" ? body.message : `HTTP ${res.status}`;
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: `github_pr_files_${res.status}`,
+            errorMessage: redactSecrets(msg, this.getSecrets()),
+          };
+        }
+        let totalAdditions = 0;
+        let totalDeletions = 0;
+        let remainingPatchBudget = MAX_PR_TOTAL_PATCH_CHARS;
+        let truncated = false;
+        const files: Array<{
+          filename: string;
+          status: string;
+          additions: number;
+          deletions: number;
+          changes: number;
+          patch?: string;
+        }> = [];
+
+        for (const item of body) {
+          if (!isRecord(item)) continue;
+          const additions = typeof item.additions === "number" ? item.additions : 0;
+          const deletions = typeof item.deletions === "number" ? item.deletions : 0;
+          const changes = typeof item.changes === "number" ? item.changes : additions + deletions;
+          totalAdditions += additions;
+          totalDeletions += deletions;
+
+          let patch: string | undefined;
+          if (typeof item.patch === "string") {
+            let p = item.patch;
+            if (p.length > MAX_PR_FILE_PATCH_CHARS) {
+              p = `${p.slice(0, MAX_PR_FILE_PATCH_CHARS)}\n... [truncated]`;
+              truncated = true;
+            }
+            if (remainingPatchBudget <= 0) {
+              p = "[truncated: total patch size limit reached]";
+              truncated = true;
+            } else if (p.length > remainingPatchBudget) {
+              p = `${p.slice(0, remainingPatchBudget)}\n... [truncated]`;
+              remainingPatchBudget = 0;
+              truncated = true;
+            } else {
+              remainingPatchBudget -= p.length;
+            }
+            patch = p;
+          }
+
+          files.push({
+            filename: typeof item.filename === "string" ? item.filename : "",
+            status: typeof item.status === "string" ? item.status : "modified",
+            additions,
+            deletions,
+            changes,
+            ...(patch !== undefined ? { patch } : {}),
+          });
+        }
+
+        return {
+          ok: true,
+          action: req.action,
+          result: {
+            owner,
+            repo,
+            number: issueNumber,
+            fileCount: files.length,
+            totalAdditions,
+            totalDeletions,
+            truncated,
+            files,
+          },
+        };
+      }
+
+      if (req.action === "github.pr.checks") {
+        const prRes = await this.fetchWithAuth(
+          `${this.apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${issueNumber}`,
+        );
+        const prBody = (await prRes.json().catch(() => null)) as Record<string, unknown> | null;
+        if (!prRes.ok || !prBody) {
+          const msg = typeof prBody?.message === "string" ? prBody.message : `HTTP ${prRes.status}`;
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: `github_pr_checks_${prRes.status}`,
+            errorMessage: redactSecrets(msg, this.getSecrets()),
+          };
+        }
+        const head = isRecord(prBody.head) ? prBody.head : null;
+        const sha = typeof head?.sha === "string" ? head.sha.trim() : "";
+        if (!sha) {
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: "github_pr_checks_no_sha",
+            errorMessage: `无法获取 PR #${issueNumber} 的 head commit SHA。`,
+          };
+        }
+
+        const [checkRunsRes, statusRes] = await Promise.all([
+          this.fetchWithAuth(
+            `${this.apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits/${encodeURIComponent(sha)}/check-runs?per_page=50`,
+          ),
+          this.fetchWithAuth(
+            `${this.apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits/${encodeURIComponent(sha)}/status`,
+          ),
+        ]);
+
+        const checkRunsBody = checkRunsRes.ok
+          ? ((await checkRunsRes.json().catch(() => null)) as Record<string, unknown> | null)
+          : null;
+        const statusBody = statusRes.ok
+          ? ((await statusRes.json().catch(() => null)) as Record<string, unknown> | null)
+          : null;
+
+        if (!checkRunsRes.ok && !statusRes.ok) {
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: `github_pr_checks_${checkRunsRes.status}`,
+            errorMessage: `获取 PR #${issueNumber} 检查状态失败（HTTP ${checkRunsRes.status}）。`,
+          };
+        }
+
+        let passed = 0;
+        let failed = 0;
+        let pending = 0;
+
+        const rawRuns = Array.isArray(checkRunsBody?.check_runs) ? checkRunsBody!.check_runs : [];
+        const checkRuns = rawRuns
+          .filter((r): r is Record<string, unknown> => isRecord(r))
+          .map((r) => {
+            const status = typeof r.status === "string" ? r.status : "queued";
+            const conclusion = typeof r.conclusion === "string" ? r.conclusion : null;
+            if (status !== "completed") {
+              pending++;
+            } else if (
+              conclusion === "success" ||
+              conclusion === "neutral" ||
+              conclusion === "skipped"
+            ) {
+              passed++;
+            } else {
+              failed++;
+            }
+            return {
+              name: typeof r.name === "string" ? r.name : "",
+              status,
+              conclusion,
+              htmlUrl: typeof r.html_url === "string" ? r.html_url : "",
+            };
+          });
+
+        const rawStatuses = Array.isArray(statusBody?.statuses) ? statusBody!.statuses : [];
+        const statuses = rawStatuses
+          .filter((s): s is Record<string, unknown> => isRecord(s))
+          .map((s) => {
+            const state = typeof s.state === "string" ? s.state : "pending";
+            if (state === "success") passed++;
+            else if (state === "pending") pending++;
+            else failed++;
+            return {
+              context: typeof s.context === "string" ? s.context : "",
+              state,
+              description: typeof s.description === "string" ? s.description : "",
+              targetUrl: typeof s.target_url === "string" ? s.target_url : "",
+            };
+          });
+
+        const totalChecks = checkRuns.length + statuses.length;
+        const state =
+          failed > 0
+            ? "failure"
+            : pending > 0
+              ? "pending"
+              : passed > 0
+                ? "success"
+                : typeof statusBody?.state === "string"
+                  ? statusBody.state
+                  : "pending";
+
+        return {
+          ok: true,
+          action: req.action,
+          result: {
+            owner,
+            repo,
+            number: issueNumber,
+            sha,
+            state,
+            totalChecks,
+            passed,
+            failed,
+            pending,
+            checkRuns,
+            statuses,
+          },
+        };
+      }
+
+      if (req.action === "github.pr.review") {
+        const rawEvent = typeof req.args?.event === "string" ? req.args.event.trim().toUpperCase() : "";
+        if (!VALID_PR_REVIEW_EVENTS.has(rawEvent)) {
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: "invalid_review_event",
+            errorMessage: 'PR 评审 event 必须严格为 "COMMENT"、"APPROVE" 或 "REQUEST_CHANGES"。',
+          };
+        }
+        const reviewBody = typeof req.args?.body === "string" ? req.args.body : "";
+        const commitId =
+          typeof req.args?.commit_id === "string" && req.args.commit_id.trim()
+            ? req.args.commit_id.trim()
+            : typeof req.args?.commitId === "string" && req.args.commitId.trim()
+              ? req.args.commitId.trim()
+              : undefined;
+        const comments = Array.isArray(req.args?.comments)
+          ? req.args.comments.filter((c): c is Record<string, unknown> => isRecord(c))
+          : undefined;
+
+        const payload: Record<string, unknown> = {
+          event: rawEvent,
+          body: reviewBody,
+          ...(commitId ? { commit_id: commitId } : {}),
+          ...(comments && comments.length > 0 ? { comments } : {}),
+        };
+        const res = await this.fetchWithAuth(
+          `${this.apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${issueNumber}/reviews`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(payload),
+          },
+        );
+        const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+        if (!res.ok || !body) {
+          const msg = typeof body?.message === "string" ? body.message : `HTTP ${res.status}`;
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: `github_pr_review_${res.status}`,
+            errorMessage: redactSecrets(msg, this.getSecrets()),
+          };
+        }
+        return {
+          ok: true,
+          action: req.action,
+          result: {
+            owner,
+            repo,
+            number: issueNumber,
+            reviewId: body.id !== undefined && body.id !== null ? String(body.id) : "",
+            event: rawEvent,
+            state: typeof body.state === "string" ? body.state : rawEvent,
+            htmlUrl: typeof body.html_url === "string" ? body.html_url : "",
+          },
+        };
+      }
+
+      if (req.action === "github.pr.reviewers.request") {
+        const reviewers = Array.isArray(req.args?.reviewers)
+          ? req.args.reviewers.map((r) => String(r).trim()).filter(Boolean)
+          : typeof req.args?.reviewer === "string" && req.args.reviewer.trim()
+            ? [req.args.reviewer.trim()]
+            : [];
+        const rawTeamReviewers = req.args?.team_reviewers ?? req.args?.teamReviewers;
+        const teamReviewers = Array.isArray(rawTeamReviewers)
+          ? rawTeamReviewers.map((t) => String(t).trim()).filter(Boolean)
+          : [];
+        if (reviewers.length === 0 && teamReviewers.length === 0) {
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: "invalid_args",
+            errorMessage: "请至少提供一名 reviewer（reviewers）或团队审查人（team_reviewers）。",
+          };
+        }
+        const payload: Record<string, unknown> = {
+          reviewers,
+          ...(teamReviewers.length > 0 ? { team_reviewers: teamReviewers } : {}),
+        };
+        const res = await this.fetchWithAuth(
+          `${this.apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${issueNumber}/requested_reviewers`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(payload),
+          },
+        );
+        const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+        if (!res.ok) {
+          const msg = typeof body?.message === "string" ? body.message : `HTTP ${res.status}`;
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: `github_pr_reviewers_${res.status}`,
+            errorMessage: redactSecrets(msg, this.getSecrets()),
+          };
+        }
+        const requestedReviewers = Array.isArray(body?.requested_reviewers)
+          ? body.requested_reviewers
+              .map((u) => (isRecord(u) && typeof u.login === "string" ? u.login : ""))
+              .filter(Boolean)
+          : reviewers;
+        return {
+          ok: true,
+          action: req.action,
+          result: {
+            owner,
+            repo,
+            number: issueNumber,
+            reviewers: requestedReviewers,
+            teamReviewers,
+          },
+        };
+      }
+
+      if (req.action === "github.pr.merge") {
+        const rawMethod = req.args?.merge_method ?? req.args?.mergeMethod ?? "squash";
+        const mergeMethod = String(rawMethod).trim().toLowerCase();
+        if (!VALID_PR_MERGE_METHODS.has(mergeMethod)) {
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: "invalid_args",
+            errorMessage: 'merge_method 必须为 "merge"、"squash" 或 "rebase"。',
+          };
+        }
+        const commitTitle =
+          typeof req.args?.commit_title === "string"
+            ? req.args.commit_title
+            : typeof req.args?.commitTitle === "string"
+              ? req.args.commitTitle
+              : undefined;
+        const commitMessage =
+          typeof req.args?.commit_message === "string"
+            ? req.args.commit_message
+            : typeof req.args?.commitMessage === "string"
+              ? req.args.commitMessage
+              : undefined;
+        const sha = typeof req.args?.sha === "string" && req.args.sha.trim() ? req.args.sha.trim() : undefined;
+
+        const payload: Record<string, unknown> = {
+          merge_method: mergeMethod,
+          ...(commitTitle !== undefined ? { commit_title: commitTitle } : {}),
+          ...(commitMessage !== undefined ? { commit_message: commitMessage } : {}),
+          ...(sha !== undefined ? { sha } : {}),
+        };
+        const res = await this.fetchWithAuth(
+          `${this.apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${issueNumber}/merge`,
+          {
+            method: "PUT",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(payload),
+          },
+        );
+        const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+        if (!res.ok) {
+          const msg = redactSecrets(
+            typeof body?.message === "string" ? body.message : `HTTP ${res.status}`,
+            this.getSecrets(),
+          );
+          if (res.status === 403) {
+            return {
+              ok: false,
+              action: req.action,
+              errorCode: "permission_denied",
+              errorMessage: `无权限合并 PR #${issueNumber}（HTTP 403）：请确认 GitHub App 已开通 Contents: Read and write 与 Pull requests: Read and write 权限，且分支保护规则允许合并。(${msg})`,
+            };
+          }
+          if (res.status === 405 || res.status === 409) {
+            return {
+              ok: false,
+              action: req.action,
+              errorCode: "merge_conflict",
+              errorMessage: `PR #${issueNumber} 当前无法合并（HTTP ${res.status}）：可能存在分支冲突、不可合并状态或 head SHA 不匹配。(${msg})`,
+            };
+          }
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: `github_pr_merge_${res.status}`,
+            errorMessage: msg,
+          };
+        }
+        return {
+          ok: true,
+          action: req.action,
+          result: {
+            owner,
+            repo,
+            number: issueNumber,
+            merged: body?.merged === true,
+            sha: typeof body?.sha === "string" ? body.sha : "",
+            message: typeof body?.message === "string" ? body.message : "Pull Request successfully merged",
+            mergeMethod,
+          },
+        };
+      }
+
       if (req.action === "reaction.add") {
         const rawReaction = String(
           req.args?.content ?? req.args?.reaction ?? req.args?.emoji ?? "👍",
         );
         const content = normalizeGitHubReaction(rawReaction);
         const rawCommentId = String(req.args?.commentId ?? req.eventId ?? "").trim();
-        const isCommentTarget = rawCommentId !== "" && /^\d+$/.test(rawCommentId);
+        const isPrReviewComment = /^pr_review_comment:(\d+)$/i.exec(rawCommentId);
+        const isCommentTarget = !isPrReviewComment && rawCommentId !== "" && /^\d+$/.test(rawCommentId);
 
-        const endpoint = isCommentTarget
-          ? `${this.apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/comments/${encodeURIComponent(rawCommentId)}/reactions`
-          : `${this.apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${issueNumber}/reactions`;
+        const endpoint = isPrReviewComment
+          ? `${this.apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/comments/${encodeURIComponent(isPrReviewComment[1]!)}/reactions`
+          : isCommentTarget
+            ? `${this.apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/comments/${encodeURIComponent(rawCommentId)}/reactions`
+            : `${this.apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${issueNumber}/reactions`;
 
         const res = await this.fetchWithAuth(endpoint, {
           method: "POST",
@@ -1488,7 +3257,11 @@ export class GitHubWorldTransport implements WorldPlatformTransport {
             owner,
             repo,
             number: issueNumber,
-            ...(isCommentTarget ? { commentId: rawCommentId } : {}),
+            ...(isPrReviewComment
+              ? { reviewCommentId: isPrReviewComment[1]! }
+              : isCommentTarget
+                ? { commentId: rawCommentId }
+                : {}),
             content,
           },
         };
