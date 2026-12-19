@@ -401,6 +401,15 @@ export interface WorldScopeCapabilities {
 
 export type WorldSenderTrustTier = "local_desktop" | "trusted_controller" | "untrusted_member";
 
+export type WorldMemberToolPolicy = "chat_only" | "workspace_readonly" | "inherit";
+
+export function normalizeWorldMemberToolPolicy(raw: unknown): WorldMemberToolPolicy {
+  if (raw === "workspace_readonly" || raw === "inherit" || raw === "chat_only") {
+    return raw;
+  }
+  return "chat_only";
+}
+
 export interface WorldTrustedControllerRecord {
   senderId: string;
   label?: string;
@@ -499,6 +508,8 @@ export interface WorldBotInfo {
   controllers?: WorldTrustedControllerRecord[];
   /** Recently observed real speakers for this bot (sanitized, zero secrets) for one-click trust grant. */
   recentSpeakers?: WorldRecentSpeakerRecord[];
+  /** Security policy for local Penguin tools when triggered by untrusted group members (default "chat_only"). */
+  memberToolPolicy?: WorldMemberToolPolicy;
 }
 
 export interface WorldScopePlatformPermissions {
@@ -644,8 +655,17 @@ export interface WorldOutboxReceipt {
   deliveredAt: string;
   viaWorldRuntime: boolean;
   transportDelivered?: boolean;
+  transportError?: string;
   remoteMessageId?: string;
   attachments?: WorldHistoryAttachment[];
+}
+
+export interface WorldApprovalDeliveryResult {
+  scopeKey: string;
+  chatLabel: string;
+  delivered: boolean;
+  reason?: string;
+  receiptId?: string;
 }
 
 export interface WorldApprovalEffect {
@@ -655,6 +675,8 @@ export interface WorldApprovalEffect {
   newSessionId?: string;
   updatedBindings?: string[];
   receiptId?: string;
+  /** Honest per-group notification outcome (e.g. when one group lacks QQ proactive-message permission). */
+  deliveryResults?: WorldApprovalDeliveryResult[];
 }
 
 export interface WorldResolveApprovalResponse {

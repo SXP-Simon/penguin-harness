@@ -50,10 +50,12 @@ import {
 } from "./world-transports/index.js";
 import {
   normalizeWorldControllers,
+  normalizeWorldMemberToolPolicy,
   type WorldAccountRecord,
   type WorldAccountTestRequest,
   type WorldActivityEntry,
   type WorldActivityKind,
+  type WorldApprovalDeliveryResult,
   type WorldApprovalEffect,
   type WorldApprovalRecord,
   type WorldBackMode,
@@ -64,6 +66,7 @@ import {
   type WorldDeliveryState,
   type WorldDiagnosticResult,
   type WorldDiagnosticStage,
+  type WorldMemberToolPolicy,
   type WorldRecentSpeakerRecord,
   type WorldSenderTrustTier,
   type WorldSessionTriggerOrigin,
@@ -1642,6 +1645,80 @@ export class WorldLiveController {
     const id = senderId?.trim();
     if (!id) return false;
     return this.listBotControllers(platform, botId).some((c) => c.senderId === id);
+  }
+
+  /** Returns the persisted local-tool security policy for untrusted group members (defaults to `"chat_only"`). */
+  getMemberToolPolicy(platform?: WorldPlatform, botId?: string): WorldMemberToolPolicy {
+    if (!platform || !botId) return "chat_only";
+    const acc = this.deps.worldState
+      .listAccounts()
+      .find((a) => a.platform === platform && a.botId === botId);
+    return normalizeWorldMemberToolPolicy(acc?.config?.memberToolPolicy);
+  }
+
+  /** Updates the persisted local-tool security policy for untrusted members on an account. */
+  setAccountMemberToolPolicy(
+    accountName: string,
+    policy: WorldMemberToolPolicy,
+  ): { account: WorldAccountRecord; memberToolPolicy: WorldMemberToolPolicy } {
+    const account = this.deps.worldState.findAccount(accountName);
+    if (!account) {
+      throw new WorldControllerError(404, "world_account_not_found", `未找到机器人账号「${accountName}」。`);
+    }
+    const normalized = normalizeWorldMemberToolPolicy(policy);
+    const updated = this.deps.worldState.upsertAccount({
+      name: account.name,
+      platform: account.platform,
+      botId: account.botId,
+      botLabel: account.botLabel,
+      agentId: account.agentId,
+      autoSession: account.autoSession,
+      defaultOn: account.defaultOn,
+      defaultBack: account.defaultBack,
+      retainHistory: account.retainHistory,
+      enabled: account.enabled,
+      config: {
+        ...account.config,
+        memberToolPolicy: normalized,
+      },
+    });
+    const labelMap: Record<WorldMemberToolPolicy, string> = {
+      chat_only: "纯聊天最安全（禁止本机文件与终端）",
+      workspace_readonly: "仅允许只读查资料（禁止写入与终端）",
+      inherit: "跟随电脑端权限",
+    };
+    this.recordActivity({
+      kind: "approval",
+      status: normalized === "inherit" ? "warning" : "ok",
+      platform: account.platform,
+      chatLabel: account.botLabel,
+      summary: `已更新普通群友电脑权限档位：「${labelMap[normalized]}」（${account.botLabel}）`,
+    });
+    return { account: updated, memberToolPolicy: normalized };
+  }
+
+  /** Records a sanitized audit log entry whenever the World HostToolGuard blocks an untrusted tool call. */
+  recordToolGuardBlock(input: {
+    platform?: WorldPlatform;
+    scopeKey?: string;
+    chatLabel?: string;
+    sessionId?: string;
+    toolName: string;
+    policy: WorldMemberToolPolicy;
+    senderLabel?: string;
+    senderId?: string;
+  }): void {
+    const who = input.senderLabel || input.senderId || "未授权群成员";
+    this.recordActivity({
+      kind: "approval",
+      status: "warning",
+      ...(input.platform ? { platform: input.platform } : {}),
+      ...(input.scopeKey ? { scopeKey: input.scopeKey } : {}),
+      ...(input.chatLabel ? { chatLabel: input.chatLabel } : {}),
+      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      summary: `安全沙箱拦截普通群友调用本机工具「${input.toolName}」（${who}）`,
+      detail: `当前群友安全档位为 ${input.policy}，已阻止执行以防提示词注入。`,
+    });
   }
 
   /**
@@ -4295,13 +4372,31 @@ export class WorldLiveController {
         markdown: anchor.markdown,
         lease: null,
       });
+      const deliveredOk = receipt.transportDelivered !== false;
+      const failReason = !deliveredOk
+        ? /主动消息|主动在群聊内发言|proactive/i.test(receipt.transportError ?? "")
+          ? "该群未开启 QQ 群主动发言开关，未发送进群通知（新会话已生效，不影响在群里 @ 机器人正常聊天）"
+          : (receipt.transportError ?? "群通知未能实时送达（新会话已生效）")
+        : undefined;
+      const deliveryResults: WorldApprovalDeliveryResult[] = [
+        {
+          scopeKey: anchor.scopeKey,
+          chatLabel: anchor.chatLabel,
+          delivered: deliveredOk,
+          ...(failReason ? { reason: failReason } : {}),
+          receiptId: receipt.id,
+        },
+      ];
       return {
         applied: true,
         kind: "group_reopen",
-        summary: "已批准并自动切换至新会话（原会话已保留）。",
+        summary: deliveredOk
+          ? "已批准并自动切换至新会话（原会话已保留）。"
+          : `已批准并切换至新会话（原会话已保留）；但「${anchor.chatLabel}」${failReason}。`,
         newSessionId: created.sessionId,
         updatedBindings,
         receiptId: receipt.id,
+        deliveryResults,
       };
     }
 
@@ -4348,6 +4443,7 @@ export class WorldLiveController {
       this.sync();
 
       let lastReceiptId: string | undefined;
+      const deliveryResults: WorldApprovalDeliveryResult[] = [];
       for (const b of combined.values()) {
         const parsed = parseScopeKey(b.scopeKey, b.platform, b.botId, b.chatKind);
         const r = await this.deliverOutbound({
@@ -4359,24 +4455,52 @@ export class WorldLiveController {
           lease: null,
         });
         lastReceiptId = r.id;
+        const ok = r.transportDelivered !== false;
+        const failReason = !ok
+          ? /主动消息|主动在群聊内发言|proactive/i.test(r.transportError ?? "")
+            ? "未开启 QQ 群主动发言开关，未发送进群通知（共享已生效，不影响在群里 @ 机器人正常聊天）"
+            : (r.transportError ?? "未能实时送达进群通知（共享已生效）")
+          : undefined;
+        deliveryResults.push({
+          scopeKey: b.scopeKey,
+          chatLabel: b.chatLabel,
+          delivered: ok,
+          ...(failReason ? { reason: failReason } : {}),
+          receiptId: r.id,
+        });
       }
+      const deliveredNames = deliveryResults.filter((d) => d.delivered).map((d) => `「${d.chatLabel}」`);
+      const failedItems = deliveryResults.filter((d) => !d.delivered);
+      const summaryText =
+        failedItems.length === 0
+          ? "已批准并创建全新共享会话，相关群挂载已同步切换（未触碰任何私聊）。"
+          : `跨群共享已生效（未触碰任何私聊）：${
+              deliveredNames.length > 0 ? `已通知${deliveredNames.join("、")}；` : ""
+            }${failedItems
+              .map((f) => `「${f.chatLabel}」${f.reason ?? "未发送进群通知"}`)
+              .join("；")}。`;
+
       this.recordActivity({
         kind: "isolation",
-        status: "ok",
+        status: failedItems.length > 0 ? "warning" : "ok",
         platform: anchor.platform,
         scopeKey: anchor.scopeKey,
         chatLabel: `${srcLabel} ↔ ${tgtLabel}`,
         sessionId: created.sessionId,
         summary: `已启用跨群共享上下文：「${srcLabel}」↔「${tgtLabel}」`,
-        detail: `共享会话 ${created.sessionId}（绝不触碰任何私聊）`,
+        detail:
+          failedItems.length > 0
+            ? `${summaryText}（共享会话 ${created.sessionId}）`
+            : `共享会话 ${created.sessionId}（绝不触碰任何私聊）`,
       });
       return {
         applied: true,
         kind: "cross_group_share",
-        summary: "已批准并创建全新共享会话，相关群挂载已同步切换（未触碰任何私聊）。",
+        summary: summaryText,
         newSessionId: created.sessionId,
         updatedBindings,
         ...(lastReceiptId ? { receiptId: lastReceiptId } : {}),
+        deliveryResults,
       };
     }
 
@@ -6018,6 +6142,7 @@ export class WorldLiveController {
     const id = `out_${randomUUID().slice(0, 12)}`;
     let viaWorldRuntime = false;
     let transportDelivered: boolean | undefined;
+    let transportError: string | undefined;
     let remoteMessageId: string | undefined;
     let uploadedAttachments: WorldHistoryAttachment[] | undefined;
 
@@ -6042,6 +6167,7 @@ export class WorldLiveController {
       }
       if (!sendRes.ok) {
         transportDelivered = false;
+        transportError = sendRes.errorMessage || sendRes.errorCode || "send_failed";
         this.recordActivity({
           kind: "delivery",
           status: "error",
@@ -6136,6 +6262,7 @@ export class WorldLiveController {
       deliveredAt: new Date(nowMs).toISOString(),
       viaWorldRuntime,
       ...(transportDelivered !== undefined ? { transportDelivered } : {}),
+      ...(transportError ? { transportError } : {}),
       ...(remoteMessageId ? { remoteMessageId } : {}),
       ...(uploadedAttachments ? { attachments: uploadedAttachments } : {}),
     };

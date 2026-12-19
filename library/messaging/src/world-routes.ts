@@ -37,6 +37,7 @@ import {
 } from "./world-capabilities.js";
 import {
   normalizeWorldControllers,
+  normalizeWorldMemberToolPolicy,
   type WorldAccountTestRequest,
   type WorldApprovalKind,
   type WorldApprovalStatus,
@@ -50,6 +51,7 @@ import {
   type WorldEmitMode,
   type WorldExplainPreset,
   type WorldExplainRequest,
+  type WorldMemberToolPolicy,
   type WorldMessagePart,
   type WorldOnMode,
   type WorldOverviewResponse,
@@ -340,6 +342,9 @@ function buildOverview(
       scopeCount: 0,
       controllers,
       recentSpeakers,
+      memberToolPolicy: deps.controller
+        ? deps.controller.getMemberToolPolicy(acc.platform, acc.botId)
+        : normalizeWorldMemberToolPolicy(acc.config.memberToolPolicy),
     });
   }
 
@@ -1657,6 +1662,55 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
         isTrusted: nextControllers.some((ctrl) => ctrl.senderId === sp.senderId),
       }));
     return c.json({ ok: true, removed, accountName: account.name, controllers: nextControllers, recentSpeakers });
+  });
+
+  app.patch("/accounts/:name/security", async (c) => {
+    const name = safeDecodeParam(c.req.param("name")).trim();
+    const body = await readJson(c);
+    const rawPolicy = (body as { memberToolPolicy?: unknown }).memberToolPolicy;
+    if (
+      rawPolicy !== "chat_only" &&
+      rawPolicy !== "workspace_readonly" &&
+      rawPolicy !== "inherit"
+    ) {
+      throw badRequest('memberToolPolicy 必须为 "chat_only"、"workspace_readonly" 或 "inherit"。');
+    }
+    const policy: WorldMemberToolPolicy = rawPolicy;
+
+    if (deps.controller) {
+      try {
+        const res = deps.controller.setAccountMemberToolPolicy(name, policy);
+        return c.json({
+          ok: true,
+          accountName: res.account.name,
+          memberToolPolicy: res.memberToolPolicy,
+        });
+      } catch (err) {
+        if (err instanceof WorldControllerError) {
+          throw new HttpError(err.statusCode, err.code, err.message);
+        }
+        throw err;
+      }
+    }
+
+    const account = deps.worldState.findAccount(name);
+    if (!account) {
+      throw new HttpError(404, "world_account_not_found", `未找到机器人账号「${name}」。`);
+    }
+    deps.worldState.upsertAccount({
+      name: account.name,
+      platform: account.platform,
+      botId: account.botId,
+      botLabel: account.botLabel,
+      agentId: account.agentId,
+      autoSession: account.autoSession,
+      defaultOn: account.defaultOn,
+      defaultBack: account.defaultBack,
+      retainHistory: account.retainHistory,
+      enabled: account.enabled,
+      config: { ...account.config, memberToolPolicy: policy },
+    });
+    return c.json({ ok: true, accountName: account.name, memberToolPolicy: policy });
   });
 
   // ---- Local Visual Approvals ----

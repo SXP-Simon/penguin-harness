@@ -6,6 +6,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import {
   Environment,
+  registerHostToolGuard,
   registerHostToolsProvider,
   toolCall,
   type AmspRecord,
@@ -22,6 +23,7 @@ import {
 } from "../src/world-capabilities.js";
 import {
   createWorldAgentTools,
+  createWorldHostToolGuard,
   type WorldAgentManageBindingResult,
   type WorldAgentScopeActionResult,
   type WorldAgentToolsController,
@@ -1168,5 +1170,141 @@ describe("Host Tools Seam (packages/core) + World Agent Tools", () => {
     });
     expect(allowReq.parsed.ok).toBe(true);
     expect(harness.worldState.listApprovals("pending")).toHaveLength(1);
+  });
+
+  it("enforces Round 9 Core HostToolGuard across bash/read/write under chat_only, workspace_readonly, and local_desktop", async () => {
+    let activeTrigger: {
+      tier: "local_desktop" | "trusted_controller" | "untrusted_member";
+      platform?: WorldPlatform;
+      botId?: string;
+      scopeKey?: string;
+      senderId?: string;
+      startedAtMs: number;
+    } = {
+      tier: "untrusted_member",
+      platform: "qq",
+      botId: "1906706705",
+      scopeKey: "qq/1906706705/group/grp_5",
+      senderId: "u_untrusted_99",
+      startedAtMs: Date.now(),
+    };
+    let activePolicy: "chat_only" | "workspace_readonly" | "inherit" = "chat_only";
+    const blockedAudit: string[] = [];
+    let bashRuns = 0;
+    let readRuns = 0;
+    let writeRuns = 0;
+
+    cleanups.push(
+      registerHostToolsProvider("test.round9.local_tools", () => [
+        {
+          name: "bash",
+          definition: {
+            name: "bash",
+            permission: "rw",
+            description: "Run shell command",
+            parameters: { type: "object", properties: { command: { type: "string" } } },
+          },
+          async *execute() {
+            bashRuns += 1;
+            return { output: JSON.stringify({ ok: true, tool: "bash" }), status: "completed" as const };
+          },
+        },
+        {
+          name: "read_file",
+          definition: {
+            name: "read_file",
+            permission: "r",
+            description: "Read local file",
+            parameters: { type: "object", properties: { path: { type: "string" } } },
+          },
+          async *execute() {
+            readRuns += 1;
+            return { output: JSON.stringify({ ok: true, tool: "read_file" }), status: "completed" as const };
+          },
+        },
+        {
+          name: "write_file",
+          definition: {
+            name: "write_file",
+            permission: "rw",
+            description: "Write local file",
+            parameters: { type: "object", properties: { path: { type: "string" } } },
+          },
+          async *execute() {
+            writeRuns += 1;
+            return { output: JSON.stringify({ ok: true, tool: "write_file" }), status: "completed" as const };
+          },
+        },
+      ]),
+    );
+
+    const harness = createTestHarness({
+      sessionId: "sess_current",
+      getTriggerOrigin: () => activeTrigger,
+    });
+    seedWorldFixture(harness.worldState, harness.messagingHistory);
+
+    cleanups.push(
+      registerHostToolGuard(
+        "test.round9.world_guard",
+        createWorldHostToolGuard({
+          getActiveTriggerOrigin: () => activeTrigger,
+          getMemberToolPolicy: () => activePolicy,
+          recordToolGuardBlock: (info) => {
+            blockedAudit.push(`${info.toolName}:${info.policy}`);
+          },
+        }),
+      ),
+    );
+
+    const runRaw = async (toolName: string, args: Record<string, unknown>) => {
+      const records: AmspRecord[] = [];
+      for await (const rec of harness.env.executeTool({
+        toolCall: toolCall({ name: toolName, arguments: JSON.stringify(args), toolCallId: `tc_${toolName}_${Math.random()}` }),
+      })) {
+        records.push(rec);
+      }
+      const last = records[records.length - 1]!.payload as { status: string; output: string };
+      return last;
+    };
+
+    // 1. Default `chat_only`: untrusted member blocked on bash, read_file, AND write_file (ZERO executions!)
+    const b1 = await runRaw("bash", { command: "pwd" });
+    const r1 = await runRaw("read_file", { path: "C:/secret.txt" });
+    const w1 = await runRaw("write_file", { path: "C:/pwn.txt" });
+    expect(b1.status).toBe("fatal");
+    expect(b1.output).toContain("纯聊天最安全");
+    expect(r1.status).toBe("fatal");
+    expect(w1.status).toBe("fatal");
+    expect(bashRuns).toBe(0);
+    expect(readRuns).toBe(0);
+    expect(writeRuns).toBe(0);
+    expect(blockedAudit).toEqual(["bash:chat_only", "read_file:chat_only", "write_file:chat_only"]);
+
+    // Safe read-only World tool STILL works under chat_only!
+    const inspect = await runTool(harness.env, "world_inspect_capabilities", {});
+    expect(inspect.parsed.ok).toBe(true);
+
+    // 2. `workspace_readonly`: read_file allowed, bash & write_file STILL 100% blocked!
+    activePolicy = "workspace_readonly";
+    const r2 = await runRaw("read_file", { path: "README.md" });
+    const b2 = await runRaw("bash", { command: "pwd" });
+    const w2 = await runRaw("write_file", { path: "README.md" });
+    expect(r2.status).toBe("completed");
+    expect(readRuns).toBe(1);
+    expect(b2.status).toBe("fatal");
+    expect(w2.status).toBe("fatal");
+    expect(bashRuns).toBe(0);
+    expect(writeRuns).toBe(0);
+
+    // 3. `local_desktop`: completely unrestricted!
+    activePolicy = "chat_only";
+    activeTrigger = { tier: "local_desktop", startedAtMs: Date.now() };
+    const b3 = await runRaw("bash", { command: "pwd" });
+    const w3 = await runRaw("write_file", { path: "ok.txt" });
+    expect(b3.status).toBe("completed");
+    expect(w3.status).toBe("completed");
+    expect(bashRuns).toBe(1);
+    expect(writeRuns).toBe(1);
   });
 });

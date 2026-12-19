@@ -2954,4 +2954,97 @@ describe("Round 7: WorldLiveController real 5-platform transport integration (Mo
       restarted.listBotRecentSpeakers("qq", botId).some((s) => s.senderId === "u_owner" && s.isTrusted),
     ).toBe(true);
   });
+
+  it("persists Round 9 memberToolPolicy via PATCH /accounts/:name/security and returns honest partial-delivery receipts on cross_group_share approval", async () => {
+    const gateways = new MockPlatformGateways();
+    await gateways.start();
+    closers.push(() => gateways.stop());
+
+    const { client, controller, buildController, seedSession } = await createLiveHarness();
+    seedSession("sess-5");
+    seedSession("sess-4");
+    const qqBotId = DEFAULT_MOCK_CREDENTIALS.qq.appId;
+
+    await client.post("/api/world/accounts", {
+      name: "qq-r9-sec",
+      platform: "qq",
+      botId: qqBotId,
+      botLabel: "阿卡林酱",
+      agentId: "default_agent",
+      enabled: true,
+      credentials: DEFAULT_MOCK_CREDENTIALS.qq,
+      config: {
+        liveTransport: true,
+        apiBaseUrl: gateways.apiBaseUrl("qq"),
+        tokenUrl: `${gateways.apiBaseUrl("qq")}/app/getAppAccessToken`,
+      },
+    });
+    await waitForCondition(() => controller.getTransportStatus("qq", qqBotId).state === "connected");
+
+    // 1. Default memberToolPolicy is `chat_only`, PATCH updates & persists across restart!
+    expect(controller.getMemberToolPolicy("qq", qqBotId)).toBe("chat_only");
+    const patchRes = await client.patch("/api/world/accounts/qq-r9-sec/security", {
+      memberToolPolicy: "workspace_readonly",
+    });
+    expect(patchRes.status).toBe(200);
+    expect(controller.getMemberToolPolicy("qq", qqBotId)).toBe("workspace_readonly");
+
+    // 2. Cross-group share between `grp_alpha` (proactive ok) and `grp_proactive_disabled` (QQ 400 proactive off)
+    await client.post("/api/world/bindings", {
+      name: "qq-grp-5",
+      scopeKey: `qq/${qqBotId}/group/grp_alpha`,
+      sessionId: "sess-5",
+      botId: qqBotId,
+      platform: "qq",
+      chatKind: "group",
+      chatLabel: "5人",
+      on: "mention",
+      back: "reply",
+    });
+    await client.post("/api/world/bindings", {
+      name: "qq-grp-4",
+      scopeKey: `qq/${qqBotId}/group/grp_proactive_disabled`,
+      sessionId: "sess-4",
+      botId: qqBotId,
+      platform: "qq",
+      chatKind: "group",
+      chatLabel: "4人",
+      on: "mention",
+      back: "reply",
+    });
+
+    const { approval } = controller.requestCrossGroupShare(`qq/${qqBotId}/group/grp_alpha`, {
+      targetScopeKey: `qq/${qqBotId}/group/grp_proactive_disabled`,
+      requestedBy: "local_user",
+    });
+    const resolveRes = await client.post(`/api/world/approvals/${approval.id}/resolve`, {
+      decision: "approve",
+      viewVersion: 1,
+      interactionId: "r9_partial_delivery_1",
+    });
+    expect(resolveRes.status).toBe(200);
+    const resolvedBody = (await resolveRes.json()) as {
+      effect?: {
+        applied: boolean;
+        summary: string;
+        deliveryResults?: Array<{ chatLabel: string; delivered: boolean; reason?: string }>;
+      };
+    };
+    expect(resolvedBody.effect?.applied).toBe(true);
+    expect(resolvedBody.effect?.summary).toContain("已通知「5人」");
+    expect(resolvedBody.effect?.summary).toContain("4人");
+    expect(resolvedBody.effect?.summary).toContain("未开启 QQ 群主动发言开关");
+    expect(resolvedBody.effect?.deliveryResults).toHaveLength(2);
+    expect(resolvedBody.effect?.deliveryResults?.find((d) => d.chatLabel === "5人")?.delivered).toBe(true);
+    const grp4Res = resolvedBody.effect?.deliveryResults?.find((d) => d.chatLabel === "4人");
+    expect(grp4Res?.delivered).toBe(false);
+    expect(grp4Res?.reason).toContain("未开启 QQ 群主动发言开关");
+
+    // 3. Restart persists `memberToolPolicy: "workspace_readonly"`
+    await controller.stopAsync();
+    const restarted = buildController();
+    closers.push(() => restarted.stopAsync());
+    await restarted.start();
+    expect(restarted.getMemberToolPolicy("qq", qqBotId)).toBe("workspace_readonly");
+  });
 });

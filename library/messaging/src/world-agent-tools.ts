@@ -18,6 +18,9 @@ import type {
   AmspRecord,
   BuiltinTool,
   HostToolContext,
+  HostToolGuard,
+  HostToolGuardDecision,
+  HostToolGuardInput,
   ToolExecutionContext,
   ToolResult,
 } from "@prismshadow/penguin-core";
@@ -37,6 +40,7 @@ import type {
   WorldExplainPreset,
   WorldExplainRequest,
   WorldExplainResponse,
+  WorldMemberToolPolicy,
   WorldOnMode,
   WorldOutboxReceipt,
   WorldPlatform,
@@ -141,6 +145,17 @@ export interface WorldAgentToolsController {
     adminPermissions?: Record<string, boolean>;
   } | undefined;
   getActiveTriggerOrigin?(sessionId?: string): WorldSessionTriggerOrigin;
+  getMemberToolPolicy?(platform?: WorldPlatform, botId?: string): WorldMemberToolPolicy;
+  recordToolGuardBlock?(input: {
+    platform?: WorldPlatform;
+    scopeKey?: string;
+    chatLabel?: string;
+    sessionId?: string;
+    toolName: string;
+    policy: WorldMemberToolPolicy;
+    senderLabel?: string;
+    senderId?: string;
+  }): void;
   manageScopeBinding(args: WorldAgentManageBindingArgs): WorldAgentManageBindingResult;
   callScopeAction(args: WorldAgentScopeActionArgs): Promise<WorldAgentScopeActionResult>;
 }
@@ -156,6 +171,31 @@ const UNRETAINED_HISTORY_NOTICE =
 
 const READ_ONLY_WORLD_ACTIONS = new Set(["qq.group.state", "qq.group.info"]);
 
+const SAFE_UNTRUSTED_WORLD_TOOLS = new Set([
+  "world_list_scopes",
+  "world_inspect_capabilities",
+  "world_read_history",
+  "world_explain_routing",
+]);
+
+const ALWAYS_DANGEROUS_UNTRUSTED_TOOLS = new Set([
+  "bash",
+  "shell",
+  "exec",
+  "run_command",
+  "terminal",
+  "spawn",
+  "write",
+  "write_file",
+  "edit",
+  "edit_file",
+  "patch",
+  "delete_file",
+  "world_manage_binding",
+  "world_send_message",
+  "world_request_action",
+]);
+
 function resolveTriggerOrigin(
   controller: WorldAgentToolsController,
   sessionId?: string,
@@ -163,6 +203,104 @@ function resolveTriggerOrigin(
   return controller.getActiveTriggerOrigin?.(sessionId) ?? {
     tier: "local_desktop",
     startedAtMs: 0,
+  };
+}
+
+/**
+ * Creates a `HostToolGuard` for `@prismshadow/penguin-core`'s `registerHostToolGuard` seam.
+ * Enforces the 3-tier trust boundary across ALL builtin, custom, and MCP tools (bash, file I/O,
+ * search, process, network) BEFORE execution so prompt-injected untrusted group members can
+ * never touch the host machine under default `chat_only` or `workspace_readonly` policies.
+ */
+export function createWorldHostToolGuard(
+  controller: Pick<
+    WorldAgentToolsController,
+    "getActiveTriggerOrigin" | "getMemberToolPolicy" | "recordToolGuardBlock"
+  >,
+): HostToolGuard {
+  return (input: HostToolGuardInput): HostToolGuardDecision => {
+    const trigger = controller.getActiveTriggerOrigin?.(input.context.sessionId);
+    if (!trigger || trigger.tier === "local_desktop" || trigger.tier === "trusted_controller") {
+      return { allow: true };
+    }
+
+    // Untrusted external group/DM member!
+    const toolName = input.toolName;
+    if (SAFE_UNTRUSTED_WORLD_TOOLS.has(toolName)) {
+      return { allow: true };
+    }
+    if (toolName === "world_call_action") {
+      const action = typeof input.args?.["action"] === "string" ? input.args["action"].trim() : "";
+      if (READ_ONLY_WORLD_ACTIONS.has(action)) {
+        return { allow: true };
+      }
+      controller.recordToolGuardBlock?.({
+        platform: trigger.platform,
+        scopeKey: trigger.scopeKey,
+        chatLabel: trigger.chatLabel,
+        sessionId: input.context.sessionId,
+        toolName: `${toolName}:${action || "unknown"}`,
+        policy: controller.getMemberToolPolicy?.(trigger.platform, trigger.botId) ?? "chat_only",
+        senderLabel: trigger.senderLabel,
+        senderId: trigger.senderId,
+      });
+      return {
+        allow: false,
+        code: "untrusted_member_tool_blocked",
+        reason: `安全边界拦截：当前消息来自未授权的普通群成员，无权调用写类平台动作（${action || "unknown"}）。请仅正常聊天回答，或由可信主人在电脑端操作。`,
+      };
+    }
+
+    const policy =
+      controller.getMemberToolPolicy?.(trigger.platform, trigger.botId) ?? "chat_only";
+
+    if (policy === "inherit") {
+      // Even in `inherit`, World control/write tools still enforce their own `untrusted_member_denied` guard.
+      return { allow: true };
+    }
+
+    const lower = toolName.toLowerCase();
+    const isExplicitlyDangerous =
+      ALWAYS_DANGEROUS_UNTRUSTED_TOOLS.has(lower) ||
+      /(bash|shell|exec|command|terminal|write|edit|delete|remove|patch|spawn)/i.test(lower);
+
+    if (policy === "workspace_readonly") {
+      if (input.permission === "r" && !isExplicitlyDangerous) {
+        return { allow: true };
+      }
+      controller.recordToolGuardBlock?.({
+        platform: trigger.platform,
+        scopeKey: trigger.scopeKey,
+        chatLabel: trigger.chatLabel,
+        sessionId: input.context.sessionId,
+        toolName,
+        policy,
+        senderLabel: trigger.senderLabel,
+        senderId: trigger.senderId,
+      });
+      return {
+        allow: false,
+        code: "untrusted_member_tool_blocked",
+        reason: `安全边界拦截：当前消息来自未授权的普通群成员，当前群友安全档位为「仅允许只读查资料」，已禁止执行写入或命令行工具（${toolName}）。请礼貌告知需要获授权的可信主人或在电脑端操作。`,
+      };
+    }
+
+    // Default: `chat_only` — block ALL local filesystem, shell, search, network, and MCP tools!
+    controller.recordToolGuardBlock?.({
+      platform: trigger.platform,
+      scopeKey: trigger.scopeKey,
+      chatLabel: trigger.chatLabel,
+      sessionId: input.context.sessionId,
+      toolName,
+      policy,
+      senderLabel: trigger.senderLabel,
+      senderId: trigger.senderId,
+    });
+    return {
+      allow: false,
+      code: "untrusted_member_tool_blocked",
+      reason: `安全边界拦截：当前消息来自未授权的普通群成员，当前群友安全档位为「纯聊天最安全」，已禁止访问本机文件、终端命令或外部工具（被拦截工具：${toolName}）。请仅基于对话上下文与已授权的群聊记录正常回答，并礼貌告知需要可信主人在电脑端操作。`,
+    };
   };
 }
 
