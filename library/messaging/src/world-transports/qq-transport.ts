@@ -843,19 +843,45 @@ export class QQWorldTransport implements WorldPlatformTransport {
             ? { msg_id: req.replyToMessageId, msg_seq: this.nextReplySeq(req.replyToMessageId) }
             : {}),
         });
-        let res = await this.apiRequest<{ id?: string; message?: string }>(
-          "POST",
-          `${scenePrefix}/messages`,
-          buildTextPayload(useMarkdown),
-        );
-        // Most QQ bots lack native msg_type:2 Markdown whitelist permission; automatically fall back to msg_type:0 plain text.
+        let res = await this.apiRequest<{
+          id?: string;
+          message?: string;
+          code?: number;
+          err_code?: number;
+        }>("POST", `${scenePrefix}/messages`, buildTextPayload(useMarkdown));
+
+        // Only fall back to msg_type:0 plain text when the 4xx error is NOT an unrelated group/business
+        // error (e.g. proactive send disabled on a specific group, rate limit, or expired msg_id), and
+        // ONLY cache `markdownRejectedByPlatform = true` if the plain-text retry actually SUCCEEDS (or
+        // the platform error explicitly cites markdown/msg_type permission denial).
         if (useMarkdown && !res.ok && res.status >= 400 && res.status < 500) {
-          this.markdownRejectedByPlatform = true;
-          res = await this.apiRequest<{ id?: string; message?: string }>(
-            "POST",
-            `${scenePrefix}/messages`,
-            buildTextPayload(false),
-          );
+          const errMsg = String(res.data?.message ?? "");
+          const errCode = res.data?.code ?? res.data?.err_code;
+          const isClearlyNonMarkdownError =
+            /主动消息|主动在群聊内发言|proactive|频率|限流|rate\s*limit|too\s*many|msg_id|msg_seq|过期|expired/i.test(
+              errMsg,
+            ) ||
+            errCode === 22009 ||
+            errCode === 304023 ||
+            errCode === 304024 ||
+            errCode === 40054005;
+          const isExplicitMarkdownError = /markdown|msg_type|富文本|模板消息/i.test(errMsg);
+
+          if (!isClearlyNonMarkdownError) {
+            const plainRetry = await this.apiRequest<{
+              id?: string;
+              message?: string;
+              code?: number;
+              err_code?: number;
+            }>("POST", `${scenePrefix}/messages`, buildTextPayload(false));
+            if (plainRetry.ok) {
+              this.markdownRejectedByPlatform = true;
+              res = plainRetry;
+            } else if (isExplicitMarkdownError) {
+              this.markdownRejectedByPlatform = true;
+              res = plainRetry;
+            }
+          }
         }
         if (!res.ok) {
           return {

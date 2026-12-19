@@ -869,4 +869,75 @@ describe("World 5-Platform Live Transports & Supervisor", () => {
     mock.setSuppressHeartbeatAck("qq", false);
     await waitFor(() => supervisor.getStatus("qq", mock.creds.qq.appId).state === "connected", 3_000);
   });
+
+  it("9. QQ business 400 (proactive disabled on group A) NEVER poisons global Markdown msg_type=2 for group B/replies, while true markdown 403 falls back to plain text cleanly", async () => {
+    await supervisor.startTransport("qq", mock.creds.qq.appId, {
+      credentials: mock.creds.qq,
+      endpoints: { apiBaseUrl: mock.apiBaseUrl("qq") },
+    });
+    await waitFor(() => supervisor.getStatus("qq", mock.creds.qq.appId).state === "connected");
+
+    // 1. Group A proactive send fails with Tencent's real HTTP 400 proactive-disabled error
+    const failProactive = await supervisor.sendMessage("qq", mock.creds.qq.appId, {
+      scopeKey: `qq/${mock.creds.qq.appId}/group/grp_proactive_disabled`,
+      chatId: "grp_proactive_disabled",
+      chatKind: "group",
+      text: "**跨群通知**",
+      markdown: true,
+      mode: "send",
+    });
+    expect(failProactive.ok).toBe(false);
+    expect(failProactive.errorCode).toBe("qq_send_400");
+
+    // 2. Group B reply MUST STILL use native Markdown (msg_type: 2) — NOT poisoned!
+    const okMarkdown = await supervisor.sendMessage("qq", mock.creds.qq.appId, {
+      scopeKey: `qq/${mock.creds.qq.appId}/group/grp_alpha`,
+      chatId: "grp_alpha",
+      chatKind: "group",
+      text: "**应该正常渲染加粗**",
+      markdown: true,
+      mode: "reply",
+      replyToMessageId: "qq_msg_reply_1",
+    });
+    expect(okMarkdown.ok).toBe(true);
+    const groupBSend = mock.outboundSends.find(
+      (s) => s.platform === "qq" && s.path.includes("grp_alpha"),
+    );
+    expect(groupBSend?.body?.msg_type).toBe(2);
+    expect((groupBSend?.body?.markdown as { content?: string } | undefined)?.content).toBe(
+      "**应该正常渲染加粗**",
+    );
+
+    // 3. True markdown permission denial (403 on msg_type=2, 200 on msg_type=0) falls back seamlessly and caches!
+    const fallbackOk = await supervisor.sendMessage("qq", mock.creds.qq.appId, {
+      scopeKey: `qq/${mock.creds.qq.appId}/group/grp_no_markdown`,
+      chatId: "grp_no_markdown",
+      chatKind: "group",
+      text: "**降级纯文本测试**",
+      markdown: true,
+      mode: "reply",
+      replyToMessageId: "qq_msg_reply_2",
+    });
+    expect(fallbackOk.ok).toBe(true);
+    const noMdSends = mock.outboundSends.filter(
+      (s) => s.platform === "qq" && s.path.includes("grp_no_markdown"),
+    );
+    expect(noMdSends.map((s) => s.body?.msg_type)).toEqual([2, 0]);
+
+    // Subsequent send uses cached plain text directly without wasting a msg_type=2 roundtrip
+    const cachedPlain = await supervisor.sendMessage("qq", mock.creds.qq.appId, {
+      scopeKey: `qq/${mock.creds.qq.appId}/group/grp_no_markdown`,
+      chatId: "grp_no_markdown",
+      chatKind: "group",
+      text: "第二次直接纯文本",
+      markdown: true,
+      mode: "reply",
+      replyToMessageId: "qq_msg_reply_3",
+    });
+    expect(cachedPlain.ok).toBe(true);
+    const noMdSendsAfter = mock.outboundSends.filter(
+      (s) => s.platform === "qq" && s.path.includes("grp_no_markdown"),
+    );
+    expect(noMdSendsAfter.map((s) => s.body?.msg_type)).toEqual([2, 0, 0]);
+  });
 });

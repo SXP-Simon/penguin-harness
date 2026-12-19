@@ -763,6 +763,20 @@ export class MockPlatformGateways {
         rawText,
         contentType,
       });
+      if (subpath.includes("/groups/grp_proactive_disabled/") && !body?.msg_id) {
+        sendJson(res, 400, {
+          code: 11253,
+          message: '消息发送失败，群聊主动消息需要群主在群机器人资料卡中打开"机器人主动在群聊内发言"开关',
+        });
+        return;
+      }
+      if (subpath.includes("/groups/grp_no_markdown/") && body?.msg_type === 2) {
+        sendJson(res, 403, {
+          code: 50056,
+          message: "not allowed to send markdown message",
+        });
+        return;
+      }
       sendJson(res, 200, { id: `qq_out_${++this.msgIdSeq}`, timestamp: Date.now() });
       return;
     }
