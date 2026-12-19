@@ -40,8 +40,17 @@ export { NODE_FLOOR, meetsNodeFloor, nodeFloorRefusal } from "./node-floor.js";
 export * from "./state/index.js";
 export * from "./llm/index.js";
 export * from "./environment/index.js";
-export { registerHostToolsProvider } from "./environment/tools/host-tools.js";
-export type { HostToolContext, HostToolsProvider } from "./environment/tools/host-tools.js";
+export {
+  registerHostToolGuard,
+  registerHostToolsProvider,
+} from "./environment/tools/host-tools.js";
+export type {
+  HostToolContext,
+  HostToolGuard,
+  HostToolGuardDecision,
+  HostToolGuardInput,
+  HostToolsProvider,
+} from "./environment/tools/host-tools.js";
 export type { BuiltinTool, ToolExecutionContext, ToolResult } from "./environment/tools/types.js";
 export * from "./trace/index.js";
 export * from "./hooks/index.js";

@@ -52,7 +52,10 @@ import type {
   VisionDescriberService,
 } from "../interfaces/index.js";
 import type { BuiltinTool, ToolResult } from "./tools/types.js";
-import { resolveRegisteredHostTools } from "./tools/host-tools.js";
+import {
+  evaluateRegisteredHostToolGuards,
+  resolveRegisteredHostTools,
+} from "./tools/host-tools.js";
 import { BUILTIN_TOOL_FACTORIES } from "./tools/registry.js";
 import { SandboxedFsHost, fsWorkerArgv } from "./tools/fs-worker.js";
 import { lazyToolFs, localFsPort } from "./tools/fs-port.js";
@@ -771,6 +774,21 @@ export class Environment implements EnvironmentInterface {
 
     const args =
       parsed !== null && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
+
+    // Evaluate host-registered security guards BEFORE executing any builtin, host, or MCP tool.
+    const guardVerdict = await evaluateRegisteredHostToolGuards({
+      toolName: name,
+      permission: tool.definition.permission ?? this.toolPermission(name),
+      args,
+      context: {
+        ...this.sessionContext,
+        workspaceDir: this.workspaceDir,
+      },
+    });
+    if (!guardVerdict.allow) {
+      yield* emitFailure(toolCallId, guardVerdict.reason);
+      return;
+    }
 
     const maxOutputLength = tool.definition.maxOutputLength ?? DEFAULT_MAX_OUTPUT_LENGTH;
     const timeoutMs = tool.definition.timeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS;
