@@ -43,6 +43,112 @@ import {
 const CALL_TIMEOUT_MS = 15_000;
 const INTERACTION_ACK_TIMEOUT_MS = 2_500;
 const TRANSFER_TIMEOUT_MS = 60_000;
+const CHANNEL_FETCH_ERROR_BACKOFF_MS = 60_000;
+const DISCORD_MAX_MESSAGE_CHARS = 2_000;
+const DISCORD_DEFAULT_CHUNK_LIMIT = 1_950;
+
+// Discord Thread channel types (Announcement Thread, Public Thread, Private Thread)
+const DISCORD_THREAD_TYPES = new Set([10, 11, 12]);
+
+interface DiscordChannelMeta {
+  id: string;
+  name?: string;
+  type?: number;
+  parentId?: string;
+  guildId?: string;
+}
+
+/**
+ * Normalizes a Discord emoji identifier for REST reaction endpoints:
+ * - Standard Unicode emoji (`👍`, `🎉`) -> `encodeURIComponent(emoji)`
+ * - Custom Discord emoji (`<:name:123>` / `<a:name:123>` / `name:123`) -> `encodeURIComponent("name:123")`
+ */
+export function normalizeDiscordEmojiForUrl(rawEmoji: string): string {
+  const trimmed = rawEmoji.trim();
+  if (!trimmed) return encodeURIComponent("👍");
+  const customMatch = /^<a?:([^:>\s]+:\d+)>$/.exec(trimmed);
+  if (customMatch?.[1]) {
+    return encodeURIComponent(customMatch[1]);
+  }
+  return encodeURIComponent(trimmed);
+}
+
+/**
+ * Splits a Discord outbound message safely under Discord's hard 2000-char limit,
+ * preserving paragraph/line breaks and properly closing/reopening fenced code blocks
+ * across chunk boundaries.
+ */
+export function splitDiscordMessage(
+  rawText: string,
+  maxChunkLen = DISCORD_DEFAULT_CHUNK_LIMIT,
+): string[] {
+  const text = rawText.replace(/\r\n/g, "\n");
+  const limit = Math.max(200, Math.min(DISCORD_MAX_MESSAGE_CHARS, Math.floor(maxChunkLen)));
+  if (text.length <= limit) return [text];
+
+  const chunks: string[] = [];
+  let remaining = text;
+  let openFenceLang: string | null = null;
+
+  const updateFenceState = (segment: string, initialLang: string | null): string | null => {
+    let lang = initialLang;
+    for (const line of segment.split("\n")) {
+      const m = /^\s*```([a-zA-Z0-9_+-]*)\s*$/.exec(line);
+      if (m) {
+        lang = lang === null ? (m[1] ?? "") : null;
+      }
+    }
+    return lang;
+  };
+
+  while (remaining.length > 0) {
+    const prefix = openFenceLang !== null ? `\`\`\`${openFenceLang}\n` : "";
+    const closeReserve = 6; // "\n```"
+    if (prefix.length + remaining.length <= limit) {
+      chunks.push(prefix + remaining);
+      break;
+    }
+
+    const bodyBudget = Math.max(64, limit - prefix.length - closeReserve);
+    const windowStr = remaining.slice(0, bodyBudget);
+    let cut = -1;
+
+    // 1. Prefer paragraph boundary in the back half of the window
+    const paraIdx = windowStr.lastIndexOf("\n\n");
+    if (paraIdx >= Math.floor(bodyBudget * 0.4)) {
+      cut = paraIdx;
+    }
+    // 2. Otherwise line boundary
+    if (cut < 0) {
+      const nlIdx = windowStr.lastIndexOf("\n");
+      if (nlIdx >= Math.floor(bodyBudget * 0.3)) {
+        cut = nlIdx;
+      }
+    }
+    // 3. Otherwise whitespace boundary
+    if (cut < 0) {
+      const spIdx = windowStr.lastIndexOf(" ");
+      if (spIdx >= Math.floor(bodyBudget * 0.5)) {
+        cut = spIdx;
+      }
+    }
+    // 4. Hard cut fallback
+    if (cut <= 0) {
+      cut = bodyBudget;
+    }
+
+    const slice = remaining.slice(0, cut).replace(/\s+$/, "");
+    const effectiveSlice = slice.length > 0 ? slice : remaining.slice(0, cut);
+    const nextFenceLang = updateFenceState(effectiveSlice, openFenceLang);
+    const suffix = nextFenceLang !== null ? "\n```" : "";
+    chunks.push(prefix + effectiveSlice + suffix);
+
+    openFenceLang = nextFenceLang;
+    remaining = remaining.slice(cut).replace(/^\n+/, "");
+  }
+
+  return chunks.length > 0 ? chunks : [""];
+}
 
 // GUILDS (1<<0) | GUILD_MESSAGES (1<<9) | DIRECT_MESSAGES (1<<12) | MESSAGE_CONTENT (1<<15)
 const DEFAULT_DISCORD_INTENTS = (1 << 0) | (1 << 9) | (1 << 12) | (1 << 15);
@@ -74,6 +180,10 @@ export class DiscordWorldTransport implements WorldPlatformTransport {
   private selfId: string | null = null;
   private sessionId: string | null = null;
   private seq: number | null = null;
+
+  private readonly channelCache = new Map<string, DiscordChannelMeta>();
+  private readonly channelFetchInflight = new Map<string, Promise<DiscordChannelMeta | null>>();
+  private readonly channelFetchFailedUntil = new Map<string, number>();
 
   private ws: WebSocket | null = null;
   private stopped = true;
@@ -332,6 +442,136 @@ export class DiscordWorldTransport implements WorldPlatformTransport {
     }, delayMs);
   }
 
+  private cacheChannelRecord(raw: unknown, fallbackGuildId?: string, forceThreadType?: boolean): void {
+    if (!isRecord(raw)) return;
+    const id = raw.id !== undefined && raw.id !== null ? String(raw.id).trim() : "";
+    if (!id) return;
+    const prev = this.channelCache.get(id);
+    const name = typeof raw.name === "string" && raw.name.trim() !== "" ? raw.name.trim() : prev?.name;
+    const type =
+      typeof raw.type === "number"
+        ? raw.type
+        : forceThreadType
+          ? (prev?.type ?? 11)
+          : prev?.type;
+    const parentId =
+      raw.parent_id !== undefined && raw.parent_id !== null && String(raw.parent_id).trim() !== ""
+        ? String(raw.parent_id).trim()
+        : prev?.parentId;
+    const guildId =
+      raw.guild_id !== undefined && raw.guild_id !== null && String(raw.guild_id).trim() !== ""
+        ? String(raw.guild_id).trim()
+        : (fallbackGuildId ?? prev?.guildId);
+    this.channelCache.set(id, {
+      id,
+      ...(name ? { name } : {}),
+      ...(type !== undefined ? { type } : {}),
+      ...(parentId ? { parentId } : {}),
+      ...(guildId ? { guildId } : {}),
+    });
+  }
+
+  private async fetchChannelMeta(channelId: string): Promise<DiscordChannelMeta | null> {
+    const cached = this.channelCache.get(channelId);
+    if (cached) return cached;
+    if (!this.botToken || !channelId) return null;
+    const failedUntil = this.channelFetchFailedUntil.get(channelId);
+    if (failedUntil && Date.now() < failedUntil) return null;
+
+    const inflight = this.channelFetchInflight.get(channelId);
+    if (inflight) return inflight;
+
+    const task = (async (): Promise<DiscordChannelMeta | null> => {
+      try {
+        const res = await fetch(`${this.apiBaseUrl}/channels/${encodeURIComponent(channelId)}`, {
+          method: "GET",
+          headers: this.authHeaders(),
+          signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
+        });
+        if (!res.ok) {
+          this.channelFetchFailedUntil.set(channelId, Date.now() + CHANNEL_FETCH_ERROR_BACKOFF_MS);
+          return null;
+        }
+        const body: unknown = await res.json().catch(() => null);
+        if (!isRecord(body) || body.id === undefined || body.id === null) {
+          this.channelFetchFailedUntil.set(channelId, Date.now() + CHANNEL_FETCH_ERROR_BACKOFF_MS);
+          return null;
+        }
+        this.cacheChannelRecord(body);
+        this.channelFetchFailedUntil.delete(channelId);
+        return this.channelCache.get(channelId) ?? null;
+      } catch {
+        this.channelFetchFailedUntil.set(channelId, Date.now() + CHANNEL_FETCH_ERROR_BACKOFF_MS);
+        return null;
+      } finally {
+        this.channelFetchInflight.delete(channelId);
+      }
+    })();
+
+    this.channelFetchInflight.set(channelId, task);
+    return task;
+  }
+
+  private async resolveChannelContext(args: {
+    rawChannelId: string;
+    guildId?: string;
+    explicitThreadId?: string;
+    explicitChannelName?: string;
+    explicitThreadName?: string;
+  }): Promise<{
+    chatId: string;
+    threadId?: string;
+    channelName?: string;
+    threadName?: string;
+  }> {
+    const { rawChannelId, guildId, explicitThreadId, explicitChannelName, explicitThreadName } = args;
+
+    // Preserve explicit thread_id on synthetic / pre-normalized frames while enriching names from cache.
+    if (explicitThreadId) {
+      const parentMeta = this.channelCache.get(rawChannelId);
+      const threadMeta = this.channelCache.get(explicitThreadId);
+      return {
+        chatId: rawChannelId,
+        threadId: explicitThreadId,
+        ...(explicitChannelName || parentMeta?.name
+          ? { channelName: explicitChannelName || parentMeta?.name }
+          : {}),
+        ...(explicitThreadName || threadMeta?.name
+          ? { threadName: explicitThreadName || threadMeta?.name }
+          : {}),
+      };
+    }
+
+    const meta = (await this.fetchChannelMeta(rawChannelId)) ?? this.channelCache.get(rawChannelId);
+    const isThread =
+      meta !== undefined &&
+      meta.type !== undefined &&
+      DISCORD_THREAD_TYPES.has(meta.type) &&
+      Boolean(meta.parentId);
+
+    if (isThread && meta?.parentId) {
+      const parentMeta =
+        this.channelCache.get(meta.parentId) ?? (await this.fetchChannelMeta(meta.parentId));
+      return {
+        chatId: meta.parentId,
+        threadId: rawChannelId,
+        ...(explicitChannelName || parentMeta?.name
+          ? { channelName: explicitChannelName || parentMeta?.name }
+          : {}),
+        ...(explicitThreadName || meta.name
+          ? { threadName: explicitThreadName || meta.name }
+          : {}),
+      };
+    }
+
+    const channelName = explicitChannelName || meta?.name;
+    return {
+      chatId: rawChannelId,
+      ...(channelName ? { channelName } : {}),
+      ...(guildId ? {} : {}),
+    };
+  }
+
   private async deferInteractionImmediate(interactionId: string, interactionToken: string): Promise<void> {
     try {
       await fetch(
@@ -460,6 +700,35 @@ export class DiscordWorldTransport implements WorldPlatformTransport {
         return;
       }
 
+      if (t === "GUILD_CREATE") {
+        const guildId = d.id !== undefined && d.id !== null ? String(d.id) : undefined;
+        if (Array.isArray(d.channels)) {
+          for (const ch of d.channels) this.cacheChannelRecord(ch, guildId);
+        }
+        if (Array.isArray(d.threads)) {
+          for (const th of d.threads) this.cacheChannelRecord(th, guildId, true);
+        }
+        return;
+      }
+
+      if (t === "CHANNEL_CREATE" || t === "CHANNEL_UPDATE") {
+        this.cacheChannelRecord(d);
+        return;
+      }
+
+      if (t === "THREAD_CREATE" || t === "THREAD_UPDATE") {
+        this.cacheChannelRecord(d, undefined, true);
+        return;
+      }
+
+      if (t === "THREAD_LIST_SYNC") {
+        const guildId = d.guild_id !== undefined && d.guild_id !== null ? String(d.guild_id) : undefined;
+        if (Array.isArray(d.threads)) {
+          for (const th of d.threads) this.cacheChannelRecord(th, guildId, true);
+        }
+        return;
+      }
+
       if (t === "INTERACTION_CREATE") {
         const interactionId = d.id !== undefined && d.id !== null ? String(d.id) : "";
         const interactionToken = typeof d.token === "string" ? d.token : "";
@@ -468,29 +737,69 @@ export class DiscordWorldTransport implements WorldPlatformTransport {
           await this.deferInteractionImmediate(interactionId, interactionToken);
         }
         const isGroup = d.guild_id !== undefined && d.guild_id !== null;
-        const chatId = d.channel_id !== undefined && d.channel_id !== null ? String(d.channel_id) : "dc_channel";
-        const threadId = d.thread_id !== undefined && d.thread_id !== null ? String(d.thread_id) : undefined;
-        const scopeKey = threadId
-          ? `discord/${this.botId}/${isGroup ? "group" : "private"}/${chatId}/thread/${threadId}`
-          : `discord/${this.botId}/${isGroup ? "group" : "private"}/${chatId}`;
+        const guildId = isGroup ? String(d.guild_id) : undefined;
+        const rawChannelId =
+          d.channel_id !== undefined && d.channel_id !== null ? String(d.channel_id) : "dc_channel";
+        const explicitThreadId =
+          d.thread_id !== undefined && d.thread_id !== null ? String(d.thread_id) : undefined;
+        // Cache inline channel object if Discord includes `d.channel` on INTERACTION_CREATE
+        if (isRecord(d.channel)) this.cacheChannelRecord(d.channel, guildId);
+        const resolved = await this.resolveChannelContext({
+          rawChannelId,
+          ...(guildId ? { guildId } : {}),
+          ...(explicitThreadId ? { explicitThreadId } : {}),
+          ...(typeof d.channel_name === "string" ? { explicitChannelName: d.channel_name } : {}),
+          ...(typeof d.thread_name === "string" ? { explicitThreadName: d.thread_name } : {}),
+        });
+        const scopeKey = resolved.threadId
+          ? `discord/${this.botId}/${isGroup ? "group" : "private"}/${resolved.chatId}/thread/${resolved.threadId}`
+          : `discord/${this.botId}/${isGroup ? "group" : "private"}/${resolved.chatId}`;
+        const enrichedD: Record<string, unknown> = {
+          ...d,
+          channel_id: resolved.chatId,
+          ...(resolved.threadId ? { thread_id: resolved.threadId } : {}),
+          ...(resolved.channelName ? { channel_name: resolved.channelName } : {}),
+          ...(resolved.threadName ? { thread_name: resolved.threadName } : {}),
+        };
 
         await this.opts.callbacks.onInbound({
           platform: "discord",
           botId: this.botId,
           scopeKey,
           ...(interactionId ? { interactionId } : {}),
-          frame: { t: "INTERACTION_CREATE", d, ...(payload.s !== undefined ? { s: payload.s } : {}) },
+          frame: { t: "INTERACTION_CREATE", d: enrichedD, ...(payload.s !== undefined ? { s: payload.s } : {}) },
         });
         return;
       }
 
       if (t === "MESSAGE_CREATE") {
+        const author = isRecord(d.author) ? d.author : {};
+        const authorId = author.id !== undefined && author.id !== null ? String(author.id) : "";
+        if (
+          author.bot === true ||
+          author.system === true ||
+          (this.selfId !== null && authorId === this.selfId) ||
+          (authorId !== "" && authorId === this.botId)
+        ) {
+          return;
+        }
+
         const isGroup = d.guild_id !== undefined && d.guild_id !== null;
-        const chatId = d.channel_id !== undefined && d.channel_id !== null ? String(d.channel_id) : "dc_channel";
-        const threadId = d.thread_id !== undefined && d.thread_id !== null ? String(d.thread_id) : undefined;
-        const scopeKey = threadId
-          ? `discord/${this.botId}/${isGroup ? "group" : "private"}/${chatId}/thread/${threadId}`
-          : `discord/${this.botId}/${isGroup ? "group" : "private"}/${chatId}`;
+        const guildId = isGroup ? String(d.guild_id) : undefined;
+        const rawChannelId =
+          d.channel_id !== undefined && d.channel_id !== null ? String(d.channel_id) : "dc_channel";
+        const explicitThreadId =
+          d.thread_id !== undefined && d.thread_id !== null ? String(d.thread_id) : undefined;
+        const resolved = await this.resolveChannelContext({
+          rawChannelId,
+          ...(guildId ? { guildId } : {}),
+          ...(explicitThreadId ? { explicitThreadId } : {}),
+          ...(typeof d.channel_name === "string" ? { explicitChannelName: d.channel_name } : {}),
+          ...(typeof d.thread_name === "string" ? { explicitThreadName: d.thread_name } : {}),
+        });
+        const scopeKey = resolved.threadId
+          ? `discord/${this.botId}/${isGroup ? "group" : "private"}/${resolved.chatId}/thread/${resolved.threadId}`
+          : `discord/${this.botId}/${isGroup ? "group" : "private"}/${resolved.chatId}`;
 
         const attachments: WorldHistoryAttachment[] = [];
         const rawAtts = Array.isArray(d.attachments) ? d.attachments : [];
@@ -516,11 +825,19 @@ export class DiscordWorldTransport implements WorldPlatformTransport {
           if (staged) attachments.push(staged);
         }
 
+        const enrichedD: Record<string, unknown> = {
+          ...d,
+          channel_id: resolved.chatId,
+          ...(resolved.threadId ? { thread_id: resolved.threadId } : {}),
+          ...(resolved.channelName ? { channel_name: resolved.channelName } : {}),
+          ...(resolved.threadName ? { thread_name: resolved.threadName } : {}),
+        };
+
         await this.opts.callbacks.onInbound({
           platform: "discord",
           botId: this.botId,
           scopeKey,
-          frame: { t: "MESSAGE_CREATE", d, ...(payload.s !== undefined ? { s: payload.s } : {}) },
+          frame: { t: "MESSAGE_CREATE", d: enrichedD, ...(payload.s !== undefined ? { s: payload.s } : {}) },
           ...(attachments.length > 0 ? { attachments } : {}),
         });
       }
@@ -570,71 +887,81 @@ export class DiscordWorldTransport implements WorldPlatformTransport {
   async sendMessage(req: WorldTransportOutboundRequest): Promise<WorldTransportOutboundResult> {
     const targetChannel = req.threadId ?? req.chatId;
     const url = `${this.apiBaseUrl}/channels/${encodeURIComponent(targetChannel)}/messages`;
-    const payloadObj: Record<string, unknown> = {
-      ...(req.text.trim() !== "" ? { content: req.text } : {}),
-      ...(req.mode === "reply" && req.replyToMessageId
-        ? {
-            message_reference: {
-              message_id: req.replyToMessageId,
-              fail_if_not_exists: false,
-            },
-          }
-        : {}),
-    };
+    const chunks = req.text.trim() === "" ? [""] : splitDiscordMessage(req.text, DISCORD_DEFAULT_CHUNK_LIMIT);
 
     try {
-      let res: Response;
+      let firstMessageId: string | undefined;
       const sentAttachments: WorldHistoryAttachment[] = [];
 
-      if (req.attachments && req.attachments.length > 0) {
-        const form = new FormData();
-        const attDescriptors: Array<{ id: number; filename: string }> = [];
-        for (let i = 0; i < req.attachments.length; i++) {
-          const att = req.attachments[i]!;
-          const bytes = await fs.readFile(att.filePath);
-          const fileName = sanitizeFileName(att.fileName ?? path.basename(att.filePath), `file_${i}.bin`);
-          const mimeType = att.mimeType ?? guessMimeType(fileName, att.kind);
-          attDescriptors.push({ id: i, filename: fileName });
-          form.append(`files[${i}]`, new Blob([new Uint8Array(bytes)], { type: mimeType }), fileName);
-          sentAttachments.push({
-            kind: att.kind,
-            label: fileName,
-            fileName,
-            mimeType,
-            sizeBytes: bytes.length,
+      for (let chunkIdx = 0; chunkIdx < chunks.length; chunkIdx++) {
+        const chunkText = chunks[chunkIdx]!;
+        const isFirst = chunkIdx === 0;
+        const payloadObj: Record<string, unknown> = {
+          ...(chunkText.trim() !== "" ? { content: chunkText } : {}),
+          ...(isFirst && req.mode === "reply" && req.replyToMessageId
+            ? {
+                message_reference: {
+                  message_id: req.replyToMessageId,
+                  fail_if_not_exists: false,
+                },
+              }
+            : {}),
+        };
+
+        let res: Response;
+        if (isFirst && req.attachments && req.attachments.length > 0) {
+          const form = new FormData();
+          const attDescriptors: Array<{ id: number; filename: string }> = [];
+          for (let i = 0; i < req.attachments.length; i++) {
+            const att = req.attachments[i]!;
+            const bytes = await fs.readFile(att.filePath);
+            const fileName = sanitizeFileName(att.fileName ?? path.basename(att.filePath), `file_${i}.bin`);
+            const mimeType = att.mimeType ?? guessMimeType(fileName, att.kind);
+            attDescriptors.push({ id: i, filename: fileName });
+            form.append(`files[${i}]`, new Blob([new Uint8Array(bytes)], { type: mimeType }), fileName);
+            sentAttachments.push({
+              kind: att.kind,
+              label: fileName,
+              fileName,
+              mimeType,
+              sizeBytes: bytes.length,
+            });
+          }
+          payloadObj.attachments = attDescriptors;
+          form.append("payload_json", JSON.stringify(payloadObj));
+
+          res = await fetch(url, {
+            method: "POST",
+            headers: this.authHeaders(),
+            body: form,
+            signal: AbortSignal.timeout(TRANSFER_TIMEOUT_MS),
+          });
+        } else {
+          res = await fetch(url, {
+            method: "POST",
+            headers: this.authHeaders({ "content-type": "application/json" }),
+            body: JSON.stringify(payloadObj),
+            signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
           });
         }
-        payloadObj.attachments = attDescriptors;
-        form.append("payload_json", JSON.stringify(payloadObj));
 
-        res = await fetch(url, {
-          method: "POST",
-          headers: this.authHeaders(),
-          body: form,
-          signal: AbortSignal.timeout(TRANSFER_TIMEOUT_MS),
-        });
-      } else {
-        res = await fetch(url, {
-          method: "POST",
-          headers: this.authHeaders({ "content-type": "application/json" }),
-          body: JSON.stringify(payloadObj),
-          signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
-        });
-      }
-
-      const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
-      if (!res.ok) {
-        const msg = typeof body?.message === "string" ? body.message : `HTTP ${res.status}`;
-        return {
-          ok: false,
-          errorCode: `discord_send_${res.status}`,
-          errorMessage: redactSecrets(msg, this.secrets),
-        };
+        const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+        if (!res.ok) {
+          const msg = typeof body?.message === "string" ? body.message : `HTTP ${res.status}`;
+          return {
+            ok: false,
+            errorCode: `discord_send_${res.status}`,
+            errorMessage: redactSecrets(msg, this.secrets),
+          };
+        }
+        if (firstMessageId === undefined && body?.id !== undefined) {
+          firstMessageId = String(body.id);
+        }
       }
 
       return {
         ok: true,
-        ...(body?.id !== undefined ? { remoteMessageId: String(body.id) } : {}),
+        ...(firstMessageId !== undefined ? { remoteMessageId: firstMessageId } : {}),
         ...(sentAttachments.length > 0 ? { attachments: sentAttachments } : {}),
       };
     } catch (err) {
@@ -698,6 +1025,13 @@ export class DiscordWorldTransport implements WorldPlatformTransport {
             ? Date.parse(item.timestamp)
             : Date.now();
         const isBotSelf = author.bot === true || (this.selfId !== null && authorId === this.selfId);
+        const rawAtts = Array.isArray(item.attachments) ? item.attachments.filter(isRecord) : [];
+        const rawContent = typeof item.content === "string" ? item.content : "";
+        const attNames = rawAtts
+          .map((a) => (typeof a.filename === "string" && a.filename.trim() ? a.filename.trim() : "附件"))
+          .filter(Boolean);
+        const body =
+          rawContent || (attNames.length > 0 ? `[附件: ${attNames.join(", ")}]` : "");
         mapped.push({
           id: seqId++,
           scopeKey: req.scopeKey,
@@ -706,7 +1040,7 @@ export class DiscordWorldTransport implements WorldPlatformTransport {
           senderId: authorId,
           ...(authorLabel ? { senderLabel: authorLabel } : {}),
           direction: isBotSelf ? "outbound" : "inbound",
-          body: typeof item.content === "string" ? item.content : "",
+          body,
           createdAtMs: tsMs,
         });
       }
@@ -752,8 +1086,9 @@ export class DiscordWorldTransport implements WorldPlatformTransport {
             errorMessage: "缺少目标消息 ID，无法添加 Discord 表情回应。",
           };
         }
+        const encodedEmoji = normalizeDiscordEmojiForUrl(emoji);
         const res = await fetch(
-          `${this.apiBaseUrl}/channels/${encodeURIComponent(targetChannel)}/messages/${encodeURIComponent(messageId)}/reactions/${encodeURIComponent(emoji)}/@me`,
+          `${this.apiBaseUrl}/channels/${encodeURIComponent(targetChannel)}/messages/${encodeURIComponent(messageId)}/reactions/${encodedEmoji}/@me`,
           {
             method: "PUT",
             headers: this.authHeaders(),

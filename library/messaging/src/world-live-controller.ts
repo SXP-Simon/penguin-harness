@@ -1139,31 +1139,47 @@ function normalizePlatformFrame(
     } else {
       const rawContent = typeof d.content === "string" ? d.content : "";
       const mentions = Array.isArray(d.mentions) ? d.mentions.filter(isRecord) : [];
-      const selfId = knownBotSelf?.selfId;
-      const explicitMention = mentions.some(
+      const selfId = knownBotSelf?.selfId || fallbackBotId;
+      const explicitMentionInList = mentions.some(
         (m) => m.id !== undefined && (!selfId || String(m.id) === selfId),
       );
+      const selfMentionRe = selfId ? new RegExp(`<@!?${selfId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}>`, "g") : null;
+      const explicitMentionInText = selfMentionRe ? selfMentionRe.test(rawContent) : false;
       const refMsg = isRecord(d.referenced_message) ? d.referenced_message : null;
       const refAuthor = refMsg && isRecord(refMsg.author) ? refMsg.author : null;
       const replyToBot =
         Boolean(refAuthor?.bot === true) ||
         Boolean(selfId && refAuthor?.id !== undefined && String(refAuthor.id) === selfId);
-      mentioned = explicitMention || replyToBot;
-      text = mentioned
-        ? stripLeadingMention(rawContent.trim(), /^<@!?\d+>\s*/)
-        : rawContent.trim();
+      mentioned = explicitMentionInList || explicitMentionInText || replyToBot;
+      if (mentioned) {
+        const strippedSelf = selfMentionRe
+          ? rawContent.replace(selfMentionRe, " ").replace(/\s{2,}/g, " ").trim()
+          : rawContent.trim();
+        text = stripLeadingMention(strippedSelf, /^<@!?\d+>\s*/);
+      } else {
+        text = rawContent.trim();
+      }
     }
 
     const att = normalizeAttachments(d.attachments);
     const parts = normalizeMessageParts(d.parts ?? frame.parts);
+    const rawChannelName = asNonEmptyString(d.channel_name);
+    const formattedChannelName = rawChannelName
+      ? isGroup && !rawChannelName.startsWith("#")
+        ? `#${rawChannelName}`
+        : rawChannelName
+      : isGroup
+        ? `Discord 频道 ${chatId.slice(-6)}`
+        : "Discord 私聊";
+    const rawThreadName = asNonEmptyString(d.thread_name);
     return {
       platform: "discord",
       botId: fallbackBotId,
       chatKind,
       chatId,
       ...(threadId ? { threadId } : {}),
-      chatLabel: asNonEmptyString(d.channel_name) ?? (isGroup ? `Discord 频道 ${chatId.slice(-6)}` : "Discord 私聊"),
-      ...(threadId ? { topicLabel: `子区 ${threadId.slice(-6)}` } : {}),
+      chatLabel: formattedChannelName,
+      ...(threadId ? { topicLabel: rawThreadName ?? `子区 ${threadId.slice(-6)}` } : {}),
       eventId,
       senderId,
       ...(senderLabel ? { senderLabel } : {}),
@@ -2968,12 +2984,21 @@ export class WorldLiveController {
         : "已通过远端协议实测，密钥、权限与实时收发通道均就绪。";
     }
 
+    const probedIdentityId = probe.identityLabel
+      ? /\((\d{6,22})\)\s*$/.exec(probe.identityLabel.trim())?.[1]
+      : undefined;
+    const effectiveBotId =
+      (!req.botId || req.botId === "discord-pending") && probedIdentityId
+        ? probedIdentityId
+        : req.botId;
+    const effectiveKey = `${req.platform}:${effectiveBotId}`;
+
     const lines = [
       `[Penguin 机器人实时协议诊断]`,
       `诊断编号: ${referenceId}`,
       `探测模式: 实网协议探测 (live)`,
       `平台: ${PLATFORM_SETUP_GUIDES[req.platform].displayName} (${req.platform})`,
-      `机器人编号: ${req.botId}`,
+      `机器人编号: ${effectiveBotId}`,
       ...(probe.identityLabel ? [`机器人身份: ${probe.identityLabel}`] : []),
       `结果: ${statusLabel} · ${title}`,
       `检查时间: ${checkedAt}`,
@@ -2987,7 +3012,7 @@ export class WorldLiveController {
       {
         ok,
         platform: req.platform,
-        botId: req.botId,
+        botId: effectiveBotId,
         status,
         statusLabel,
         stage,
@@ -3007,7 +3032,10 @@ export class WorldLiveController {
       knownSecrets,
     );
 
-    this.botDiagnostics.set(key, sanitized);
+    this.botDiagnostics.set(effectiveKey, sanitized);
+    if (effectiveKey !== key) {
+      this.botDiagnostics.set(key, sanitized);
+    }
     return sanitized;
   }
 

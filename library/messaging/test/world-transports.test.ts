@@ -8,7 +8,9 @@ import type { WorldAccountRecord } from "../src/world-vocabulary.js";
 import {
   WeChatWorldTransport,
   WorldTransportSupervisor,
+  normalizeDiscordEmojiForUrl,
   normalizeQQNativeMarkdown,
+  splitDiscordMessage,
   splitQQMessageChunks,
   type WorldTransportInboundPayload,
 } from "../src/world-transports/index.js";
@@ -1000,5 +1002,129 @@ describe("World 5-Platform Live Transports & Supervisor", () => {
     expect(
       (sentChunks[0]?.body?.markdown as { content?: string } | undefined)?.content,
     ).toContain("- **群聊**：5人 · **状态**：正常");
+  });
+
+  it("11. Round 11: Discord Gateway v10 resolves 3-layer threads & readable channel names, filters bot self-echo, chunks >2000 chars, and normalizes custom emoji", async () => {
+    // A) Unit checks for 2000-char smart chunking (preserving code fences) and emoji normalization
+    const longDiscordCode = [
+      "## Discord 长回复测试",
+      "```ts",
+      ...Array.from({ length: 90 }, (_, idx) => `const entry_${idx} = "${"z".repeat(36)}";`),
+      "```",
+    ].join("\n");
+    const chunks = splitDiscordMessage(longDiscordCode, 1950);
+    expect(chunks.length).toBeGreaterThanOrEqual(2);
+    for (const ch of chunks) {
+      expect(ch.length).toBeLessThanOrEqual(2000);
+      expect((ch.match(/```/g) ?? []).length % 2).toBe(0);
+    }
+    expect(normalizeDiscordEmojiForUrl("🎉")).toBe(encodeURIComponent("🎉"));
+    expect(normalizeDiscordEmojiForUrl("<:shipit:9988776655>")).toBe(
+      encodeURIComponent("shipit:9988776655"),
+    );
+    expect(normalizeDiscordEmojiForUrl("<a:party:1122334455>")).toBe(
+      encodeURIComponent("party:1122334455"),
+    );
+
+    // B) Gateway v10 GUILD_CREATE + THREAD_CREATE cache -> real thread MESSAGE_CREATE (no thread_id field!)
+    await supervisor.startTransport("discord", "dc-bot", {
+      credentials: mock.creds.discord,
+      endpoints: { apiBaseUrl: mock.apiBaseUrl("discord") },
+    });
+    await waitFor(() => supervisor.getStatus("discord", "dc-bot").state === "connected");
+
+    mock.pushDiscordEvent("GUILD_CREATE", {
+      id: "1380578081592442992",
+      name: "测试服务器",
+      channels: [
+        { id: "1380578082913521758", name: "常规", type: 0 },
+      ],
+      threads: [],
+    });
+    mock.pushDiscordEvent("THREAD_CREATE", {
+      id: "1380579999000000001",
+      name: "发布评审子帖",
+      type: 11,
+      parent_id: "1380578082913521758",
+      guild_id: "1380578081592442992",
+    });
+
+    // Self / bot messages must be dropped cleanly before hitting onInbound
+    mock.pushDiscordEvent("MESSAGE_CREATE", {
+      id: "dc_self_echo_1",
+      guild_id: "1380578081592442992",
+      channel_id: "1380578082913521758",
+      content: "bot own echo",
+      author: { id: "dc_bot_user_1", username: "MockDiscordBot", bot: true },
+    });
+
+    // Human message inside real Discord thread (channel_id IS the thread ID, NO thread_id property!)
+    mock.pushDiscordEvent("MESSAGE_CREATE", {
+      id: "dc_thread_human_1",
+      guild_id: "1380578081592442992",
+      channel_id: "1380579999000000001",
+      content: "子帖里讨论发布方案",
+      author: { id: "7001", username: "Helian Nuits" },
+    });
+
+    await waitFor(() =>
+      inboundEvents.some(
+        (e) =>
+          e.platform === "discord" &&
+          e.scopeKey === "discord/dc-bot/group/1380578082913521758/thread/1380579999000000001",
+      ),
+    );
+    // Ensure bot echo was never emitted
+    expect(
+      inboundEvents.some(
+        (e) =>
+          e.platform === "discord" &&
+          ((e.frame as { d?: { id?: string } }).d?.id === "dc_self_echo_1"),
+      ),
+    ).toBe(false);
+
+    const threadEvt = inboundEvents.find(
+      (e) =>
+        e.platform === "discord" &&
+        e.scopeKey === "discord/dc-bot/group/1380578082913521758/thread/1380579999000000001",
+    );
+    const enrichedD = (threadEvt?.frame as { d?: Record<string, unknown> } | undefined)?.d;
+    expect(enrichedD?.channel_id).toBe("1380578082913521758");
+    expect(enrichedD?.thread_id).toBe("1380579999000000001");
+    expect(enrichedD?.channel_name).toBe("常规");
+    expect(enrichedD?.thread_name).toBe("发布评审子帖");
+
+    // C) Outbound send > 2000 chars splits into multiple chunks; only chunk 0 carries message_reference
+    const sendLong = await supervisor.sendMessage("discord", "dc-bot", {
+      scopeKey: "discord/dc-bot/group/1380578082913521758/thread/1380579999000000001",
+      chatId: "1380578082913521758",
+      threadId: "1380579999000000001",
+      chatKind: "group",
+      text: longDiscordCode,
+      mode: "reply",
+      replyToMessageId: "dc_thread_human_1",
+    });
+    expect(sendLong.ok).toBe(true);
+    const dcThreadSends = mock.outboundSends.filter(
+      (s) => s.platform === "discord" && s.path.includes("1380579999000000001"),
+    );
+    expect(dcThreadSends.length).toBeGreaterThanOrEqual(2);
+    expect(dcThreadSends.every((s) => String(s.body?.content ?? "").length <= 2000)).toBe(true);
+    expect(
+      (dcThreadSends[0]?.body?.message_reference as { message_id?: string } | undefined)?.message_id,
+    ).toBe("dc_thread_human_1");
+    expect(dcThreadSends[1]?.body?.message_reference).toBeUndefined();
+
+    // D) Custom emoji reaction.add strips `<:...:...>` wrapper properly
+    const customReact = await supervisor.callAction("discord", "dc-bot", {
+      scopeKey: "discord/dc-bot/group/1380578082913521758/thread/1380579999000000001",
+      chatId: "1380578082913521758",
+      threadId: "1380579999000000001",
+      chatKind: "group",
+      action: "reaction.add",
+      eventId: "dc_thread_human_1",
+      args: { emoji: "<:shipit:9988776655>" },
+    });
+    expect(customReact.ok).toBe(true);
   });
 });
