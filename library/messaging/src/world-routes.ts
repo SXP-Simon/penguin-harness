@@ -1328,6 +1328,41 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
     return c.json({ ok: true, name });
   });
 
+function decodeDiscordBotIdFromToken(rawToken: string): string | undefined {
+  const trimmed = rawToken.trim().replace(/^Bot\s+/i, "");
+  const firstDot = trimmed.indexOf(".");
+  if (firstDot <= 0) return undefined;
+  const seg = trimmed.slice(0, firstDot).replace(/-/g, "+").replace(/_/g, "/");
+  const padded = seg + "=".repeat((4 - (seg.length % 4)) % 4);
+  try {
+    const decoded = Buffer.from(padded, "base64").toString("utf8").trim();
+    return /^\d{15,22}$/.test(decoded) ? decoded : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function deriveBotIdFromCredentials(
+  platform: WorldPlatform,
+  credentials?: WorldAccountTestRequest["credentials"],
+): string | undefined {
+  if (!credentials) return undefined;
+  if (credentials.appId?.trim()) return credentials.appId.trim();
+  const tok = (credentials.botToken ?? credentials.token ?? "").trim();
+  if (!tok) return undefined;
+  if (platform === "telegram") {
+    const colon = tok.indexOf(":");
+    if (colon > 0) {
+      const id = tok.slice(0, colon).trim();
+      if (id) return id;
+    }
+  }
+  if (platform === "discord") {
+    return decodeDiscordBotIdFromToken(tok);
+  }
+  return undefined;
+}
+
   // ---- Agent-to-Bot Account autoSession rules & Staged Connection Test ----
 
   app.post("/accounts/test", async (c) => {
@@ -1336,10 +1371,19 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
     if (!isWorldPlatform(rawPlatform)) {
       throw badRequest("platform 必须为 qq、feishu、telegram、discord 或 wechat 之一。");
     }
-    const botId = requireString(body, "botId", { minLen: 1, maxLen: 200 }).trim();
+    const credentials = parseCredentialsInput((body as { credentials?: unknown }).credentials);
+    const rawBotId = optionalString(body, "botId", { maxLen: 200 })?.trim() ?? "";
+    const derivedBotId = rawBotId || deriveBotIdFromCredentials(rawPlatform, credentials) || "";
+    const botId =
+      derivedBotId ||
+      (rawPlatform === "discord" && Boolean(credentials?.botToken || credentials?.token)
+        ? "discord-pending"
+        : "");
+    if (!botId) {
+      throw badRequest("缺少 botId（或可自动识别身份的机器人 Token）。");
+    }
     const botLabel = optionalString(body, "botLabel", { maxLen: 120 })?.trim();
     const agentId = optionalString(body, "agentId", { maxLen: 200 })?.trim();
-    const credentials = parseCredentialsInput((body as { credentials?: unknown }).credentials);
     const liveProbe = optionalBoolean(body, "liveProbe");
     const apiBaseUrl = optionalString(body, "apiBaseUrl", { maxLen: 500 })?.trim();
     const gatewayUrl = optionalString(body, "gatewayUrl", { maxLen: 500 })?.trim();
@@ -1397,7 +1441,12 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
     if (!isWorldPlatform(rawPlatform)) {
       throw badRequest("platform 必须为 qq、feishu、telegram、discord 或 wechat 之一。");
     }
-    const botId = requireString(body, "botId", { minLen: 1, maxLen: 200 }).trim();
+    const credentials = parseCredentialsInput((body as { credentials?: unknown }).credentials);
+    const rawBotId = optionalString(body, "botId", { maxLen: 200 })?.trim() ?? "";
+    const botId = rawBotId || deriveBotIdFromCredentials(rawPlatform, credentials) || "";
+    if (!botId) {
+      throw badRequest("缺少 botId（对于 Discord/Telegram，也可通过有效的 Bot Token 自动识别）。");
+    }
     const agentId = requireString(body, "agentId", { minLen: 1, maxLen: 200 }).trim();
     const botLabel =
       optionalString(body, "botLabel", { maxLen: 120 })?.trim() ||
@@ -1423,7 +1472,6 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
     const topLiveTransport = optionalBoolean(body, "liveTransport");
     const topApiBaseUrl = optionalString(body, "apiBaseUrl", { maxLen: 500 })?.trim();
     const topGatewayUrl = optionalString(body, "gatewayUrl", { maxLen: 500 })?.trim();
-    const credentials = parseCredentialsInput((body as { credentials?: unknown }).credentials);
     const rawConfig = (body as { config?: unknown }).config;
     const config =
       rawConfig !== null && typeof rawConfig === "object" && !Array.isArray(rawConfig)

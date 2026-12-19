@@ -981,5 +981,33 @@ describe("World Management HTTP API (/api/world/...)", () => {
     const sendDisabledBody = (await sendDisabled.json()) as { ok: boolean; code?: string };
     expect(sendDisabledBody.ok).toBe(false);
     expect(sendDisabledBody.code).toBe("proactive_tool_disabled");
+
+    // 6. Round 11: Discord POST /accounts/test & POST /accounts accept Bot Token WITHOUT optional botId/applicationId
+    const fakeDiscordId = "1380578081592442992";
+    const fakeDiscordToken = `${Buffer.from(fakeDiscordId, "utf8").toString("base64")}.X1y2Z3.fakeHmacSignature999`;
+    const dcTestNoId = await client.post("/api/world/accounts/test", {
+      platform: "discord",
+      botLabel: "Lolouch · Vi · Britiania",
+      credentials: { botToken: fakeDiscordToken },
+      liveProbe: false,
+    });
+    expect(dcTestNoId.status).toBe(200);
+    const dcTestNoIdBody = (await dcTestNoId.json()) as { botId: string; platform: string };
+    expect(dcTestNoIdBody.platform).toBe("discord");
+    expect(dcTestNoIdBody.botId).toBe(fakeDiscordId);
+
+    const dcCreateNoId = await client.post("/api/world/accounts", {
+      platform: "discord",
+      agentId: "default_agent",
+      botLabel: "Lolouch · Vi · Britiania",
+      credentials: { botToken: fakeDiscordToken },
+      config: { liveTransport: false },
+    });
+    expect(dcCreateNoId.status).toBe(201);
+    const dcCreateNoIdBody = (await dcCreateNoId.json()) as {
+      account: { botId: string; platform: string };
+    };
+    expect(dcCreateNoIdBody.account.platform).toBe("discord");
+    expect(dcCreateNoIdBody.account.botId).toBe(fakeDiscordId);
   });
 });
