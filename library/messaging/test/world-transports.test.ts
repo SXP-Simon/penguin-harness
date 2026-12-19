@@ -12,6 +12,7 @@ import {
   normalizeQQNativeMarkdown,
   splitDiscordMessage,
   splitQQMessageChunks,
+  splitTelegramMessage,
   type WorldTransportInboundPayload,
 } from "../src/world-transports/index.js";
 import {
@@ -1126,5 +1127,177 @@ describe("World 5-Platform Live Transports & Supervisor", () => {
       args: { emoji: "<:shipit:9988776655>" },
     });
     expect(customReact.ok).toBe(true);
+  });
+
+  it("12. Round 12: Discord channel.info/thread.create/message.edit/delete + typing AND Telegram HTML+4096 chunking, Forum topic name cache, chat.info/topic.create/callback.answer/edit/delete", async () => {
+    // A) Telegram 4096-char smart chunking preserves balanced code fences
+    const longTgText = [
+      "## Telegram 长回复测试",
+      "包含下划线标识符 `chat_only` 和 `world_live_controller`。",
+      "```ts",
+      ...Array.from({ length: 120 }, (_, i) => `const tg_item_${i} = "${"a".repeat(38)}";`),
+      "```",
+    ].join("\n");
+    const tgChunks = splitTelegramMessage(longTgText, 3800);
+    expect(tgChunks.length).toBeGreaterThanOrEqual(2);
+    for (const ch of tgChunks) {
+      expect(ch.length).toBeLessThanOrEqual(4096);
+      expect((ch.match(/```/g) ?? []).length % 2).toBe(0);
+    }
+
+    // Start both Discord & Telegram live transports against mock gateways
+    await supervisor.startTransport("discord", "dc-bot", {
+      credentials: mock.creds.discord,
+      endpoints: { apiBaseUrl: mock.apiBaseUrl("discord") },
+    });
+    await supervisor.startTransport("telegram", "tg-bot", {
+      credentials: mock.creds.telegram,
+      endpoints: { apiBaseUrl: mock.apiBaseUrl("telegram"), pollIntervalMs: 40 },
+    });
+    await waitFor(() => supervisor.getStatus("discord", "dc-bot").state === "connected");
+    await waitFor(() => supervisor.getStatus("telegram", "tg-bot").state === "connected");
+
+    // B) Discord typing + channel.info + thread.create + message.edit + message.delete
+    await supervisor.sendTyping("discord", "dc-bot", {
+      scopeKey: "discord/dc-bot/group/1380578082913521758",
+      chatId: "1380578082913521758",
+      chatKind: "group",
+    });
+    const dcInfo = await supervisor.callAction("discord", "dc-bot", {
+      scopeKey: "discord/dc-bot/group/1380578082913521758",
+      chatId: "1380578082913521758",
+      chatKind: "group",
+      action: "discord.channel.info",
+    });
+    expect(dcInfo.ok).toBe(true);
+    expect(dcInfo.result?.name).toBe("常规");
+
+    const dcThread = await supervisor.callAction("discord", "dc-bot", {
+      scopeKey: "discord/dc-bot/group/1380578082913521758",
+      chatId: "1380578082913521758",
+      chatKind: "group",
+      action: "discord.thread.create",
+      args: { name: "Round12主动建帖" },
+    });
+    expect(dcThread.ok).toBe(true);
+    expect(String(dcThread.result?.scopeKey ?? "")).toContain("discord/dc-bot/group/1380578082913521758/thread/");
+
+    const dcEdit = await supervisor.callAction("discord", "dc-bot", {
+      scopeKey: "discord/dc-bot/group/1380578082913521758",
+      chatId: "1380578082913521758",
+      chatKind: "group",
+      action: "discord.message.edit",
+      eventId: "8000099",
+      args: { text: "更新后的 Discord 进度" },
+    });
+    expect(dcEdit.ok).toBe(true);
+    expect(dcEdit.result?.edited).toBe(true);
+
+    const dcDel = await supervisor.callAction("discord", "dc-bot", {
+      scopeKey: "discord/dc-bot/group/1380578082913521758",
+      chatId: "1380578082913521758",
+      chatKind: "group",
+      action: "discord.message.delete",
+      eventId: "8000099",
+    });
+    expect(dcDel.ok).toBe(true);
+    expect(dcDel.result?.deleted).toBe(true);
+
+    // C) Telegram HTML rendering (NOT legacy Markdown!) + 4096 chunking + typing
+    await supervisor.sendTyping("telegram", "tg-bot", {
+      scopeKey: "telegram/tg-bot/group/-1005758544220",
+      chatId: "-1005758544220",
+      chatKind: "group",
+    });
+    const tgSend = await supervisor.sendMessage("telegram", "tg-bot", {
+      scopeKey: "telegram/tg-bot/group/-1005758544220",
+      chatId: "-1005758544220",
+      chatKind: "group",
+      text: "你好 **世界**，标识符 `chat_only` & `a < b`！",
+      markdown: true,
+      mode: "send",
+    });
+    expect(tgSend.ok).toBe(true);
+    const tgSentHtml = mock.outboundSends.find(
+      (s) => s.platform === "telegram" && s.path.endsWith("/sendMessage") && String(s.body?.text ?? "").includes("<b>世界</b>"),
+    );
+    expect(tgSentHtml?.body?.parse_mode).toBe("HTML");
+    expect(String(tgSentHtml?.body?.text ?? "")).toContain("<code>chat_only</code>");
+    expect(String(tgSentHtml?.body?.text ?? "")).toContain("a &lt; b");
+
+    // D) Telegram Forum topic title caching via forum_topic_created
+    mock.enqueueTelegramUpdate({
+      message_id: 901,
+      message_thread_id: 777,
+      chat: { id: -1005758544220, type: "supergroup", title: "Penguin World 测试群", is_forum: true },
+      from: { id: 444, username: "helian_nuits", is_bot: false },
+      reply_to_message: { forum_topic_created: { name: "Round12话题验证" } },
+      text: "@heliannuits_bot 你好话题",
+    });
+    await waitFor(() =>
+      inboundEvents.some(
+        (e) =>
+          e.platform === "telegram" &&
+          e.scopeKey === "telegram/tg-bot/group/-1005758544220/topic/777",
+      ),
+    );
+    const tgTopicEvt = inboundEvents.find(
+      (e) =>
+        e.platform === "telegram" &&
+        e.scopeKey === "telegram/tg-bot/group/-1005758544220/topic/777",
+    );
+    expect(
+      ((tgTopicEvt?.frame as { message?: { _world_topic_name?: string } })?.message?._world_topic_name),
+    ).toBe("Round12话题验证");
+
+    // E) Telegram chat.info + topic.create (with scopeKey!) + callback.answer + message.edit + message.delete
+    const tgInfo = await supervisor.callAction("telegram", "tg-bot", {
+      scopeKey: "telegram/tg-bot/group/-1005758544220",
+      chatId: "-1005758544220",
+      chatKind: "group",
+      action: "telegram.chat.info",
+    });
+    expect(tgInfo.ok).toBe(true);
+    expect(tgInfo.result?.isForum).toBe(true);
+    expect(tgInfo.result?.canManageTopics).toBe(true);
+
+    const tgTopic = await supervisor.callAction("telegram", "tg-bot", {
+      scopeKey: "telegram/tg-bot/group/-1005758544220",
+      chatId: "-1005758544220",
+      chatKind: "group",
+      action: "telegram.topic.create",
+      args: { name: "Round12话题验证" },
+    });
+    expect(tgTopic.ok).toBe(true);
+    expect(tgTopic.result?.scopeKey).toBe("telegram/tg-bot/group/-1005758544220/topic/777");
+
+    const tgCb = await supervisor.callAction("telegram", "tg-bot", {
+      scopeKey: "telegram/tg-bot/group/-1005758544220",
+      chatId: "-1005758544220",
+      chatKind: "group",
+      action: "telegram.callback.answer",
+      eventId: "cbq_12345",
+      args: { text: "已确认" },
+    });
+    expect(tgCb.ok).toBe(true);
+
+    const tgEdit = await supervisor.callAction("telegram", "tg-bot", {
+      scopeKey: "telegram/tg-bot/group/-1005758544220",
+      chatId: "-1005758544220",
+      chatKind: "group",
+      action: "telegram.message.edit",
+      eventId: "901",
+      args: { text: "编辑后的 **Telegram** 消息" },
+    });
+    expect(tgEdit.ok).toBe(true);
+
+    const tgDel = await supervisor.callAction("telegram", "tg-bot", {
+      scopeKey: "telegram/tg-bot/group/-1005758544220",
+      chatId: "-1005758544220",
+      chatKind: "group",
+      action: "telegram.message.delete",
+      eventId: "901",
+    });
+    expect(tgDel.ok).toBe(true);
   });
 });

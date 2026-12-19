@@ -1075,6 +1075,90 @@ export class MockPlatformGateways {
       return;
     }
 
+    if (apiMethod === "getChat") {
+      this.actions.push({
+        platform: "telegram",
+        action: "telegram.chat.info",
+        method,
+        path: `/bot[REDACTED]/${apiMethod}`,
+        body,
+      });
+      sendJson(res, 200, {
+        ok: true,
+        result: {
+          id: body?.chat_id ?? -10012345,
+          type: "supergroup",
+          title: "Penguin World 测试群",
+          is_forum: true,
+        },
+      });
+      return;
+    }
+
+    if (apiMethod === "getChatMember") {
+      sendJson(res, 200, {
+        ok: true,
+        result: {
+          status: "administrator",
+          can_manage_topics: true,
+          can_delete_messages: true,
+          can_manage_chat: true,
+        },
+      });
+      return;
+    }
+
+    if (apiMethod === "sendChatAction") {
+      this.actions.push({
+        platform: "telegram",
+        action: "telegram.typing",
+        method,
+        path: `/bot[REDACTED]/${apiMethod}`,
+        body,
+      });
+      sendJson(res, 200, { ok: true, result: true });
+      return;
+    }
+
+    if (apiMethod === "answerCallbackQuery") {
+      this.actions.push({
+        platform: "telegram",
+        action: "telegram.callback.answer",
+        method,
+        path: `/bot[REDACTED]/${apiMethod}`,
+        body,
+      });
+      sendJson(res, 200, { ok: true, result: true });
+      return;
+    }
+
+    if (apiMethod === "editMessageText") {
+      this.actions.push({
+        platform: "telegram",
+        action: "telegram.message.edit",
+        method,
+        path: `/bot[REDACTED]/${apiMethod}`,
+        body,
+      });
+      sendJson(res, 200, {
+        ok: true,
+        result: { message_id: body?.message_id ?? 1, text: body?.text ?? "" },
+      });
+      return;
+    }
+
+    if (apiMethod === "deleteMessage") {
+      this.actions.push({
+        platform: "telegram",
+        action: "telegram.message.delete",
+        method,
+        path: `/bot[REDACTED]/${apiMethod}`,
+        body,
+      });
+      sendJson(res, 200, { ok: true, result: true });
+      return;
+    }
+
     sendJson(res, 404, { ok: false, error_code: 404, description: `Unknown method ${apiMethod}` });
   }
 
@@ -1194,6 +1278,96 @@ export class MockPlatformGateways {
           channelId: decodeURIComponent(reactMatch[1]!),
           messageId: decodeURIComponent(reactMatch[2]!),
           emoji: decodeURIComponent(reactMatch[3]!),
+        },
+      });
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    const typingMatch = /^\/channels\/([^/]+)\/typing$/.exec(subpath);
+    if (method === "POST" && typingMatch) {
+      this.actions.push({
+        platform: "discord",
+        action: "discord.typing",
+        method,
+        path: subpath,
+        body: { channelId: decodeURIComponent(typingMatch[1]!) },
+      });
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    const chanInfoMatch = /^\/channels\/([^/]+)$/.exec(subpath);
+    if (method === "GET" && chanInfoMatch) {
+      const chId = decodeURIComponent(chanInfoMatch[1]!);
+      this.actions.push({
+        platform: "discord",
+        action: "discord.channel.info",
+        method,
+        path: subpath,
+        body: { channelId: chId },
+      });
+      sendJson(res, 200, {
+        id: chId,
+        name: "常规",
+        type: 0,
+        guild_id: "1380578081592442992",
+        rate_limit_per_user: 0,
+      });
+      return;
+    }
+
+    const threadCreateMatch =
+      /^\/channels\/([^/]+)(?:\/messages\/([^/]+))?\/threads$/.exec(subpath);
+    if (method === "POST" && threadCreateMatch) {
+      const parentId = decodeURIComponent(threadCreateMatch[1]!);
+      const newThreadId = String(990000000000 + ++this.msgIdSeq);
+      this.actions.push({
+        platform: "discord",
+        action: "discord.thread.create",
+        method,
+        path: subpath,
+        body: { parentId, ...(body ?? {}) },
+      });
+      sendJson(res, 201, {
+        id: newThreadId,
+        parent_id: parentId,
+        name: String(body?.name ?? "新子帖"),
+        type: typeof body?.type === "number" ? body.type : 11,
+      });
+      return;
+    }
+
+    const msgItemMatch = /^\/channels\/([^/]+)\/messages\/([^/]+)$/.exec(subpath);
+    if (method === "PATCH" && msgItemMatch) {
+      this.actions.push({
+        platform: "discord",
+        action: "discord.message.edit",
+        method,
+        path: subpath,
+        body: {
+          channelId: decodeURIComponent(msgItemMatch[1]!),
+          messageId: decodeURIComponent(msgItemMatch[2]!),
+          ...(body ?? {}),
+        },
+      });
+      sendJson(res, 200, {
+        id: decodeURIComponent(msgItemMatch[2]!),
+        content: String(body?.content ?? ""),
+      });
+      return;
+    }
+    if (method === "DELETE" && msgItemMatch) {
+      this.actions.push({
+        platform: "discord",
+        action: "discord.message.delete",
+        method,
+        path: subpath,
+        body: {
+          channelId: decodeURIComponent(msgItemMatch[1]!),
+          messageId: decodeURIComponent(msgItemMatch[2]!),
         },
       });
       res.writeHead(204);

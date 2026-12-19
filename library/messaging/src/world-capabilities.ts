@@ -454,6 +454,34 @@ export const PLATFORM_SETUP_GUIDES: Readonly<Record<WorldPlatform, WorldPlatform
         description: "响应群内审批或快捷操作按钮，及时反馈结果。",
         unlockSteps: "关联 AI 对话后自动启用。",
       },
+      {
+        key: "telegram.chat.info",
+        label: "查询群聊与权限信息",
+        category: "platform",
+        description: "实时查询当前 Telegram 群名称、是否开启 Forum 话题模式以及机器人管理权限。",
+        unlockSteps: "接入机器人并关联对话后即可随时查询。",
+      },
+      {
+        key: "telegram.topic.create",
+        label: "主动创建 Forum 话题",
+        category: "platform",
+        description: "在开启话题模式的 Telegram 超级群内新建独立话题并返回三层空间路径。",
+        unlockSteps: "将机器人设为超级群管理员并勾选 Manage Topics 权限。",
+      },
+      {
+        key: "telegram.message.edit",
+        label: "编辑已发消息",
+        category: "platform",
+        description: "原地更新机器人发出的状态通知或回复内容，避免刷屏。",
+        unlockSteps: "关联 AI 对话后即可对机器人消息调用。",
+      },
+      {
+        key: "telegram.message.delete",
+        label: "撤回消息",
+        category: "platform",
+        description: "删除机器人自己发出的消息（拥有删消息管理权限时也可清理指定消息）。",
+        unlockSteps: "关联 AI 对话后即可调用。",
+      },
     ],
     promptExamples: [
       {
@@ -597,6 +625,34 @@ export const PLATFORM_SETUP_GUIDES: Readonly<Record<WorldPlatform, WorldPlatform
         category: "platform",
         description: "支持对频道消息添加表情回应，直观提示处理状态。",
         unlockSteps: "确认机器人在频道有 Add Reactions 权限并关联对话。",
+      },
+      {
+        key: "discord.channel.info",
+        label: "查询频道与子区状态",
+        category: "platform",
+        description: "实时查询当前频道或子线程的名称、父频道、慢速模式与归档状态。",
+        unlockSteps: "接入机器人并关联对话后即可随时查询。",
+      },
+      {
+        key: "discord.thread.create",
+        label: "主动创建子线程 (Thread)",
+        category: "platform",
+        description: "在当前服务器频道或指定消息下新建独立子帖，自动分配三层空间路径。",
+        unlockSteps: "确认机器人在频道具备 Create Public/Private Threads 权限。",
+      },
+      {
+        key: "discord.message.edit",
+        label: "编辑已发消息",
+        category: "platform",
+        description: "原地更新机器人发出的回复或长任务进度，不额外刷屏。",
+        unlockSteps: "关联 AI 对话后即可对机器人消息调用。",
+      },
+      {
+        key: "discord.message.delete",
+        label: "撤回频道消息",
+        category: "platform",
+        description: "撤回机器人已发出的消息（拥有 Manage Messages 时也可按需清理）。",
+        unlockSteps: "关联 AI 对话后即可调用。",
       },
     ],
     promptExamples: [
@@ -834,7 +890,14 @@ export const BUILTIN_PLATFORM_MANIFESTS: Readonly<Record<string, WorldPlatformMa
     ],
     requiredActions: ["reply"],
     optionalActions: ["send", "history", "media.read"],
-    platformSpecificActions: ["reaction.add", "telegram.callback.answer"],
+    platformSpecificActions: [
+      "reaction.add",
+      "telegram.callback.answer",
+      "telegram.chat.info",
+      "telegram.topic.create",
+      "telegram.message.edit",
+      "telegram.message.delete",
+    ],
     dynamicConditions: {
       observe: "群聊全量观察需在 @BotFather 关闭隐私模式（/setprivacy → Disable）",
     },
@@ -864,7 +927,14 @@ export const BUILTIN_PLATFORM_MANIFESTS: Readonly<Record<string, WorldPlatformMa
     ],
     requiredActions: ["reply"],
     optionalActions: ["send", "history", "media.read"],
-    platformSpecificActions: ["reaction.add", "discord.defer"],
+    platformSpecificActions: [
+      "reaction.add",
+      "discord.defer",
+      "discord.channel.info",
+      "discord.thread.create",
+      "discord.message.edit",
+      "discord.message.delete",
+    ],
     dynamicConditions: {
       observe: "群聊全量观察需开启 Message Content Intent",
       "interaction.ack": "Discord 交互令牌需在 15 分钟内完成响应",
@@ -2908,6 +2978,64 @@ export function buildScopeCapabilityMatrix(
         ...(isBound ? {} : { unlockHint: "先为该聊天关联 AI 对话即可启用。" }),
       }),
     );
+    items.push(
+      makeCapabilityItem({
+        key: "telegram.chat.info",
+        label: "查询 Telegram 群与权限状态",
+        category: "platform",
+        status: isBound ? "allowed" : "locked",
+        reason: isBound
+          ? "可实时查询群名、Forum 话题模式开关与机器人在群内的管理权限。"
+          : "关联对话后可随时核验 Telegram 群权限状态。",
+        ...(isBound ? {} : { unlockHint: "先为该聊天关联 AI 对话即可启用。" }),
+      }),
+    );
+    items.push(
+      makeCapabilityItem({
+        key: "telegram.topic.create",
+        label: "主动创建 Forum 话题",
+        category: "platform",
+        status:
+          input.chatKind !== "group"
+            ? "unsupported"
+            : isBound
+              ? "allowed"
+              : "locked",
+        reason:
+          input.chatKind !== "group"
+            ? "仅 Telegram 超级群聊（Forum）支持创建独立话题。"
+            : isBound
+              ? "可在群内主动创建新 Forum 话题并返回对应三层空间路径。"
+              : "关联对话后可启用主动创建 Forum 话题能力。",
+        ...(input.chatKind === "group" && !isBound
+          ? { unlockHint: "先为该群关联 AI 对话并授予机器人 Manage Topics 权限。" }
+          : {}),
+      }),
+    );
+    items.push(
+      makeCapabilityItem({
+        key: "telegram.message.edit",
+        label: "编辑已发消息",
+        category: "platform",
+        status: isBound ? "allowed" : "locked",
+        reason: isBound
+          ? "支持原地修改机器人发出的消息内容。"
+          : "关联对话后可编辑机器人发出的消息。",
+        ...(isBound ? {} : { unlockHint: "先为该聊天关联 AI 对话即可启用。" }),
+      }),
+    );
+    items.push(
+      makeCapabilityItem({
+        key: "telegram.message.delete",
+        label: "撤回消息",
+        category: "platform",
+        status: isBound ? "allowed" : "locked",
+        reason: isBound
+          ? "支持撤回机器人发出的指定消息。"
+          : "关联对话后可撤回机器人发出的消息。",
+        ...(isBound ? {} : { unlockHint: "先为该聊天关联 AI 对话即可启用。" }),
+      }),
+    );
   } else if (platform === "discord") {
     items.push(
       makeCapabilityItem({
@@ -2933,6 +3061,64 @@ export function buildScopeCapabilityMatrix(
           : "关联对话后可启用频道表情回应。",
         ...(isBound ? {} : { unlockHint: "先为该频道关联 AI 对话即可启用。" }),
         ttlMs: 60_000,
+      }),
+    );
+    items.push(
+      makeCapabilityItem({
+        key: "discord.channel.info",
+        label: "查询 Discord 频道与子区信息",
+        category: "platform",
+        status: isBound ? "allowed" : "locked",
+        reason: isBound
+          ? "可实时查询当前频道或子线程的名称、父频道、慢速模式与归档状态。"
+          : "关联对话后可随时查询频道实时状态。",
+        ...(isBound ? {} : { unlockHint: "先为该频道关联 AI 对话即可启用。" }),
+      }),
+    );
+    items.push(
+      makeCapabilityItem({
+        key: "discord.thread.create",
+        label: "主动创建 Discord 子线程 (Thread)",
+        category: "platform",
+        status:
+          input.chatKind !== "group"
+            ? "unsupported"
+            : isBound
+              ? "allowed"
+              : "locked",
+        reason:
+          input.chatKind !== "group"
+            ? "仅 Discord 服务器频道支持创建子线程（Thread）。"
+            : isBound
+              ? "可在频道或指定消息下主动新建独立子帖，并返回三层空间路径。"
+              : "关联对话后可启用主动创建子线程能力。",
+        ...(input.chatKind === "group" && !isBound
+          ? { unlockHint: "先为该频道关联 AI 对话并确认机器人有建帖权限。" }
+          : {}),
+      }),
+    );
+    items.push(
+      makeCapabilityItem({
+        key: "discord.message.edit",
+        label: "编辑已发消息",
+        category: "platform",
+        status: isBound ? "allowed" : "locked",
+        reason: isBound
+          ? "支持原地修改机器人发出的频道消息内容。"
+          : "关联对话后可编辑机器人发出的消息。",
+        ...(isBound ? {} : { unlockHint: "先为该频道关联 AI 对话即可启用。" }),
+      }),
+    );
+    items.push(
+      makeCapabilityItem({
+        key: "discord.message.delete",
+        label: "撤回频道消息",
+        category: "platform",
+        status: isBound ? "allowed" : "locked",
+        reason: isBound
+          ? "支持撤回机器人发出的指定消息。"
+          : "关联对话后可撤回机器人发出的消息。",
+        ...(isBound ? {} : { unlockHint: "先为该频道关联 AI 对话即可启用。" }),
       }),
     );
   } else if (platform === "wechat") {

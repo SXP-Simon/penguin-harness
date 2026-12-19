@@ -169,7 +169,12 @@ export interface WorldAgentToolsDeps {
 const UNRETAINED_HISTORY_NOTICE =
   "当前空间未开启本机聊天记录，无法查看历史消息，请勿编造。";
 
-const READ_ONLY_WORLD_ACTIONS = new Set(["qq.group.state", "qq.group.info"]);
+const READ_ONLY_WORLD_ACTIONS = new Set([
+  "qq.group.state",
+  "qq.group.info",
+  "discord.channel.info",
+  "telegram.chat.info",
+]);
 
 const SAFE_UNTRUSTED_WORLD_TOOLS = new Set([
   "world_list_scopes",

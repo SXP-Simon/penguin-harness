@@ -1048,6 +1048,16 @@ function normalizePlatformFrame(
         }
       }
     }
+    if (selfUser) {
+      const selfUserRe = new RegExp(
+        `${selfUser.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=\\s|$|[，。！？,.!?])`,
+        "gi",
+      );
+      if (selfUserRe.test(rawText)) {
+        mentioned = true;
+        cleanText = cleanText.replace(selfUserRe, " ").replace(/\s{2,}/g, " ").trim();
+      }
+    }
     const replyMsg = isRecord(msg.reply_to_message) ? msg.reply_to_message : null;
     if (replyMsg && !replyMsg.forum_topic_created) {
       const replyFrom = isRecord(replyMsg.from) ? replyMsg.from : {};
@@ -1077,6 +1087,18 @@ function normalizePlatformFrame(
     if (Array.isArray(msg.photo) && msg.photo.length > 0) {
       extraAttachments.push({ kind: "image", content: "telegram_photo" });
     }
+    const createdTopic = isRecord(msg.forum_topic_created) ? msg.forum_topic_created : null;
+    const editedTopic = isRecord(msg.forum_topic_edited) ? msg.forum_topic_edited : null;
+    const replyCreatedTopic =
+      replyMsg && isRecord(replyMsg.forum_topic_created) ? replyMsg.forum_topic_created : null;
+    const replyEditedTopic =
+      replyMsg && isRecord(replyMsg.forum_topic_edited) ? replyMsg.forum_topic_edited : null;
+    const resolvedTopicName =
+      asNonEmptyString(msg._world_topic_name) ??
+      asNonEmptyString(editedTopic?.name) ??
+      asNonEmptyString(createdTopic?.name) ??
+      asNonEmptyString(replyEditedTopic?.name) ??
+      asNonEmptyString(replyCreatedTopic?.name);
     const att = normalizeAttachments(extraAttachments);
     const parts = normalizeMessageParts(msg.parts ?? frame.parts);
     return {
@@ -1086,7 +1108,7 @@ function normalizePlatformFrame(
       chatId,
       ...(threadId ? { threadId } : {}),
       chatLabel: asNonEmptyString(chat.title) ?? (chatKind === "private" ? "Telegram 私聊" : `Telegram 群 ${chatId}`),
-      ...(threadId ? { topicLabel: `话题 #${threadId}` } : {}),
+      ...(threadId ? { topicLabel: resolvedTopicName ?? `话题 #${threadId}` } : {}),
       eventId,
       senderId,
       ...(senderLabel ? { senderLabel } : {}),
@@ -6133,6 +6155,12 @@ export class WorldLiveController {
     inboundTracked = true;
 
     try {
+      void this.transportSupervisor.sendTyping(binding.platform, binding.botId, {
+        scopeKey: binding.scopeKey,
+        chatId: frame.chatId,
+        chatKind: binding.chatKind,
+        ...(frame.threadId ? { threadId: frame.threadId } : {}),
+      });
       await this.deps.runner.startTask(runSessionId, [inputRecord], { queueIfBusy: true });
     } catch (err) {
       cleanup();
