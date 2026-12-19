@@ -781,7 +781,10 @@ describe("World Workspace Panel inside MessagingPanel (Round 4)", () => {
 
     // View 2: 回复规则
     await click(button("回复规则"));
-    await waitFor(() => document.body.textContent?.includes("什么时候唤醒 AI") === true);
+    await waitFor(() => document.body.textContent?.includes("群里来消息时，何时唤醒 AI") === true);
+    expect(document.body.textContent).toContain("群友找它时，回复怎么发回群里");
+    expect(document.body.textContent).toContain("允许 AI 按你的指令主动发群消息");
+    expect(document.body.textContent).toContain("电脑端对话自动同步进群（播报模式）");
     expect(document.body.textContent).toContain("想好再一次发");
     expect(document.body.textContent).toContain("漂亮排版 (Markdown)");
     expect(document.body.textContent).toContain("部分受限");

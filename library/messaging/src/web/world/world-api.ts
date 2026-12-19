@@ -296,6 +296,8 @@ export interface CreateWorldBindingPayload {
   split?: boolean;
   markdown?: boolean;
   retainHistory?: boolean;
+  allowProactiveTool?: boolean;
+  syncDesktopOutput?: boolean;
   enabled?: boolean;
 }
 
@@ -316,6 +318,8 @@ export interface PatchWorldBindingPayload {
   split?: boolean;
   markdown?: boolean;
   retainHistory?: boolean;
+  allowProactiveTool?: boolean;
+  syncDesktopOutput?: boolean;
   enabled?: boolean;
 }
 

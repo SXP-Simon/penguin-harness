@@ -45,15 +45,15 @@ const PLATFORM_LABELS: Readonly<Record<WorldPlatform, string>> = {
 };
 
 const TRIGGER_HELP: Readonly<Record<InboundTriggerChoice, string>> = {
-  observe: "只看不插嘴，适合让 AI 默默记住群聊背景，等你手动来问。",
-  mention: "推荐：有人在群里 @ 机器人才会说话，平时完全不打扰大家。",
-  all: "群里每一句话 AI 都会接话，适合 1 对 1 私聊或专属小群。",
+  observe: "群里消息只看不插嘴；开启「保存本机记录」后会静默留存群聊背景，等你随时来问。",
+  mention: "推荐：群里有人 @ 机器人才自动回复；若平台开通了全量消息且开启本机记录，普通群消息仍会静默留存。",
+  all: "群里每一句话都会自动唤醒 AI 回复，适合 1 对 1 私聊或专属小群。",
 };
 
 const BACK_HELP: Readonly<Record<WorldBackMode, string>> = {
-  off: "只在你的电脑对话里生成答案，不自动发回群里。",
-  reply: "引用对方的那条消息直接回复，大家一眼知道在回谁。",
-  send: "作为一条新的独立消息直接发到群里。",
+  off: "群消息触发的回答只留在电脑对话里，不自动发回群里。",
+  reply: "推荐：引用群友原消息回复，仅针对群里发来的消息，不影响你在电脑里自己和 AI 聊天。",
+  send: "把群消息触发的回答作为一条新消息发到群里（不会自动发你电脑端私聊，除非下方开启「播报模式」）。",
 };
 
 const EMIT_HELP: Readonly<Record<WorldEmitMode, string>> = {
@@ -645,7 +645,7 @@ export function WorldBindingsView({
 
                   {/* Wakeup mode */}
                   <div className="space-y-1">
-                    <div className="text-[11px] font-medium text-fg">什么时候唤醒 AI</div>
+                    <div className="text-[11px] font-medium text-fg">群里来消息时，何时唤醒 AI</div>
                     <Segmented<InboundTriggerChoice>
                       cols={3}
                       value={triggerChoice}
@@ -661,7 +661,7 @@ export function WorldBindingsView({
 
                   {/* Outbound destination */}
                   <div className="space-y-1">
-                    <div className="text-[11px] font-medium text-fg">回复发到哪</div>
+                    <div className="text-[11px] font-medium text-fg">群友找它时，回复怎么发回群里</div>
                     <Segmented<WorldBackMode>
                       cols={3}
                       value={b.back}
@@ -669,10 +669,55 @@ export function WorldBindingsView({
                       options={[
                         { value: "off", label: "不自动发" },
                         { value: "reply", label: "回复原消息" },
-                        { value: "send", label: "直接发群里" },
+                        { value: "send", label: "发新消息到群里" },
                       ]}
                     />
                     <div className="text-[11px] text-fg-muted">{BACK_HELP[b.back]}</div>
+                  </div>
+
+                  {/* Decoupled proactive tool vs desktop broadcast controls */}
+                  <div className="space-y-2 rounded-lg border border-line/60 bg-surface-subtle/35 p-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-[11px] font-medium text-fg">
+                          允许 AI 按你的指令主动发群消息
+                        </div>
+                        <div className="text-[10.5px] leading-snug text-fg-muted">
+                          你在电脑里明确说「帮我往群里发一句…」时才发送，平时私聊 AI 绝不发进群。
+                        </div>
+                      </div>
+                      <Switch
+                        checked={b.allowProactiveTool !== false}
+                        disabled={busy}
+                        onChange={(allowProactiveTool) =>
+                          void onPatchBinding(b.name, { allowProactiveTool })
+                        }
+                      />
+                    </div>
+                    <div className="flex items-center justify-between gap-2 border-t border-line/50 pt-2">
+                      <div className="min-w-0">
+                        <div className="text-[11px] font-medium text-fg">
+                          电脑端对话自动同步进群（播报模式）
+                        </div>
+                        <div className="text-[10.5px] leading-snug text-fg-muted">
+                          默认关闭防误发；开启后，你在左侧电脑直接跟 AI 聊的每一句回复都会自动发到该群。
+                        </div>
+                      </div>
+                      <Switch
+                        checked={b.syncDesktopOutput === true}
+                        disabled={busy}
+                        onChange={(syncDesktopOutput) =>
+                          void onPatchBinding(b.name, { syncDesktopOutput })
+                        }
+                      />
+                    </div>
+                    {b.syncDesktopOutput === true && (
+                      <Notice tone="attention">
+                        <span className="text-[11px]">
+                          播报模式已开启：你在电脑主聊天窗里直接与 AI 的对话回复也会自动发进「{b.chatLabel}」。
+                        </span>
+                      </Notice>
+                    )}
                   </div>
 
                   {/* Cadence */}
