@@ -5,14 +5,19 @@
  * 2. Live bidirectional Penguin Server sync (`/api/world/...`) when `--server` or
  *    `PENGUIN_SERVER_URL` is configured, backed by a real local `node:http` mock server.
  */
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
+import { promisify } from "node:util";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { deriveScopeParts, resolveWorldCliPath, runWorldCli } from "../src/commands/world.js";
 import { cli } from "../src/index.js";
+
+const execFileAsync = promisify(execFile);
 
 /** Captures stdout and stderr written during an async CLI invocation. */
 async function captureIo<T>(
@@ -48,12 +53,14 @@ async function captureIo<T>(
 async function runBuffered(
   args: readonly string[],
   env?: NodeJS.ProcessEnv,
+  stdinText?: string,
 ): Promise<{ code: number; out: string; err: string }> {
   const out: string[] = [];
   const err: string[] = [];
   const code = await runWorldCli(args, {
     stdout: { write: (s) => void out.push(s) },
     stderr: { write: (s) => void err.push(s) },
+    ...(stdinText !== undefined ? { stdin: Readable.from([stdinText]) } : {}),
     env: env ?? {},
   });
   return { code, out: out.join(""), err: err.join("") };
@@ -237,6 +244,9 @@ describe("penguin world — live Penguin Server sync mode", () => {
       },
     ];
     cursors = [];
+    filters = [];
+    workers = [];
+    scanPollCounts = new Map();
     guideDisabled = false;
   }
 
@@ -247,6 +257,31 @@ describe("penguin world — live Penguin Server sync mode", () => {
     metadata?: Record<string, unknown>;
     updatedAt: string;
   }> = [];
+  let filters: Array<{
+    name: string;
+    scopeKey: string;
+    kind: "debounce" | "command";
+    config: Record<string, unknown>;
+    enabled: boolean;
+    createdAt: string;
+    updatedAt: string;
+  }> = [];
+  let workers: Array<{
+    sessionId: string;
+    scopeKey: string;
+    parentSessionId?: string;
+    notifyScopeKey?: string;
+    repoPath?: string;
+    worktreePath?: string;
+    branch?: string;
+    promptPreview?: string;
+    status: "running" | "completed" | "failed" | "awaiting_human";
+    summary?: string;
+    prUrl?: string;
+    startedAt: string;
+    updatedAt: string;
+  }> = [];
+  let scanPollCounts = new Map<string, number>();
   let guideDisabled = false;
 
   let controllers: Array<{
@@ -951,16 +986,72 @@ describe("penguin world — live Penguin Server sync mode", () => {
 
       if (method === "POST" && pathname === "/api/world/auth/start") {
         const body = (parsedBody ?? {}) as { platform?: string };
+        const platform = body.platform ?? "telegram";
+        const qrSupported = platform === "qq" || platform === "wechat";
         sendJson(200, {
-          platform: body.platform ?? "telegram",
-          platformLabel: body.platform === "github" ? "GitHub" : "Telegram",
-          kind: "credential_input",
-          title: `接入 ${body.platform ?? "telegram"} 机器人`,
+          platform,
+          platformLabel:
+            platform === "github"
+              ? "GitHub"
+              : platform === "qq"
+                ? "QQ"
+                : platform === "wechat"
+                  ? "微信"
+                  : "Telegram",
+          kind: qrSupported ? "qr_scan" : "credential_input",
+          title: `接入 ${platform} 机器人`,
           summary: "通过本机终端安全录入凭据，密钥不入聊天。",
           steps: ["获取凭据", "在本机终端执行 auth set"],
-          cliCommand: `penguin world --server ${baseUrl} auth set ${body.platform ?? "telegram"} --token <BOT_TOKEN>`,
-          qrSupported: false,
+          cliCommand: `penguin world --server ${baseUrl} auth set ${platform} --prompt`,
+          qrSupported,
+          ...(qrSupported ? { qrEndpoint: `/api/sessions/:sessionId/messaging/${platform}/scan` } : {}),
           securityNotice: "严禁在聊天框或第三方 IM 中发送明文 Token。",
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/world/auth/onetime") {
+        const body = (parsedBody ?? {}) as { platform?: string };
+        const platform = body.platform ?? "telegram";
+        sendJson(200, {
+          code: `ot_${platform}_999`,
+          platform,
+          platformLabel: platform === "telegram" ? "Telegram" : platform,
+          url: `${baseUrl}/world/auth/onetime/ot_${platform}_999`,
+          expiresAt: "2026-12-19T12:05:00Z",
+          securityNotice: "该一次性本机提交短链 5 分钟内仅可使用一次，严禁在聊天框发送明文密钥。",
+        });
+        return;
+      }
+
+      const scanStartMatch = /^\/api\/sessions\/([^/]+)\/messaging\/(qq|wechat)\/scan$/.exec(pathname);
+      if (method === "POST" && scanStartMatch) {
+        const channel = scanStartMatch[2]!;
+        const taskId = `scan_${channel}_1`;
+        scanPollCounts.set(taskId, 0);
+        sendJson(200, {
+          taskId,
+          qrUrl: `https://qr.example.test/${channel}/${taskId}`,
+          pollMs: 10,
+        });
+        return;
+      }
+
+      const scanPollMatch = /^\/api\/sessions\/([^/]+)\/messaging\/(qq|wechat)\/scan\/poll$/.exec(pathname);
+      if (method === "POST" && scanPollMatch) {
+        const channel = scanPollMatch[2]!;
+        const body = (parsedBody ?? {}) as { taskId?: string };
+        const taskId = body.taskId ?? "";
+        const count = (scanPollCounts.get(taskId) ?? 0) + 1;
+        scanPollCounts.set(taskId, count);
+        if (count < 2) {
+          sendJson(200, { status: "pending" });
+          return;
+        }
+        sendJson(200, {
+          status: "completed",
+          ...(channel === "qq" ? { appId: "qq_scanned_888" } : { botId: "wx_scanned_777" }),
+          binding: { channel, enabled: true },
         });
         return;
       }
@@ -972,6 +1063,7 @@ describe("penguin world — live Penguin Server sync mode", () => {
           botLabel?: string;
           agentId?: string;
           sessionGranularity?: string;
+          groupJoinPolicy?: string;
           credentials?: Record<string, unknown>;
         };
         const botId = body.botId ?? "derived_bot_1";
@@ -979,9 +1071,11 @@ describe("penguin world — live Penguin Server sync mode", () => {
         const leakedEcho =
           typeof body.credentials?.appSecret === "string"
             ? body.credentials.appSecret
-            : typeof body.credentials?.token === "string"
-              ? body.credentials.token
-              : "";
+            : typeof body.credentials?.botToken === "string"
+              ? body.credentials.botToken
+              : typeof body.credentials?.token === "string"
+                ? body.credentials.token
+                : "";
         sendJson(201, {
           account: {
             name: `${body.platform}-${botId}`,
@@ -991,6 +1085,7 @@ describe("penguin world — live Penguin Server sync mode", () => {
             agentId: body.agentId ?? "default",
             enabled: true,
             ...(body.sessionGranularity ? { sessionGranularity: body.sessionGranularity } : {}),
+            ...(body.groupJoinPolicy ? { groupJoinPolicy: body.groupJoinPolicy } : {}),
           },
           hasCredentials: Boolean(body.credentials && Object.keys(body.credentials).length > 0),
           diagnostic: {
@@ -1075,6 +1170,68 @@ describe("penguin world — live Penguin Server sync mode", () => {
         return;
       }
 
+      // ---- Round 16 endpoints: filters & runtime workers ----
+      if (pathname === "/api/world/filters") {
+        if (method === "GET") {
+          sendJson(200, { filters, count: filters.length });
+          return;
+        }
+        if (method === "POST") {
+          const body = (parsedBody ?? {}) as {
+            name: string;
+            scopeKey?: string;
+            kind?: "debounce" | "command";
+            config?: Record<string, unknown>;
+            enabled?: boolean;
+          };
+          const rec = {
+            name: body.name,
+            scopeKey: body.scopeKey ?? "*",
+            kind: (body.kind === "command" ? "command" : "debounce") as "debounce" | "command",
+            config: body.config ?? {},
+            enabled: body.enabled !== false,
+            createdAt: "2026-12-19T12:00:00Z",
+            updatedAt: "2026-12-19T12:00:00Z",
+          };
+          filters = [...filters.filter((f) => f.name !== rec.name), rec];
+          sendJson(201, { filter: rec });
+          return;
+        }
+      }
+
+      const delFilterMatch = /^\/api\/world\/filters\/([^/]+)$/.exec(pathname);
+      if (method === "DELETE" && delFilterMatch) {
+        const name = decodeURIComponent(delFilterMatch[1]!);
+        const before = filters.length;
+        filters = filters.filter((f) => f.name !== name);
+        sendJson(200, { ok: true, deleted: filters.length !== before, name });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/world/runtime/workers") {
+        const scopeFilter = urlObj.searchParams.get("scopeKey");
+        const statusFilter = urlObj.searchParams.get("status");
+        const filtered = workers.filter(
+          (w) =>
+            (!scopeFilter || w.scopeKey === scopeFilter) &&
+            (!statusFilter || w.status === statusFilter),
+        );
+        sendJson(200, { workers: filtered, count: filtered.length });
+        return;
+      }
+
+      const getWorkerMatch = /^\/api\/world\/runtime\/workers\/([^/]+)$/.exec(pathname);
+      if (method === "GET" && getWorkerMatch) {
+        const sid = decodeURIComponent(getWorkerMatch[1]!);
+        const found = workers.find((w) => w.sessionId === sid) ?? null;
+        if (!found) {
+          sendJson(404, { error: { code: "world_worker_not_found", message: `未找到 Worker：${sid}` } });
+          return;
+        }
+        sendJson(200, { worker: found });
+        return;
+      }
+
       if (method === "POST" && pathname === "/api/world/runtime/handover") {
         const body = (parsedBody ?? {}) as {
           action?: string;
@@ -1082,6 +1239,11 @@ describe("penguin world — live Penguin Server sync mode", () => {
           scopeKey: string;
           sessionId?: string;
           title?: string;
+          prompt?: string;
+          repoPath?: string;
+          branch?: string;
+          notifyScopeKey?: string;
+          cleanupWorktree?: boolean;
         };
         if (body.release || body.action === "release") {
           const existing = bindings.find((b) => b.scopeKey === body.scopeKey);
@@ -1092,14 +1254,17 @@ describe("penguin world — live Penguin Server sync mode", () => {
             scopeKey: body.scopeKey,
             removedBindingName: existing?.name ?? "pt-pr-43",
             fallbackSessionId: "sess_router_1",
-            summary: "已释放精确直通，自动回落至账号默认 Router",
+            summary: body.cleanupWorktree
+              ? "已释放精确直通并清理 Worktree，自动回落至账号默认 Router"
+              : "已释放精确直通，自动回落至账号默认 Router",
           });
           return;
         }
+        const workerSessionId = body.sessionId ?? "sess_worker_43";
         const ptBinding: MockBinding = {
           name: "pt-pr-43",
           scopeKey: body.scopeKey,
-          sessionId: body.sessionId ?? "sess_worker_43",
+          sessionId: workerSessionId,
           botId: "12345",
           platform: "github",
           chatKind: "group",
@@ -1117,12 +1282,27 @@ describe("penguin world — live Penguin Server sync mode", () => {
           updatedAt: "2026-12-19T12:00:00Z",
         };
         bindings.push(ptBinding);
+        const workerRun = {
+          sessionId: workerSessionId,
+          scopeKey: body.scopeKey,
+          ...(body.notifyScopeKey ? { notifyScopeKey: body.notifyScopeKey } : {}),
+          ...(body.repoPath ? { repoPath: body.repoPath, worktreePath: `${body.repoPath}/.worktrees/${body.branch ?? "worker"}` } : {}),
+          ...(body.branch ? { branch: body.branch } : {}),
+          ...(body.prompt ? { promptPreview: body.prompt.slice(0, 120) } : {}),
+          status: "running" as const,
+          summary: "Worker 已启动并接管目标空间",
+          prUrl: "https://github.com/octocat/penguin/pull/43",
+          startedAt: "2026-12-19T12:00:00Z",
+          updatedAt: "2026-12-19T12:01:00Z",
+        };
+        workers = [...workers.filter((w) => w.sessionId !== workerRun.sessionId), workerRun];
         sendJson(200, {
           ok: true,
           action: "handover",
           scopeKey: body.scopeKey,
           isPassThrough: true,
           binding: ptBinding,
+          workerRun,
           summary: "已将精确 Scope 直通接管给 Worker Session",
         });
         return;
@@ -2006,5 +2186,260 @@ describe("penguin world — live Penguin Server sync mode", () => {
     expect(histInc.out).toContain("#3");
     expect(histInc.out).toContain("最新增量消息");
     expect(requests.at(-1)?.url).toContain("sinceSeq=2");
+  });
+
+  it("supports Round 16 CLI commands: auth set --prompt (zero secret echo) & --group-join-policy, auth onetime, auth login qq --qr, filter ls/set/rm, handover --prompt/--repo/--branch/--notify, workers ls/status, and world-cursor-watcher.mjs", async () => {
+    // 0. --help lists all Round 16 commands & flags
+    const helpRes = await runBuffered(["--server", baseUrl, "--help"]);
+    expect(helpRes.code).toBe(0);
+    expect(helpRes.out).toContain("auth set <platform> [--prompt]");
+    expect(helpRes.out).toContain("auth login <qq|wechat> --qr");
+    expect(helpRes.out).toContain("auth onetime <platform>");
+    expect(helpRes.out).toContain("filter ls");
+    expect(helpRes.out).toContain("filter set");
+    expect(helpRes.out).toContain("workers ls");
+    expect(helpRes.out).toContain("workers status");
+    expect(helpRes.out).toContain("--prompt <task>");
+
+    // 1. auth set telegram --prompt (piped stdin, ZERO secret echo!) + --group-join-policy
+    const secretTgToken = "99887766:AAH_PIPED_STDIN_SECRET_NEVER_ECHO";
+    const promptTgRes = await runBuffered(
+      [
+        "--server",
+        baseUrl,
+        "auth",
+        "set",
+        "telegram",
+        "--prompt",
+        "--label",
+        "安全终端助手",
+        "--group-join-policy",
+        "discover_only",
+      ],
+      {},
+      `${secretTgToken}\n`,
+    );
+    expect(promptTgRes.code).toBe(0);
+    expect(promptTgRes.out).toContain("已保存 telegram 机器人账号");
+    expect(promptTgRes.out).toContain("discover_only");
+    expect(promptTgRes.out).not.toContain(secretTgToken);
+    expect(promptTgRes.err).not.toContain(secretTgToken);
+    const tgReqBody = requests.at(-1)?.body as {
+      groupJoinPolicy?: string;
+      credentials?: { botToken?: string };
+    };
+    expect(tgReqBody.groupJoinPolicy).toBe("discover_only");
+    expect(tgReqBody.credentials?.botToken).toBe(secretTgToken);
+
+    // auth set feishu --app-id cli_f1 --prompt (reads appSecret from piped stdin with ZERO echo!)
+    const secretFeishu = "FEISHU_PIPED_APP_SECRET_999";
+    const promptFeishuRes = await runBuffered(
+      [
+        "--server",
+        baseUrl,
+        "auth",
+        "set",
+        "feishu",
+        "--app-id",
+        "cli_f1",
+        "--prompt",
+        "--json",
+      ],
+      {},
+      `${secretFeishu}\r\n`,
+    );
+    expect(promptFeishuRes.code).toBe(0);
+    expect(promptFeishuRes.out).not.toContain(secretFeishu);
+    expect(promptFeishuRes.err).not.toContain(secretFeishu);
+    const fsReqBody = requests.at(-1)?.body as { credentials?: { appId?: string; appSecret?: string } };
+    expect(fsReqBody.credentials?.appId).toBe("cli_f1");
+    expect(fsReqBody.credentials?.appSecret).toBe(secretFeishu);
+
+    // 2. auth onetime <platform>
+    const onetimeRes = await runBuffered(["--server", baseUrl, "auth", "onetime", "telegram"]);
+    expect(onetimeRes.code).toBe(0);
+    expect(onetimeRes.out).toContain("/world/auth/onetime/ot_telegram_999");
+    expect(onetimeRes.out).toContain("5 分钟");
+
+    // 3. auth login qq --qr --no-wait AND polling until completed
+    const qrNoWait = await runBuffered([
+      "--server",
+      baseUrl,
+      "auth",
+      "login",
+      "qq",
+      "--qr",
+      "--no-wait",
+      "--json",
+    ]);
+    expect(qrNoWait.code).toBe(0);
+    const qrNoWaitJson = JSON.parse(qrNoWait.out) as { ok: boolean; taskId: string; qrUrl: string };
+    expect(qrNoWaitJson.ok).toBe(true);
+    expect(qrNoWaitJson.taskId).toBe("scan_qq_1");
+    expect(qrNoWaitJson.qrUrl).toContain("https://qr.example.test/qq/");
+
+    const qrWait = await runBuffered(["--server", baseUrl, "auth", "login", "qq", "--qr"]);
+    expect(qrWait.code).toBe(0);
+    expect(qrWait.out).toContain("https://qr.example.test/qq/scan_qq_1");
+    expect(qrWait.out).toContain("扫码登录成功");
+    expect(qrWait.out).toContain("qq_scanned_888");
+
+    // 4. filter set (debounce + command) -> filter ls -> filter rm
+    const filterDebounce = await runBuffered([
+      "--server",
+      baseUrl,
+      "filter",
+      "set",
+      "batch-3s",
+      "--scope",
+      "qq/bot-qq/group/10001",
+      "--type",
+      "debounce",
+      "--window-ms",
+      "3000",
+      "--max-wait-ms",
+      "12000",
+    ]);
+    expect(filterDebounce.code).toBe(0);
+    expect(filterDebounce.out).toContain("batch-3s");
+    expect((requests.at(-1)?.body as { kind: string; config: Record<string, unknown> })).toMatchObject({
+      kind: "debounce",
+      config: { windowMs: 3000, maxWaitMs: 12000 },
+    });
+
+    const filterCmd = await runBuffered([
+      "--server",
+      baseUrl,
+      "filter",
+      "set",
+      "vip-check",
+      "--scope",
+      "*",
+      "--type",
+      "command",
+      "--command",
+      "node",
+      "--args",
+      '["scripts/vip.mjs","--strict"]',
+      "--timeout-ms",
+      "2500",
+      "--disabled",
+    ]);
+    expect(filterCmd.code).toBe(0);
+    expect(filterCmd.out).toContain("已禁用");
+    expect((requests.at(-1)?.body as Record<string, unknown>)).toMatchObject({
+      name: "vip-check",
+      kind: "command",
+      enabled: false,
+      config: { command: "node", args: ["scripts/vip.mjs", "--strict"], timeoutMs: 2500 },
+    });
+
+    const filterLs = await runBuffered(["--server", baseUrl, "filter", "ls", "--json"]);
+    expect(filterLs.code).toBe(0);
+    const filterLsJson = JSON.parse(filterLs.out) as { count: number; filters: Array<{ name: string }> };
+    expect(filterLsJson.count).toBe(2);
+
+    const filterRm = await runBuffered(["--server", baseUrl, "filter", "rm", "vip-check"]);
+    expect(filterRm.code).toBe(0);
+    expect(filterRm.out).toContain("已删除入站前置过滤器：vip-check");
+
+    // 5. handover --prompt --repo --branch --notify + workers ls/status + --release --cleanup-worktree
+    const hoDispatch = await runBuffered([
+      "--server",
+      baseUrl,
+      "handover",
+      "github/12345/repo/octocat/penguin/pr/43",
+      "--title",
+      "PR #43 Auth Fix",
+      "--prompt",
+      "Fix auth refresh race and run tests",
+      "--repo",
+      "C:/repos/penguin",
+      "--branch",
+      "fix/auth-43",
+      "--notify",
+      "telegram/tg1/private/u_owner",
+    ]);
+    expect(hoDispatch.code).toBe(0);
+    expect(hoDispatch.out).toContain("fix/auth-43");
+    expect(hoDispatch.out).toContain("telegram/tg1/private/u_owner");
+    expect(requests.at(-1)?.body).toMatchObject({
+      scopeKey: "github/12345/repo/octocat/penguin/pr/43",
+      prompt: "Fix auth refresh race and run tests",
+      repoPath: "C:/repos/penguin",
+      branch: "fix/auth-43",
+      notifyScopeKey: "telegram/tg1/private/u_owner",
+    });
+
+    const workersLs = await runBuffered([
+      "--server",
+      baseUrl,
+      "workers",
+      "ls",
+      "--status",
+      "running",
+    ]);
+    expect(workersLs.code).toBe(0);
+    expect(workersLs.out).toContain("sess_worker_43");
+    expect(workersLs.out).toContain("fix/auth-43");
+
+    const workerStatus = await runBuffered([
+      "--server",
+      baseUrl,
+      "workers",
+      "status",
+      "sess_worker_43",
+    ]);
+    expect(workerStatus.code).toBe(0);
+    expect(workerStatus.out).toContain("Worker 状态详情：sess_worker_43");
+    expect(workerStatus.out).toContain("https://github.com/octocat/penguin/pull/43");
+
+    const hoRelease = await runBuffered([
+      "--server",
+      baseUrl,
+      "handover",
+      "github/12345/repo/octocat/penguin/pr/43",
+      "--release",
+      "--cleanup-worktree",
+    ]);
+    expect(hoRelease.code).toBe(0);
+    expect(hoRelease.out).toContain("清理 Worktree");
+    expect((requests.at(-1)?.body as { cleanupWorktree?: boolean }).cleanupWorktree).toBe(true);
+
+    // 6. Zero-hardcoding reference script `scripts/world-cursor-watcher.mjs --once --json`
+    const watcherScript = path.resolve(process.cwd(), "../../scripts/world-cursor-watcher.mjs");
+    const watcherToken = "WATCHER_SECRET_TOKEN_NEVER_PRINT";
+    const { stdout: watchOut, stderr: watchErr } = await execFileAsync(process.execPath, [
+      watcherScript,
+      "--server",
+      baseUrl,
+      "--scope",
+      "qq/bot-qq/group/10001",
+      "--consumer",
+      "idle-demo",
+      "--token",
+      watcherToken,
+      "--idle-reply-sec",
+      "60",
+      "--reply-text",
+      "3分钟无人回复自动协助",
+      "--once",
+      "--json",
+    ]);
+    expect(watchErr).toBe("");
+    expect(watchOut).not.toContain(watcherToken);
+    const watchSummary = JSON.parse(watchOut.trim()) as {
+      ok: boolean;
+      prevSeq: number;
+      nextSeq: number;
+      cursorAdvanced: boolean;
+      idleReply?: { ok: boolean; targetEventId: string };
+    };
+    expect(watchSummary.ok).toBe(true);
+    expect(watchSummary.prevSeq).toBe(0);
+    expect(watchSummary.nextSeq).toBe(3);
+    expect(watchSummary.cursorAdvanced).toBe(true);
+    expect(watchSummary.idleReply?.ok).toBe(true);
+    expect(watchSummary.idleReply?.targetEventId).toBe("ev_3");
   });
 });

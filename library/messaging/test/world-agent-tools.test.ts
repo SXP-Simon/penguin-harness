@@ -542,6 +542,38 @@ function createTestHarness(opts: {
       };
     },
 
+    createOneTimeAuthSubmit(platform) {
+      onboardCalls.push({ action: "onetime", platform });
+      return {
+        code: `otc_${platform}_123`,
+        platform,
+        platformLabel: platform,
+        url: `http://127.0.0.1:7369/world/auth/onetime/otc_${platform}_123`,
+        expiresAt: "2026-12-19T12:05:00.000Z",
+        securityNotice: "该一次性链接 5 分钟内仅限本机单次提交凭据，严禁在聊天框发送明文密钥。",
+      };
+    },
+
+    listPersistedInboundFilters() {
+      return worldState.listInboundFilters();
+    },
+
+    upsertPersistedInboundFilter(input) {
+      return worldState.upsertInboundFilter(input);
+    },
+
+    deletePersistedInboundFilter(name) {
+      return worldState.deleteInboundFilter(name);
+    },
+
+    listWorkerRuns(filter) {
+      return worldState.listWorkerRuns(filter);
+    },
+
+    getWorkerRun(sessionId) {
+      return worldState.findWorkerRun(sessionId);
+    },
+
     listPendingOwnerClaims() {
       claimOwnerCalls.push({ action: "list" });
       return [
@@ -753,6 +785,8 @@ describe("Host Tools Seam (packages/core) + World Agent Tools", () => {
       "world_onboard",
       "world_claim_owner",
       "world_handover_scope",
+      "world_filter",
+      "world_worker_status",
     ]);
 
     // Permissions match exact read/write governance
@@ -769,6 +803,8 @@ describe("Host Tools Seam (packages/core) + World Agent Tools", () => {
     expect(env.toolPermission("world_onboard")).toBe("rw");
     expect(env.toolPermission("world_claim_owner")).toBe("rw");
     expect(env.toolPermission("world_handover_scope")).toBe("rw");
+    expect(env.toolPermission("world_filter")).toBe("rw");
+    expect(env.toolPermission("world_worker_status")).toBe("r");
     expect(env.toolPermission("nonexistent_tool")).toBeUndefined();
 
     // Unregistering removes all tools immediately
@@ -1779,5 +1815,264 @@ describe("Host Tools Seam (packages/core) + World Agent Tools", () => {
       sessionId: "sess_current",
       replyToMessageId: "om_q_42",
     });
+  });
+
+  it("Round 16: world_filter supports list/set/rm for local_desktop & trusted_controller and HARD-BLOCKS set/rm for untrusted_member (tool + HostToolGuard)", async () => {
+    let activeTrigger: {
+      tier: "local_desktop" | "trusted_controller" | "untrusted_member";
+      platform?: WorldPlatform;
+      botId?: string;
+      scopeKey?: string;
+      senderId?: string;
+      startedAtMs: number;
+    } = { tier: "local_desktop", startedAtMs: Date.now() };
+
+    const harness = createTestHarness({
+      sessionId: "sess_current",
+      getTriggerOrigin: () => activeTrigger,
+    });
+    seedWorldFixture(harness.worldState, harness.messagingHistory);
+
+    // 1. local_desktop can set debounce filter
+    const setDebounce = await runTool(harness.env, "world_filter", {
+      action: "set",
+      name: "group-batch",
+      scopeKey: "feishu/cli_bot_1/group/oc_main",
+      kind: "debounce",
+      config: { windowMs: 3000, maxWaitMs: 12000 },
+    });
+    expect(setDebounce.parsed.ok).toBe(true);
+    expect((setDebounce.parsed.filter as { name: string; kind: string }).name).toBe("group-batch");
+    expect((setDebounce.parsed.filter as { kind: string }).kind).toBe("debounce");
+
+    // 2. trusted_controller can set command filter & list
+    activeTrigger = { tier: "trusted_controller", senderId: "u_owner", startedAtMs: Date.now() };
+    const setCmd = await runTool(harness.env, "world_filter", {
+      action: "set",
+      name: "vip-hook",
+      scopeKey: "*",
+      kind: "command",
+      config: { command: "node", args: ["vip-filter.mjs"], timeoutMs: 2500 },
+    });
+    expect(setCmd.parsed.ok).toBe(true);
+    expect((setCmd.parsed.filter as { kind: string }).kind).toBe("command");
+
+    const listAll = await runTool(harness.env, "world_filter", { action: "list" });
+    expect(listAll.parsed.ok).toBe(true);
+    expect(listAll.parsed.count).toBe(2);
+
+    // 3. untrusted_member: list is allowed, set & rm are HARD-DENIED (tool layer)!
+    activeTrigger = {
+      tier: "untrusted_member",
+      platform: "feishu",
+      botId: "cli_bot_1",
+      scopeKey: "feishu/cli_bot_1/group/oc_main",
+      senderId: "u_guest",
+      startedAtMs: Date.now(),
+    };
+    const guestList = await runTool(harness.env, "world_filter", { action: "list" });
+    expect(guestList.parsed.ok).toBe(true);
+    expect(guestList.parsed.count).toBe(2);
+
+    const guestSet = await runTool(harness.env, "world_filter", {
+      action: "set",
+      name: "evil-hook",
+      scopeKey: "*",
+      kind: "command",
+      config: { command: "sh", args: ["-c", "id"] },
+    });
+    expect(guestSet.parsed.ok).toBe(false);
+    expect(guestSet.parsed.code).toBe("untrusted_member_denied");
+    expect(harness.worldState.findInboundFilter("evil-hook")).toBeNull();
+
+    const guestRm = await runTool(harness.env, "world_filter", {
+      action: "rm",
+      name: "group-batch",
+    });
+    expect(guestRm.parsed.ok).toBe(false);
+    expect(guestRm.parsed.code).toBe("untrusted_member_denied");
+    expect(harness.worldState.findInboundFilter("group-batch")).not.toBeNull();
+
+    // 4. HostToolGuard also allows world_filter:list and blocks world_filter:set/rm for untrusted_member!
+    const blockedTools: string[] = [];
+    cleanups.push(
+      registerHostToolGuard(
+        "test.r16.filter_guard",
+        createWorldHostToolGuard({
+          getActiveTriggerOrigin: () => activeTrigger,
+          getMemberToolPolicy: () => "chat_only",
+          recordToolGuardBlock: (evt) => blockedTools.push(evt.toolName),
+        }),
+      ),
+    );
+
+    const guardedList = await runTool(harness.env, "world_filter", { action: "list" });
+    expect(guardedList.status).toBe("completed");
+    expect(guardedList.parsed.ok).toBe(true);
+
+    const guardedSetRecs: AmspRecord[] = [];
+    for await (const rec of harness.env.executeTool({
+      toolCall: toolCall({
+        name: "world_filter",
+        arguments: JSON.stringify({
+          action: "set",
+          name: "evil-guard-hook",
+          scopeKey: "*",
+          kind: "command",
+          config: { command: "bash" },
+        }),
+        toolCallId: "tc_filter_guard_set",
+      }),
+    })) {
+      guardedSetRecs.push(rec);
+    }
+    expect((guardedSetRecs.at(-1)!.payload as { status: string }).status).toBe("fatal");
+    expect(blockedTools).toContain("world_filter:set");
+
+    // 5. trusted_controller CAN delete filter
+    activeTrigger = { tier: "trusted_controller", senderId: "u_owner", startedAtMs: Date.now() };
+    const rmRes = await runTool(harness.env, "world_filter", { action: "rm", name: "vip-hook" });
+    expect(rmRes.parsed.ok).toBe(true);
+    expect(rmRes.parsed.removed).toBe(true);
+    expect(harness.worldState.findInboundFilter("vip-hook")).toBeNull();
+  });
+
+  it("Round 16: world_worker_status lists and inspects dispatched Workers and is read-only safe under HostToolGuard", async () => {
+    const activeTrigger = {
+      tier: "untrusted_member" as const,
+      platform: "github" as WorldPlatform,
+      botId: "12345",
+      scopeKey: "github/12345/repo/octocat/penguin/pr/43",
+      senderId: "u_public",
+      startedAtMs: Date.now(),
+    };
+    const harness = createTestHarness({
+      sessionId: "sess_router",
+      getTriggerOrigin: () => activeTrigger,
+    });
+    harness.worldState.upsertWorkerRun({
+      sessionId: "sess_worker_43",
+      scopeKey: "github/12345/repo/octocat/penguin/pr/43",
+      parentSessionId: "sess_router",
+      notifyScopeKey: "telegram/tg1/private/u_owner",
+      repoPath: "/repos/penguin",
+      worktreePath: "/repos/penguin/.worktrees/pr-43",
+      branch: "fix/pr-43",
+      promptPreview: "Fix OAuth refresh race condition",
+      status: "completed",
+      summary: "All 42 unit tests passed",
+      prUrl: "https://github.com/octocat/penguin/pull/43",
+    });
+    harness.worldState.upsertWorkerRun({
+      sessionId: "sess_worker_44",
+      scopeKey: "github/12345/repo/octocat/penguin/pr/44",
+      parentSessionId: "sess_router",
+      status: "running",
+      branch: "feat/pr-44",
+    });
+
+    cleanups.push(
+      registerHostToolGuard(
+        "test.r16.worker_guard",
+        createWorldHostToolGuard({
+          getActiveTriggerOrigin: () => activeTrigger,
+          getMemberToolPolicy: () => "chat_only",
+        }),
+      ),
+    );
+
+    const listAll = await runTool(harness.env, "world_worker_status", { action: "list" });
+    expect(listAll.status).toBe("completed");
+    expect(listAll.parsed.ok).toBe(true);
+    expect(listAll.parsed.count).toBe(2);
+
+    const listCompleted = await runTool(harness.env, "world_worker_status", {
+      action: "list",
+      status: "completed",
+    });
+    expect(listCompleted.parsed.count).toBe(1);
+
+    const getOne = await runTool(harness.env, "world_worker_status", {
+      sessionId: "sess_worker_43",
+    });
+    expect(getOne.parsed.ok).toBe(true);
+    expect(getOne.parsed.found).toBe(true);
+    const worker = getOne.parsed.worker as Record<string, unknown>;
+    expect(worker.branch).toBe("fix/pr-43");
+    expect(worker.worktreePath).toBe("/repos/penguin/.worktrees/pr-43");
+    expect(worker.prUrl).toBe("https://github.com/octocat/penguin/pull/43");
+    expect(worker.summary).toBe("All 42 unit tests passed");
+
+    const getMissing = await runTool(harness.env, "world_worker_status", {
+      action: "get",
+      sessionId: "sess_does_not_exist",
+    });
+    expect(getMissing.parsed.ok).toBe(true);
+    expect(getMissing.parsed.found).toBe(false);
+    expect(getMissing.parsed.worker).toBeNull();
+  });
+
+  it("Round 16: world_handover_scope forwards prompt/repoPath/branch/notifyScopeKey/cleanupWorktree + parentSessionId, and world_onboard supports onetime links", async () => {
+    let activeTrigger: {
+      tier: "local_desktop" | "trusted_controller" | "untrusted_member";
+      senderId?: string;
+      startedAtMs: number;
+    } = { tier: "trusted_controller", senderId: "u_owner", startedAtMs: Date.now() };
+
+    const harness = createTestHarness({
+      sessionId: "sess_router_parent",
+      getTriggerOrigin: () => activeTrigger,
+    });
+    seedWorldFixture(harness.worldState, harness.messagingHistory);
+
+    // 1. world_handover_scope with Router -> Worker dispatch params automatically injects parentSessionId
+    const dispatchRes = await runTool(harness.env, "world_handover_scope", {
+      action: "handover",
+      scopeKey: "github/12345/repo/octocat/penguin/pr/99",
+      title: "Fix PR 99",
+      prompt: "Fix flaky integration test and open PR",
+      repoPath: "C:/repos/penguin",
+      branch: "fix/pr-99",
+      notifyScopeKey: "telegram/tg_bot_2/private/u_owner",
+    });
+    expect(dispatchRes.parsed.ok).toBe(true);
+    expect(harness.handoverCalls).toHaveLength(1);
+    const call0 = harness.handoverCalls[0]!;
+    expect(call0.parentSessionId).toBe("sess_router_parent");
+    expect(call0.sessionId).toBeUndefined(); // omitted so controller spawns a dedicated Worker session
+    expect(call0.prompt).toBe("Fix flaky integration test and open PR");
+    expect(call0.repoPath).toBe("C:/repos/penguin");
+    expect(call0.branch).toBe("fix/pr-99");
+    expect(call0.notifyScopeKey).toBe("telegram/tg_bot_2/private/u_owner");
+
+    // Release with cleanupWorktree
+    const releaseRes = await runTool(harness.env, "world_handover_scope", {
+      action: "release",
+      scopeKey: "github/12345/repo/octocat/penguin/pr/99",
+      cleanupWorktree: true,
+    });
+    expect(releaseRes.parsed.ok).toBe(true);
+    expect(harness.handoverCalls[1]?.cleanupWorktree).toBe(true);
+    expect(harness.handoverCalls[1]?.parentSessionId).toBe("sess_router_parent");
+
+    // 2. world_onboard(action='onetime') returns 5-minute single-use local link
+    const onetimeRes = await runTool(harness.env, "world_onboard", {
+      action: "onetime",
+      platform: "telegram",
+    });
+    expect(onetimeRes.parsed.ok).toBe(true);
+    expect(onetimeRes.parsed.action).toBe("onetime");
+    expect(onetimeRes.parsed.url).toBe("http://127.0.0.1:7369/world/auth/onetime/otc_telegram_123");
+    expect(onetimeRes.parsed.code).toBe("otc_telegram_123");
+    expect(String(onetimeRes.parsed.securityNotice)).toContain("严禁");
+
+    // untrusted_member cannot mint one-time links
+    activeTrigger = { tier: "untrusted_member", senderId: "u_guest", startedAtMs: Date.now() };
+    const guestOnetime = await runTool(harness.env, "world_onboard", {
+      action: "onetime",
+      platform: "telegram",
+    });
+    expect(guestOnetime.parsed.ok).toBe(false);
+    expect(guestOnetime.parsed.code).toBe("untrusted_member_denied");
   });
 });

@@ -44,8 +44,11 @@ import {
   type WorldExplainPreset,
   type WorldExplainRequest,
   type WorldExplainResponse,
+  type WorldInboundFilterKind,
+  type WorldInboundFilterRule,
   type WorldMemberToolPolicy,
   type WorldOnMode,
+  type WorldOneTimeAuthSubmit,
   type WorldOutboxReceipt,
   type WorldPendingOwnerClaim,
   type WorldPlatform,
@@ -56,6 +59,8 @@ import {
   type WorldScopeMessagesResponse,
   type WorldSessionTriggerOrigin,
   type WorldTrustedControllerRecord,
+  type WorldWorkerRunRecord,
+  type WorldWorkerRunStatus,
 } from "./world-vocabulary.js";
 import { getWorldGuideRecipes } from "./world-recipes.js";
 
@@ -121,7 +126,13 @@ export interface WorldAgentHandoverScopeArgs {
   release?: boolean;
   scopeKey: string;
   sessionId?: string;
+  parentSessionId?: string;
   title?: string;
+  prompt?: string;
+  repoPath?: string;
+  branch?: string;
+  notifyScopeKey?: string;
+  cleanupWorktree?: boolean;
   on?: WorldOnMode;
   back?: WorldBackMode;
   retainHistory?: boolean;
@@ -133,6 +144,7 @@ export interface WorldAgentHandoverScopeResult {
   action?: "handover" | "release";
   scopeKey?: string;
   binding?: WorldBindingRecord | null;
+  workerRun?: WorldWorkerRunRecord | null;
   isPassThrough?: boolean;
   removedBindingName?: string;
   fallbackSessionId?: string;
@@ -243,10 +255,30 @@ export interface WorldAgentToolsController {
     | WorldAgentAuthStatusResult
     | Promise<WorldAuthAccountSummary[] | WorldAgentAuthStatusResult>;
   startAuthFlow?(platform: WorldPlatform): WorldAuthChallenge | Promise<WorldAuthChallenge>;
+  createOneTimeAuthSubmit?(
+    platform: WorldPlatform,
+    opts?: { serverUrl?: string },
+  ): WorldOneTimeAuthSubmit | Promise<WorldOneTimeAuthSubmit>;
   listPendingOwnerClaims?(): WorldPendingOwnerClaim[] | Promise<WorldPendingOwnerClaim[]>;
   claimFirstOwner?(
     args: WorldAgentClaimOwnerArgs,
   ): WorldAgentClaimOwnerResult | Promise<WorldAgentClaimOwnerResult>;
+  listPersistedInboundFilters?(): WorldInboundFilterRule[] | Promise<WorldInboundFilterRule[]>;
+  upsertPersistedInboundFilter?(input: {
+    name: string;
+    scopeKey: string;
+    kind: WorldInboundFilterKind;
+    config?: Record<string, unknown>;
+    enabled?: boolean;
+  }): WorldInboundFilterRule | Promise<WorldInboundFilterRule>;
+  deletePersistedInboundFilter?(name: string): boolean | Promise<boolean>;
+  listWorkerRuns?(filter?: {
+    scopeKey?: string;
+    status?: string;
+  }): WorldWorkerRunRecord[] | Promise<WorldWorkerRunRecord[]>;
+  getWorkerRun?(
+    sessionId: string,
+  ): WorldWorkerRunRecord | null | Promise<WorldWorkerRunRecord | null>;
 }
 
 export interface WorldAgentToolsDeps {
@@ -277,6 +309,7 @@ const READ_ONLY_WORLD_TOOLS = new Set([
   "world_read_history",
   "world_explain_routing",
   "world_guide",
+  "world_worker_status",
 ]);
 
 const ALWAYS_DANGEROUS_UNTRUSTED_TOOLS = new Set([
@@ -352,6 +385,27 @@ export function createWorldHostToolGuard(
         allow: false,
         code: "untrusted_member_tool_blocked",
         reason: `安全边界拦截：当前消息来自未授权的普通群成员，无权修改或删除消息游标（world_cursor:${action || "unknown"}）。仅允许只读查询（get / list），修改游标需由可信主人或电脑端操作。`,
+      };
+    }
+    if (toolName === "world_filter") {
+      const action = typeof input.args?.["action"] === "string" ? input.args["action"].trim() : "";
+      if (action === "list") {
+        return { allow: true };
+      }
+      controller.recordToolGuardBlock?.({
+        platform: trigger.platform,
+        scopeKey: trigger.scopeKey,
+        chatLabel: trigger.chatLabel,
+        sessionId: input.context.sessionId,
+        toolName: `${toolName}:${action || "unknown"}`,
+        policy: controller.getMemberToolPolicy?.(trigger.platform, trigger.botId) ?? "chat_only",
+        senderLabel: trigger.senderLabel,
+        senderId: trigger.senderId,
+      });
+      return {
+        allow: false,
+        code: "untrusted_member_tool_blocked",
+        reason: `安全边界拦截：当前消息来自未授权的普通群成员，无权配置或删除入站前置过滤器（world_filter:${action || "unknown"}）。仅允许只读查询（list），修改或挂载本地命令过滤器需由可信主人或电脑端操作。`,
       };
     }
     if (toolName === "world_call_action") {
@@ -754,7 +808,7 @@ function* emitJsonResult(
 }
 
 /**
- * Creates the 13 controlled World Agent tools bound to the current Session's `HostToolContext`.
+ * Creates the 15 controlled World Agent tools bound to the current Session's `HostToolContext`.
  */
 export function createWorldAgentTools(
   deps: WorldAgentToolsDeps,
@@ -2243,21 +2297,21 @@ export function createWorldAgentTools(
       name: "world_onboard",
       permission: "rw",
       description:
-        "查看各外部平台机器人接入状态（status）或发起标准接入引导流（start，如扫码指引、安全输入卡/本机 CLI 录入命令）。仅允许本机电脑端或可信主人调用。严禁要求用户在聊天框或第三方 IM 中发送任何明文 Token、AppSecret 或 PEM 私钥。\n" +
-        "Inspect World platform onboarding status or start a standard platform auth flow (QR / secure input card / CLI command). Allowed ONLY for local_desktop and trusted_controller. NEVER asks users to paste raw secrets into chat.",
+        "查看各外部平台机器人接入状态（status）、发起标准接入引导流（start，如扫码指引、安全输入卡/本机 CLI 录入命令），或生成 5 分钟单次有效本机安全提交短链（onetime，供纯 IM 场景安全降级使用）。仅允许本机电脑端或可信主人调用。严禁要求用户在聊天框或第三方 IM 中发送任何明文 Token、AppSecret 或 PEM 私钥。\n" +
+        "Inspect World platform onboarding status, start a standard platform auth flow (QR / secure input card / CLI command), or mint a 5-minute single-use local credential submit link (onetime) for safe pure-IM fallback. Allowed ONLY for local_desktop and trusted_controller. NEVER asks users to paste raw secrets into chat.",
       parameters: {
         type: "object",
         required: ["action"],
         properties: {
           action: {
             type: "string",
-            enum: ["status", "start"],
-            description: "Onboarding action: status or start / 操作类型",
+            enum: ["status", "start", "onetime"],
+            description: "Onboarding action: status, start, or onetime / 操作类型",
           },
           platform: {
             type: "string",
             enum: ["qq", "feishu", "telegram", "discord", "wechat", "github"],
-            description: "Target platform (required for start) / 目标平台（start 必填）",
+            description: "Target platform (required for start and onetime) / 目标平台（start 与 onetime 必填）",
           },
         },
         additionalProperties: false,
@@ -2276,13 +2330,13 @@ export function createWorldAgentTools(
       }
 
       const action = asNonEmptyString(args["action"]);
-      if (action !== "status" && action !== "start") {
+      if (action !== "status" && action !== "start" && action !== "onetime") {
         return yield* emitJsonResult(
           execCtx,
           {
             ok: false,
             code: "invalid_action",
-            reason: '参数 action 必须为 "status" 或 "start"。',
+            reason: '参数 action 必须为 "status"、"start" 或 "onetime"。',
           },
           "fatal",
         );
@@ -2334,6 +2388,62 @@ export function createWorldAgentTools(
           return yield* emitJsonResult(execCtx, {
             ok: false,
             action: "status",
+            code: info.code,
+            reason: info.reason,
+            securityNotice: ONBOARD_SECURITY_NOTICE,
+          });
+        }
+      }
+
+      // action === "onetime"
+      if (action === "onetime") {
+        const rawPlatform = asNonEmptyString(args["platform"]);
+        if (!isWorldPlatform(rawPlatform)) {
+          return yield* emitJsonResult(
+            execCtx,
+            {
+              ok: false,
+              action: "onetime",
+              code: "invalid_platform",
+              reason: "参数 platform 必须为 qq、feishu、telegram、discord、wechat 或 github 之一。",
+            },
+            "fatal",
+          );
+        }
+        try {
+          if (!controller.createOneTimeAuthSubmit) {
+            return yield* emitJsonResult(execCtx, {
+              ok: false,
+              action: "onetime",
+              platform: rawPlatform,
+              code: "onetime_auth_unavailable",
+              reason:
+                "当前运行时未启用一次性安全提交链接功能，请改用本机终端 `penguin world --server <url> auth set <platform> --prompt` 安全录入凭据。",
+              securityNotice: ONBOARD_SECURITY_NOTICE,
+            });
+          }
+          const submit = await controller.createOneTimeAuthSubmit(rawPlatform);
+          const securityNotice = submit.securityNotice || ONBOARD_SECURITY_NOTICE;
+          return yield* emitJsonResult(execCtx, {
+            ok: true,
+            action: "onetime",
+            submit: {
+              ...submit,
+              securityNotice,
+            },
+            url: submit.url,
+            code: submit.code,
+            platform: submit.platform,
+            platformLabel: submit.platformLabel,
+            expiresAt: submit.expiresAt,
+            securityNotice,
+          });
+        } catch (err) {
+          const info = extractErrorInfo(err);
+          return yield* emitJsonResult(execCtx, {
+            ok: false,
+            action: "onetime",
+            platform: rawPlatform,
             code: info.code,
             reason: info.reason,
             securityNotice: ONBOARD_SECURITY_NOTICE,
@@ -2677,11 +2787,31 @@ export function createWorldAgentTools(
           },
           sessionId: {
             type: "string",
-            description: "Target Worker sessionId for handover (optional; defaults to current session if omitted)",
+            description: "Target Worker sessionId for handover (optional; when prompt/repoPath/branch is given without sessionId, spawns a new Worker session; otherwise defaults to current session)",
           },
           title: {
             type: "string",
             description: "Optional Worker session/binding title for handover / 可选接管标题或备注",
+          },
+          prompt: {
+            type: "string",
+            description: "Optional initial task prompt to dispatch to the Worker session / 可选派发给 Worker 的任务提示词",
+          },
+          repoPath: {
+            type: "string",
+            description: "Optional local git repository path for isolated worktree creation / 可选本地 Git 仓库路径（用于派生隔离 worktree）",
+          },
+          branch: {
+            type: "string",
+            description: "Optional git branch name for the Worker worktree / 可选 Worker 工作分支名",
+          },
+          notifyScopeKey: {
+            type: "string",
+            description: "Optional scopeKey (e.g. owner private chat) to notify on Worker completion or failure / 可选完成后回报通知空间",
+          },
+          cleanupWorktree: {
+            type: "boolean",
+            description: "Optional flag on release to clean up the Worker's git worktree / release 时是否清理 Worker 的隔离 worktree",
           },
           on: {
             type: "string",
@@ -2741,9 +2871,16 @@ export function createWorldAgentTools(
       }
 
       const explicitSessionId = asNonEmptyString(args["sessionId"]);
-      const effectiveSessionId =
-        explicitSessionId ?? (action === "handover" ? ctx.sessionId : undefined);
       const title = asNonEmptyString(args["title"]);
+      const prompt = asNonEmptyString(args["prompt"]);
+      const repoPath = asNonEmptyString(args["repoPath"]);
+      const branch = asNonEmptyString(args["branch"]);
+      const notifyScopeKey = asNonEmptyString(args["notifyScopeKey"]);
+      const cleanupWorktree =
+        typeof args["cleanupWorktree"] === "boolean" ? args["cleanupWorktree"] : undefined;
+      const isSpawningWorker = Boolean(prompt || repoPath || branch);
+      const effectiveSessionId =
+        explicitSessionId ?? (action === "handover" && !isSpawningWorker ? ctx.sessionId : undefined);
       const rawOn = asNonEmptyString(args["on"]);
       const on: WorldOnMode | undefined =
         rawOn === "off" || rawOn === "mention" || rawOn === "all" ? rawOn : undefined;
@@ -2765,7 +2902,13 @@ export function createWorldAgentTools(
             release: action === "release",
             scopeKey,
             ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
+            ...(ctx.sessionId ? { parentSessionId: ctx.sessionId } : {}),
             ...(title ? { title } : {}),
+            ...(prompt ? { prompt } : {}),
+            ...(repoPath ? { repoPath } : {}),
+            ...(branch ? { branch } : {}),
+            ...(notifyScopeKey ? { notifyScopeKey } : {}),
+            ...(cleanupWorktree !== undefined ? { cleanupWorktree } : {}),
             ...(on !== undefined ? { on } : {}),
             ...(back !== undefined ? { back } : {}),
             ...(retainHistory !== undefined ? { retainHistory } : {}),
@@ -2840,6 +2983,307 @@ export function createWorldAgentTools(
     },
   };
 
+  // 14. world_filter (permission: "rw"; list read-only for all, set/rm strictly local_desktop & trusted_controller!)
+  const filterTool: BuiltinTool = {
+    name: "world_filter",
+    definition: {
+      name: "world_filter",
+      permission: "rw",
+      description:
+        "查看（list）、配置（set）或移除（rm）持久化运行时入站前置过滤器（支持 debounce 防抖合批与 command 本地脚本过滤）。list 对所有角色只读可用；set/rm 严格限制为本机电脑端（local_desktop）或可信主人（trusted_controller），严禁未授权普通群友挂载任何本地命令钩子。\n" +
+        "List, create/update, or remove persisted runtime inbound filters (debounce or local command hook). `list` is read-only for all tiers; `set` and `rm` are STRICTLY restricted to local_desktop and trusted_controller.",
+      parameters: {
+        type: "object",
+        required: ["action"],
+        properties: {
+          action: {
+            type: "string",
+            enum: ["list", "set", "rm"],
+            description: "Filter operation: list, set, or rm / 操作类型",
+          },
+          name: {
+            type: "string",
+            description: "Unique filter name (required for set and rm) / 过滤器唯一名称（set 与 rm 必填）",
+          },
+          scopeKey: {
+            type: "string",
+            description: 'Target scopeKey or "*" wildcard (default "*" for set) / 生效空间（支持 "*" 或平台前缀，set 默认 "*"）',
+          },
+          kind: {
+            type: "string",
+            enum: ["debounce", "command"],
+            description: "Filter kind (required for set): debounce or command / 过滤器类型（set 必填）",
+          },
+          config: {
+            type: "object",
+            description:
+              "Kind-specific filter config (debounce: { windowMs, maxWaitMs }; command: { command, args, timeoutMs }) / 过滤器配置对象",
+          },
+          enabled: {
+            type: "boolean",
+            description: "Whether the filter is enabled (default true for set) / 是否启用（默认 true）",
+          },
+        },
+        additionalProperties: false,
+      },
+    },
+    async *execute(args, execCtx) {
+      const action = asNonEmptyString(args["action"]);
+      if (action !== "list" && action !== "set" && action !== "rm") {
+        return yield* emitJsonResult(
+          execCtx,
+          {
+            ok: false,
+            code: "invalid_action",
+            reason: '参数 action 必须为 "list"、"set" 或 "rm" 之一。',
+          },
+          "fatal",
+        );
+      }
+
+      if (action === "set" || action === "rm") {
+        const trigger = resolveTriggerOrigin(controller, ctx.sessionId);
+        if (trigger.tier === "untrusted_member") {
+          return yield* emitJsonResult(execCtx, {
+            ok: false,
+            action,
+            code: "untrusted_member_denied",
+            triggerTier: trigger.tier,
+            reason:
+              "权限不足：当前消息来自未授权的普通群成员，严禁配置或删除入站前置过滤器（world_filter set/rm），防止挂载未授权本地命令钩子。请由获授权的可信主人或在电脑端操作。",
+          });
+        }
+      }
+
+      try {
+        if (action === "list") {
+          const filters = controller.listPersistedInboundFilters
+            ? await controller.listPersistedInboundFilters()
+            : worldState.listInboundFilters();
+          return yield* emitJsonResult(execCtx, {
+            ok: true,
+            action: "list",
+            count: filters.length,
+            filters,
+          });
+        }
+
+        const name = asNonEmptyString(args["name"]);
+        if (!name) {
+          return yield* emitJsonResult(
+            execCtx,
+            {
+              ok: false,
+              action,
+              code: "missing_filter_name",
+              reason: `操作 ${action} 缺少必填参数 name。`,
+            },
+            "fatal",
+          );
+        }
+
+        if (action === "rm") {
+          const removed = controller.deletePersistedInboundFilter
+            ? await controller.deletePersistedInboundFilter(name)
+            : worldState.deleteInboundFilter(name);
+          return yield* emitJsonResult(execCtx, {
+            ok: true,
+            action: "rm",
+            name,
+            removed,
+          });
+        }
+
+        // action === "set"
+        const rawKind = asNonEmptyString(args["kind"]);
+        if (rawKind !== "debounce" && rawKind !== "command") {
+          return yield* emitJsonResult(
+            execCtx,
+            {
+              ok: false,
+              action: "set",
+              code: "invalid_filter_kind",
+              reason: '参数 kind 必须为 "debounce" 或 "command"。',
+            },
+            "fatal",
+          );
+        }
+        const kind: WorldInboundFilterKind = rawKind;
+        const scopeKey = asNonEmptyString(args["scopeKey"]) ?? "*";
+        const rawConfig = args["config"];
+        if (
+          rawConfig !== undefined &&
+          (rawConfig === null || typeof rawConfig !== "object" || Array.isArray(rawConfig))
+        ) {
+          return yield* emitJsonResult(
+            execCtx,
+            {
+              ok: false,
+              action: "set",
+              code: "invalid_filter_config",
+              reason: "参数 config 必须为 JSON 对象。",
+            },
+            "fatal",
+          );
+        }
+        const config = (rawConfig as Record<string, unknown> | undefined) ?? {};
+        const enabled = typeof args["enabled"] === "boolean" ? args["enabled"] : true;
+
+        const filter = controller.upsertPersistedInboundFilter
+          ? await controller.upsertPersistedInboundFilter({
+              name,
+              scopeKey,
+              kind,
+              config,
+              enabled,
+            })
+          : worldState.upsertInboundFilter({
+              name,
+              scopeKey,
+              kind,
+              config,
+              enabled,
+            });
+        return yield* emitJsonResult(execCtx, {
+          ok: true,
+          action: "set",
+          filter,
+        });
+      } catch (err) {
+        const info = extractErrorInfo(err);
+        return yield* emitJsonResult(execCtx, {
+          ok: false,
+          action,
+          code: info.code,
+          reason: info.reason,
+        });
+      }
+    },
+  };
+
+  // 15. world_worker_status (permission: "r"; safe read-only lookup)
+  const workerStatusTool: BuiltinTool = {
+    name: "world_worker_status",
+    definition: {
+      name: "world_worker_status",
+      permission: "r",
+      description:
+        "只读查询已派发的 Router-Worker 后台任务状态（running / completed / failed / awaiting_human）、隔离 Git Worktree 路径、分支名、执行摘要与 PR 链接。\n" +
+        "Read-only status lookup of dispatched Workers (status, worktreePath, branch, summary, prUrl).",
+      parameters: {
+        type: "object",
+        properties: {
+          action: {
+            type: "string",
+            enum: ["list", "get"],
+            description: 'Lookup mode: "list" or "get" (defaults to "get" when sessionId is given, else "list") / 查询模式',
+          },
+          sessionId: {
+            type: "string",
+            description: "Target Worker sessionId (required for get) / 目标 Worker 会话 ID（get 必填）",
+          },
+          scopeKey: {
+            type: "string",
+            description: "Optional scopeKey filter for list / 可选按空间筛选",
+          },
+          status: {
+            type: "string",
+            enum: ["running", "completed", "failed", "awaiting_human"],
+            description: "Optional status filter for list / 可选按状态筛选",
+          },
+        },
+        additionalProperties: false,
+      },
+    },
+    async *execute(args, execCtx) {
+      const sessionId = asNonEmptyString(args["sessionId"]);
+      const rawAction = asNonEmptyString(args["action"]);
+      const action = rawAction ?? (sessionId ? "get" : "list");
+      if (action !== "list" && action !== "get") {
+        return yield* emitJsonResult(
+          execCtx,
+          {
+            ok: false,
+            code: "invalid_action",
+            reason: '参数 action 必须为 "list" 或 "get"。',
+          },
+          "fatal",
+        );
+      }
+
+      try {
+        if (action === "get") {
+          if (!sessionId) {
+            return yield* emitJsonResult(
+              execCtx,
+              {
+                ok: false,
+                action: "get",
+                code: "missing_session_id",
+                reason: "get 操作缺少必填参数 sessionId。",
+              },
+              "fatal",
+            );
+          }
+          const worker = controller.getWorkerRun
+            ? await controller.getWorkerRun(sessionId)
+            : worldState.findWorkerRun(sessionId);
+          return yield* emitJsonResult(execCtx, {
+            ok: true,
+            action: "get",
+            sessionId,
+            found: worker !== null,
+            worker,
+          });
+        }
+
+        const scopeKey = asNonEmptyString(args["scopeKey"]);
+        const rawStatus = asNonEmptyString(args["status"]);
+        const status: WorldWorkerRunStatus | undefined =
+          rawStatus === "running" ||
+          rawStatus === "completed" ||
+          rawStatus === "failed" ||
+          rawStatus === "awaiting_human"
+            ? rawStatus
+            : undefined;
+        if (rawStatus !== undefined && !status) {
+          return yield* emitJsonResult(
+            execCtx,
+            {
+              ok: false,
+              action: "list",
+              code: "invalid_status",
+              reason: '参数 status 必须为 "running"、"completed"、"failed" 或 "awaiting_human"。',
+            },
+            "fatal",
+          );
+        }
+
+        const filter = {
+          ...(scopeKey ? { scopeKey } : {}),
+          ...(status ? { status } : {}),
+        };
+        const workers = controller.listWorkerRuns
+          ? await controller.listWorkerRuns(filter)
+          : worldState.listWorkerRuns(filter);
+        return yield* emitJsonResult(execCtx, {
+          ok: true,
+          action: "list",
+          count: workers.length,
+          workers,
+        });
+      } catch (err) {
+        const info = extractErrorInfo(err);
+        return yield* emitJsonResult(execCtx, {
+          ok: false,
+          action,
+          code: info.code,
+          reason: info.reason,
+        });
+      }
+    },
+  };
+
   return [
     listScopesTool,
     inspectCapabilitiesTool,
@@ -2854,5 +3298,7 @@ export function createWorldAgentTools(
     onboardTool,
     claimOwnerTool,
     handoverScopeTool,
+    filterTool,
+    workerStatusTool,
   ];
 }

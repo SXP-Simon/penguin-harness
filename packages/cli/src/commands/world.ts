@@ -37,6 +37,7 @@ export interface ResolveWorldCliOptions {
 export interface WorldCliIo {
   stdout: Pick<CliCommandStream, "write">;
   stderr: Pick<CliCommandStream, "write">;
+  stdin?: NodeJS.ReadableStream & { isTTY?: boolean; setRawMode?: (mode: boolean) => void };
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   cliPath?: string | null;
@@ -314,6 +315,41 @@ interface WorldAuthChallenge {
   securityNotice?: string;
 }
 
+interface WorldOneTimeAuthSubmit {
+  code: string;
+  platform: string;
+  platformLabel?: string;
+  url: string;
+  expiresAt: string;
+  securityNotice?: string;
+}
+
+interface WorldInboundFilterRule {
+  name: string;
+  scopeKey: string;
+  kind: "debounce" | "command";
+  config: Record<string, unknown>;
+  enabled: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+interface WorldWorkerRunRecord {
+  sessionId: string;
+  scopeKey: string;
+  parentSessionId?: string;
+  notifyScopeKey?: string;
+  repoPath?: string;
+  worktreePath?: string;
+  branch?: string;
+  promptPreview?: string;
+  status: "running" | "completed" | "failed" | "awaiting_human";
+  summary?: string;
+  prUrl?: string;
+  startedAt: string;
+  updatedAt: string;
+}
+
 interface WorldPendingOwnerClaim {
   platform: string;
   platformLabel?: string;
@@ -384,6 +420,9 @@ const VALID_CHAT_KINDS = new Set<string>(["group", "private"]);
 const VALID_MEMBER_TOOL_POLICIES = new Set<string>(["chat_only", "workspace_readonly", "inherit"]);
 const VALID_APPROVAL_STATUSES = new Set<string>(["pending", "approved", "rejected"]);
 const VALID_GRANULARITIES = new Set<string>(["per_channel", "per_account"]);
+const VALID_GROUP_JOIN_POLICIES = new Set<string>(["discover_only", "auto_session"]);
+const VALID_FILTER_KINDS = new Set<string>(["debounce", "command"]);
+const VALID_WORKER_STATUSES = new Set<string>(["running", "completed", "failed", "awaiting_human"]);
 
 /** Options whose immediately following token is a value (not another global flag). */
 const KNOWN_VALUE_OPTIONS = new Set<string>([
@@ -431,6 +470,16 @@ const KNOWN_VALUE_OPTIONS = new Set<string>([
   "--private-key-path",
   "--repos",
   "--granularity",
+  "--group-join-policy",
+  "--timeout-sec",
+  "--type",
+  "--window-ms",
+  "--max-wait-ms",
+  "--command",
+  "--timeout-ms",
+  "--repo",
+  "--branch",
+  "--notify",
 ]);
 
 /** Collects a directory and up to `depth` parent directories. */
@@ -563,6 +612,11 @@ function extractGlobalServerFlags(
       continue;
     }
     if (inAuthSet && arg === "--token" && i + 1 < args.length) {
+      rest.push(arg, args[i + 1]!);
+      i += 1;
+      continue;
+    }
+    if (!inAuthSet && arg === "--prompt" && i + 1 < args.length) {
       rest.push(arg, args[i + 1]!);
       i += 1;
       continue;
@@ -1021,12 +1075,22 @@ function formatServerHelp(): string {
     "  cursor rm <consumer> <scopeKey> [--json]         删除消费进度游标",
     "  auth status [--json]                             查看所有外部平台机器人接入与在线状态",
     "  auth start <platform> [--json]                   获取指定平台标准接入引导流（扫码/安全录入/CLI，密钥不入聊天）",
-    "  auth set <platform> [--bot-id <id>] [--label <name>] [--app-id <id>] [--app-secret <sec>]  保存账号凭据并探活（零回显明文密钥）",
-    "       [--token <tok>] [--bot-token <tok>] [--installation-id <id>] [--private-key-path <path>] [--repos <a/b,c/d>] [--granularity per_channel|per_account] [--json]",
+    "  auth login <qq|wechat> --qr [--session <id>] [--no-wait] [--timeout-sec <n>] [--json]  终端扫码登录并轮询完成",
+    "  auth onetime <platform> [--json]                 生成 5 分钟单次有效本机安全提交短链（纯 IM 降级用）",
+    "  auth set <platform> [--prompt] [--bot-id <id>] [--label <name>] [--app-id <id>] [--app-secret <sec>]  保存账号凭据并探活（--prompt 隐蔽 stdin 读取，零回显明文密钥）",
+    "       [--token <tok>] [--bot-token <tok>] [--installation-id <id>] [--private-key-path <path>] [--repos <a/b,c/d>]",
+    "       [--granularity per_channel|per_account] [--group-join-policy discover_only|auto_session] [--json]",
     "  auth owners [--json]                             查看等待首消息认主的发送者列表",
     "  auth claim-owner <platform> <botId> <senderId> [--label <name>] [--no-bind] [--json]  首消息认主并可选自动绑定私聊",
+    "  filter ls [--json]                               列出持久化运行时入站前置过滤器",
+    "  filter set <name> --scope <scopeKey|*> --type debounce|command  配置持久化防抖/本地命令入站过滤器",
+    "         [--window-ms <n>] [--max-wait-ms <n>] [--command <cmd>] [--args '<json>'] [--timeout-ms <n>] [--disabled] [--json]",
+    "  filter rm <name> [--json]                        删除指定入站前置过滤器",
     "  guide [topic] [--json]                           查阅内置协作配方（onboarding/multi_group/group_timing/router_worker/cli_atoms）",
-    "  handover <scopeKey> [--session <id>] [--title <t>] [--release] [--json]  精确 Scope 直通接管给 Worker 或 --release 摘绑回落 Router",
+    "  handover <scopeKey> [--session <id>] [--title <t>] [--prompt <task>] [--repo <path>] [--branch <name>]  精确 Scope 直通接管 / 派发隔离 Worker 或 --release 摘绑回落 Router",
+    "           [--notify <scopeKey>] [--cleanup-worktree] [--release] [--json]",
+    "  workers ls [--scope <scopeKey>] [--status running|completed|failed|awaiting_human] [--json]  列出已派发 Worker 运行状态",
+    "  workers status <sessionId> [--json]              查看单个 Worker 详情（worktree / 分支 / 摘要 / PR 链接）",
     "  binding ls [--json]                              列出空间挂载规则（含 [直通 Pass-Through] 标注，兼容别名：hook ls）",
     "  binding set --scope <scopeKey> --session <id>    新增或更新空间挂载规则（兼容别名：hook set）",
     "              [--name <name>] [--platform <p>] [--bot <id>] [--chat-kind group|private]",
@@ -1301,7 +1365,7 @@ function formatExplainResult(resp: WorldExplainResponse): string {
 async function runWorldServerCommand(
   args: readonly string[],
   config: WorldServerRequestConfig,
-  io: Pick<WorldCliIo, "stdout" | "stderr" | "cwd">,
+  io: Pick<WorldCliIo, "stdout" | "stderr" | "stdin" | "cwd">,
 ): Promise<number> {
   if (args.length === 0 || args[0] === "--help" || args[0] === "-h" || args[0] === "help") {
     io.stdout.write(formatServerHelp());
@@ -1699,12 +1763,20 @@ async function runWorldServerCommand(
     return await runAuthSubcommand(rest, config, io);
   }
 
+  if (cmd === "filter" || cmd === "filters") {
+    return await runFilterSubcommand(rest, config, io);
+  }
+
   if (cmd === "guide") {
     return await runGuideSubcommand(rest, config, io);
   }
 
   if (cmd === "handover") {
     return await runHandoverSubcommand(rest, config, io);
+  }
+
+  if (cmd === "workers" || cmd === "worker") {
+    return await runWorkersSubcommand(rest, config, io);
   }
 
   if (cmd === "explain") {
@@ -1728,7 +1800,7 @@ async function runWorldServerCommand(
   }
 
   io.stderr.write(
-    `服务端同步模式下不支持子命令「${cmd}」（支持：status、ls、history、cursor、auth、guide、handover、binding、hook、explain、call、controllers、security、approvals）。\n`,
+    `服务端同步模式下不支持子命令「${cmd}」（支持：status、ls、history、cursor、auth、filter、guide、handover、workers、binding、hook、explain、call、controllers、security、approvals）。\n`,
   );
   return 1;
 }
@@ -2709,10 +2781,157 @@ async function runCursorSubcommand(
   return 1;
 }
 
+interface StdinSecretReader {
+  readSecret(promptText: string): Promise<string>;
+  close(): void;
+}
+
+/**
+ * Reads secret values from stdin line-by-line without EVER echoing secret characters to stdout/stderr.
+ * Supports both interactive TTY (muted raw mode) and piped non-TTY stdin (for scripts & automated tests).
+ */
+function createStdinSecretReader(
+  io: Pick<WorldCliIo, "stderr" | "stdin">,
+): StdinSecretReader {
+  const stream = io.stdin ?? (process.stdin as NodeJS.ReadableStream & {
+    isTTY?: boolean;
+    setRawMode?: (mode: boolean) => void;
+  });
+
+  if (stream.isTTY && typeof stream.setRawMode === "function") {
+    return {
+      async readSecret(promptText: string): Promise<string> {
+        io.stderr.write(promptText);
+        const prevRaw = Boolean((stream as { isRaw?: boolean }).isRaw);
+        stream.setRawMode!(true);
+        stream.resume();
+        return await new Promise<string>((resolve, reject) => {
+          let buf = "";
+          const finish = (val: string, err?: Error) => {
+            stream.removeListener("data", onData);
+            stream.removeListener("end", onEnd);
+            stream.removeListener("error", onError);
+            try {
+              stream.setRawMode!(prevRaw);
+            } catch {
+              // ignore tty restore errors
+            }
+            stream.pause();
+            io.stderr.write("\n");
+            if (err) reject(err);
+            else resolve(val.trim());
+          };
+          const onData = (chunk: Buffer | string) => {
+            const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+            for (const ch of text) {
+              if (ch === "\u0003") {
+                finish("", new Error("用户已取消输入（Ctrl+C）。"));
+                return;
+              }
+              if (ch === "\r" || ch === "\n") {
+                finish(buf);
+                return;
+              }
+              if (ch === "\u007f" || ch === "\b") {
+                buf = buf.slice(0, -1);
+                continue;
+              }
+              buf += ch;
+            }
+          };
+          const onEnd = () => finish(buf);
+          const onError = (err: Error) => finish("", err);
+          stream.on("data", onData);
+          stream.on("end", onEnd);
+          stream.on("error", onError);
+        });
+      },
+      close() {
+        // Nothing persistent held for TTY reader
+      },
+    };
+  }
+
+  // Non-TTY / piped stdin: read chunks cleanly line-by-line, buffering any remaining lines.
+  let buffer = "";
+  let ended = false;
+  let streamError: Error | null = null;
+  const queuedLines: string[] = [];
+  const waiters: Array<{ resolve: (line: string) => void; reject: (err: Error) => void }> = [];
+
+  const flushLines = () => {
+    while (true) {
+      const nlIdx = buffer.indexOf("\n");
+      if (nlIdx < 0) break;
+      const line = buffer.slice(0, nlIdx).replace(/\r$/, "");
+      buffer = buffer.slice(nlIdx + 1);
+      const waiter = waiters.shift();
+      if (waiter) waiter.resolve(line.trim());
+      else queuedLines.push(line.trim());
+    }
+    if (ended) {
+      if (buffer.length > 0) {
+        const tail = buffer.replace(/\r$/, "").trim();
+        buffer = "";
+        const waiter = waiters.shift();
+        if (waiter) waiter.resolve(tail);
+        else queuedLines.push(tail);
+      }
+      while (waiters.length > 0) {
+        waiters.shift()!.resolve("");
+      }
+    }
+  };
+
+  const onData = (chunk: Buffer | string) => {
+    buffer += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    flushLines();
+  };
+  const onEnd = () => {
+    ended = true;
+    flushLines();
+  };
+  const onError = (err: Error) => {
+    streamError = err;
+    while (waiters.length > 0) {
+      waiters.shift()!.reject(err);
+    }
+  };
+
+  stream.on("data", onData);
+  stream.on("end", onEnd);
+  stream.on("error", onError);
+  if (typeof stream.resume === "function") {
+    stream.resume();
+  }
+
+  return {
+    async readSecret(_promptText: string): Promise<string> {
+      if (queuedLines.length > 0) {
+        return queuedLines.shift()!;
+      }
+      if (streamError) throw streamError;
+      if (ended) return "";
+      return await new Promise<string>((resolve, reject) => {
+        waiters.push({ resolve, reject });
+      });
+    },
+    close() {
+      stream.removeListener("data", onData);
+      stream.removeListener("end", onEnd);
+      stream.removeListener("error", onError);
+    },
+  };
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function runAuthSubcommand(
   rest: readonly string[],
   config: WorldServerRequestConfig,
-  io: Pick<WorldCliIo, "stdout" | "stderr">,
+  io: Pick<WorldCliIo, "stdout" | "stderr" | "stdin">,
 ): Promise<number> {
   const [sub, ...subRest] = rest;
   if (!sub || sub === "--help" || sub === "-h" || sub === "help") {
@@ -2721,14 +2940,16 @@ async function runAuthSubcommand(
         "用法：",
         "  penguin world --server <url> auth status [--json]",
         "  penguin world --server <url> auth start <platform> [--json]",
-        "  penguin world --server <url> auth set <platform> [--bot-id <id>] [--label <name>] [--agent <id>]",
+        "  penguin world --server <url> auth login <qq|wechat> --qr [--session <id>] [--no-wait] [--timeout-sec <n>] [--json]",
+        "  penguin world --server <url> auth onetime <platform> [--json]",
+        "  penguin world --server <url> auth set <platform> [--prompt] [--bot-id <id>] [--label <name>] [--agent <id>]",
         "                               [--app-id <id>] [--app-secret <sec>] [--token <tok>] [--bot-token <tok>]",
         "                               [--installation-id <id>] [--private-key-path <path>] [--repos <a/b,c/d>]",
-        "                               [--granularity per_channel|per_account] [--json]",
+        "                               [--granularity per_channel|per_account] [--group-join-policy discover_only|auto_session] [--json]",
         "  penguin world --server <url> auth owners [--json]",
         "  penguin world --server <url> auth claim-owner <platform> <botId> <senderId> [--label <name>] [--no-bind] [--json]",
         "",
-        "安全说明：auth set 严禁向终端 stdout/stderr 回显任何明文 Token / AppSecret / 私钥。",
+        "安全说明：推荐优先使用 `auth set <platform> --prompt` 通过隐蔽标准输入录入密钥，避免密钥留在命令历史中；严禁向终端 stdout/stderr 回显任何明文 Token / AppSecret / 私钥。",
         "",
       ].join("\n"),
     );
@@ -2844,6 +3065,236 @@ async function runAuthSubcommand(
     return 0;
   }
 
+  if (sub === "login") {
+    const parsed = parseSubcommandArgs(subRest, {
+      stringFlags: ["session", "timeout-sec"],
+      booleanFlags: ["qr", "wait", "json"],
+      negatableBooleans: ["wait"],
+    });
+    if (parsed.booleans.help) {
+      io.stdout.write(
+        "用法：penguin world --server <url> auth login <qq|wechat> --qr [--session <id>] [--no-wait] [--timeout-sec <n>] [--json]\n",
+      );
+      return 0;
+    }
+    if (parsed.error) {
+      io.stderr.write(`${parsed.error}\n`);
+      return 1;
+    }
+    const platform = parsed.positionals[0]?.trim().toLowerCase();
+    if (platform !== "qq" && platform !== "wechat") {
+      io.stderr.write(
+        "auth login --qr 仅支持 qq 或 wechat 扫码登录；其他平台请使用 `auth set <platform> --prompt`。\n",
+      );
+      return 1;
+    }
+    let timeoutSec = 120;
+    if (parsed.strings["timeout-sec"] !== undefined) {
+      const n = Number(parsed.strings["timeout-sec"]);
+      if (!Number.isFinite(n) || n <= 0) {
+        io.stderr.write("参数 --timeout-sec 必须为正数。\n");
+        return 1;
+      }
+      timeoutSec = n;
+    }
+
+    const startRes = await requestWorldApi<WorldAuthChallenge | { challenge: WorldAuthChallenge }>(
+      config,
+      "POST",
+      "/api/world/auth/start",
+      { platform },
+    );
+    if (!startRes.ok) {
+      io.stderr.write(`${startRes.message}\n`);
+      return 1;
+    }
+    const challenge =
+      "challenge" in startRes.data && startRes.data.challenge
+        ? startRes.data.challenge
+        : (startRes.data as WorldAuthChallenge);
+
+    let scanEndpoint = challenge.qrEndpoint || `/api/sessions/:sessionId/messaging/${platform}/scan`;
+    if (scanEndpoint.startsWith("http://") || scanEndpoint.startsWith("https://")) {
+      try {
+        scanEndpoint = new URL(scanEndpoint).pathname;
+      } catch {
+        // keep as-is
+      }
+    }
+    if (scanEndpoint.includes(":sessionId")) {
+      let sessionId = parsed.strings.session?.trim();
+      if (!sessionId) {
+        const ov = await requestWorldApi<WorldOverviewResponse>(config, "GET", "/api/world/overview");
+        if (ov.ok) {
+          sessionId = ov.data.bindings?.[0]?.sessionId;
+        }
+      }
+      sessionId = sessionId || "default";
+      scanEndpoint = scanEndpoint.replace(":sessionId", encodeURIComponent(sessionId));
+    }
+
+    const scanRes = await requestWorldApi<{
+      taskId: string;
+      qrUrl?: string;
+      qrAscii?: string;
+      pollMs?: number;
+      status?: string;
+      expiresAt?: string;
+    }>(config, "POST", scanEndpoint, {});
+    if (!scanRes.ok) {
+      const hint = challenge.webUrl ? `\n备选：请访问本机安全页面 ${challenge.webUrl} 完成扫码。` : "";
+      io.stderr.write(`发起 ${platform} 扫码登录失败：${scanRes.message}${hint}\n`);
+      return 1;
+    }
+
+    const { taskId, qrUrl, qrAscii, pollMs } = scanRes.data;
+    const waitForCompletion = parsed.booleans.wait !== false;
+
+    if (!waitForCompletion) {
+      const outPayload = {
+        ok: true,
+        platform,
+        status: scanRes.data.status ?? "pending",
+        taskId,
+        ...(qrUrl ? { qrUrl } : {}),
+        ...(qrAscii ? { qrAscii } : {}),
+        ...(pollMs !== undefined ? { pollMs } : {}),
+        scanEndpoint,
+        ...(challenge.securityNotice ? { securityNotice: challenge.securityNotice } : {}),
+      };
+      if (parsed.booleans.json) {
+        io.stdout.write(`${JSON.stringify(outPayload, null, 2)}\n`);
+      } else {
+        const lines = [
+          `📱 ${challenge.platformLabel || platform} 扫码登录已启动（--no-wait，未阻塞轮询）`,
+          `  任务 ID：${taskId}`,
+          ...(qrUrl ? [`  二维码链接：${qrUrl}`] : []),
+          ...(qrAscii ? ["", qrAscii, ""] : []),
+          `  轮询端点：POST ${scanEndpoint}/poll`,
+          ...(challenge.securityNotice ? [`  安全提醒：${challenge.securityNotice}`] : []),
+        ];
+        io.stdout.write(`${lines.join("\n")}\n`);
+      }
+      return 0;
+    }
+
+    if (!parsed.booleans.json) {
+      const lines = [
+        `📱 ${challenge.platformLabel || platform} 终端扫码登录`,
+        `  任务 ID：${taskId}`,
+        ...(qrUrl ? [`  请用手机扫描二维码或打开链接：${qrUrl}`] : []),
+        ...(qrAscii ? ["", qrAscii, ""] : []),
+        "  正在等待手机端扫码确认...",
+      ];
+      io.stdout.write(`${lines.join("\n")}\n`);
+    }
+
+    const deadlineMs = Date.now() + timeoutSec * 1000;
+    const intervalMs = Math.max(10, Math.min(typeof pollMs === "number" && Number.isFinite(pollMs) ? pollMs : 1500, 5000));
+    let lastStatus = scanRes.data.status ?? "pending";
+
+    while (Date.now() <= deadlineMs) {
+      const pollRes = await requestWorldApi<{
+        status: string;
+        appId?: string;
+        botId?: string;
+        accountId?: string;
+        binding?: Record<string, unknown>;
+      }>(config, "POST", `${scanEndpoint}/poll`, { taskId });
+      if (!pollRes.ok) {
+        io.stderr.write(`轮询扫码状态失败：${pollRes.message}\n`);
+        return 1;
+      }
+      const st = pollRes.data.status;
+      if (st === "completed") {
+        const accountId = pollRes.data.appId ?? pollRes.data.botId ?? pollRes.data.accountId;
+        if (parsed.booleans.json) {
+          io.stdout.write(
+            `${JSON.stringify(
+              {
+                ...pollRes.data,
+                ok: true,
+                platform,
+                status: "completed",
+                taskId,
+                ...(qrUrl ? { qrUrl } : {}),
+                ...(accountId ? { accountId } : {}),
+              },
+              null,
+              2,
+            )}\n`,
+          );
+        } else {
+          const lines = [
+            `✅ ${challenge.platformLabel || platform} 扫码登录成功！${accountId ? `（账号：${accountId}）` : ""}`,
+            "  下一步：用手机给机器人发一条私聊消息，然后在本机运行 `auth owners` 与 `auth claim-owner` 完成首消息认主。",
+          ];
+          io.stdout.write(`${lines.join("\n")}\n`);
+        }
+        return 0;
+      }
+      if (st === "expired" || st === "failed" || st === "cancelled") {
+        if (parsed.booleans.json) {
+          io.stdout.write(
+            `${JSON.stringify({ ok: false, platform, status: st, taskId }, null, 2)}\n`,
+          );
+        }
+        io.stderr.write(`扫码登录未完成（状态：${st}），请重新运行 auth login ${platform} --qr。\n`);
+        return 1;
+      }
+      if (st !== lastStatus && !parsed.booleans.json) {
+        io.stdout.write(`  当前扫码状态：${st}\n`);
+        lastStatus = st;
+      }
+      if (Date.now() + intervalMs > deadlineMs) break;
+      await sleepMs(intervalMs);
+    }
+
+    io.stderr.write(`扫码登录等待超时（>${timeoutSec}s），请重新运行 auth login ${platform} --qr。\n`);
+    return 1;
+  }
+
+  if (sub === "onetime") {
+    const parsed = parseSubcommandArgs(subRest, { booleanFlags: ["json"] });
+    if (parsed.booleans.help) {
+      io.stdout.write("用法：penguin world --server <url> auth onetime <platform> [--json]\n");
+      return 0;
+    }
+    if (parsed.error) {
+      io.stderr.write(`${parsed.error}\n`);
+      return 1;
+    }
+    const platform = parsed.positionals[0]?.trim().toLowerCase();
+    if (!platform || !VALID_PLATFORMS.has(platform)) {
+      io.stderr.write("auth onetime 缺少有效平台参数：请指定 qq、feishu、telegram、discord、wechat 或 github。\n");
+      return 1;
+    }
+    const res = await requestWorldApi<WorldOneTimeAuthSubmit | { submit: WorldOneTimeAuthSubmit }>(
+      config,
+      "POST",
+      "/api/world/auth/onetime",
+      { platform },
+    );
+    if (!res.ok) {
+      io.stderr.write(`${res.message}\n`);
+      return 1;
+    }
+    const submit =
+      "submit" in res.data && res.data.submit ? res.data.submit : (res.data as WorldOneTimeAuthSubmit);
+    if (parsed.booleans.json) {
+      io.stdout.write(`${JSON.stringify(res.data, null, 2)}\n`);
+    } else {
+      const lines = [
+        `🔐 已生成 5 分钟单次有效本机安全提交链接（${submit.platformLabel || submit.platform}）`,
+        `  链接：${submit.url}`,
+        `  过期时间：${submit.expiresAt}`,
+        `  安全提醒：${submit.securityNotice || "该链接仅限本机浏览器单次提交凭据，5 分钟后自动作废；严禁在聊天框发送明文密钥。"}`,
+      ];
+      io.stdout.write(`${lines.join("\n")}\n`);
+    }
+    return 0;
+  }
+
   if (sub === "set") {
     const parsed = parseSubcommandArgs(subRest, {
       stringFlags: [
@@ -2858,12 +3309,13 @@ async function runAuthSubcommand(
         "private-key-path",
         "repos",
         "granularity",
+        "group-join-policy",
       ],
-      booleanFlags: ["json"],
+      booleanFlags: ["prompt", "json"],
     });
     if (parsed.booleans.help) {
       io.stdout.write(
-        "用法：penguin world --server <url> auth set <platform> [--bot-id <id>] [--label <name>] [--agent <id>] [--app-id <id>] [--app-secret <sec>] [--token <tok>] [--bot-token <tok>] [--installation-id <id>] [--private-key-path <path>] [--repos <a/b,c/d>] [--granularity per_channel|per_account] [--json]\n",
+        "用法：penguin world --server <url> auth set <platform> [--prompt] [--bot-id <id>] [--label <name>] [--agent <id>] [--app-id <id>] [--app-secret <sec>] [--token <tok>] [--bot-token <tok>] [--installation-id <id>] [--private-key-path <path>] [--repos <a/b,c/d>] [--granularity per_channel|per_account] [--group-join-policy discover_only|auto_session] [--json]\n",
       );
       return 0;
     }
@@ -2881,13 +3333,19 @@ async function runAuthSubcommand(
       io.stderr.write("参数 --granularity 必须为 per_channel 或 per_account。\n");
       return 1;
     }
+    const groupJoinPolicy = parsed.strings["group-join-policy"]?.trim();
+    if (groupJoinPolicy !== undefined && !VALID_GROUP_JOIN_POLICIES.has(groupJoinPolicy)) {
+      io.stderr.write("参数 --group-join-policy 必须为 discover_only 或 auto_session。\n");
+      return 1;
+    }
 
     const appId = parsed.strings["app-id"]?.trim();
-    const appSecret = parsed.strings["app-secret"]?.trim();
-    const botTok = parsed.strings["bot-token"]?.trim();
-    const rawTok = parsed.strings.token?.trim();
+    let appSecret = parsed.strings["app-secret"]?.trim();
+    let botTok = parsed.strings["bot-token"]?.trim();
+    let rawTok = parsed.strings.token?.trim();
     const installationId = parsed.strings["installation-id"]?.trim();
-    const privateKeyPath = parsed.strings["private-key-path"]?.trim();
+    let privateKeyPath = parsed.strings["private-key-path"]?.trim();
+    let privateKeyPem: string | undefined;
     const repos = parsed.strings.repos
       ? parsed.strings.repos
           .split(",")
@@ -2895,7 +3353,56 @@ async function runAuthSubcommand(
           .filter((s) => s.length > 0)
       : undefined;
 
-    const rawSecretsToRedact = [appSecret, botTok, rawTok].filter(
+    if (parsed.booleans.prompt) {
+      const reader = createStdinSecretReader(io);
+      try {
+        if (platform === "telegram" || platform === "discord") {
+          if (!botTok && !rawTok) {
+            const val = await reader.readSecret(`请输入 ${platform} Bot Token（隐蔽输入，不回显）：`);
+            if (!val) {
+              io.stderr.write("未从标准输入读取到有效 Bot Token，已取消保存。\n");
+              return 1;
+            }
+            botTok = val;
+          }
+        } else if (platform === "qq" || platform === "feishu") {
+          if (!appSecret) {
+            const val = await reader.readSecret(`请输入 ${platform} App Secret（隐蔽输入，不回显）：`);
+            if (!val) {
+              io.stderr.write("未从标准输入读取到有效 App Secret，已取消保存。\n");
+              return 1;
+            }
+            appSecret = val;
+          }
+        } else if (platform === "wechat") {
+          if (!rawTok && !botTok) {
+            const val = await reader.readSecret("请输入微信 Token（隐蔽输入，不回显）：");
+            if (!val) {
+              io.stderr.write("未从标准输入读取到有效微信 Token，已取消保存。\n");
+              return 1;
+            }
+            rawTok = val;
+          }
+        } else if (platform === "github") {
+          if (!privateKeyPath) {
+            const val = await reader.readSecret("请输入 GitHub App .pem 私钥路径或内容（隐蔽输入，不回显）：");
+            if (!val) {
+              io.stderr.write("未从标准输入读取到有效私钥信息，已取消保存。\n");
+              return 1;
+            }
+            if (val.startsWith("-----BEGIN")) privateKeyPem = val;
+            else privateKeyPath = val;
+          }
+        }
+      } catch (err) {
+        io.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+        return 1;
+      } finally {
+        reader.close();
+      }
+    }
+
+    const rawSecretsToRedact = [appSecret, botTok, rawTok, privateKeyPem].filter(
       (v): v is string => typeof v === "string" && v.length > 0,
     );
 
@@ -2906,6 +3413,7 @@ async function runAuthSubcommand(
       ...(botTok ? { botToken: botTok } : {}),
       ...(installationId ? { installationId } : {}),
       ...(privateKeyPath ? { privateKeyPath } : {}),
+      ...(privateKeyPem ? { privateKeyPem } : {}),
       ...(repos && repos.length > 0 ? { repos } : {}),
     };
 
@@ -2915,12 +3423,13 @@ async function runAuthSubcommand(
       ...(parsed.strings["bot-id"]?.trim() ? { botId: parsed.strings["bot-id"].trim() } : {}),
       ...(parsed.strings.label?.trim() ? { botLabel: parsed.strings.label.trim() } : {}),
       ...(granularity ? { sessionGranularity: granularity } : {}),
+      ...(groupJoinPolicy ? { groupJoinPolicy } : {}),
       ...(Object.keys(credentials).length > 0 ? { credentials } : {}),
       runDiagnostic: true,
     };
 
     const res = await requestWorldApi<{
-      account: WorldAccountRecord & { sessionGranularity?: string };
+      account: WorldAccountRecord & { sessionGranularity?: string; groupJoinPolicy?: string };
       hasCredentials?: boolean;
       diagnostic?: {
         ok?: boolean;
@@ -2950,6 +3459,9 @@ async function runAuthSubcommand(
       ];
       if (acc.sessionGranularity) {
         lines.push(`  会话粒度：${acc.sessionGranularity}`);
+      }
+      if (acc.groupJoinPolicy || groupJoinPolicy) {
+        lines.push(`  进群默认策略：${acc.groupJoinPolicy ?? groupJoinPolicy}`);
       }
       if (res.data.diagnostic) {
         lines.push(
@@ -3066,7 +3578,227 @@ async function runAuthSubcommand(
     return 0;
   }
 
-  io.stderr.write(`未知的 auth 子命令：${sub}（支持 status、start、set、owners、claim-owner）。\n`);
+  io.stderr.write(`未知的 auth 子命令：${sub}（支持 status、start、login、onetime、set、owners、claim-owner）。\n`);
+  return 1;
+}
+
+async function runFilterSubcommand(
+  rest: readonly string[],
+  config: WorldServerRequestConfig,
+  io: Pick<WorldCliIo, "stdout" | "stderr">,
+): Promise<number> {
+  const [sub, ...subRest] = rest;
+  if (!sub || sub === "--help" || sub === "-h" || sub === "help") {
+    io.stdout.write(
+      [
+        "用法：",
+        "  penguin world --server <url> filter ls [--json]",
+        "  penguin world --server <url> filter set <name> --scope <scopeKey|*> --type debounce|command",
+        "                               [--window-ms <n>] [--max-wait-ms <n>]",
+        "                               [--command <cmd>] [--args '<json>'] [--timeout-ms <n>]",
+        "                               [--disabled] [--json]",
+        "  penguin world --server <url> filter rm <name> [--json]",
+        "",
+      ].join("\n"),
+    );
+    return 0;
+  }
+
+  if (sub === "ls" || sub === "list") {
+    const parsed = parseSubcommandArgs(subRest, { booleanFlags: ["json"] });
+    if (parsed.booleans.help) {
+      io.stdout.write("用法：penguin world --server <url> filter ls [--json]\n");
+      return 0;
+    }
+    if (parsed.error) {
+      io.stderr.write(`${parsed.error}\n`);
+      return 1;
+    }
+    const res = await requestWorldApi<
+      { filters?: WorldInboundFilterRule[]; count?: number } | WorldInboundFilterRule[]
+    >(config, "GET", "/api/world/filters");
+    if (!res.ok) {
+      io.stderr.write(`${res.message}\n`);
+      return 1;
+    }
+    const filters = Array.isArray(res.data) ? res.data : (res.data.filters ?? []);
+    if (parsed.booleans.json) {
+      io.stdout.write(`${JSON.stringify({ filters, count: filters.length }, null, 2)}\n`);
+    } else if (filters.length === 0) {
+      io.stdout.write("暂无持久化入站前置过滤器。\n");
+    } else {
+      const lines = [`持久化入站前置过滤器（${filters.length}）：`];
+      for (const f of filters) {
+        const st = f.enabled ? "已启用" : "已禁用";
+        lines.push(`- ${f.name} [${f.kind} · ${st}] scope=${f.scopeKey}`);
+        lines.push(`  配置：${JSON.stringify(f.config ?? {})}`);
+      }
+      io.stdout.write(`${lines.join("\n")}\n`);
+    }
+    return 0;
+  }
+
+  if (sub === "set") {
+    const parsed = parseSubcommandArgs(subRest, {
+      stringFlags: [
+        "name",
+        "scope",
+        "type",
+        "window-ms",
+        "max-wait-ms",
+        "command",
+        "args",
+        "timeout-ms",
+      ],
+      booleanFlags: ["disabled", "enabled", "json"],
+      negatableBooleans: ["enabled"],
+    });
+    if (parsed.booleans.help) {
+      io.stdout.write(
+        "用法：penguin world --server <url> filter set <name> --scope <scopeKey|*> --type debounce|command [--window-ms <n>] [--max-wait-ms <n>] [--command <cmd>] [--args '<json>'] [--timeout-ms <n>] [--disabled] [--json]\n",
+      );
+      return 0;
+    }
+    if (parsed.error) {
+      io.stderr.write(`${parsed.error}\n`);
+      return 1;
+    }
+    const name = parsed.positionals[0]?.trim() || parsed.strings.name?.trim();
+    if (!name) {
+      io.stderr.write("filter set 缺少必填参数 <name>。\n");
+      return 1;
+    }
+    const kind = parsed.strings.type?.trim().toLowerCase();
+    if (!kind || !VALID_FILTER_KINDS.has(kind)) {
+      io.stderr.write("filter set 缺少或无效的参数 --type（必须为 debounce 或 command）。\n");
+      return 1;
+    }
+    const scopeKey = parsed.strings.scope?.trim() || "*";
+    const enabled =
+      parsed.booleans.disabled === true
+        ? false
+        : parsed.booleans.enabled !== undefined
+          ? parsed.booleans.enabled
+          : true;
+
+    const filterConfig: Record<string, unknown> = {};
+    if (kind === "debounce") {
+      if (parsed.strings["window-ms"] !== undefined) {
+        const n = Number(parsed.strings["window-ms"]);
+        if (!Number.isFinite(n) || n <= 0) {
+          io.stderr.write("参数 --window-ms 必须为正整数（毫秒）。\n");
+          return 1;
+        }
+        filterConfig.windowMs = Math.floor(n);
+      }
+      if (parsed.strings["max-wait-ms"] !== undefined) {
+        const n = Number(parsed.strings["max-wait-ms"]);
+        if (!Number.isFinite(n) || n <= 0) {
+          io.stderr.write("参数 --max-wait-ms 必须为正整数（毫秒）。\n");
+          return 1;
+        }
+        filterConfig.maxWaitMs = Math.floor(n);
+      }
+    } else {
+      const command = parsed.strings.command?.trim();
+      if (!command) {
+        io.stderr.write("command 类型过滤器缺少必填参数 --command <cmd>。\n");
+        return 1;
+      }
+      filterConfig.command = command;
+      if (parsed.strings.args !== undefined) {
+        try {
+          const parsedArgs = JSON.parse(parsed.strings.args) as unknown;
+          if (!Array.isArray(parsedArgs) || parsedArgs.some((item) => typeof item !== "string")) {
+            io.stderr.write('参数 --args 必须是 JSON 字符串数组，例如：--args \'["script.mjs","--strict"]\'\n');
+            return 1;
+          }
+          filterConfig.args = parsedArgs;
+        } catch (err) {
+          io.stderr.write(
+            `参数 --args JSON 解析失败：${err instanceof Error ? err.message : String(err)}\n`,
+          );
+          return 1;
+        }
+      }
+      if (parsed.strings["timeout-ms"] !== undefined) {
+        const n = Number(parsed.strings["timeout-ms"]);
+        if (!Number.isFinite(n) || n <= 0) {
+          io.stderr.write("参数 --timeout-ms 必须为正整数（毫秒）。\n");
+          return 1;
+        }
+        filterConfig.timeoutMs = Math.floor(n);
+      }
+    }
+
+    const res = await requestWorldApi<{ filter?: WorldInboundFilterRule } & Partial<WorldInboundFilterRule>>(
+      config,
+      "POST",
+      "/api/world/filters",
+      {
+        name,
+        scopeKey,
+        kind,
+        config: filterConfig,
+        enabled,
+      },
+    );
+    if (!res.ok) {
+      io.stderr.write(`${res.message}\n`);
+      return 1;
+    }
+    const saved = res.data.filter ?? (res.data as WorldInboundFilterRule);
+    if (parsed.booleans.json) {
+      io.stdout.write(`${JSON.stringify(res.data, null, 2)}\n`);
+    } else {
+      io.stdout.write(
+        `✅ 已保存入站前置过滤器：${saved.name ?? name} [${saved.kind ?? kind} · ${(saved.enabled ?? enabled) ? "已启用" : "已禁用"}] scope=${saved.scopeKey ?? scopeKey}\n`,
+      );
+    }
+    return 0;
+  }
+
+  if (sub === "rm" || sub === "remove" || sub === "delete") {
+    const parsed = parseSubcommandArgs(subRest, {
+      stringFlags: ["name"],
+      booleanFlags: ["json"],
+    });
+    if (parsed.booleans.help) {
+      io.stdout.write("用法：penguin world --server <url> filter rm <name> [--json]\n");
+      return 0;
+    }
+    if (parsed.error) {
+      io.stderr.write(`${parsed.error}\n`);
+      return 1;
+    }
+    const name = parsed.positionals[0]?.trim() || parsed.strings.name?.trim();
+    if (!name) {
+      io.stderr.write("filter rm 缺少必填参数 <name>。\n");
+      return 1;
+    }
+    const res = await requestWorldApi<{ ok?: boolean; deleted?: boolean; removed?: boolean; name?: string }>(
+      config,
+      "DELETE",
+      `/api/world/filters/${encodeURIComponent(name)}`,
+    );
+    if (!res.ok) {
+      io.stderr.write(`${res.message}\n`);
+      return 1;
+    }
+    const wasRemoved = res.data.deleted ?? res.data.removed ?? true;
+    if (parsed.booleans.json) {
+      io.stdout.write(`${JSON.stringify(res.data, null, 2)}\n`);
+    } else {
+      io.stdout.write(
+        !wasRemoved
+          ? `提示：未找到过滤器 ${name}。\n`
+          : `✅ 已删除入站前置过滤器：${res.data.name ?? name}\n`,
+      );
+    }
+    return 0;
+  }
+
+  io.stderr.write(`未知的 filter 子命令：${sub}（支持 ls、set、rm）。\n`);
   return 1;
 }
 
@@ -3239,13 +3971,20 @@ async function runHandoverSubcommand(
   io: Pick<WorldCliIo, "stdout" | "stderr">,
 ): Promise<number> {
   const parsed = parseSubcommandArgs(rest, {
-    stringFlags: ["scope", "session", "title", "on", "back"],
-    booleanFlags: ["release", "retain-history", "json"],
-    negatableBooleans: ["retain-history"],
+    stringFlags: ["scope", "session", "title", "prompt", "repo", "branch", "notify", "on", "back"],
+    booleanFlags: ["release", "retain-history", "cleanup-worktree", "json"],
+    negatableBooleans: ["retain-history", "cleanup-worktree"],
   });
   if (parsed.booleans.help) {
     io.stdout.write(
-      "用法：penguin world --server <url> handover <scopeKey> [--session <id>] [--title <t>] [--on off|mention|all] [--back off|reply|send] [--retain-history] [--release] [--json]\n",
+      [
+        "用法：",
+        "  penguin world --server <url> handover <scopeKey> [--session <id>] [--title <t>]",
+        "                                        [--prompt <task>] [--repo <path>] [--branch <name>]",
+        "                                        [--notify <scopeKey>] [--on off|mention|all] [--back off|reply|send]",
+        "                                        [--retain-history] [--cleanup-worktree] [--release] [--json]",
+        "",
+      ].join("\n"),
     );
     return 0;
   }
@@ -3276,6 +4015,13 @@ async function runHandoverSubcommand(
     scopeKey,
     ...(parsed.strings.session?.trim() ? { sessionId: parsed.strings.session.trim() } : {}),
     ...(parsed.strings.title?.trim() ? { title: parsed.strings.title.trim() } : {}),
+    ...(parsed.strings.prompt?.trim() ? { prompt: parsed.strings.prompt.trim() } : {}),
+    ...(parsed.strings.repo?.trim() ? { repoPath: parsed.strings.repo.trim() } : {}),
+    ...(parsed.strings.branch?.trim() ? { branch: parsed.strings.branch.trim() } : {}),
+    ...(parsed.strings.notify?.trim() ? { notifyScopeKey: parsed.strings.notify.trim() } : {}),
+    ...(parsed.booleans["cleanup-worktree"] !== undefined
+      ? { cleanupWorktree: parsed.booleans["cleanup-worktree"] }
+      : {}),
     ...(rawOn ? { on: rawOn } : {}),
     ...(rawBack ? { back: rawBack } : {}),
     ...(parsed.booleans["retain-history"] !== undefined
@@ -3289,6 +4035,7 @@ async function runHandoverSubcommand(
     scopeKey?: string;
     isPassThrough?: boolean;
     binding?: WorldBindingRecord | null;
+    workerRun?: WorldWorkerRunRecord | null;
     removedBindingName?: string;
     fallbackSessionId?: string;
     summary?: string;
@@ -3312,9 +4059,13 @@ async function runHandoverSubcommand(
       io.stdout.write(`${lines.join("\n")}\n`);
     } else {
       const b = res.data.binding;
+      const w = res.data.workerRun;
       const lines = [
         `✅ 已建立精确直通接管（Pass-Through）：${res.data.scopeKey ?? scopeKey}`,
         ...(b ? [`  挂载规则：${b.name} -> Worker 会话 ${b.sessionId}`] : []),
+        ...(w?.branch ? [`  工作分支：${w.branch}${w.worktreePath ? ` (${w.worktreePath})` : ""}`] : []),
+        ...(w?.notifyScopeKey ? [`  完成通知：${w.notifyScopeKey}`] : []),
+        ...(w?.status ? [`  Worker 状态：${w.status}`] : []),
         ...(res.data.summary ? [`  说明：${res.data.summary}`] : []),
       ];
       io.stdout.write(`${lines.join("\n")}\n`);
@@ -3325,6 +4076,135 @@ async function runHandoverSubcommand(
     );
   }
   return res.data.ok ? 0 : 1;
+}
+
+async function runWorkersSubcommand(
+  rest: readonly string[],
+  config: WorldServerRequestConfig,
+  io: Pick<WorldCliIo, "stdout" | "stderr">,
+): Promise<number> {
+  const [sub, ...subRest] = rest;
+  if (!sub || sub === "--help" || sub === "-h" || sub === "help") {
+    io.stdout.write(
+      [
+        "用法：",
+        "  penguin world --server <url> workers ls [--scope <scopeKey>] [--status running|completed|failed|awaiting_human] [--json]",
+        "  penguin world --server <url> workers status <sessionId> [--json]",
+        "",
+      ].join("\n"),
+    );
+    return 0;
+  }
+
+  if (sub === "ls" || sub === "list") {
+    const parsed = parseSubcommandArgs(subRest, {
+      stringFlags: ["scope", "status"],
+      booleanFlags: ["json"],
+    });
+    if (parsed.booleans.help) {
+      io.stdout.write(
+        "用法：penguin world --server <url> workers ls [--scope <scopeKey>] [--status running|completed|failed|awaiting_human] [--json]\n",
+      );
+      return 0;
+    }
+    if (parsed.error) {
+      io.stderr.write(`${parsed.error}\n`);
+      return 1;
+    }
+    const status = parsed.strings.status?.trim();
+    if (status !== undefined && !VALID_WORKER_STATUSES.has(status)) {
+      io.stderr.write("参数 --status 必须为 running、completed、failed 或 awaiting_human。\n");
+      return 1;
+    }
+    const query = new URLSearchParams();
+    if (parsed.strings.scope?.trim()) query.set("scopeKey", parsed.strings.scope.trim());
+    if (status) query.set("status", status);
+    const qs = query.toString() ? `?${query.toString()}` : "";
+    const res = await requestWorldApi<
+      { workers?: WorldWorkerRunRecord[]; count?: number } | WorldWorkerRunRecord[]
+    >(config, "GET", `/api/world/runtime/workers${qs}`);
+    if (!res.ok) {
+      io.stderr.write(`${res.message}\n`);
+      return 1;
+    }
+    const workers = Array.isArray(res.data) ? res.data : (res.data.workers ?? []);
+    if (parsed.booleans.json) {
+      io.stdout.write(`${JSON.stringify({ workers, count: workers.length }, null, 2)}\n`);
+    } else if (workers.length === 0) {
+      io.stdout.write("暂无已派发的 Worker 任务记录。\n");
+    } else {
+      const lines = [`Worker 任务列表（${workers.length}）：`];
+      for (const w of workers) {
+        const branchPart = w.branch ? ` | 分支: ${w.branch}` : "";
+        const wtPart = w.worktreePath ? ` | worktree: ${w.worktreePath}` : "";
+        lines.push(`- [${w.status}] ${w.sessionId} -> ${w.scopeKey}${branchPart}${wtPart}`);
+        if (w.summary) lines.push(`  摘要：${w.summary}`);
+        if (w.prUrl) lines.push(`  PR：${w.prUrl}`);
+      }
+      io.stdout.write(`${lines.join("\n")}\n`);
+    }
+    return 0;
+  }
+
+  if (sub === "status" || sub === "get" || sub === "show") {
+    const parsed = parseSubcommandArgs(subRest, {
+      stringFlags: ["session"],
+      booleanFlags: ["json"],
+    });
+    if (parsed.booleans.help) {
+      io.stdout.write("用法：penguin world --server <url> workers status <sessionId> [--json]\n");
+      return 0;
+    }
+    if (parsed.error) {
+      io.stderr.write(`${parsed.error}\n`);
+      return 1;
+    }
+    const sessionId = parsed.positionals[0]?.trim() || parsed.strings.session?.trim();
+    if (!sessionId) {
+      io.stderr.write(`workers ${sub} 缺少必填参数 <sessionId>。\n`);
+      return 1;
+    }
+    const res = await requestWorldApi<
+      { worker?: WorldWorkerRunRecord | null } & Partial<WorldWorkerRunRecord>
+    >(config, "GET", `/api/world/runtime/workers/${encodeURIComponent(sessionId)}`);
+    if (!res.ok) {
+      io.stderr.write(`${res.message}\n`);
+      return 1;
+    }
+    const worker =
+      "worker" in res.data ? res.data.worker ?? null : (res.data.sessionId ? (res.data as WorldWorkerRunRecord) : null);
+    if (!worker) {
+      if (parsed.booleans.json) {
+        io.stdout.write(`${JSON.stringify({ found: false, sessionId, worker: null }, null, 2)}\n`);
+      } else {
+        io.stderr.write(`未找到 Worker 会话：${sessionId}\n`);
+      }
+      return 1;
+    }
+    if (parsed.booleans.json) {
+      io.stdout.write(`${JSON.stringify(res.data, null, 2)}\n`);
+    } else {
+      const lines = [
+        `Worker 状态详情：${worker.sessionId}`,
+        `  状态：${worker.status}`,
+        `  空间：${worker.scopeKey}`,
+        ...(worker.parentSessionId ? [`  父 Router 会话：${worker.parentSessionId}`] : []),
+        ...(worker.notifyScopeKey ? [`  完成通知空间：${worker.notifyScopeKey}`] : []),
+        ...(worker.repoPath ? [`  仓库路径：${worker.repoPath}`] : []),
+        ...(worker.worktreePath ? [`  Worktree：${worker.worktreePath}`] : []),
+        ...(worker.branch ? [`  分支：${worker.branch}`] : []),
+        ...(worker.promptPreview ? [`  任务预览：${worker.promptPreview}`] : []),
+        ...(worker.summary ? [`  摘要：${worker.summary}`] : []),
+        ...(worker.prUrl ? [`  PR 链接：${worker.prUrl}`] : []),
+        `  开始时间：${worker.startedAt} | 更新时间：${worker.updatedAt}`,
+      ];
+      io.stdout.write(`${lines.join("\n")}\n`);
+    }
+    return 0;
+  }
+
+  io.stderr.write(`未知的 workers 子命令：${sub}（支持 ls、status）。\n`);
+  return 1;
 }
 
 async function runExplainSubcommand(
