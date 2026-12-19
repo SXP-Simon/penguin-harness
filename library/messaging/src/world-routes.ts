@@ -920,6 +920,31 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
     return c.json(result, 200);
   });
 
+  app.post("/runtime/send", async (c) => {
+    if (!deps.controller) {
+      throw new HttpError(503, "world_runtime_unavailable", "World 实时运行时未启动。");
+    }
+    const body = await readJson(c);
+    const scopeKey = requireString(body, "scopeKey", { minLen: 1, maxLen: 200 }).trim();
+    const text = requireString(body, "text", { minLen: 1, maxLen: 16_000 });
+    const sessionId = optionalString(body, "sessionId", { maxLen: 200 })?.trim();
+    const markdown = optionalBoolean(body, "markdown");
+    const simulateTargetDriftRaw = optionalString(body, "simulateTargetDrift", { maxLen: 32 });
+    const simulateTargetDrift =
+      simulateTargetDriftRaw === "account" || simulateTargetDriftRaw === "scope"
+        ? simulateTargetDriftRaw
+        : undefined;
+
+    const result = await deps.controller.sendProactiveMessage({
+      scopeKey,
+      text,
+      ...(sessionId ? { sessionId } : {}),
+      ...(markdown !== undefined ? { markdown } : {}),
+      ...(simulateTargetDrift ? { simulateTargetDrift } : {}),
+    });
+    return c.json(result, 200);
+  });
+
   // ---- Local / remote message history per scope ----
 
   app.get("/scopes/:scopeKey/messages", async (c) => {

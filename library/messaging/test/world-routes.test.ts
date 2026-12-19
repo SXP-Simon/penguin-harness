@@ -941,5 +941,45 @@ describe("World Management HTTP API (/api/world/...)", () => {
       args: ["not-an-object"],
     });
     expect(actBad.status).toBe(400);
+
+    // 5. POST /runtime/send delegates to sendProactiveMessage (enforces allowProactiveTool & sendChecked!)
+    const sendOk = await client.post("/api/world/runtime/send", {
+      scopeKey: fsScope,
+      text: "CLI 主动外发测试消息",
+      markdown: true,
+    });
+    expect(sendOk.status).toBe(200);
+    const sendOkRaw = await sendOk.text();
+    expect(sendOkRaw).not.toContain(DEFAULT_MOCK_CREDENTIALS.feishu.appSecret);
+    const sendOkBody = JSON.parse(sendOkRaw) as {
+      ok: boolean;
+      receipt?: { id: string; text: string };
+      delivery?: { state: string };
+    };
+    expect(sendOkBody.ok).toBe(true);
+    expect(sendOkBody.receipt?.text).toContain("CLI 主动外发测试消息");
+    expect(sendOkBody.delivery?.state).toBe("delivered");
+
+    // Target drift check via POST /runtime/send
+    const sendDrift = await client.post("/api/world/runtime/send", {
+      scopeKey: fsScope,
+      text: "漂移拦截测试",
+      simulateTargetDrift: "scope",
+    });
+    expect(sendDrift.status).toBe(200);
+    const sendDriftBody = (await sendDrift.json()) as { ok: boolean; code?: string };
+    expect(sendDriftBody.ok).toBe(false);
+    expect(sendDriftBody.code).toBe("blocked_target_changed");
+
+    // Turning off allowProactiveTool blocks POST /runtime/send with proactive_tool_disabled
+    await client.patch("/api/world/bindings/fs-route-bind", { allowProactiveTool: false });
+    const sendDisabled = await client.post("/api/world/runtime/send", {
+      scopeKey: fsScope,
+      text: "关闭主动开关后应被拦截",
+    });
+    expect(sendDisabled.status).toBe(200);
+    const sendDisabledBody = (await sendDisabled.json()) as { ok: boolean; code?: string };
+    expect(sendDisabledBody.ok).toBe(false);
+    expect(sendDisabledBody.code).toBe("proactive_tool_disabled");
   });
 });
