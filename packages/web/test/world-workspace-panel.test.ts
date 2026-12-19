@@ -86,6 +86,25 @@ function stubWorldServer(
   let purged = false;
   let conflictMode = opts.conflictOnResolve === true;
   let sharedMode = opts.sharedIsolation === true;
+  let controllers: Array<{
+    senderId: string;
+    label?: string;
+    sourceScopeKey?: string;
+    sourceChatLabel?: string;
+    grantedAt: string;
+  }> = [];
+  const baseRecentSpeakers = [
+    {
+      senderId: "qq_openid_helian_001",
+      senderLabel: "Helian Nuits",
+      platform: "telegram" as const,
+      botId: "bot42",
+      scopeKey: "telegram/bot42/group/-10088/topic/7",
+      chatLabel: "核心研发群",
+      messageCount: 4,
+      lastSeenAt: "2026-12-19T08:15:00Z",
+    },
+  ];
   let testCalls = 0;
   let lastTestRequest: Record<string, unknown> | null = null;
   let lastCreateAccountRequest: Record<string, unknown> | null = null;
@@ -208,6 +227,7 @@ function stubWorldServer(
         bots: opts.botsOverride ?? [
           {
             botId: "bot42",
+            accountName: "acc-tg-42",
             platform: "telegram",
             platformLabel: "Telegram",
             label: "研发通知机器人",
@@ -218,6 +238,11 @@ function stubWorldServer(
             agentId: "agent-ops",
             scopeCount: 2,
             hasCredentials: true,
+            controllers: [...controllers],
+            recentSpeakers: baseRecentSpeakers.map((s) => ({
+              ...s,
+              isTrusted: controllers.some((c) => c.senderId === s.senderId),
+            })),
           },
         ],
         scopes: [
@@ -492,6 +517,47 @@ function stubWorldServer(
             updatedAt: "2026-12-18T10:04:10Z",
           },
         ],
+      });
+    }
+    if (path === "/api/world/accounts/acc-tg-42/controllers" && method === "POST") {
+      const req = (body ?? {}) as {
+        senderId: string;
+        label?: string;
+        sourceScopeKey?: string;
+        sourceChatLabel?: string;
+      };
+      controllers = [
+        ...controllers.filter((c) => c.senderId !== req.senderId),
+        {
+          senderId: req.senderId,
+          ...(req.label ? { label: req.label } : {}),
+          ...(req.sourceScopeKey ? { sourceScopeKey: req.sourceScopeKey } : {}),
+          ...(req.sourceChatLabel ? { sourceChatLabel: req.sourceChatLabel } : {}),
+          grantedAt: "2026-12-19T09:00:00Z",
+        },
+      ];
+      return json({
+        ok: true,
+        accountName: "acc-tg-42",
+        controllers,
+        recentSpeakers: baseRecentSpeakers.map((s) => ({
+          ...s,
+          isTrusted: controllers.some((c) => c.senderId === s.senderId),
+        })),
+      });
+    }
+    if (path.startsWith("/api/world/accounts/acc-tg-42/controllers/") && method === "DELETE") {
+      const sid = decodeURIComponent(path.slice("/api/world/accounts/acc-tg-42/controllers/".length));
+      controllers = controllers.filter((c) => c.senderId !== sid);
+      return json({
+        ok: true,
+        removed: true,
+        accountName: "acc-tg-42",
+        controllers,
+        recentSpeakers: baseRecentSpeakers.map((s) => ({
+          ...s,
+          isTrusted: controllers.some((c) => c.senderId === s.senderId),
+        })),
       });
     }
     if (path === "/api/world/runtime/explain" && method === "POST") {
@@ -1124,5 +1190,25 @@ describe("World Workspace Panel inside MessagingPanel (Round 4)", () => {
     expect(server.lastTestRequest?.gatewayUrl).toBe("ws://127.0.0.1:9999/gw");
     await waitFor(() => document.body.textContent?.includes("真网探活") === true);
     expect(document.body.textContent).toContain("已识别机器人：@my_discord_bot");
+  });
+
+  it("renders Round 8 trusted controllers card and supports one-click grant & revoke for recent speakers", async () => {
+    stubWorldServer();
+    await mount(inProject(h(MessagingPanel, { sessionId: "s1", active: false })));
+
+    await waitFor(() => document.body.textContent?.includes("谁可以指挥机器人（可信主人）") === true);
+    expect(document.body.textContent).toContain("仅电脑端可改");
+    expect(document.body.textContent).toContain("Helian Nuits");
+    expect(document.body.textContent).toContain("设为可信主人");
+
+    // Grant trust with one click
+    await click(button("设为可信主人"));
+    await waitFor(() => document.body.textContent?.includes("1 位可信主人") === true);
+    expect(document.body.textContent).toContain("撤销权限");
+
+    // Revoke trust with one click
+    await click(button("撤销权限"));
+    await waitFor(() => document.body.textContent?.includes("仅电脑端可改") === true);
+    expect(document.body.textContent).toContain("设为可信主人");
   });
 });

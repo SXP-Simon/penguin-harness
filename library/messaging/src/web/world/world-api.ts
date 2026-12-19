@@ -25,9 +25,11 @@ import type {
   WorldOnMode,
   WorldOverviewResponse,
   WorldPlatform,
+  WorldRecentSpeakerRecord,
   WorldResolveApprovalResponse,
   WorldRuntimeStatus,
   WorldScopeMessagesResponse,
+  WorldTrustedControllerRecord,
 } from "../../world-vocabulary";
 import { apiFetch } from "@prismshadow/penguin-web/internal";
 
@@ -378,6 +380,43 @@ export function createWorldAccount(
   body: CreateWorldAccountPayload,
 ): Promise<{ account: WorldAccountRecord }> {
   return apiFetch("/api/world/accounts", { method: "POST", body, server: null });
+}
+
+export interface WorldAccountControllersResponse {
+  ok?: boolean;
+  removed?: boolean;
+  accountName: string;
+  controllers: WorldTrustedControllerRecord[];
+  recentSpeakers: WorldRecentSpeakerRecord[];
+}
+
+export function grantWorldAccountController(
+  accountName: string,
+  body: {
+    senderId: string;
+    label?: string;
+    sourceScopeKey?: string;
+    sourceChatLabel?: string;
+  },
+): Promise<WorldAccountControllersResponse> {
+  return apiFetch(`/api/world/accounts/${encodeURIComponent(accountName)}/controllers`, {
+    method: "POST",
+    body,
+    server: null,
+  });
+}
+
+export function revokeWorldAccountController(
+  accountName: string,
+  senderId: string,
+): Promise<WorldAccountControllersResponse> {
+  return apiFetch(
+    `/api/world/accounts/${encodeURIComponent(accountName)}/controllers/${encodeURIComponent(senderId)}`,
+    {
+      method: "DELETE",
+      server: null,
+    },
+  );
 }
 
 export function deleteWorldAccount(name: string): Promise<{ ok: true; name: string }> {

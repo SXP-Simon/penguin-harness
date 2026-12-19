@@ -45,6 +45,7 @@ import {
 } from "./world-api";
 import { WorldDiagnosticCard } from "./world-diagnostic-card";
 import { WorldPlaybookCards } from "./world-playbook-cards";
+import { WorldTrustedControllersCard } from "./world-trusted-controllers-card";
 
 interface ChatGroup {
   chatKey: string;
@@ -928,7 +929,15 @@ export function WorldTreeView({
                               )}
                             </div>
                             <Badge tone={meta.tone} size="sm">
-                              {meta.badge}
+                              {item.statusLabel
+                                ? /^[✅🔒⛔]/.test(item.statusLabel)
+                                  ? item.statusLabel
+                                  : item.status === "allowed"
+                                    ? `✅ ${item.statusLabel}`
+                                    : item.status === "locked"
+                                      ? `🔒 ${item.statusLabel}`
+                                      : `⛔ ${item.statusLabel}`
+                                : meta.badge}
                             </Badge>
                           </div>
                           {item.reason && (
@@ -946,6 +955,20 @@ export function WorldTreeView({
                     })}
                   </div>
                 </div>
+              )}
+
+              {/* Trusted Controllers Management Card (谁可以指挥机器人) */}
+              {activeBot && (
+                <WorldTrustedControllersCard
+                  bot={activeBot}
+                  accountName={
+                    activeBot.accountName ??
+                    overview.accounts.find(
+                      (a) => a.platform === activeBot.platform && a.botId === activeBot.botId,
+                    )?.name
+                  }
+                  onRefresh={onRefresh}
+                />
               )}
 
               {/* Staged Connection Diagnostic Card */}
