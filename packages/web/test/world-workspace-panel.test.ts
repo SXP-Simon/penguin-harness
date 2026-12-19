@@ -1257,4 +1257,37 @@ describe("World Workspace Panel inside MessagingPanel (Round 4)", () => {
     expect(document.body.textContent).toContain("「4人」");
     expect(document.body.textContent).toContain("未开启 QQ 群主动发言开关");
   });
+
+  it("Round 11: allows Discord wizard connection test & save with ONLY Bot Token (leaving optional Application ID blank)", async () => {
+    const server = stubWorldServer({
+      liveProbeMode: "live",
+      liveProbeIdentity: "Lolouch · Vi · Britiania (1380578081592442992)",
+    });
+
+    await mount(inProject(h(MessagingPanel, { sessionId: "s1", active: false })));
+    await waitFor(() => document.body.textContent?.includes("添加机器人") === true);
+    await click(button("添加机器人"));
+    await waitFor(() => document.body.textContent?.includes("第 1 步：选聊天软件") === true);
+    await click(button("Discord"));
+
+    const tokenInput = document.querySelector<HTMLInputElement>(
+      'input[placeholder*="粘贴 Bot Token"]',
+    );
+    expect(tokenInput).not.toBeNull();
+    // Base64("1380578081592442992") = MTM4MDU3ODA4MTU5MjQ0Mjk5Mg==
+    const tokenWithEncodedId = `${btoa("1380578081592442992")}.X1y2Z3.fakeSigForUnitTest`;
+    await type(tokenInput!, tokenWithEncodedId);
+
+    // Leave optional Application ID completely empty -> clicking 先测试连接 succeeds with auto-decoded Bot ID!
+    await click(button("先测试连接"));
+    await waitFor(() => server.lastTestRequest !== null);
+    expect(server.lastTestRequest?.platform).toBe("discord");
+    expect(server.lastTestRequest?.botId).toBe("1380578081592442992");
+    expect(server.lastTestRequest?.liveProbe).toBe(true);
+
+    // Shows unmistakable post-test save reminder banner with one-click CTA button
+    await waitFor(() => document.body.textContent?.includes("连接测试已通过！") === true);
+    expect(document.body.textContent).toContain("立即保存并启用机器人");
+    expect(document.body.textContent).toContain("1380578081592442992");
+  });
 });

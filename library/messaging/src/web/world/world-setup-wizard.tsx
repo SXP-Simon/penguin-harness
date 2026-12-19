@@ -300,9 +300,30 @@ function extractScannedBotId(platform: "qq" | "wechat", binding: MessagingBindin
   return platform === "qq" ? "qq-qr" : "wechat-qr";
 }
 
+function decodeDiscordBotIdFromToken(rawToken: string): string {
+  const trimmed = rawToken.trim().replace(/^Bot\s+/i, "");
+  const firstDot = trimmed.indexOf(".");
+  if (firstDot <= 0) return "";
+  const seg = trimmed.slice(0, firstDot).replace(/-/g, "+").replace(/_/g, "/");
+  const padded = seg + "=".repeat((4 - (seg.length % 4)) % 4);
+  try {
+    const decoded =
+      typeof atob === "function"
+        ? atob(padded)
+        : typeof Buffer !== "undefined"
+          ? Buffer.from(padded, "base64").toString("utf8")
+          : "";
+    const clean = decoded.trim();
+    return /^\d{15,22}$/.test(clean) ? clean : "";
+  } catch {
+    return "";
+  }
+}
+
 function extractBotId(
   platform: WizardPlatform,
   values: Record<string, string>,
+  probedBotId = "",
 ): string {
   const explicit = (values.botId || values.appId || "").trim();
   if (explicit) return explicit;
@@ -311,7 +332,25 @@ function extractBotId(
     const colon = tok.indexOf(":");
     if (colon > 0) return tok.slice(0, colon).trim();
   }
+  if (platform === "discord") {
+    const fromToken = decodeDiscordBotIdFromToken(values.botToken || values.token || "");
+    if (fromToken) return fromToken;
+    if (probedBotId.trim()) return probedBotId.trim();
+  }
   return "";
+}
+
+function extractIdFromIdentityLabel(identityLabel?: string): string {
+  if (!identityLabel) return "";
+  const m = /\((\d{6,22})\)\s*$/.exec(identityLabel.trim());
+  return m?.[1] ?? "";
+}
+
+function extractDisplayNameFromIdentityLabel(identityLabel?: string): string {
+  if (!identityLabel) return "";
+  const clean = identityLabel.replace(/\s*\(\d{6,22}\)\s*$/, "").trim();
+  if (!clean || /^Discord Bot$/i.test(clean)) return "";
+  return clean;
 }
 
 function buildCredentials(
@@ -371,6 +410,7 @@ export function WorldSetupWizard({
   const [checked, setChecked] = useState<Record<string, boolean>>({});
   const [testing, setTesting] = useState(false);
   const [diagnostic, setDiagnostic] = useState<WorldDiagnosticResult | null>(null);
+  const [probedBotId, setProbedBotId] = useState("");
 
   const serverGuide = overview?.setupGuides?.[platform];
   const fallbackGuide = FALLBACK_GUIDES[platform];
@@ -399,16 +439,22 @@ export function WorldSetupWizard({
         : fallbackGuide.capabilitiesSummary,
   };
 
-  const resolvedBotId = extractBotId(platform, fieldValues);
+  const resolvedBotId = extractBotId(platform, fieldValues, probedBotId);
+  const hasTokenCredential = Boolean((fieldValues.botToken || fieldValues.token || "").trim());
   const checkedCount = guide.checklist.filter((item) => checked[item.id]).length;
   const allChecked = checkedCount === guide.checklist.length;
   const isQrOnlyStep = platform === "wechat" || (platform === "qq" && qqAuthMode === "qr");
   const hasWechatAccount = (overview?.accounts ?? []).some((a) => a.platform === "wechat");
-  const canSubmit = !isQrOnlyStep && resolvedBotId !== "" && agentId.trim() !== "" && !busy;
+  const canSubmit =
+    !isQrOnlyStep &&
+    (resolvedBotId !== "" || (platform === "discord" && hasTokenCredential)) &&
+    agentId.trim() !== "" &&
+    !busy;
 
   const handlePlatformChange = (next: WizardPlatform) => {
     setPlatform(next);
     setDiagnostic(null);
+    setProbedBotId("");
   };
 
   const handleQrBound = async (boundPlatform: "qq" | "wechat", binding: MessagingBindingInfo) => {
@@ -438,18 +484,19 @@ export function WorldSetupWizard({
   };
 
   const handleTestConnection = async () => {
-    if (!resolvedBotId) {
+    const credentials = buildCredentials(platform, fieldValues);
+    const effectiveBotId = resolvedBotId;
+    if (!effectiveBotId && !(platform === "discord" && credentials?.botToken)) {
       toastError("请先填写机器人 ID 或密钥，再点击测试连接。");
       return;
     }
     setTesting(true);
     try {
-      const credentials = buildCredentials(platform, fieldValues);
       const cleanApiBaseUrl = apiBaseUrl.trim();
       const cleanGatewayUrl = gatewayUrl.trim();
       const res = await testWorldAccountConnection({
         platform,
-        botId: resolvedBotId,
+        botId: effectiveBotId,
         botLabel: botLabel.trim() || `${guide.displayName} 机器人`,
         agentId: agentId.trim(),
         ...(credentials ? { credentials, liveProbe: true } : {}),
@@ -457,8 +504,18 @@ export function WorldSetupWizard({
         ...(cleanGatewayUrl ? { gatewayUrl: cleanGatewayUrl } : {}),
       });
       setDiagnostic(res);
+      const detectedId =
+        (res.botId && res.botId !== "discord-pending" ? res.botId.trim() : "") ||
+        extractIdFromIdentityLabel(res.identityLabel);
+      if (detectedId && !fieldValues.appId?.trim() && !fieldValues.botId?.trim()) {
+        setProbedBotId(detectedId);
+      }
+      if (res.ok && !botLabel.trim()) {
+        const autoName = extractDisplayNameFromIdentityLabel(res.identityLabel);
+        if (autoName) setBotLabel(autoName);
+      }
       if (res.ok) {
-        toastSuccess("连接测试通过！");
+        toastSuccess("连接测试通过！请点击「保存并启用机器人」使其正式上线。");
       } else {
         toastError(res.fixHint || res.summary);
       }
@@ -471,7 +528,9 @@ export function WorldSetupWizard({
 
   const handleSubmit = async () => {
     const cleanBotId = resolvedBotId;
-    const cleanLabel = botLabel.trim() || `${guide.displayName} 机器人 (${cleanBotId})`;
+    const cleanLabel =
+      botLabel.trim() ||
+      (cleanBotId ? `${guide.displayName} 机器人 (${cleanBotId})` : `${guide.displayName} 机器人`);
     const credentials = buildCredentials(platform, fieldValues);
     const cleanApiBaseUrl = apiBaseUrl.trim();
     const cleanGatewayUrl = gatewayUrl.trim();
@@ -704,9 +763,13 @@ export function WorldSetupWizard({
                 <Input
                   type={field.secret ? "password" : "text"}
                   value={fieldValues[field.key] ?? ""}
-                  onChange={(e) =>
-                    setFieldValues((prev) => ({ ...prev, [field.key]: e.target.value }))
-                  }
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setFieldValues((prev) => ({ ...prev, [field.key]: nextVal }));
+                    if (field.key === "botToken" || field.key === "token" || field.key === "appId") {
+                      setProbedBotId("");
+                    }
+                  }}
                   placeholder={field.placeholder}
                 />
                 {field.hint && <div className="text-[11px] text-fg-muted">{field.hint}</div>}
@@ -759,6 +822,26 @@ export function WorldSetupWizard({
               testButtonLabel="先测试连接"
               onRunTest={() => void handleTestConnection()}
             />
+
+            {diagnostic?.ok && !isQrOnlyStep && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-ok/35 bg-ok/10 px-2.5 py-2 text-xs">
+                <div className="min-w-0 text-ok">
+                  ✅ <strong>连接测试已通过！</strong>
+                  <span className="ml-1 text-fg-subtle">
+                    还未保存生效，点右侧按钮立即上线
+                    {resolvedBotId ? `（已识别机器人 ID：${resolvedBotId}）` : ""}。
+                  </span>
+                </div>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={!canSubmit}
+                  onClick={() => void handleSubmit()}
+                >
+                  {busy ? "正在保存…" : "立即保存并启用机器人"}
+                </Button>
+              </div>
+            )}
           </>
         )}
       </div>
