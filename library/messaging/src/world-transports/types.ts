@@ -173,6 +173,12 @@ export interface WorldPlatformTransport {
   start(): Promise<void>;
   stop(): Promise<void>;
   probe(): Promise<WorldTransportProbeResult>;
+  sendTyping?(req: {
+    scopeKey: string;
+    chatId: string;
+    chatKind: WorldChatKind;
+    threadId?: string;
+  }): Promise<void>;
   sendMessage(req: WorldTransportOutboundRequest): Promise<WorldTransportOutboundResult>;
   fetchHistory?(req: {
     scopeKey: string;

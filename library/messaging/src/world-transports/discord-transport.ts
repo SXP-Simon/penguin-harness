@@ -884,6 +884,26 @@ export class DiscordWorldTransport implements WorldPlatformTransport {
     };
   }
 
+  async sendTyping(req: {
+    scopeKey: string;
+    chatId: string;
+    chatKind: WorldChatKind;
+    threadId?: string;
+  }): Promise<void> {
+    if (!this.botToken) return;
+    const targetChannel = req.threadId ?? req.chatId;
+    if (!targetChannel) return;
+    try {
+      await fetch(`${this.apiBaseUrl}/channels/${encodeURIComponent(targetChannel)}/typing`, {
+        method: "POST",
+        headers: this.authHeaders(),
+        signal: AbortSignal.timeout(5_000),
+      });
+    } catch {
+      // Best-effort typing indicator
+    }
+  }
+
   async sendMessage(req: WorldTransportOutboundRequest): Promise<WorldTransportOutboundResult> {
     const targetChannel = req.threadId ?? req.chatId;
     const url = `${this.apiBaseUrl}/channels/${encodeURIComponent(targetChannel)}/messages`;
@@ -1109,6 +1129,219 @@ export class DiscordWorldTransport implements WorldPlatformTransport {
           ok: true,
           action: req.action,
           result: { channelId: targetChannel, messageId, emoji },
+        };
+      }
+
+      if (req.action === "discord.channel.info") {
+        const targetChannel = req.threadId ?? req.chatId;
+        const res = await fetch(`${this.apiBaseUrl}/channels/${encodeURIComponent(targetChannel)}`, {
+          method: "GET",
+          headers: this.authHeaders(),
+          signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
+        });
+        const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+        if (!res.ok || !body) {
+          const msg = typeof body?.message === "string" ? body.message : `HTTP ${res.status}`;
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: `discord_channel_info_${res.status}`,
+            errorMessage: redactSecrets(msg, this.secrets),
+          };
+        }
+        this.cacheChannelRecord(body);
+        const typeNum = typeof body.type === "number" ? body.type : undefined;
+        const isThread = typeNum !== undefined && DISCORD_THREAD_TYPES.has(typeNum);
+        const threadMeta = isRecord(body.thread_metadata) ? body.thread_metadata : null;
+        return {
+          ok: true,
+          action: req.action,
+          result: {
+            channelId: String(body.id ?? targetChannel),
+            name: typeof body.name === "string" ? body.name : undefined,
+            type: typeNum,
+            isThread,
+            ...(body.parent_id !== undefined && body.parent_id !== null
+              ? { parentId: String(body.parent_id) }
+              : {}),
+            ...(body.guild_id !== undefined && body.guild_id !== null
+              ? { guildId: String(body.guild_id) }
+              : {}),
+            ...(typeof body.topic === "string" && body.topic.trim() ? { topic: body.topic.trim() } : {}),
+            ...(typeof body.rate_limit_per_user === "number"
+              ? { rateLimitPerUserSec: body.rate_limit_per_user }
+              : {}),
+            ...(threadMeta
+              ? {
+                  archived: Boolean(threadMeta.archived),
+                  locked: Boolean(threadMeta.locked),
+                  autoArchiveDurationMin:
+                    typeof threadMeta.auto_archive_duration === "number"
+                      ? threadMeta.auto_archive_duration
+                      : undefined,
+                }
+              : {}),
+            ...(typeof body.message_count === "number" ? { messageCount: body.message_count } : {}),
+            ...(typeof body.member_count === "number" ? { memberCount: body.member_count } : {}),
+            scopeKey: req.scopeKey,
+          },
+        };
+      }
+
+      if (req.action === "discord.thread.create") {
+        if (req.chatKind !== "group") {
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: "discord_thread_group_only",
+            errorMessage: "仅 Discord 服务器频道支持创建子线程（Thread）。",
+          };
+        }
+        const parentChannelId = req.chatId;
+        const rawName = String(req.args?.name ?? req.args?.title ?? "新子帖").trim() || "新子帖";
+        const name = rawName.slice(0, 100);
+        const rawAutoArchive = Number(req.args?.autoArchiveDuration ?? req.args?.auto_archive_duration ?? 1440);
+        const autoArchiveDuration = [60, 1440, 4320, 10080].includes(rawAutoArchive) ? rawAutoArchive : 1440;
+        const sourceMessageId = String(req.args?.messageId ?? req.eventId ?? "").trim();
+        const isPrivate = req.args?.private === true;
+
+        const endpoint = sourceMessageId
+          ? `${this.apiBaseUrl}/channels/${encodeURIComponent(parentChannelId)}/messages/${encodeURIComponent(sourceMessageId)}/threads`
+          : `${this.apiBaseUrl}/channels/${encodeURIComponent(parentChannelId)}/threads`;
+        const payloadBody: Record<string, unknown> = sourceMessageId
+          ? { name, auto_archive_duration: autoArchiveDuration }
+          : {
+              name,
+              auto_archive_duration: autoArchiveDuration,
+              type: isPrivate ? 12 : 11,
+            };
+
+        const res = await fetch(endpoint, {
+          method: "POST",
+          headers: this.authHeaders({ "content-type": "application/json" }),
+          body: JSON.stringify(payloadBody),
+          signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
+        });
+        const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+        if (!res.ok || !body || body.id === undefined || body.id === null) {
+          const msg = typeof body?.message === "string" ? body.message : `HTTP ${res.status}`;
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: `discord_thread_create_${res.status}`,
+            errorMessage: redactSecrets(msg, this.secrets),
+          };
+        }
+        const threadId = String(body.id);
+        this.cacheChannelRecord(
+          {
+            ...body,
+            id: threadId,
+            parent_id: body.parent_id ?? parentChannelId,
+            name: body.name ?? name,
+            type: typeof body.type === "number" ? body.type : isPrivate ? 12 : 11,
+          },
+          undefined,
+          true,
+        );
+        return {
+          ok: true,
+          action: req.action,
+          result: {
+            threadId,
+            parentChannelId,
+            name: typeof body.name === "string" ? body.name : name,
+            type: typeof body.type === "number" ? body.type : isPrivate ? 12 : 11,
+            scopeKey: `discord/${this.botId}/group/${parentChannelId}/thread/${threadId}`,
+          },
+        };
+      }
+
+      if (req.action === "discord.message.edit") {
+        const targetChannel = req.threadId ?? req.chatId;
+        const messageId = String(req.args?.messageId ?? req.eventId ?? "").trim();
+        const content = String(req.args?.content ?? req.args?.text ?? "").trim();
+        if (!messageId) {
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: "missing_message_id",
+            errorMessage: "缺少目标消息 ID，无法编辑 Discord 消息。",
+          };
+        }
+        if (!content) {
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: "missing_content",
+            errorMessage: "缺少修改后的消息内容（text / content）。",
+          };
+        }
+        const clipped = content.slice(0, DISCORD_MAX_MESSAGE_CHARS);
+        const res = await fetch(
+          `${this.apiBaseUrl}/channels/${encodeURIComponent(targetChannel)}/messages/${encodeURIComponent(messageId)}`,
+          {
+            method: "PATCH",
+            headers: this.authHeaders({ "content-type": "application/json" }),
+            body: JSON.stringify({ content: clipped }),
+            signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
+          },
+        );
+        const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+        if (!res.ok) {
+          const msg = typeof body?.message === "string" ? body.message : `HTTP ${res.status}`;
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: `discord_edit_${res.status}`,
+            errorMessage: redactSecrets(msg, this.secrets),
+          };
+        }
+        return {
+          ok: true,
+          action: req.action,
+          result: {
+            channelId: targetChannel,
+            messageId,
+            edited: true,
+            content: typeof body?.content === "string" ? body.content : clipped,
+          },
+        };
+      }
+
+      if (req.action === "discord.message.delete") {
+        const targetChannel = req.threadId ?? req.chatId;
+        const messageId = String(req.args?.messageId ?? req.eventId ?? "").trim();
+        if (!messageId) {
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: "missing_message_id",
+            errorMessage: "缺少目标消息 ID，无法撤回 Discord 消息。",
+          };
+        }
+        const res = await fetch(
+          `${this.apiBaseUrl}/channels/${encodeURIComponent(targetChannel)}/messages/${encodeURIComponent(messageId)}`,
+          {
+            method: "DELETE",
+            headers: this.authHeaders(),
+            signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
+          },
+        );
+        if (!res.ok) {
+          const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+          const msg = typeof body?.message === "string" ? body.message : `HTTP ${res.status}`;
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: `discord_delete_${res.status}`,
+            errorMessage: redactSecrets(msg, this.secrets),
+          };
+        }
+        return {
+          ok: true,
+          action: req.action,
+          result: { channelId: targetChannel, messageId, deleted: true },
         };
       }
 

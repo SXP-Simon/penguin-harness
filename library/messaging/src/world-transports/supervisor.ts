@@ -609,6 +609,25 @@ export class WorldTransportSupervisor {
     return transport.downloadAttachment(req);
   }
 
+  async sendTyping(
+    platform: WorldPlatform,
+    botId: string,
+    req: {
+      scopeKey: string;
+      chatId: string;
+      chatKind: WorldChatKind;
+      threadId?: string;
+    },
+  ): Promise<void> {
+    const transport = this.transports.get(botKey(platform, botId));
+    if (!transport?.sendTyping) return;
+    try {
+      await transport.sendTyping(req);
+    } catch {
+      // Typing indicator is best-effort and must never interrupt replies.
+    }
+  }
+
   async callAction(
     platform: WorldPlatform,
     botId: string,
