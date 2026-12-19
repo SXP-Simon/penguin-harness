@@ -12,6 +12,7 @@ import { telegramHtmlOf } from "../telegram-html.js";
 import type {
   WorldChatKind,
   WorldHistoryAttachment,
+  WorldOutboundButton,
   WorldTransportStatusInfo,
 } from "../world-vocabulary.js";
 import {
@@ -644,11 +645,24 @@ export class TelegramWorldTransport implements WorldPlatformTransport {
     markdown: boolean;
     threadIdNum?: number;
     replyToNum?: number;
+    buttons?: WorldOutboundButton[][];
   }): Promise<{ ok: boolean; status: number; result?: { message_id?: number }; errorCode?: number; description?: string }> {
+    const replyMarkup =
+      args.buttons && args.buttons.length > 0
+        ? {
+            inline_keyboard: args.buttons.map((row) =>
+              row.map((btn) => ({
+                text: btn.label,
+                callback_data: btn.callbackData.slice(0, 64),
+              })),
+            ),
+          }
+        : undefined;
     const basePayload = {
       chat_id: args.chatIdWire,
       ...(args.threadIdNum !== undefined ? { message_thread_id: args.threadIdNum } : {}),
       ...(args.replyToNum !== undefined ? { reply_to_message_id: args.replyToNum } : {}),
+      ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
     };
 
     if (args.markdown) {
@@ -734,12 +748,14 @@ export class TelegramWorldTransport implements WorldPlatformTransport {
         const chunks = splitTelegramMessage(req.text, TELEGRAM_DEFAULT_CHUNK_LIMIT);
         for (let idx = 0; idx < chunks.length; idx++) {
           const chunk = chunks[idx]!;
+          const isLast = idx === chunks.length - 1;
           const res = await this.sendFormattedTextChunk({
             chatIdWire,
             text: chunk,
             markdown: req.markdown !== false,
             ...(threadIdNum !== undefined ? { threadIdNum } : {}),
             ...(idx === 0 && replyToNum !== undefined ? { replyToNum } : {}),
+            ...(isLast && req.buttons && req.buttons.length > 0 ? { buttons: req.buttons } : {}),
           });
           if (!res.ok) {
             return {
@@ -956,6 +972,10 @@ export class TelegramWorldTransport implements WorldPlatformTransport {
           };
         }
         const chatIdWire = wireChatId(req.chatId);
+        const clearButtons = req.args?.clearButtons === true;
+        const editExtra: Record<string, unknown> = clearButtons
+          ? { reply_markup: { inline_keyboard: [] } }
+          : {};
         let htmlText = "";
         try {
           htmlText = telegramHtmlOf(text);
@@ -968,6 +988,7 @@ export class TelegramWorldTransport implements WorldPlatformTransport {
               message_id: messageId,
               text: htmlText.slice(0, TELEGRAM_MAX_TEXT_CHARS),
               parse_mode: "HTML",
+              ...editExtra,
             })
           : null;
         if (!res || (!res.ok && (res.status === 400 || res.errorCode === 400))) {
@@ -975,6 +996,7 @@ export class TelegramWorldTransport implements WorldPlatformTransport {
             chat_id: chatIdWire,
             message_id: messageId,
             text: text.slice(0, TELEGRAM_MAX_TEXT_CHARS),
+            ...editExtra,
           });
         }
         if (!res.ok) {

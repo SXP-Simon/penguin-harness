@@ -1009,5 +1009,50 @@ describe("World Management HTTP API (/api/world/...)", () => {
     };
     expect(dcCreateNoIdBody.account.platform).toBe("discord");
     expect(dcCreateNoIdBody.account.botId).toBe(fakeDiscordId);
+
+    // 7. Round 13: GitHub account creation derives botId from appId, preserves non-secret metadata,
+    //    NEVER persists/echoes privateKeyPem, and PATCH /accounts/:name/granularity updates overview!
+    const fakePem = "-----BEGIN RSA PRIVATE KEY-----\nMIIE_FAKE_SECRET_PEM_LINE\n-----END RSA PRIVATE KEY-----";
+    const ghCreateRes = await client.post("/api/world/accounts", {
+      name: "gh-app-main",
+      platform: "github",
+      agentId: "agent-gh",
+      botLabel: "GitHub 审查助手",
+      sessionGranularity: "per_channel",
+      credentials: {
+        appId: "789012",
+        installationId: "345678",
+        privateKeyPem: fakePem,
+        repos: ["octocat/penguin", "octocat/world-im"],
+      },
+      config: { liveTransport: false },
+    });
+    expect(ghCreateRes.status).toBe(201);
+    const ghRaw = await ghCreateRes.text();
+    expect(ghRaw).not.toContain("MIIE_FAKE_SECRET_PEM_LINE");
+    expect(ghRaw).not.toContain("BEGIN RSA PRIVATE KEY");
+    const ghBody = JSON.parse(ghRaw) as {
+      account: { botId: string; platform: string; config: Record<string, unknown> };
+      hasCredentials: boolean;
+    };
+    expect(ghBody.account.platform).toBe("github");
+    expect(ghBody.account.botId).toBe("789012");
+    expect(ghBody.hasCredentials).toBe(true);
+    expect(ghBody.account.config.installationId).toBe("345678");
+    expect(ghBody.account.config.repos).toEqual(["octocat/penguin", "octocat/world-im"]);
+    expect(ghBody.account.config.privateKeyPem).toBeUndefined();
+
+    const granPatch = await client.patch("/api/world/accounts/gh-app-main/granularity", {
+      sessionGranularity: "per_account",
+    });
+    expect(granPatch.status).toBe(200);
+    const granBody = (await granPatch.json()) as { ok: boolean; sessionGranularity: string };
+    expect(granBody.ok).toBe(true);
+    expect(granBody.sessionGranularity).toBe("per_account");
+
+    const ovAfterGh = (await (await client.get("/api/world/overview")).json()) as WorldOverviewResponse;
+    const ghBot = ovAfterGh.bots.find((b) => b.platform === "github" && b.botId === "789012");
+    expect(ghBot?.sessionGranularity).toBe("per_account");
+    expect(ghBot?.platformLabel).toBe("GitHub");
   });
 });

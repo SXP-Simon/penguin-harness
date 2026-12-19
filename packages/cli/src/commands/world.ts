@@ -43,7 +43,7 @@ export interface WorldCliIo {
   fetchImpl?: typeof fetch;
 }
 
-type WorldPlatform = "qq" | "feishu" | "telegram" | "discord" | "wechat";
+type WorldPlatform = "qq" | "feishu" | "telegram" | "discord" | "wechat" | "github";
 type WorldChatKind = "group" | "private";
 type WorldOnMode = "off" | "mention" | "all";
 type WorldBackMode = "off" | "reply" | "send";
@@ -296,7 +296,7 @@ interface WorldExplainResponse {
   }>;
 }
 
-const VALID_PLATFORMS = new Set<string>(["qq", "feishu", "telegram", "discord", "wechat"]);
+const VALID_PLATFORMS = new Set<string>(["qq", "feishu", "telegram", "discord", "wechat", "github"]);
 const VALID_ON_MODES = new Set<string>(["off", "mention", "all"]);
 const VALID_BACK_MODES = new Set<string>(["off", "reply", "send"]);
 const VALID_EMIT_MODES = new Set<string>(["final", "each"]);
@@ -334,6 +334,8 @@ const KNOWN_VALUE_OPTIONS = new Set<string>([
   "--status",
   "--version",
   "--note",
+  "--image",
+  "--file",
 ]);
 
 /** Collects a directory and up to `depth` parent directories. */
@@ -714,6 +716,38 @@ export function deriveScopeParts(scopeKey: string): DerivedScopeParts {
         : undefined;
 
   const botId = parts[1] || undefined;
+  if (platform === "github") {
+    if (parts[2] === "repo" && parts[3] && parts[4]) {
+      const repoLabel = `${parts[3]}/${parts[4]}`;
+      const topicLabel =
+        (parts[5] === "issue" || parts[5] === "pr" || parts[5] === "thread" || parts[5] === "topic") &&
+        parts[6]
+          ? `#${parts[6]}`
+          : undefined;
+      return {
+        platform: "github",
+        ...(botId ? { botId } : {}),
+        chatKind: "group",
+        chatLabel: repoLabel,
+        ...(topicLabel ? { topicLabel } : {}),
+      };
+    }
+    if (
+      (parts[2] === "group" || parts[2] === "private") &&
+      parts[3] &&
+      parts[4] &&
+      (parts[5] === "thread" || parts[5] === "topic") &&
+      parts[6]
+    ) {
+      return {
+        platform: "github",
+        ...(botId ? { botId } : {}),
+        chatKind: parts[2] === "private" ? "private" : "group",
+        chatLabel: `${parts[3]}/${parts[4]}`,
+        topicLabel: `#${parts[6]}`,
+      };
+    }
+  }
   const kindToken = parts[2]?.toLowerCase();
   const chatKind: WorldChatKind | undefined =
     kindToken === "private" || kindToken === "dm" || kindToken === "c2c" || kindToken === "direct"
@@ -737,6 +771,7 @@ export function deriveScopeParts(scopeKey: string): DerivedScopeParts {
 interface ParsedSubcommandArgs {
   positionals: string[];
   strings: Record<string, string>;
+  stringLists: Record<string, string[]>;
   booleans: Record<string, boolean>;
   error?: string;
 }
@@ -745,15 +780,18 @@ function parseSubcommandArgs(
   args: readonly string[],
   spec: {
     stringFlags?: readonly string[];
+    repeatableStringFlags?: readonly string[];
     booleanFlags?: readonly string[];
     negatableBooleans?: readonly string[];
   },
 ): ParsedSubcommandArgs {
   const stringSet = new Set(spec.stringFlags ?? []);
+  const repeatSet = new Set(spec.repeatableStringFlags ?? []);
   const boolSet = new Set(spec.booleanFlags ?? []);
   const negSet = new Set(spec.negatableBooleans ?? []);
   const positionals: string[] = [];
   const strings: Record<string, string> = {};
+  const stringLists: Record<string, string[]> = {};
   const booleans: Record<string, boolean> = {};
 
   for (let i = 0; i < args.length; i += 1) {
@@ -775,12 +813,29 @@ function parseSubcommandArgs(
     const rawName = eqIdx >= 0 ? arg.slice(2, eqIdx) : arg.slice(2);
     const inlineValue = eqIdx >= 0 ? arg.slice(eqIdx + 1) : undefined;
 
+    if (repeatSet.has(rawName)) {
+      let val: string;
+      if (inlineValue !== undefined) {
+        val = inlineValue;
+      } else {
+        if (i + 1 >= args.length) {
+          return { positionals, strings, stringLists, booleans, error: `参数 --${rawName} 缺少值。` };
+        }
+        val = args[i + 1]!;
+        i += 1;
+      }
+      const list = stringLists[rawName] ?? [];
+      list.push(val);
+      stringLists[rawName] = list;
+      continue;
+    }
+
     if (stringSet.has(rawName)) {
       if (inlineValue !== undefined) {
         strings[rawName] = inlineValue;
       } else {
         if (i + 1 >= args.length) {
-          return { positionals, strings, booleans, error: `参数 --${rawName} 缺少值。` };
+          return { positionals, strings, stringLists, booleans, error: `参数 --${rawName} 缺少值。` };
         }
         strings[rawName] = args[i + 1]!;
         i += 1;
@@ -797,6 +852,7 @@ function parseSubcommandArgs(
         return {
           positionals,
           strings,
+          stringLists,
           booleans,
           error: `布尔参数 --${rawName} 的值无效（仅支持 true 或 false）。`,
         };
@@ -813,12 +869,13 @@ function parseSubcommandArgs(
     return {
       positionals,
       strings,
+      stringLists,
       booleans,
       error: `未知参数：--${rawName}`,
     };
   }
 
-  return { positionals, strings, booleans };
+  return { positionals, strings, stringLists, booleans };
 }
 
 function formatServerHelp(): string {
@@ -841,8 +898,8 @@ function formatServerHelp(): string {
     "  binding rm <name> [--purge-history] [--json]     删除空间挂载规则（兼容别名：hook rm）",
     "  explain [--preset <p>] [--scope <scopeKey>]      无副作用预演消息路由与可用动作",
     "          [--text <text>] [--mention] [--json]",
-    "  call send <scopeKey> --text <msg>                向已授权空间主动发送一条消息（走 sendChecked 复核）",
-    "       [--markdown | --no-markdown] [--session <id>] [--json]",
+    "  call send <scopeKey> [--text <msg>]              向已授权或在线账号空间主动发送消息/图片/文件（走 sendChecked 复核）",
+    "       [--image <path>] [--file <path>] [--markdown | --no-markdown] [--session <id>] [--json]",
     "  call <action> <scopeKey>                         调用平台动作（如 qq.group.state、reaction.add）",
     "       [--args '<json>'] [--event <id>] [--json]",
     "  controllers ls <accountName> [--json]            查看机器人可信主人与最近发言成员",
@@ -1099,7 +1156,7 @@ function formatExplainResult(resp: WorldExplainResponse): string {
 async function runWorldServerCommand(
   args: readonly string[],
   config: WorldServerRequestConfig,
-  io: Pick<WorldCliIo, "stdout" | "stderr">,
+  io: Pick<WorldCliIo, "stdout" | "stderr" | "cwd">,
 ): Promise<number> {
   if (args.length === 0 || args[0] === "--help" || args[0] === "-h" || args[0] === "help") {
     io.stdout.write(formatServerHelp());
@@ -1330,7 +1387,7 @@ async function runWorldServerCommand(
       const platform = parsed.strings.platform?.trim().toLowerCase() || derived.platform;
       if (!platform || (!VALID_PLATFORMS.has(platform) && platform !== "board")) {
         io.stderr.write(
-          "无法识别平台类型：请通过 --platform 指定 qq/feishu/telegram/discord/wechat，或使用 <platform>/<botId>/<group|private>/<id> 格式的 --scope。\n",
+          "无法识别平台类型：请通过 --platform 指定 qq/feishu/telegram/discord/wechat/github，或使用 <platform>/<botId>/<group|private|repo>/<id> 格式的 --scope。\n",
         );
         return 1;
       }
@@ -1506,13 +1563,13 @@ const MEMBER_POLICY_LABELS: Readonly<Record<WorldMemberToolPolicy, string>> = {
 async function runCallSubcommand(
   rest: readonly string[],
   config: WorldServerRequestConfig,
-  io: Pick<WorldCliIo, "stdout" | "stderr">,
+  io: Pick<WorldCliIo, "stdout" | "stderr" | "cwd">,
 ): Promise<number> {
   if (rest.length === 0 || rest[0] === "--help" || rest[0] === "-h") {
     io.stdout.write(
       [
         "用法：",
-        "  penguin world --server <url> call send <scopeKey> --text <msg> [--markdown|--no-markdown] [--session <id>] [--json]",
+        "  penguin world --server <url> call send <scopeKey> [--text <msg>] [--image <path>] [--file <path>] [--markdown|--no-markdown] [--session <id>] [--json]",
         "  penguin world --server <url> call <action> <scopeKey> [--args '<json>'] [--event <id>] [--json]",
         "",
       ].join("\n"),
@@ -1529,12 +1586,13 @@ async function runCallSubcommand(
   if (actionName === "send") {
     const parsed = parseSubcommandArgs(subRest, {
       stringFlags: ["scope", "text", "session"],
+      repeatableStringFlags: ["image", "file"],
       booleanFlags: ["markdown", "json"],
       negatableBooleans: ["markdown"],
     });
     if (parsed.booleans.help) {
       io.stdout.write(
-        "用法：penguin world --server <url> call send <scopeKey> --text <msg> [--markdown|--no-markdown] [--session <id>] [--json]\n",
+        "用法：penguin world --server <url> call send <scopeKey> [--text <msg>] [--image <path>] [--file <path>] [--markdown|--no-markdown] [--session <id>] [--json]\n",
       );
       return 0;
     }
@@ -1543,19 +1601,41 @@ async function runCallSubcommand(
       return 1;
     }
     const scopeKey = parsed.positionals[0]?.trim() || parsed.strings.scope?.trim();
-    const text = parsed.strings.text;
+    const text = parsed.strings.text ?? "";
+    const rawImages = parsed.stringLists.image ?? [];
+    const rawFiles = parsed.stringLists.file ?? [];
     if (!scopeKey) {
       io.stderr.write("call send 缺少目标空间 <scopeKey>。\n");
       return 1;
     }
-    if (!text || !text.trim()) {
-      io.stderr.write("call send 缺少必填参数 --text <msg>。\n");
+    if (!text.trim() && rawImages.length === 0 && rawFiles.length === 0) {
+      io.stderr.write("call send 需要至少提供 --text <msg>、--image <path> 或 --file <path> 之一。\n");
       return 1;
+    }
+
+    const baseCwd = io.cwd ?? process.cwd();
+    const attachments: Array<{ kind: "image" | "file"; filePath: string; fileName: string }> = [];
+    for (const imgPath of rawImages) {
+      const resolved = path.isAbsolute(imgPath) ? imgPath : path.resolve(baseCwd, imgPath);
+      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+        io.stderr.write(`图片路径不存在或不是有效文件：${imgPath}\n`);
+        return 1;
+      }
+      attachments.push({ kind: "image", filePath: resolved, fileName: path.basename(resolved) });
+    }
+    for (const filePath of rawFiles) {
+      const resolved = path.isAbsolute(filePath) ? filePath : path.resolve(baseCwd, filePath);
+      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+        io.stderr.write(`文件路径不存在或不是有效文件：${filePath}\n`);
+        return 1;
+      }
+      attachments.push({ kind: "file", filePath: resolved, fileName: path.basename(resolved) });
     }
 
     const payload: Record<string, unknown> = {
       scopeKey,
       text,
+      ...(attachments.length > 0 ? { attachments } : {}),
       ...(parsed.strings.session?.trim() ? { sessionId: parsed.strings.session.trim() } : {}),
       ...(parsed.booleans.markdown !== undefined ? { markdown: parsed.booleans.markdown } : {}),
     };

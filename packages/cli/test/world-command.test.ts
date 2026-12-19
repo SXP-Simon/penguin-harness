@@ -5,8 +5,10 @@
  * 2. Live bidirectional Penguin Server sync (`/api/world/...`) when `--server` or
  *    `PENGUIN_SERVER_URL` is configured, backed by a real local `node:http` mock server.
  */
+import fs from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { deriveScopeParts, resolveWorldCliPath, runWorldCli } from "../src/commands/world.js";
@@ -1261,5 +1263,64 @@ describe("penguin world — live Penguin Server sync mode", () => {
     const lastBindBody = requests.at(-1)?.body as Record<string, unknown>;
     expect(lastBindBody.allowProactiveTool).toBe(false);
     expect(lastBindBody.syncDesktopOutput).toBe(true);
+  });
+
+  it("supports Round 13 GitHub scope derivation and `call send --image / --file` with optional --text & path validation", async () => {
+    expect(deriveScopeParts("github/12345/repo/octocat/penguin/pr/42")).toEqual({
+      platform: "github",
+      botId: "12345",
+      chatKind: "group",
+      chatLabel: "octocat/penguin",
+      topicLabel: "#42",
+    });
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "world-cli-r13-"));
+    try {
+      const imgFile = path.join(tmpDir, "shot.png");
+      const docFile = path.join(tmpDir, "spec.md");
+      fs.writeFileSync(imgFile, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+      fs.writeFileSync(docFile, "# Spec", "utf8");
+
+      // 1. Send image + file WITHOUT --text (optional text when attachments present)
+      const sendMedia = await runBuffered([
+        "--server",
+        baseUrl,
+        "call",
+        "send",
+        "qq/bot-qq/group/10001",
+        "--image",
+        imgFile,
+        "--file",
+        docFile,
+      ]);
+      expect(sendMedia.code).toBe(0);
+      expect(sendMedia.out).toContain("已发送消息");
+      const sentBody = requests.at(-1)?.body as {
+        scopeKey: string;
+        text: string;
+        attachments?: Array<{ kind: string; filePath: string; fileName: string }>;
+      };
+      expect(sentBody.scopeKey).toBe("qq/bot-qq/group/10001");
+      expect(sentBody.text).toBe("");
+      expect(sentBody.attachments).toEqual([
+        { kind: "image", filePath: imgFile, fileName: "shot.png" },
+        { kind: "file", filePath: docFile, fileName: "spec.md" },
+      ]);
+
+      // 2. Non-existent local file path is rejected cleanly before HTTP call
+      const missingRes = await runBuffered([
+        "--server",
+        baseUrl,
+        "call",
+        "send",
+        "qq/bot-qq/group/10001",
+        "--image",
+        path.join(tmpDir, "does-not-exist.png"),
+      ]);
+      expect(missingRes.code).toBe(1);
+      expect(missingRes.err).toContain("图片路径不存在");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

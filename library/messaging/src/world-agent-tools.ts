@@ -174,6 +174,7 @@ const READ_ONLY_WORLD_ACTIONS = new Set([
   "qq.group.info",
   "discord.channel.info",
   "telegram.chat.info",
+  "github.issue.info",
 ]);
 
 const SAFE_UNTRUSTED_WORLD_TOOLS = new Set([
@@ -315,6 +316,7 @@ const PLATFORM_LABELS: Readonly<Record<WorldPlatform, string>> = {
   telegram: "Telegram",
   discord: "Discord",
   wechat: "微信",
+  github: "GitHub",
 };
 
 const VALID_EXPLAIN_PRESETS = new Set<WorldExplainPreset>([
@@ -332,7 +334,8 @@ function isWorldPlatform(value: unknown): value is WorldPlatform {
     value === "feishu" ||
     value === "telegram" ||
     value === "discord" ||
-    value === "wechat"
+    value === "wechat" ||
+    value === "github"
   );
 }
 
@@ -365,6 +368,32 @@ function parseScopeFallback(scopeKey: string): {
   const parts = scopeKey.split("/");
   const platform: WorldPlatform = isWorldPlatform(parts[0]) ? parts[0] : "qq";
   const botId = parts[1] || "default";
+  if (platform === "github") {
+    if (parts[2] === "repo" && parts[3] && parts[4]) {
+      const repoLabel = `${parts[3]}/${parts[4]}`;
+      const num =
+        (parts[5] === "issue" || parts[5] === "pr" || parts[5] === "thread" || parts[5] === "topic") &&
+        parts[6]
+          ? `#${parts[6]}`
+          : undefined;
+      return {
+        platform: "github",
+        botId,
+        chatKind: "group",
+        chatLabel: repoLabel,
+        ...(num ? { topicLabel: num } : {}),
+      };
+    }
+    if (parts[2] === "group" && parts[3] && parts[4] && (parts[5] === "thread" || parts[5] === "topic") && parts[6]) {
+      return {
+        platform: "github",
+        botId,
+        chatKind: "group",
+        chatLabel: `${parts[3]}/${parts[4]}`,
+        topicLabel: `#${parts[6]}`,
+      };
+    }
+  }
   const chatKind: WorldChatKind =
     parts[2] === "private" || parts[2] === "dm" ? "private" : "group";
   const chatId = parts[3] || scopeKey;
@@ -598,7 +627,7 @@ export function createWorldAgentTools(
         properties: {
           platform: {
             type: "string",
-            enum: ["qq", "feishu", "telegram", "discord", "wechat"],
+            enum: ["qq", "feishu", "telegram", "discord", "wechat", "github"],
             description: "Optional platform filter / 可选按平台筛选",
           },
         },
@@ -1054,7 +1083,7 @@ export function createWorldAgentTools(
           },
           platform: {
             type: "string",
-            enum: ["qq", "feishu", "telegram", "discord", "wechat", "board"],
+            enum: ["qq", "feishu", "telegram", "discord", "wechat", "github", "board"],
             description: "Platform to simulate (optional)",
           },
           text: {

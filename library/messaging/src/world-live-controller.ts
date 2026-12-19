@@ -12,7 +12,13 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { userText } from "@prismshadow/penguin-core";
+import {
+  appendAttachmentLines,
+  attachedFileLine,
+  imageUrlMessage,
+  modelVisiblePath,
+  userText,
+} from "@prismshadow/penguin-core";
 import type { AmspRecord } from "@prismshadow/penguin-core";
 import { toFallbackMarkdown } from "@prismshadow/a2ui";
 import type { ChannelEvent } from "@prismshadow/penguin-library-session";
@@ -51,6 +57,7 @@ import {
 import {
   normalizeWorldControllers,
   normalizeWorldMemberToolPolicy,
+  normalizeWorldSessionGranularity,
   type WorldAccountRecord,
   type WorldAccountTestRequest,
   type WorldActivityEntry,
@@ -67,8 +74,10 @@ import {
   type WorldDiagnosticResult,
   type WorldDiagnosticStage,
   type WorldMemberToolPolicy,
+  type WorldOutboundButton,
   type WorldRecentSpeakerRecord,
   type WorldSenderTrustTier,
+  type WorldSessionGranularity,
   type WorldSessionTriggerOrigin,
   type WorldTrustedControllerRecord,
   WorldDiagnosticStep,
@@ -117,7 +126,11 @@ const PLATFORM_LABELS: Readonly<Record<WorldPlatform, string>> = {
   telegram: "Telegram",
   discord: "Discord",
   wechat: "微信",
+  github: "GitHub",
 };
+
+const MAX_INBOUND_VISION_IMAGE_BYTES = 10 * 1024 * 1024; // 10MB
+const MAX_INBOUND_TEXT_PREVIEW_BYTES = 16 * 1024; // 16KB
 
 interface WorldImProtocol {
   major: number;
@@ -363,15 +376,36 @@ export interface WorldApprovalRequestResult {
   approval: WorldApprovalRecord;
 }
 
+export interface WorldProactiveSendAttachment {
+  kind: "image" | "file" | "voice";
+  filePath: string;
+  fileName?: string;
+  mimeType?: string;
+}
+
 export interface WorldProactiveSendArgs {
   scopeKey: string;
   text: string;
   sessionId?: string;
   markdown?: boolean;
+  /** Allows desktop/CLI sends to an unbound scope when an enabled account or active live transport exists (default true). */
+  allowUnbound?: boolean;
+  /** Optional local image/file/voice attachments to send alongside or instead of text. */
+  attachments?: WorldProactiveSendAttachment[];
   /** Deterministic pre-send check simulation: target account or scope drift. */
   simulateTargetDrift?: "account" | "scope";
   /** Deterministic pre-send check simulation: ambiguous transport timeout -> `uncertain` (no auto-retry). */
   simulateUncertainError?: boolean;
+}
+
+export interface WorldNativeApprovalCardResult {
+  ok: boolean;
+  dispatched: boolean;
+  scopeKey?: string;
+  platform?: WorldPlatform;
+  messageId?: string;
+  receipt?: WorldOutboxReceipt;
+  reason: string;
 }
 
 export interface WorldProactiveSendResult {
@@ -549,7 +583,14 @@ function asNonEmptyString(value: unknown): string | undefined {
 }
 
 function isWorldPlatform(v: unknown): v is WorldPlatform {
-  return v === "qq" || v === "feishu" || v === "telegram" || v === "discord" || v === "wechat";
+  return (
+    v === "qq" ||
+    v === "feishu" ||
+    v === "telegram" ||
+    v === "discord" ||
+    v === "wechat" ||
+    v === "github"
+  );
 }
 
 function parseScopeKey(
@@ -561,6 +602,46 @@ function parseScopeKey(
   const parts = scopeKey.split("/");
   const platform = isWorldPlatform(parts[0]) ? parts[0] : fallbackPlatform;
   const botId = parts[1] || fallbackBotId;
+  if (platform === "github") {
+    if (parts[2] === "repo" && parts[3] && parts[4]) {
+      const chatId = `${parts[3]}/${parts[4]}`;
+      const threadId =
+        (parts[5] === "issue" || parts[5] === "pr" || parts[5] === "thread" || parts[5] === "topic") &&
+        parts[6]
+          ? parts[6]
+          : undefined;
+      return {
+        platform: "github",
+        botId,
+        chatKind: "group",
+        chatId,
+        ...(threadId ? { threadId } : {}),
+      };
+    }
+    if (
+      (parts[2] === "group" || parts[2] === "private" || parts[2] === "dm") &&
+      parts[3] &&
+      parts[4] &&
+      (parts[5] === "thread" || parts[5] === "topic" || parts[5] === "issue" || parts[5] === "pr") &&
+      parts[6]
+    ) {
+      return {
+        platform: "github",
+        botId,
+        chatKind: parts[2] === "private" || parts[2] === "dm" ? "private" : "group",
+        chatId: `${parts[3]}/${parts[4]}`,
+        threadId: parts[6],
+      };
+    }
+    if ((parts[2] === "group" || parts[2] === "repo") && parts[3] && parts[4] && !parts[5]) {
+      return {
+        platform: "github",
+        botId,
+        chatKind: "group",
+        chatId: `${parts[3]}/${parts[4]}`,
+      };
+    }
+  }
   const chatKind: WorldChatKind =
     parts[2] === "private" || parts[2] === "dm"
       ? "private"
@@ -689,6 +770,14 @@ interface ParsedApprovalInteraction {
   resolvedBy: string;
   note?: string;
   scopeKey?: string;
+  senderId?: string;
+  botId?: string;
+  chatKind?: WorldChatKind;
+  chatId?: string;
+  threadId?: string;
+  cardMessageId?: string;
+  callbackQueryId?: string;
+  isNativeButton?: boolean;
 }
 
 function parseDecisionValue(raw: unknown): "approved" | "rejected" | null {
@@ -712,10 +801,13 @@ function extractApprovalInteraction(req: WorldIngestRequest): ParsedApprovalInte
     const vvRaw = frame.viewVersion;
     const viewVersion =
       typeof vvRaw === "number" && Number.isFinite(vvRaw) ? Math.floor(vvRaw) : undefined;
+    const senderId =
+      asNonEmptyString(frame.senderId) ??
+      asNonEmptyString(frame.operatorId);
     const resolvedBy =
       asNonEmptyString(frame.senderLabel) ??
       asNonEmptyString(frame.sender) ??
-      asNonEmptyString(frame.operatorId) ??
+      senderId ??
       "platform_user";
     const note = asNonEmptyString(frame.note);
     return {
@@ -726,10 +818,73 @@ function extractApprovalInteraction(req: WorldIngestRequest): ParsedApprovalInte
       resolvedBy,
       ...(note ? { note } : {}),
       ...(req.scopeKey ? { scopeKey: req.scopeKey } : {}),
+      ...(senderId ? { senderId } : {}),
+      ...(req.botId ? { botId: req.botId } : {}),
     };
   }
 
-  // 2. Discord `INTERACTION_CREATE` approval button callback
+  // 2. Telegram `callback_query` native approval button click
+  if (platform === "telegram" && isRecord(frame.callback_query)) {
+    const cq = frame.callback_query;
+    const dataStr = asNonEmptyString(cq.data) ?? "";
+    const cbMatch = /^(?:world_appr:)?(approve|reject|confirm):([A-Za-z0-9_-]+)(?::v(\d+))?$/i.exec(
+      dataStr,
+    );
+    if (!cbMatch) return null;
+    const decision = parseDecisionValue(cbMatch[1]!.toLowerCase());
+    const approvalId = cbMatch[2]!;
+    const viewVersion = cbMatch[3] ? Number(cbMatch[3]) : undefined;
+    if (!approvalId || !decision) return null;
+
+    const from = isRecord(cq.from) ? cq.from : {};
+    const senderId = from.id !== undefined && from.id !== null ? String(from.id) : undefined;
+    const resolvedBy =
+      asNonEmptyString(from.first_name) ??
+      asNonEmptyString(from.username) ??
+      senderId ??
+      "telegram_user";
+    const msg = isRecord(cq.message) ? cq.message : {};
+    const chat = isRecord(msg.chat) ? msg.chat : {};
+    const chatKind: WorldChatKind = chat.type === "private" ? "private" : "group";
+    const chatId = chat.id !== undefined && chat.id !== null ? String(chat.id) : undefined;
+    const threadRaw = msg.message_thread_id;
+    const threadId = threadRaw !== undefined && threadRaw !== null ? String(threadRaw) : undefined;
+    const cardMessageId =
+      msg.message_id !== undefined && msg.message_id !== null ? String(msg.message_id) : undefined;
+    const callbackQueryId = cq.id !== undefined && cq.id !== null ? String(cq.id) : undefined;
+    const interactionId =
+      callbackQueryId ??
+      asNonEmptyString(req.interactionId) ??
+      `tg_cb_${randomUUID().slice(0, 10)}`;
+    const botId =
+      req.botId?.trim() || (req.scopeKey ? req.scopeKey.split("/")[1] : undefined) || "default";
+    const scopeKey =
+      req.scopeKey ??
+      (chatId
+        ? threadId
+          ? `telegram/${botId}/${chatKind}/${chatId}/topic/${threadId}`
+          : `telegram/${botId}/${chatKind}/${chatId}`
+        : undefined);
+
+    return {
+      interactionId,
+      approvalId,
+      decision,
+      ...(viewVersion !== undefined ? { viewVersion } : {}),
+      resolvedBy,
+      ...(scopeKey ? { scopeKey } : {}),
+      ...(senderId ? { senderId } : {}),
+      botId,
+      chatKind,
+      ...(chatId ? { chatId } : {}),
+      ...(threadId ? { threadId } : {}),
+      ...(cardMessageId ? { cardMessageId } : {}),
+      ...(callbackQueryId ? { callbackQueryId } : {}),
+      isNativeButton: true,
+    };
+  }
+
+  // 3. Discord `INTERACTION_CREATE` approval button callback
   if (platform === "discord" && asNonEmptyString(frame.t) === "INTERACTION_CREATE") {
     const d = isRecord(frame.d) ? frame.d : frame;
     const data = isRecord(d.data) ? d.data : {};
@@ -741,7 +896,9 @@ function extractApprovalInteraction(req: WorldIngestRequest): ParsedApprovalInte
         ? Math.floor(data.viewVersion)
         : undefined;
 
-    const cidMatch = /^(approve|reject|confirm):([A-Za-z0-9_-]+)(?::v(\d+))?$/i.exec(customId);
+    const cidMatch = /^(?:world_appr:)?(approve|reject|confirm):([A-Za-z0-9_-]+)(?::v(\d+))?$/i.exec(
+      customId,
+    );
     if (cidMatch) {
       decision = decision ?? parseDecisionValue(cidMatch[1]!.toLowerCase());
       approvalId = approvalId ?? cidMatch[2]!;
@@ -755,25 +912,51 @@ function extractApprovalInteraction(req: WorldIngestRequest): ParsedApprovalInte
       : isRecord(d.user)
         ? d.user
         : {};
+    const senderId = actor.id !== undefined && actor.id !== null ? String(actor.id) : undefined;
     const resolvedBy =
       asNonEmptyString(actor.username) ??
-      asNonEmptyString(actor.id) ??
+      senderId ??
       "discord_user";
     const interactionId =
       asNonEmptyString(d.id) ??
       asNonEmptyString(req.interactionId) ??
       `dc_int_${randomUUID().slice(0, 10)}`;
+    const isGroup = d.guild_id !== undefined && d.guild_id !== null;
+    const chatKind: WorldChatKind = isGroup ? "group" : "private";
+    const chatId =
+      d.channel_id !== undefined && d.channel_id !== null ? String(d.channel_id) : undefined;
+    const threadId =
+      d.thread_id !== undefined && d.thread_id !== null ? String(d.thread_id) : undefined;
+    const msg = isRecord(d.message) ? d.message : null;
+    const cardMessageId =
+      msg && msg.id !== undefined && msg.id !== null ? String(msg.id) : undefined;
+    const botId =
+      req.botId?.trim() || (req.scopeKey ? req.scopeKey.split("/")[1] : undefined) || "default";
+    const scopeKey =
+      req.scopeKey ??
+      (chatId
+        ? threadId
+          ? `discord/${botId}/${chatKind}/${chatId}/thread/${threadId}`
+          : `discord/${botId}/${chatKind}/${chatId}`
+        : undefined);
     return {
       interactionId,
       approvalId,
       decision,
       ...(viewVersion !== undefined ? { viewVersion } : {}),
       resolvedBy,
-      ...(req.scopeKey ? { scopeKey: req.scopeKey } : {}),
+      ...(scopeKey ? { scopeKey } : {}),
+      ...(senderId ? { senderId } : {}),
+      botId,
+      chatKind,
+      ...(chatId ? { chatId } : {}),
+      ...(threadId ? { threadId } : {}),
+      ...(cardMessageId ? { cardMessageId } : {}),
+      isNativeButton: /^world_appr:/i.test(customId),
     };
   }
 
-  // 3. Feishu card action trigger (`card.action.trigger` or `event.action.value`)
+  // 4. Feishu card action trigger (`card.action.trigger` or `event.action.value`)
   if (platform === "feishu") {
     const header = isRecord(frame.header) ? frame.header : {};
     const event = isRecord(frame.event) ? frame.event : frame;
@@ -1215,6 +1398,67 @@ function normalizePlatformFrame(
     };
   }
 
+  if (platform === "github") {
+    if (frame.isBot === true) return null;
+    const owner = asNonEmptyString(frame.owner);
+    const repo = asNonEmptyString(frame.repo);
+    const fullRepo =
+      owner && repo
+        ? `${owner}/${repo}`
+        : (asNonEmptyString(frame.repoFullName ?? frame.repository) ?? "github/repo");
+    const numRaw = frame.number ?? frame.issueNumber ?? frame.prNumber;
+    const threadId =
+      numRaw !== undefined && numRaw !== null && String(numRaw).trim() !== ""
+        ? String(numRaw).trim()
+        : undefined;
+    const issueTitle = asNonEmptyString(frame.issueTitle ?? frame.title);
+    const topicLabel = threadId
+      ? issueTitle
+        ? `#${threadId} ${issueTitle}`
+        : `#${threadId}`
+      : issueTitle;
+    const commentIdRaw = frame.commentId ?? frame.id;
+    const eventId =
+      commentIdRaw !== undefined && commentIdRaw !== null && String(commentIdRaw).trim() !== ""
+        ? String(commentIdRaw).trim()
+        : `gh_${nowMs}_${randomUUID().slice(0, 8)}`;
+    const authorIdRaw = frame.authorId;
+    const authorLogin = asNonEmptyString(frame.authorLogin ?? frame.author);
+    const senderId =
+      authorIdRaw !== undefined && authorIdRaw !== null && String(authorIdRaw).trim() !== ""
+        ? String(authorIdRaw).trim()
+        : (authorLogin ?? "gh_user");
+    const rawBody =
+      typeof frame.body === "string"
+        ? frame.body
+        : typeof frame.text === "string"
+          ? frame.text
+          : "";
+    const text = rawBody.trim();
+    const mentioned = frame.mentioned === true;
+    const att = normalizeAttachments(frame.attachments);
+    const parts = normalizeMessageParts(frame.parts);
+    return {
+      platform: "github",
+      botId: fallbackBotId,
+      chatKind: "group",
+      chatId: fullRepo,
+      ...(threadId ? { threadId } : {}),
+      chatLabel: fullRepo,
+      ...(topicLabel ? { topicLabel } : {}),
+      eventId,
+      senderId,
+      ...(authorLogin ? { senderLabel: authorLogin } : {}),
+      mentioned,
+      text,
+      ...(parts ? { parts } : {}),
+      attachments: att.envelope,
+      historyAttachments: att.history,
+      timestampMs: nowMs,
+      rawFrame: frame,
+    };
+  }
+
   // WeChat fallback normalization
   const chatKind: WorldChatKind = frame.chatKind === "group" ? "group" : "private";
   const chatId = asNonEmptyString(frame.chatId ?? frame.from) ?? "wx_chat";
@@ -1266,6 +1510,95 @@ function detectApprovalIntent(
     return "group_reopen";
   }
   return null;
+}
+
+function inferInboundMimeType(filePath: string, explicitMime?: string): string {
+  const clean = explicitMime?.split(";")[0]?.trim().toLowerCase();
+  if (clean && clean !== "application/octet-stream") return clean;
+  const ext = path.extname(filePath).toLowerCase();
+  switch (ext) {
+    case ".png":
+      return "image/png";
+    case ".jpg":
+    case ".jpeg":
+      return "image/jpeg";
+    case ".gif":
+      return "image/gif";
+    case ".webp":
+      return "image/webp";
+    case ".bmp":
+      return "image/bmp";
+    default:
+      return "image/png";
+  }
+}
+
+function isReadableTextFile(filePath: string, mimeType?: string): boolean {
+  const mime = mimeType?.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (
+    mime.startsWith("text/") ||
+    mime === "application/json" ||
+    mime === "application/xml" ||
+    mime === "application/javascript" ||
+    mime === "application/typescript" ||
+    mime === "application/x-yaml" ||
+    mime === "application/yaml"
+  ) {
+    return true;
+  }
+  const ext = path.extname(filePath).toLowerCase();
+  return [
+    ".txt",
+    ".md",
+    ".markdown",
+    ".json",
+    ".jsonl",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".ini",
+    ".cfg",
+    ".conf",
+    ".env",
+    ".csv",
+    ".tsv",
+    ".xml",
+    ".html",
+    ".htm",
+    ".css",
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".ts",
+    ".tsx",
+    ".jsx",
+    ".py",
+    ".rb",
+    ".go",
+    ".rs",
+    ".java",
+    ".kt",
+    ".c",
+    ".h",
+    ".cpp",
+    ".hpp",
+    ".cs",
+    ".sh",
+    ".bash",
+    ".ps1",
+    ".sql",
+    ".log",
+  ].includes(ext);
+}
+
+interface TrackedApprovalCard {
+  platform: "telegram" | "discord";
+  botId: string;
+  scopeKey: string;
+  chatKind: WorldChatKind;
+  chatId: string;
+  threadId?: string;
+  messageId: string;
 }
 
 const STEP_STATUS_LABELS: Readonly<Record<WorldDiagnosticStep["status"], string>> = {
@@ -1355,6 +1688,7 @@ export class WorldLiveController {
   private readonly lastTransportStatusSig = new Map<string, string>();
   private readonly liveTransportSeenBots = new Set<string>();
   private readonly wechatContextTokens = new Map<string, string>();
+  private readonly approvalCardMessages = new Map<string, TrackedApprovalCard[]>();
 
   constructor(private readonly deps: WorldLiveControllerDeps) {
     this.now = deps.now ?? (() => Date.now());
@@ -1735,6 +2069,55 @@ export class WorldLiveController {
     return { account: updated, memberToolPolicy: normalized };
   }
 
+  /** Updates the persisted session granularity (`per_channel` | `per_account`) on an account. */
+  setAccountSessionGranularity(
+    accountName: string,
+    granularity: WorldSessionGranularity,
+  ): {
+    account: WorldAccountRecord;
+    sessionGranularity: WorldSessionGranularity;
+    accountSessionId?: string;
+  } {
+    const account = this.deps.worldState.findAccount(accountName);
+    if (!account) {
+      throw new WorldControllerError(404, "world_account_not_found", `未找到机器人账号「${accountName}」。`);
+    }
+    const normalized = normalizeWorldSessionGranularity(granularity);
+    const updated = this.deps.worldState.upsertAccount({
+      name: account.name,
+      platform: account.platform,
+      botId: account.botId,
+      botLabel: account.botLabel,
+      agentId: account.agentId,
+      autoSession: account.autoSession,
+      defaultOn: account.defaultOn,
+      defaultBack: account.defaultBack,
+      retainHistory: account.retainHistory,
+      enabled: account.enabled,
+      config: {
+        ...account.config,
+        sessionGranularity: normalized,
+      },
+    });
+    const labelMap: Record<WorldSessionGranularity, string> = {
+      per_channel: "按群/频道独立建会话（默认隔离）",
+      per_account: "整号共享单一对话（回复严格回原渠道）",
+    };
+    this.recordActivity({
+      kind: "isolation",
+      status: "ok",
+      platform: account.platform,
+      chatLabel: account.botLabel,
+      ...(updated.accountSessionId ? { sessionId: updated.accountSessionId } : {}),
+      summary: `已切换账号对话粒度：「${labelMap[normalized]}」（${account.botLabel}）`,
+    });
+    return {
+      account: updated,
+      sessionGranularity: normalized,
+      ...(updated.accountSessionId ? { accountSessionId: updated.accountSessionId } : {}),
+    };
+  }
+
   /** Records a sanitized audit log entry whenever the World HostToolGuard blocks an untrusted tool call. */
   recordToolGuardBlock(input: {
     platform?: WorldPlatform;
@@ -2107,6 +2490,7 @@ export class WorldLiveController {
       detail: approval.summary,
     });
 
+    void this.maybeAutoDispatchApprovalCard(approval);
     return { approval };
   }
 
@@ -2170,6 +2554,7 @@ export class WorldLiveController {
       detail: approval.summary,
     });
 
+    void this.maybeAutoDispatchApprovalCard(approval);
     return { approval };
   }
 
@@ -2241,11 +2626,14 @@ export class WorldLiveController {
       detail: approval.summary,
     });
 
+    void this.maybeAutoDispatchApprovalCard(approval);
     return { approval };
   }
 
   /**
-   * Sends a controlled proactive message to a bound scope that has `back === "send"`.
+   * Sends a controlled proactive message (with optional image/file attachments) to a bound scope,
+   * or — for local desktop/CLI calls (`triggerOrigin.tier === "local_desktop"`, `allowUnbound !== false`) —
+   * directly to an unbound scope whose bot account is enabled or has an active live transport.
    * Enforces `sendChecked` pre-send verification (account fingerprint + stable `scopeKey`),
    * respects `binding.split` & `markdown`, records `deliveries`, `outbox`, opt-in
    * `messagingHistory`, and `activityLog`.
@@ -2264,15 +2652,76 @@ export class WorldLiveController {
       enabledForScope.find((b) => b.back === "send") ??
       enabledForScope[0];
 
-    if (!binding) {
-      return {
-        ok: false,
-        code: "binding_not_found",
-        reason: "未找到该空间的已启用挂载规则，无法发送消息。",
-      };
+    const triggerOrigin = this.getActiveTriggerOrigin(args.sessionId);
+    let effectiveTarget: WorldBindingRecord | undefined = binding;
+    let isUnboundDirect = false;
+
+    if (!effectiveTarget) {
+      if (args.allowUnbound !== false && triggerOrigin.tier === "local_desktop") {
+        const firstSeg = scopeKey.split("/")[0];
+        if (isWorldPlatform(firstSeg)) {
+          const parsedUnbound = parseScopeKey(scopeKey, firstSeg);
+          const matchingAccount = this.deps.worldState
+            .listAccounts()
+            .find(
+              (a) =>
+                a.enabled &&
+                a.platform === parsedUnbound.platform &&
+                a.botId === parsedUnbound.botId,
+            );
+          const activeTransport = this.transportSupervisor.getTransport(
+            parsedUnbound.platform,
+            parsedUnbound.botId,
+          );
+          if (matchingAccount || activeTransport) {
+            const discovered = this.deps.worldState
+              .listDiscoveredScopes()
+              .find((d) => d.scopeKey === scopeKey);
+            const nowIso = new Date(this.now()).toISOString();
+            effectiveTarget = {
+              name: `unbound:${parsedUnbound.platform}:${parsedUnbound.botId}`,
+              scopeKey,
+              sessionId: args.sessionId?.trim() || "unbound_direct",
+              botId: parsedUnbound.botId,
+              platform: parsedUnbound.platform,
+              chatKind: discovered?.chatKind ?? parsedUnbound.chatKind,
+              chatLabel:
+                discovered?.chatLabel ??
+                (parsedUnbound.platform === "github"
+                  ? parsedUnbound.chatId
+                  : `${PLATFORM_LABELS[parsedUnbound.platform]} ${parsedUnbound.chatKind === "private" ? "私聊" : "群聊"} ${parsedUnbound.chatId}`),
+              ...(discovered?.topicLabel
+                ? { topicLabel: discovered.topicLabel }
+                : parsedUnbound.threadId
+                  ? { topicLabel: parsedUnbound.threadId }
+                  : {}),
+              on: "off",
+              observe: false,
+              back: "send",
+              emit: "final",
+              split: false,
+              markdown: args.markdown ?? true,
+              retainHistory: this.deps.messagingHistory.getPolicy(scopeKey).retain,
+              allowProactiveTool: true,
+              syncDesktopOutput: false,
+              enabled: true,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            };
+            isUnboundDirect = true;
+          }
+        }
+      }
+      if (!effectiveTarget) {
+        return {
+          ok: false,
+          code: "binding_not_found",
+          reason: "未找到该空间的已启用挂载规则，无法发送消息。",
+        };
+      }
     }
 
-    if (binding.allowProactiveTool === false) {
+    if (!isUnboundDirect && effectiveTarget.allowProactiveTool === false) {
       return {
         ok: false,
         code: "proactive_tool_disabled",
@@ -2280,7 +2729,7 @@ export class WorldLiveController {
       };
     }
 
-    const platformPerms = this.scopePlatformPermissions.get(binding.scopeKey);
+    const platformPerms = this.scopePlatformPermissions.get(effectiveTarget.scopeKey);
     if (platformPerms?.proactiveSend === false) {
       return {
         ok: false,
@@ -2289,21 +2738,45 @@ export class WorldLiveController {
       };
     }
 
-    const canSendProactive =
-      binding.back === "send" ||
-      platformPerms?.proactiveSend === true ||
-      (binding.platform !== "qq" && binding.platform !== "wechat" && binding.allowProactiveTool === true);
+    if (!isUnboundDirect) {
+      const canSendProactive =
+        effectiveTarget.back === "send" ||
+        platformPerms?.proactiveSend === true ||
+        (effectiveTarget.platform !== "qq" &&
+          effectiveTarget.platform !== "wechat" &&
+          effectiveTarget.allowProactiveTool === true);
 
-    if (!canSendProactive) {
-      return {
-        ok: false,
-        code: "proactive_send_disabled",
-        reason: "当前空间未确认平台主动发送权限且未开启独立发送模式，无法主动发消息。",
-      };
+      if (!canSendProactive) {
+        return {
+          ok: false,
+          code: "proactive_send_disabled",
+          reason: "当前空间未确认平台主动发送权限且未开启独立发送模式，无法主动发消息。",
+        };
+      }
     }
 
-    const body = toFallbackMarkdown(args.text).trim();
-    if (!body) {
+    const outboundAttachments: WorldTransportOutboundRequest["attachments"] = [];
+    if (args.attachments && args.attachments.length > 0) {
+      for (const att of args.attachments) {
+        const filePath = att.filePath.trim();
+        if (!filePath || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+          return {
+            ok: false,
+            code: "attachment_not_found",
+            reason: `附件路径不存在或不是有效文件：${att.filePath}`,
+          };
+        }
+        outboundAttachments.push({
+          kind: att.kind,
+          filePath,
+          ...(att.fileName?.trim() ? { fileName: att.fileName.trim() } : {}),
+          ...(att.mimeType?.trim() ? { mimeType: att.mimeType.trim() } : {}),
+        });
+      }
+    }
+
+    const body = toFallbackMarkdown(args.text ?? "").trim();
+    if (!body && outboundAttachments.length === 0) {
       return {
         ok: false,
         code: "empty_text",
@@ -2311,74 +2784,110 @@ export class WorldLiveController {
       };
     }
 
-    const expectedFingerprint = this.computeAccountFingerprint(binding);
+    const expectedFingerprint = this.computeAccountFingerprint(effectiveTarget);
     const deliveryRecord = this.createProactiveDeliveryRecord(
-      binding,
+      effectiveTarget,
       `proactive_${randomUUID().slice(0, 10)}`,
       expectedFingerprint,
-      binding.scopeKey,
+      effectiveTarget.scopeKey,
     );
 
-    const fresh = this.deps.worldState.findBinding(binding.name);
-    const freshPlatformPerms = fresh
-      ? this.scopePlatformPermissions.get(fresh.scopeKey)
-      : undefined;
-    const freshCanSend =
-      fresh != null &&
-      fresh.enabled &&
-      fresh.allowProactiveTool !== false &&
-      freshPlatformPerms?.proactiveSend !== false &&
-      (fresh.back === "send" ||
-        freshPlatformPerms?.proactiveSend === true ||
-        (fresh.platform !== "qq" && fresh.platform !== "wechat"));
-    if (!fresh || !freshCanSend) {
-      const reason = "目标挂载规则已停用或主动发送权限已关闭，已拦截本次主动发送。";
-      this.transitionDelivery(deliveryRecord, "blocked_target_changed", reason);
-      return {
-        ok: false,
-        code: "blocked_target_changed",
-        reason,
-        delivery: { ...deliveryRecord },
-      };
-    }
+    let fresh: WorldBindingRecord;
+    if (isUnboundDirect) {
+      fresh = effectiveTarget;
+      const matchingAccount = this.deps.worldState
+        .listAccounts()
+        .find((a) => a.platform === fresh.platform && a.botId === fresh.botId);
+      const currentFingerprint = this.computeAccountFingerprint(fresh);
+      if (
+        args.simulateTargetDrift === "account" ||
+        (matchingAccount && !matchingAccount.enabled) ||
+        currentFingerprint !== deliveryRecord.accountFingerprint
+      ) {
+        const reason = "目标机器人账号指纹已变更或账号已停用，已拦截主动发送以防止错发到其他账号。";
+        this.transitionDelivery(deliveryRecord, "blocked_target_changed", reason);
+        return {
+          ok: false,
+          code: "blocked_target_changed",
+          reason,
+          delivery: { ...deliveryRecord },
+        };
+      }
+      if (args.simulateTargetDrift === "scope" || fresh.scopeKey !== deliveryRecord.scopeKey) {
+        const reason = "目标群聊或话题路径已漂移（scopeKey 不一致），已拦截本次主动发送。";
+        this.transitionDelivery(deliveryRecord, "blocked_target_changed", reason);
+        return {
+          ok: false,
+          code: "blocked_target_changed",
+          reason,
+          delivery: { ...deliveryRecord },
+        };
+      }
+    } else {
+      const found = this.deps.worldState.findBinding(effectiveTarget.name);
+      const freshPlatformPerms = found
+        ? this.scopePlatformPermissions.get(found.scopeKey)
+        : undefined;
+      const freshCanSend =
+        found != null &&
+        found.enabled &&
+        found.allowProactiveTool !== false &&
+        freshPlatformPerms?.proactiveSend !== false &&
+        (found.back === "send" ||
+          freshPlatformPerms?.proactiveSend === true ||
+          (found.platform !== "qq" && found.platform !== "wechat"));
+      if (!found || !freshCanSend) {
+        const reason = "目标挂载规则已停用或主动发送权限已关闭，已拦截本次主动发送。";
+        this.transitionDelivery(deliveryRecord, "blocked_target_changed", reason);
+        return {
+          ok: false,
+          code: "blocked_target_changed",
+          reason,
+          delivery: { ...deliveryRecord },
+        };
+      }
+      fresh = found;
 
-    const matchingAccount = this.deps.worldState
-      .listAccounts()
-      .find((a) => a.platform === fresh.platform && a.botId === fresh.botId);
-    const currentFingerprint = this.computeAccountFingerprint(fresh);
-    if (
-      args.simulateTargetDrift === "account" ||
-      (matchingAccount && !matchingAccount.enabled) ||
-      currentFingerprint !== deliveryRecord.accountFingerprint
-    ) {
-      const reason = "目标机器人账号指纹已变更或账号已停用，已拦截主动发送以防止错发到其他账号。";
-      this.transitionDelivery(deliveryRecord, "blocked_target_changed", reason);
-      return {
-        ok: false,
-        code: "blocked_target_changed",
-        reason,
-        delivery: { ...deliveryRecord },
-      };
-    }
+      const matchingAccount = this.deps.worldState
+        .listAccounts()
+        .find((a) => a.platform === fresh.platform && a.botId === fresh.botId);
+      const currentFingerprint = this.computeAccountFingerprint(fresh);
+      if (
+        args.simulateTargetDrift === "account" ||
+        (matchingAccount && !matchingAccount.enabled) ||
+        currentFingerprint !== deliveryRecord.accountFingerprint
+      ) {
+        const reason = "目标机器人账号指纹已变更或账号已停用，已拦截主动发送以防止错发到其他账号。";
+        this.transitionDelivery(deliveryRecord, "blocked_target_changed", reason);
+        return {
+          ok: false,
+          code: "blocked_target_changed",
+          reason,
+          delivery: { ...deliveryRecord },
+        };
+      }
 
-    if (args.simulateTargetDrift === "scope" || fresh.scopeKey !== deliveryRecord.scopeKey) {
-      const reason = "目标群聊或话题路径已漂移（scopeKey 不一致），已拦截本次主动发送。";
-      this.transitionDelivery(deliveryRecord, "blocked_target_changed", reason);
-      return {
-        ok: false,
-        code: "blocked_target_changed",
-        reason,
-        delivery: { ...deliveryRecord },
-      };
+      if (args.simulateTargetDrift === "scope" || fresh.scopeKey !== deliveryRecord.scopeKey) {
+        const reason = "目标群聊或话题路径已漂移（scopeKey 不一致），已拦截本次主动发送。";
+        this.transitionDelivery(deliveryRecord, "blocked_target_changed", reason);
+        return {
+          ok: false,
+          code: "blocked_target_changed",
+          reason,
+          delivery: { ...deliveryRecord },
+        };
+      }
     }
 
     const parsed = parseScopeKey(fresh.scopeKey, fresh.platform, fresh.botId, fresh.chatKind);
     const markdown = args.markdown ?? fresh.markdown;
-    const rawPieces = fresh.split ? splitReplyLines(body) : [body];
-    const pieces = rawPieces.length > 0 ? rawPieces : [body];
+    const rawPieces = body ? (fresh.split ? splitReplyLines(body) : [body]) : [""];
+    const pieces = rawPieces.length > 0 ? rawPieces : [""];
     let lastReceipt: WorldOutboxReceipt | undefined;
 
-    for (const piece of pieces) {
+    for (let idx = 0; idx < pieces.length; idx += 1) {
+      const piece = pieces[idx]!;
+      const pieceAttachments = idx === 0 && outboundAttachments.length > 0 ? outboundAttachments : undefined;
       try {
         if (args.simulateUncertainError === true) {
           throw new Error("ETIMEDOUT: uncertain transport outcome");
@@ -2390,8 +2899,11 @@ export class WorldLiveController {
           text: piece,
           markdown,
           lease: null,
+          ...(pieceAttachments ? { attachments: pieceAttachments } : {}),
           throwOnAmbiguousError: true,
-          activitySummary: `已向 ${PLATFORM_LABELS[fresh.platform]}「${fresh.chatLabel}」主动发送消息`,
+          activitySummary: isUnboundDirect
+            ? `已向 ${PLATFORM_LABELS[fresh.platform]}「${fresh.chatLabel}」直发消息（无需绑定对话）`
+            : `已向 ${PLATFORM_LABELS[fresh.platform]}「${fresh.chatLabel}」主动发送消息`,
         });
       } catch (err) {
         const reason =
@@ -2413,7 +2925,9 @@ export class WorldLiveController {
       }
     }
 
-    const okReason = "消息已通过发送前复核并成功投递。";
+    const okReason = isUnboundDirect
+      ? "消息已通过账号核验并直接投递（独立发送，未创建对话绑定）。"
+      : "消息已通过发送前复核并成功投递。";
     this.transitionDelivery(deliveryRecord, "delivered", okReason, {
       ...(lastReceipt ? { receiptId: lastReceipt.id } : {}),
       chatLabel: fresh.chatLabel,
@@ -2691,7 +3205,10 @@ export class WorldLiveController {
     const discoveredCount = this.deps.worldState
       .listDiscoveredScopes()
       .filter((d) => d.platform === req.platform && d.botId === req.botId).length;
-    const knownSecrets = extractKnownSecrets(req.credentials);
+    const knownSecrets = [
+      ...extractKnownSecrets(req.credentials),
+      ...(req.credentials?.privateKeyPem ? [req.credentials.privateKeyPem] : []),
+    ];
 
     let result: WorldDiagnosticResult | null = null;
     const hasWorldImManifest = Boolean(
@@ -2785,7 +3302,10 @@ export class WorldLiveController {
       ...(gatewayUrl ? { gatewayUrl } : {}),
     });
 
-    const knownSecrets = extractKnownSecrets(req.credentials);
+    const knownSecrets = [
+      ...extractKnownSecrets(req.credentials),
+      ...(req.credentials?.privateKeyPem ? [req.credentials.privateKeyPem] : []),
+    ];
     const nowMs = this.now();
     const checkedAt = new Date(nowMs).toISOString();
     const referenceId = `diag_${nowMs.toString(36)}_${randomUUID().slice(0, 6)}`;
@@ -3019,7 +3539,7 @@ export class WorldLiveController {
       `[Penguin 机器人实时协议诊断]`,
       `诊断编号: ${referenceId}`,
       `探测模式: 实网协议探测 (live)`,
-      `平台: ${PLATFORM_SETUP_GUIDES[req.platform].displayName} (${req.platform})`,
+      `平台: ${PLATFORM_SETUP_GUIDES[req.platform]?.displayName ?? PLATFORM_LABELS[req.platform]} (${req.platform})`,
       `机器人编号: ${effectiveBotId}`,
       ...(probe.identityLabel ? [`机器人身份: ${probe.identityLabel}`] : []),
       `结果: ${statusLabel} · ${title}`,
@@ -3092,7 +3612,7 @@ export class WorldLiveController {
     const chatKind = binding?.chatKind ?? discovered?.chatKind ?? parsed.chatKind;
 
     if (
-      (platform === "feishu" || platform === "discord") &&
+      (platform === "feishu" || platform === "discord" || platform === "github") &&
       this.transportSupervisor.getTransport(platform, botId)
     ) {
       const remote = await this.transportSupervisor.fetchRemoteHistory(platform, botId, {
@@ -3217,6 +3737,7 @@ export class WorldLiveController {
           summary: `已自动拦截跨群绑定并发起本机审批：「${otherBound.chatLabel}」↔「${targetLabel}」`,
           detail: approval.summary,
         });
+        void this.maybeAutoDispatchApprovalCard(approval);
       }
 
       return {
@@ -3518,18 +4039,46 @@ export class WorldLiveController {
 
     const manifest = this.getManifest(platform);
     const isBound = Boolean(primaryBinding && primaryBinding.enabled);
+    const activeTransport = this.transportSupervisor.getTransport(platform, botId);
+    const declared = new Set([
+      ...manifest.requiredActions,
+      ...manifest.optionalActions,
+      ...manifest.platformSpecificActions,
+    ]);
     const matrixItem = matrix.find((item) => item.key === action);
 
+    // Core Model Fix ②: when an active live transport is online for this account,
+    // allow manifest-declared platform actions even on unbound scopes (still respecting
+    // unsupported platform checks and group-only topic/thread creation rules).
+    const canBypassUnboundViaTransport = !isBound && Boolean(activeTransport);
+
     if (matrixItem) {
-      if (matrixItem.status === "locked" || matrixItem.status === "unsupported") {
+      if (matrixItem.status === "unsupported") {
         return {
           ok: false,
-          status: matrixItem.status,
+          status: "unsupported",
           action,
           scopeKey,
           reason: matrixItem.reason,
           ...(matrixItem.unlockHint ? { unlockHint: matrixItem.unlockHint } : {}),
         };
+      }
+      if (matrixItem.status === "locked") {
+        const allowViaLiveTransport =
+          canBypassUnboundViaTransport &&
+          (matrixItem.category === "platform" || declared.has(action)) &&
+          !(action === "discord.thread.create" && chatKind !== "group") &&
+          !(action === "telegram.topic.create" && chatKind !== "group");
+        if (!allowViaLiveTransport) {
+          return {
+            ok: false,
+            status: "locked",
+            action,
+            scopeKey,
+            reason: matrixItem.reason,
+            ...(matrixItem.unlockHint ? { unlockHint: matrixItem.unlockHint } : {}),
+          };
+        }
       }
     } else if (action === "telegram.topic.create") {
       if (platform !== "telegram" || chatKind !== "group") {
@@ -3544,7 +4093,7 @@ export class WorldLiveController {
               : "仅 Telegram 超级群聊支持创建 Forum 话题。",
         };
       }
-      if (!isBound) {
+      if (!isBound && !canBypassUnboundViaTransport) {
         return {
           ok: false,
           status: "locked",
@@ -3554,12 +4103,30 @@ export class WorldLiveController {
           unlockHint: "请先在「关联对话」中绑定并启用该 Telegram 群。",
         };
       }
+    } else if (action === "discord.thread.create") {
+      if (platform !== "discord" || chatKind !== "group") {
+        return {
+          ok: false,
+          status: "unsupported",
+          action,
+          scopeKey,
+          reason:
+            platform !== "discord"
+              ? `平台「${PLATFORM_LABELS[platform]}」不支持创建 Discord 子线程（discord.thread.create）。`
+              : "仅 Discord 服务器频道支持创建子线程（Thread）。",
+        };
+      }
+      if (!isBound && !canBypassUnboundViaTransport) {
+        return {
+          ok: false,
+          status: "locked",
+          action,
+          scopeKey,
+          reason: "该 Discord 频道尚未关联启用的 AI 对话，暂无法创建子线程。",
+          unlockHint: "请先在「关联对话」中绑定并启用该 Discord 频道。",
+        };
+      }
     } else {
-      const declared = new Set([
-        ...manifest.requiredActions,
-        ...manifest.optionalActions,
-        ...manifest.platformSpecificActions,
-      ]);
       if (!declared.has(action)) {
         return {
           ok: false,
@@ -3570,7 +4137,7 @@ export class WorldLiveController {
           unlockHint: "请先调用 world_inspect_capabilities 查看该空间支持的能力列表。",
         };
       }
-      if (!isBound) {
+      if (!isBound && !canBypassUnboundViaTransport) {
         return {
           ok: false,
           status: "locked",
@@ -3583,7 +4150,6 @@ export class WorldLiveController {
     }
 
     // Allowed! Dispatch to live transport if active, otherwise perform safe demo simulation.
-    const activeTransport = this.transportSupervisor.getTransport(platform, botId);
     if (activeTransport) {
       const res = await this.transportSupervisor.callAction(platform, botId, {
         scopeKey,
@@ -3689,6 +4255,283 @@ export class WorldLiveController {
   }
 
   /**
+   * Resolves a Telegram/Discord DM scope owned by an authorized trusted controller so
+   * native interactive approval button cards can be pushed directly to the owner's phone.
+   */
+  private resolveAutoApprovalCardTargetScope(approval: WorldApprovalRecord): string | null {
+    const payloadPlatform = isWorldPlatform(approval.payload.platform)
+      ? approval.payload.platform
+      : undefined;
+    const payloadBotId = asNonEmptyString(approval.payload.botId);
+    const sourceParsed = approval.sourceScopeKey
+      ? parseScopeKey(approval.sourceScopeKey, payloadPlatform ?? "qq", payloadBotId ?? "default")
+      : null;
+    const preferredPlatform = payloadPlatform ?? sourceParsed?.platform;
+    const preferredBotId = payloadBotId ?? sourceParsed?.botId;
+
+    const allBindings = this.deps.worldState.listBindings();
+    const allAccounts = this.deps.worldState.listAccounts().filter((a) => a.enabled);
+
+    const candidateBots: Array<{ platform: "telegram" | "discord"; botId: string }> = [];
+    if (
+      (preferredPlatform === "telegram" || preferredPlatform === "discord") &&
+      preferredBotId
+    ) {
+      candidateBots.push({ platform: preferredPlatform, botId: preferredBotId });
+    }
+    for (const acc of allAccounts) {
+      if (acc.platform !== "telegram" && acc.platform !== "discord") continue;
+      if (!candidateBots.some((b) => b.platform === acc.platform && b.botId === acc.botId)) {
+        candidateBots.push({ platform: acc.platform, botId: acc.botId });
+      }
+    }
+
+    for (const bot of candidateBots) {
+      const controllers = this.listBotControllers(bot.platform, bot.botId);
+      if (controllers.length === 0) continue;
+
+      // 1. Prefer a controller's explicitly recorded private DM scopeKey on Telegram/Discord.
+      for (const ctrl of controllers) {
+        if (ctrl.sourceScopeKey) {
+          const parsed = parseScopeKey(ctrl.sourceScopeKey, bot.platform, bot.botId);
+          if (
+            (parsed.platform === "telegram" || parsed.platform === "discord") &&
+            parsed.chatKind === "private"
+          ) {
+            return ctrl.sourceScopeKey;
+          }
+        }
+      }
+
+      // 2. Match an existing enabled private DM binding for this bot and trusted controller.
+      const dmBinding = allBindings.find((b) => {
+        if (!b.enabled || b.platform !== bot.platform || b.botId !== bot.botId || b.chatKind !== "private") {
+          return false;
+        }
+        const parsed = parseScopeKey(b.scopeKey, b.platform, b.botId, "private");
+        return controllers.some((c) => c.senderId === parsed.chatId);
+      });
+      if (dmBinding) return dmBinding.scopeKey;
+
+      // 3. For Telegram, numeric senderId IS the private DM chat_id when a live transport is active.
+      if (bot.platform === "telegram" && this.transportSupervisor.getTransport("telegram", bot.botId)) {
+        const numericCtrl = controllers.find((c) => /^-?\d+$/.test(c.senderId.trim()));
+        if (numericCtrl) {
+          return `telegram/${bot.botId}/private/${numericCtrl.senderId.trim()}`;
+        }
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * Dispatches a native interactive approval card with Approve / Reject buttons
+   * (Telegram `inline_keyboard` or Discord Action Row `components`).
+   */
+  async dispatchNativeApprovalCard(
+    approval: WorldApprovalRecord,
+    opts?: { targetScopeKey?: string },
+  ): Promise<WorldNativeApprovalCardResult> {
+    const targetScopeKey =
+      opts?.targetScopeKey?.trim() || this.resolveAutoApprovalCardTargetScope(approval);
+    if (!targetScopeKey) {
+      return {
+        ok: false,
+        dispatched: false,
+        reason: "未找到可用的 Telegram 或 Discord 私聊/目标空间，无法发送原生交互审批卡片。",
+      };
+    }
+
+    const firstSeg = targetScopeKey.split("/")[0];
+    if (firstSeg !== "telegram" && firstSeg !== "discord") {
+      return {
+        ok: false,
+        dispatched: false,
+        scopeKey: targetScopeKey,
+        reason: `原生交互审批按钮卡片仅支持 Telegram 或 Discord 空间（当前目标：${targetScopeKey}）。`,
+      };
+    }
+
+    const parsed = parseScopeKey(targetScopeKey, firstSeg);
+    const existingBinding = this.deps.worldState
+      .listBindings()
+      .find((b) => b.enabled && b.scopeKey === targetScopeKey);
+    const nowIso = new Date(this.now()).toISOString();
+    const cardBinding: WorldBindingRecord = existingBinding ?? {
+      name: `approval-card:${parsed.platform}:${parsed.botId}`,
+      scopeKey: targetScopeKey,
+      sessionId: approval.sessionId ?? "approval_card",
+      botId: parsed.botId,
+      platform: parsed.platform,
+      chatKind: parsed.chatKind,
+      chatLabel:
+        parsed.chatKind === "private"
+          ? `${PLATFORM_LABELS[parsed.platform]} 私聊`
+          : `${PLATFORM_LABELS[parsed.platform]} 群聊 ${parsed.chatId}`,
+      ...(parsed.threadId ? { topicLabel: parsed.threadId } : {}),
+      on: "off",
+      observe: false,
+      back: "send",
+      emit: "final",
+      split: false,
+      markdown: true,
+      retainHistory: this.deps.messagingHistory.getPolicy(targetScopeKey).retain,
+      allowProactiveTool: true,
+      syncDesktopOutput: false,
+      enabled: true,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const version = approval.viewVersion ?? 1;
+    const buttons: WorldOutboundButton[][] = [
+      [
+        {
+          label: "✅ 批准",
+          callbackData: `world_appr:approve:${approval.id}:v${version}`,
+          style: "success",
+        },
+        {
+          label: "❌ 拒绝",
+          callbackData: `world_appr:reject:${approval.id}:v${version}`,
+          style: "danger",
+        },
+      ],
+    ];
+
+    const cardText = [
+      `🔐 本机审批确认（${approval.kindLabel} · v${version}）`,
+      `标题：${approval.title}`,
+      `摘要：${approval.summary}`,
+      `影响：${approval.impact}`,
+      `审批编号：${approval.id}`,
+    ].join("\n");
+
+    const receipt = await this.deliverOutbound({
+      binding: cardBinding,
+      chatId: parsed.chatId,
+      ...(parsed.threadId ? { threadId: parsed.threadId } : {}),
+      text: cardText,
+      markdown: true,
+      lease: null,
+      buttons,
+      activitySummary: `已向 ${PLATFORM_LABELS[parsed.platform]}「${cardBinding.chatLabel}」推送原生审批按钮卡片`,
+    });
+
+    if (receipt.transportDelivered === false) {
+      return {
+        ok: false,
+        dispatched: false,
+        scopeKey: targetScopeKey,
+        platform: parsed.platform,
+        receipt,
+        reason: receipt.transportError ?? "原生审批卡片发送失败。",
+      };
+    }
+
+    if (receipt.remoteMessageId) {
+      const list = this.approvalCardMessages.get(approval.id) ?? [];
+      list.push({
+        platform: firstSeg,
+        botId: parsed.botId,
+        scopeKey: targetScopeKey,
+        chatKind: parsed.chatKind,
+        chatId: parsed.chatId,
+        ...(parsed.threadId ? { threadId: parsed.threadId } : {}),
+        messageId: receipt.remoteMessageId,
+      });
+      this.approvalCardMessages.set(approval.id, list);
+    }
+
+    return {
+      ok: true,
+      dispatched: true,
+      scopeKey: targetScopeKey,
+      platform: parsed.platform,
+      ...(receipt.remoteMessageId ? { messageId: receipt.remoteMessageId } : {}),
+      receipt,
+      reason: "已推送原生交互审批卡片。",
+    };
+  }
+
+  private async maybeAutoDispatchApprovalCard(approval: WorldApprovalRecord): Promise<void> {
+    if (approval.status !== "pending") return;
+    const targetScopeKey = this.resolveAutoApprovalCardTargetScope(approval);
+    if (!targetScopeKey) return;
+    const firstSeg = targetScopeKey.split("/")[0];
+    if (firstSeg !== "telegram" && firstSeg !== "discord") return;
+    const parsed = parseScopeKey(targetScopeKey, firstSeg);
+    // Auto-push only when a live Telegram/Discord transport is online so offline/demo tests stay deterministic.
+    if (!this.transportSupervisor.getTransport(firstSeg, parsed.botId)) return;
+    try {
+      await this.dispatchNativeApprovalCard(approval, { targetScopeKey });
+    } catch (err) {
+      this.log(
+        `[world] auto approval card dispatch failed for ${approval.id}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  private async updateDispatchedApprovalCards(
+    approval: WorldApprovalRecord,
+    effect: WorldApprovalEffect | undefined,
+    extraCard?: TrackedApprovalCard,
+  ): Promise<void> {
+    const tracked = [...(this.approvalCardMessages.get(approval.id) ?? [])];
+    if (
+      extraCard &&
+      !tracked.some(
+        (c) =>
+          c.platform === extraCard.platform &&
+          c.botId === extraCard.botId &&
+          c.chatId === extraCard.chatId &&
+          c.messageId === extraCard.messageId,
+      )
+    ) {
+      tracked.push(extraCard);
+    }
+    if (tracked.length === 0) return;
+
+    const statusLine =
+      approval.status === "approved"
+        ? `✅ 已批准：${approval.title}`
+        : `❌ 已拒绝：${approval.title}`;
+    const updatedText = [
+      statusLine,
+      ...(approval.resolvedBy ? [`处理人：${approval.resolvedBy}`] : []),
+      ...(effect?.summary ? [`结果：${effect.summary}`] : []),
+      `审批编号：${approval.id}（v${approval.viewVersion ?? 1}）`,
+    ].join("\n");
+
+    for (const card of tracked) {
+      if (!this.transportSupervisor.getTransport(card.platform, card.botId)) continue;
+      const action =
+        card.platform === "telegram" ? "telegram.message.edit" : "discord.message.edit";
+      try {
+        await this.transportSupervisor.callAction(card.platform, card.botId, {
+          scopeKey: card.scopeKey,
+          chatId: card.chatId,
+          chatKind: card.chatKind,
+          ...(card.threadId ? { threadId: card.threadId } : {}),
+          action,
+          args: {
+            messageId: card.messageId,
+            text: updatedText,
+            clearButtons: true,
+          },
+          eventId: card.messageId,
+        });
+      } catch (err) {
+        this.log(
+          `[world] failed to edit approval card (${card.platform}:${card.messageId}): ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    this.approvalCardMessages.delete(approval.id);
+  }
+
+  /**
    * Guarded approval resolution with interactionId idempotency & viewVersion optimistic concurrency.
    * Shared by HTTP `/api/world/approvals/:id/resolve`, structured `interaction.created` callbacks,
    * and text fallback commands (`/confirm`, `/approve`, `/reject`).
@@ -3740,6 +4583,7 @@ export class WorldLiveController {
       summary: `审批已${guarded.approval.status === "approved" ? "批准" : "拒绝"}：${guarded.approval.title}`,
       detail: effect.summary,
     });
+    await this.updateDispatchedApprovalCards(guarded.approval, effect);
     return {
       status: "accepted",
       approval: guarded.approval,
@@ -3748,17 +4592,118 @@ export class WorldLiveController {
   }
 
   /**
-   * Ingests an authentic platform protocol frame (QQ / Feishu / Telegram / Discord / WeChat)
+   * Ingests an authentic platform protocol frame (QQ / Feishu / Telegram / Discord / WeChat / GitHub)
    * through the real `world-im` runtime -> deduplication -> opt-in history -> binding/autoSession
    * -> natural control/approval -> native External IM Envelope -> real Penguin Task -> live reply.
    */
   async ingestFrame(req: WorldIngestRequest): Promise<WorldIngestResult> {
     const nowMs = this.now();
 
-    // 0. Structured `interaction.created` callbacks (Discord/Feishu/canonical World buttons)
+    // 0. Structured `interaction.created` callbacks (Telegram callback_query / Discord / Feishu / canonical World buttons)
     //    bypass message dedupe so the Interaction Guard handles idempotency & viewVersion cleanly!
     const interaction = extractApprovalInteraction(req);
     if (interaction) {
+      const existingApproval = this.deps.worldState.findApproval(interaction.approvalId);
+      const fallbackScope =
+        interaction.scopeKey ??
+        existingApproval?.sourceScopeKey ??
+        `${req.platform}/${req.botId ?? "default"}`;
+
+      // Enforce trusted-controller / DM-owner identity check on native approval button clicks!
+      if (interaction.isNativeButton) {
+        const checkBotId =
+          interaction.botId ??
+          req.botId ??
+          asNonEmptyString(existingApproval?.payload.botId) ??
+          (fallbackScope.split("/")[1] || "default");
+        const senderId = interaction.senderId?.trim();
+        const controllers = this.listBotControllers(req.platform, checkBotId);
+        const isTrusted = senderId
+          ? this.isTrustedController(req.platform, checkBotId, senderId)
+          : false;
+        const isDmOwner =
+          interaction.chatKind === "private" &&
+          Boolean(senderId) &&
+          controllers.length === 0 &&
+          this.deps.worldState.listBindings().some((b) => {
+            if (!b.enabled || b.platform !== req.platform || b.botId !== checkBotId || b.chatKind !== "private") {
+              return false;
+            }
+            const parsedDm = parseScopeKey(b.scopeKey, b.platform, b.botId, "private");
+            return parsedDm.chatId === senderId;
+          });
+
+        if (!isTrusted && !isDmOwner) {
+          const denyMsg =
+            "权限不足：仅获授权的可信主人或私聊主人可点击审批按钮，该审批仍保持待确认状态。";
+          this.recordActivity({
+            kind: "approval",
+            status: "warning",
+            platform: req.platform,
+            scopeKey: fallbackScope,
+            summary: `已拦截未授权审批按钮点击（${interaction.resolvedBy}）`,
+            detail: denyMsg,
+          });
+          if (
+            req.platform === "telegram" &&
+            interaction.callbackQueryId &&
+            this.transportSupervisor.getTransport("telegram", checkBotId)
+          ) {
+            void this.transportSupervisor
+              .callAction("telegram", checkBotId, {
+                scopeKey: fallbackScope,
+                chatId: interaction.chatId ?? "0",
+                chatKind: interaction.chatKind ?? "group",
+                ...(interaction.threadId ? { threadId: interaction.threadId } : {}),
+                action: "telegram.callback.answer",
+                args: {
+                  callbackQueryId: interaction.callbackQueryId,
+                  text: denyMsg,
+                  showAlert: true,
+                },
+              })
+              .catch(() => {});
+          }
+          return {
+            outcome: "denied",
+            reason: denyMsg,
+            scopeKey: fallbackScope,
+            eventId: interaction.interactionId,
+            ...(existingApproval ? { approval: existingApproval } : {}),
+          };
+        }
+      }
+
+      const extraCard: TrackedApprovalCard | undefined =
+        (req.platform === "telegram" || req.platform === "discord") &&
+        interaction.cardMessageId &&
+        interaction.chatId
+          ? {
+              platform: req.platform,
+              botId: interaction.botId ?? req.botId ?? "default",
+              scopeKey: fallbackScope,
+              chatKind: interaction.chatKind ?? "private",
+              chatId: interaction.chatId,
+              ...(interaction.threadId ? { threadId: interaction.threadId } : {}),
+              messageId: interaction.cardMessageId,
+            }
+          : undefined;
+      if (extraCard) {
+        const list = this.approvalCardMessages.get(interaction.approvalId) ?? [];
+        if (
+          !list.some(
+            (c) =>
+              c.platform === extraCard.platform &&
+              c.botId === extraCard.botId &&
+              c.chatId === extraCard.chatId &&
+              c.messageId === extraCard.messageId,
+          )
+        ) {
+          list.push(extraCard);
+          this.approvalCardMessages.set(interaction.approvalId, list);
+        }
+      }
+
       const outcome = await this.resolveApprovalWithGuard(interaction.approvalId, {
         decision: interaction.decision,
         resolvedBy: interaction.resolvedBy,
@@ -3766,7 +4711,7 @@ export class WorldLiveController {
         ...(interaction.viewVersion !== undefined ? { viewVersion: interaction.viewVersion } : {}),
         interactionId: interaction.interactionId,
       });
-      const fallbackScope =
+      const resolvedFallbackScope =
         interaction.scopeKey ??
         (outcome.status !== "not_found" ? outcome.approval.sourceScopeKey : undefined) ??
         `${req.platform}/${req.botId ?? "default"}`;
@@ -3776,7 +4721,7 @@ export class WorldLiveController {
           outcome: "conflict",
           conflictCode: "not_found",
           reason: "未找到对应的审批请求。",
-          scopeKey: fallbackScope,
+          scopeKey: resolvedFallbackScope,
           eventId: interaction.interactionId,
         };
       }
@@ -3785,7 +4730,7 @@ export class WorldLiveController {
           outcome: "duplicate",
           duplicate: true,
           reason: "重复交互已幂等返回上次处理结果，未重复执行副作用。",
-          scopeKey: fallbackScope,
+          scopeKey: resolvedFallbackScope,
           eventId: interaction.interactionId,
           approval: outcome.approval,
           ...(outcome.effect ? { effect: outcome.effect } : {}),
@@ -3796,7 +4741,7 @@ export class WorldLiveController {
           outcome: "conflict",
           conflictCode: outcome.status,
           reason: outcome.reason,
-          scopeKey: fallbackScope,
+          scopeKey: resolvedFallbackScope,
           eventId: interaction.interactionId,
           approval: outcome.approval,
         };
@@ -3805,7 +4750,7 @@ export class WorldLiveController {
       this.lastEventAt = new Date(nowMs).toISOString();
       return {
         outcome: "approval_resolved",
-        scopeKey: fallbackScope,
+        scopeKey: resolvedFallbackScope,
         eventId: interaction.interactionId,
         approval: outcome.approval,
         effect: outcome.effect,
@@ -4257,9 +5202,9 @@ export class WorldLiveController {
       };
     }
 
-    // 8. Build canonical native External IM Envelope and dispatch real Penguin Task(s)!
-    const envelopeRecord = this.buildExternalEnvelopeRecord(activePrimary, normalized);
-    if (!envelopeRecord) {
+    // 8. Build canonical native External IM Envelope (+ multimodal image_url / file parts) and dispatch real Penguin Task(s)!
+    const inputRecords = await this.buildExternalInboundRecords(activePrimary, normalized);
+    if (!inputRecords || inputRecords.length === 0) {
       this.recordActivity({
         kind: "skipped",
         status: "info",
@@ -4300,7 +5245,7 @@ export class WorldLiveController {
       const replyPromise = this.dispatchToSession(
         binding,
         normalized,
-        envelopeRecord,
+        inputRecords,
         bindingLease,
         deliveryRec,
         req,
@@ -4720,14 +5665,19 @@ export class WorldLiveController {
     const transportCalls: Array<Record<string, unknown>> = [];
     const accCfg = account?.config ?? {};
 
-    if (!this.worldMod || scopes.length === 0 || platform === "wechat") {
+    if (!this.worldMod || scopes.length === 0 || platform === "wechat" || platform === "github") {
       return {
         platform,
         botId,
-        mode: platform === "wechat" ? "wechat-fallback" : `${platform}-account-standby`,
+        mode:
+          platform === "wechat"
+            ? "wechat-fallback"
+            : platform === "github"
+              ? "github-app"
+              : `${platform}-account-standby`,
         connection: this.online ? "ready" : "idle",
         scopeCount: scopes.length,
-        viaWorldRuntime: Boolean(this.worldMod && platform !== "wechat"),
+        viaWorldRuntime: Boolean(this.worldMod && platform !== "wechat" && platform !== "github"),
         receiver: null,
         routeByScope,
         config: {
@@ -5174,9 +6124,12 @@ export class WorldLiveController {
       return { scopeKey: key, matchedBindings: matched };
     }
 
-    const canonical = frame.threadId
-      ? `${frame.platform}/${frame.botId}/${frame.chatKind}/${frame.chatId}/topic/${frame.threadId}`
-      : `${frame.platform}/${frame.botId}/${frame.chatKind}/${frame.chatId}`;
+    const canonical =
+      frame.platform === "github" && frame.threadId
+        ? `${frame.platform}/${frame.botId}/repo/${frame.chatId}/${frame.rawFrame.isPullRequest === true ? "pr" : "issue"}/${frame.threadId}`
+        : frame.threadId
+          ? `${frame.platform}/${frame.botId}/${frame.chatKind}/${frame.chatId}/topic/${frame.threadId}`
+          : `${frame.platform}/${frame.botId}/${frame.chatKind}/${frame.chatId}`;
 
     const exact = allBindings.filter((b) => b.scopeKey === canonical);
     if (exact.length > 0) return { scopeKey: canonical, matchedBindings: exact };
@@ -5323,30 +6276,88 @@ export class WorldLiveController {
     const defaults = await this.deps.resolveDefaultProjectAgent?.(account.agentId);
     const projectId = defaults?.projectId ?? "default_project";
     const agentId = account.agentId || defaults?.agentId || "default_agent";
-    const title = `${PLATFORM_LABELS[frame.platform]} · ${frame.chatLabel}${frame.topicLabel ? ` / ${frame.topicLabel}` : ""}`;
+    const granularity = normalizeWorldSessionGranularity(
+      account.sessionGranularity ?? account.config.sessionGranularity,
+    );
 
-    const created = await this.deps.createSession({
-      projectId,
-      agentId,
-      ...(defaults?.provider && defaults?.modelId
-        ? { provider: defaults.provider, modelId: defaults.modelId }
-        : {}),
-      ...(defaults?.workspace ? { workspace: defaults.workspace } : {}),
-      title,
-    });
-    if (this.deps.sessions?.updateTitle) {
-      try {
-        this.deps.sessions.updateTitle(created.sessionId, title);
-      } catch {
-        // non-blocking
+    let targetSessionId: string;
+    if (granularity === "per_account") {
+      const savedAccountSessionId =
+        account.accountSessionId ?? asNonEmptyString(account.config.accountSessionId);
+      const existingValid =
+        savedAccountSessionId &&
+        (!this.deps.sessions || this.deps.sessions.findById(savedAccountSessionId) !== null);
+      if (existingValid) {
+        targetSessionId = savedAccountSessionId;
+      } else {
+        const sharedTitle = `${PLATFORM_LABELS[frame.platform]} · ${account.botLabel}（整号共享对话）`;
+        const created = await this.deps.createSession({
+          projectId,
+          agentId,
+          ...(defaults?.provider && defaults?.modelId
+            ? { provider: defaults.provider, modelId: defaults.modelId }
+            : {}),
+          ...(defaults?.workspace ? { workspace: defaults.workspace } : {}),
+          title: sharedTitle,
+        });
+        if (this.deps.sessions?.updateTitle) {
+          try {
+            this.deps.sessions.updateTitle(created.sessionId, sharedTitle);
+          } catch {
+            // non-blocking
+          }
+        }
+        targetSessionId = created.sessionId;
+        this.deps.worldState.upsertAccount({
+          name: account.name,
+          platform: account.platform,
+          botId: account.botId,
+          botLabel: account.botLabel,
+          agentId: account.agentId,
+          autoSession: account.autoSession,
+          defaultOn: account.defaultOn,
+          defaultBack: account.defaultBack,
+          retainHistory: account.retainHistory,
+          enabled: account.enabled,
+          config: {
+            ...account.config,
+            sessionGranularity: "per_account",
+            accountSessionId: targetSessionId,
+          },
+        });
       }
+    } else {
+      const title = `${PLATFORM_LABELS[frame.platform]} · ${frame.chatLabel}${frame.topicLabel ? ` / ${frame.topicLabel}` : ""}`;
+      const created = await this.deps.createSession({
+        projectId,
+        agentId,
+        ...(defaults?.provider && defaults?.modelId
+          ? { provider: defaults.provider, modelId: defaults.modelId }
+          : {}),
+        ...(defaults?.workspace ? { workspace: defaults.workspace } : {}),
+        title,
+      });
+      if (this.deps.sessions?.updateTitle) {
+        try {
+          this.deps.sessions.updateTitle(created.sessionId, title);
+        } catch {
+          // non-blocking
+        }
+      }
+      targetSessionId = created.sessionId;
     }
 
-    const name = sanitizeSlug(`auto-${frame.platform}-${frame.chatId.slice(-8)}-${created.sessionId.slice(-6)}`);
+    const scopeDisambiguator =
+      granularity === "per_account" || frame.threadId
+        ? `-${sha256Hex(scopeKey).slice(0, 6)}`
+        : "";
+    const name = sanitizeSlug(
+      `auto-${frame.platform}-${frame.chatId.slice(-8)}${scopeDisambiguator}-${targetSessionId.slice(-6)}`,
+    );
     const binding = this.deps.worldState.upsertBinding({
       name,
       scopeKey,
-      sessionId: created.sessionId,
+      sessionId: targetSessionId,
       botId: account.botId,
       platform: frame.platform,
       chatKind: frame.chatKind,
@@ -5501,18 +6512,82 @@ export class WorldLiveController {
       summary: `触发本机审批：${approval.kindLabel}（${binding.chatLabel}）`,
       detail: approval.summary,
     });
+    void this.maybeAutoDispatchApprovalCard(approval);
     return approval;
   }
 
   // ---- Internal: Canonical External IM Envelope & Real Task Dispatch ----
 
-  private buildExternalEnvelopeRecord(
+  private async buildExternalInboundRecords(
     binding: WorldBindingRecord,
     frame: NormalizedFrame,
-  ): AmspRecord | null {
+  ): Promise<AmspRecord[] | null> {
     const text = frame.text.slice(0, 4_000);
-    const attachments = frame.attachments.slice(0, 4);
-    if (text === "" && attachments.length === 0) return null;
+    const envelopeAttachments: EnvelopeAttachment[] = frame.attachments
+      .slice(0, 4)
+      .map((a) => ({ ...a }));
+    const imageRecords: AmspRecord[] = [];
+    const fileLines: string[] = [];
+
+    for (let idx = 0; idx < Math.min(frame.historyAttachments.length, 4); idx += 1) {
+      const att = frame.historyAttachments[idx]!;
+      const localPath = att.localPath?.trim();
+      if (!localPath) continue;
+
+      let stat: fs.Stats;
+      try {
+        stat = await fs.promises.stat(localPath);
+      } catch {
+        continue;
+      }
+      if (!stat.isFile() || stat.size <= 0) continue;
+
+      if (att.kind === "image" && stat.size <= MAX_INBOUND_VISION_IMAGE_BYTES) {
+        try {
+          const bytes = await fs.promises.readFile(localPath);
+          const mimeType = inferInboundMimeType(localPath, att.mimeType);
+          imageRecords.push(imageUrlMessage(`data:${mimeType};base64,${bytes.toString("base64")}`));
+        } catch {
+          // Non-fatal: keep metadata envelope even if file read fails
+        }
+      } else if (att.kind === "file") {
+        fileLines.push(attachedFileLine(modelVisiblePath(localPath)));
+        if (
+          stat.size <= MAX_INBOUND_TEXT_PREVIEW_BYTES &&
+          isReadableTextFile(att.fileName ?? localPath, att.mimeType)
+        ) {
+          try {
+            const bytes = await fs.promises.readFile(localPath);
+            if (!bytes.includes(0)) {
+              const preview = bytes.toString("utf8").slice(0, MAX_INBOUND_TEXT_PREVIEW_BYTES);
+              if (preview.trim() !== "") {
+                const targetEnv = envelopeAttachments[idx];
+                if (targetEnv && targetEnv.kind === "file") {
+                  targetEnv.content = preview;
+                } else {
+                  envelopeAttachments.push({
+                    kind: "file",
+                    ...(att.fileName ? { name: att.fileName.slice(0, 120) } : {}),
+                    content: preview,
+                  });
+                }
+              }
+            }
+          } catch {
+            // Non-fatal: still expose [attached file: ...] line
+          }
+        }
+      }
+    }
+
+    if (
+      text === "" &&
+      envelopeAttachments.length === 0 &&
+      imageRecords.length === 0 &&
+      fileLines.length === 0
+    ) {
+      return null;
+    }
 
     const envelopePlatform = binding.platform === "wechat" ? "qq" : binding.platform;
     const envelope: Record<string, unknown> = {
@@ -5531,10 +6606,16 @@ export class WorldLiveController {
       ...(frame.senderLabel ? { senderLabel: frame.senderLabel } : {}),
       text,
       ...(frame.parts && frame.parts.length > 0 ? { parts: frame.parts } : {}),
-      ...(attachments.length > 0 ? { attachments } : {}),
+      ...(envelopeAttachments.length > 0 ? { attachments: envelopeAttachments.slice(0, 4) } : {}),
     };
 
-    return userText(JSON.stringify(envelope));
+    const records: AmspRecord[] = [userText(JSON.stringify(envelope)), ...imageRecords];
+    if (fileLines.length > 0) {
+      // Keep the JSON envelope record untouched so Web UI `parseExternalMessage` parses cleanly,
+      // while appending canonical `[attached file: ...]` lines in a trailing text record for the model.
+      records.push(...appendAttachmentLines([], fileLines));
+    }
+    return records;
   }
 
   private computeAccountFingerprint(binding: WorldBindingRecord): string {
@@ -5898,7 +6979,7 @@ export class WorldLiveController {
   private async dispatchToSession(
     binding: WorldBindingRecord,
     frame: NormalizedFrame,
-    inputRecord: AmspRecord,
+    inputRecords: AmspRecord[],
     lease: WorldReplyLease | null,
     deliveryRecord: WorldDeliveryRecord,
     req: WorldIngestRequest,
@@ -6161,7 +7242,7 @@ export class WorldLiveController {
         chatKind: binding.chatKind,
         ...(frame.threadId ? { threadId: frame.threadId } : {}),
       });
-      await this.deps.runner.startTask(runSessionId, [inputRecord], { queueIfBusy: true });
+      await this.deps.runner.startTask(runSessionId, inputRecords, { queueIfBusy: true });
     } catch (err) {
       cleanup();
       throw err;
@@ -6181,6 +7262,7 @@ export class WorldLiveController {
     throwOnAmbiguousError?: boolean;
     activitySummary?: string;
     attachments?: WorldTransportOutboundRequest["attachments"];
+    buttons?: WorldOutboundButton[][];
   }): Promise<WorldOutboxReceipt> {
     const {
       binding,
@@ -6193,6 +7275,7 @@ export class WorldLiveController {
       throwOnAmbiguousError,
       activitySummary,
       attachments,
+      buttons,
     } = args;
     const nowMs = this.now();
     const id = `out_${randomUUID().slice(0, 12)}`;
@@ -6216,6 +7299,7 @@ export class WorldLiveController {
         markdown,
         mode: replyToMessageId ? "reply" : "send",
         ...(attachments && attachments.length > 0 ? { attachments } : {}),
+        ...(buttons && buttons.length > 0 ? { buttons } : {}),
         ...(contextToken ? { contextToken } : {}),
       });
       if (sendRes.uncertain) {

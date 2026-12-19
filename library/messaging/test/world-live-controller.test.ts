@@ -3047,4 +3047,487 @@ describe("Round 7: WorldLiveController real 5-platform transport integration (Mo
     await restarted.start();
     expect(restarted.getMemberToolPolicy("qq", qqBotId)).toBe("workspace_readonly");
   });
+
+  it("supports Round 13 per_account single session with strict minimum-scope origin reply routing across channels", async () => {
+    const { client, controller, taskCalls, sessions } = await createLiveHarness();
+    const sessionsBefore = sessions.size;
+
+    const saveRes = await client.post("/api/world/accounts", {
+      name: "tg-shared-bot",
+      platform: "telegram",
+      botId: "880011",
+      botLabel: "整号共享助理",
+      agentId: "agent-shared",
+      autoSession: true,
+      sessionGranularity: "per_account",
+      defaultOn: "mention",
+      defaultBack: "reply",
+      enabled: true,
+      config: { selfUsername: "shared_bot" },
+    });
+    expect(saveRes.status).toBe(201);
+
+    // 1. Message from Channel A -> creates ONE shared account session & replies strictly to Channel A
+    const resA = await client.post("/api/world/runtime/ingest", {
+      platform: "telegram",
+      botId: "880011",
+      waitForReplyMs: 3_000,
+      frame: {
+        message: {
+          message_id: 101,
+          chat: { id: -100111, type: "supergroup", title: "渠道 A 群" },
+          from: { id: 5001, is_bot: false, first_name: "Alice" },
+          text: "@shared_bot 渠道A的问题",
+          entities: [{ type: "mention", offset: 0, length: 11 }],
+        },
+      },
+    });
+    const outA = (await resA.json()) as {
+      outcome: string;
+      sessionId: string;
+      scopeKey: string;
+      receipts?: WorldOutboxReceipt[];
+    };
+    expect(outA.outcome).toBe("dispatched");
+    expect(outA.scopeKey).toBe("telegram/880011/group/-100111");
+    expect(sessions.size).toBe(sessionsBefore + 1);
+    const sharedSessionId = outA.sessionId;
+    expect(sessions.get(sharedSessionId)?.title).toContain("整号共享对话");
+    expect(outA.receipts?.[0]?.chatId).toBe("-100111");
+    expect(outA.receipts?.[0]?.replyToMessageId).toBe("101");
+
+    // 2. Message from Channel B -> REUSES the SAME shared session & replies strictly back to Channel B
+    const resB = await client.post("/api/world/runtime/ingest", {
+      platform: "telegram",
+      botId: "880011",
+      waitForReplyMs: 3_000,
+      frame: {
+        message: {
+          message_id: 202,
+          chat: { id: -100222, type: "supergroup", title: "渠道 B 群" },
+          from: { id: 5002, is_bot: false, first_name: "Bob" },
+          text: "@shared_bot 渠道B的问题",
+          entities: [{ type: "mention", offset: 0, length: 11 }],
+        },
+      },
+    });
+    const outB = (await resB.json()) as {
+      outcome: string;
+      sessionId: string;
+      scopeKey: string;
+      receipts?: WorldOutboxReceipt[];
+    };
+    expect(outB.outcome).toBe("dispatched");
+    expect(outB.scopeKey).toBe("telegram/880011/group/-100222");
+    expect(outB.sessionId).toBe(sharedSessionId);
+    expect(sessions.size).toBe(sessionsBefore + 1);
+    expect(outB.receipts?.[0]?.chatId).toBe("-100222");
+    expect(outB.receipts?.[0]?.replyToMessageId).toBe("202");
+
+    // Verify both task inputs carried their exact distinct origin scope
+    expect(taskCalls).toHaveLength(2);
+    const envA = JSON.parse((taskCalls[0]!.input[0]!.payload as { text: string }).text) as {
+      origin: { scope: string; eventId: string };
+    };
+    const envB = JSON.parse((taskCalls[1]!.input[0]!.payload as { text: string }).text) as {
+      origin: { scope: string; eventId: string };
+    };
+    expect(envA.origin.scope).toBe("telegram/880011/group/-100111");
+    expect(envA.origin.eventId).toBe("101");
+    expect(envB.origin.scope).toBe("telegram/880011/group/-100222");
+    expect(envB.origin.eventId).toBe("202");
+
+    // Verify GET /overview exposes sessionGranularity & accountSessionId
+    const ovRes = await client.get("/api/world/overview");
+    const ov = (await ovRes.json()) as WorldOverviewResponse;
+    const bot = ov.bots.find((b) => b.platform === "telegram" && b.botId === "880011");
+    expect(bot?.sessionGranularity).toBe("per_account");
+    expect(bot?.accountSessionId).toBe(sharedSessionId);
+    expect(controller.getOutbox({ scopeKey: "telegram/880011/group/-100111" })).toHaveLength(1);
+    expect(controller.getOutbox({ scopeKey: "telegram/880011/group/-100222" })).toHaveLength(1);
+  });
+
+  it("supports Round 13 unbound direct send (with image/file attachments) & unbound platform actions for online accounts", async () => {
+    const gateways = new MockPlatformGateways();
+    await gateways.start();
+    closers.push(() => gateways.stop());
+
+    const { client, controller } = await createLiveHarness();
+    const tgBotId = "90001";
+
+    await client.post("/api/world/accounts", {
+      name: "tg-unbound-live",
+      platform: "telegram",
+      botId: tgBotId,
+      botLabel: "直发测试机器人",
+      agentId: "default_agent",
+      autoSession: false,
+      enabled: true,
+      credentials: { botToken: DEFAULT_MOCK_CREDENTIALS.telegram.botToken },
+      config: {
+        liveTransport: true,
+        apiBaseUrl: gateways.apiBaseUrl("telegram"),
+        pollIntervalMs: 50,
+      },
+    });
+    await waitForCondition(() => controller.getTransportStatus("telegram", tgBotId).state === "connected");
+
+    // Create temporary image & text files for attachment send
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "world-r13-send-"));
+    closers.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const imgPath = path.join(tmpDir, "preview.png");
+    const docPath = path.join(tmpDir, "report.txt");
+    fs.writeFileSync(imgPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    fs.writeFileSync(docPath, "Round 13 report body", "utf8");
+
+    const unboundScope = `telegram/${tgBotId}/group/-100777888`;
+
+    // 1. Unbound sendProactiveMessage with image + file (and ZERO Session binding!)
+    const sendRes = await client.post("/api/world/runtime/send", {
+      scopeKey: unboundScope,
+      text: "无绑定直发测试",
+      attachments: [
+        { kind: "image", filePath: imgPath },
+        { kind: "file", filePath: docPath },
+      ],
+    });
+    expect(sendRes.status).toBe(200);
+    const sendBody = (await sendRes.json()) as {
+      ok: boolean;
+      receipt?: WorldOutboxReceipt;
+      delivery?: { state: string };
+    };
+    expect(sendBody.ok).toBe(true);
+    expect(sendBody.delivery?.state).toBe("delivered");
+    expect(sendBody.receipt?.transportDelivered).toBe(true);
+    expect(sendBody.receipt?.attachments).toHaveLength(2);
+    expect(gateways.uploadedMedia.some((u) => u.platform === "telegram" && u.fileName === "preview.png")).toBe(true);
+    expect(gateways.uploadedMedia.some((u) => u.platform === "telegram" && u.fileName === "report.txt")).toBe(true);
+
+    // 2. Unbound callScopeAction (`telegram.chat.info` + `telegram.topic.create`) succeeds via active transport!
+    const infoRes = await controller.callScopeAction({
+      scopeKey: unboundScope,
+      action: "telegram.chat.info",
+    });
+    expect(infoRes.ok).toBe(true);
+    expect(infoRes.viaTransport).toBe(true);
+
+    const topicRes = await controller.callScopeAction({
+      scopeKey: unboundScope,
+      action: "telegram.topic.create",
+      args: { name: "无绑定新建话题" },
+    });
+    expect(topicRes.ok).toBe(true);
+    expect(topicRes.viaTransport).toBe(true);
+  });
+
+  it("attaches real multimodal image_url & readable document preview in startTask input records", async () => {
+    const { client, controller, taskCalls } = await createLiveHarness();
+    const scopeKey = "telegram/771234/group/-100555666";
+
+    await client.post("/api/world/bindings", {
+      name: "tg-vision-bind",
+      scopeKey,
+      sessionId: "sess-main",
+      botId: "771234",
+      platform: "telegram",
+      chatKind: "group",
+      chatLabel: "多模态测试群",
+      on: "all",
+      back: "reply",
+    });
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "world-r13-vision-"));
+    closers.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+    const imgPath = path.join(tmpDir, "chart.png");
+    const txtPath = path.join(tmpDir, "notes.md");
+    fs.writeFileSync(imgPath, pngBytes);
+    fs.writeFileSync(txtPath, "# 发布清单\n- 检查数据库迁移\n", "utf8");
+
+    const res = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "771234",
+      scopeKey,
+      waitForReplyMs: 3_000,
+      frame: {
+        message: {
+          message_id: 901,
+          chat: { id: -100555666, type: "supergroup", title: "多模态测试群" },
+          from: { id: 3001, is_bot: false, first_name: "VisionUser" },
+          caption: "帮我看下这张图和文档",
+          photo: [{ file_id: "photo_1" }],
+          document: { file_id: "doc_1", file_name: "notes.md" },
+        },
+      },
+      stagedAttachments: [
+        {
+          kind: "image",
+          label: "chart.png",
+          fileName: "chart.png",
+          mimeType: "image/png",
+          sizeBytes: pngBytes.length,
+          localPath: imgPath,
+        },
+        {
+          kind: "file",
+          label: "notes.md",
+          fileName: "notes.md",
+          mimeType: "text/markdown",
+          sizeBytes: 32,
+          localPath: txtPath,
+        },
+      ],
+    });
+
+    expect(res.outcome).toBe("dispatched");
+    expect(taskCalls).toHaveLength(1);
+    const inputRecords = taskCalls[0]!.input;
+    // Record 0: valid canonical JSON envelope with readable UTF-8 preview of notes.md
+    const envelopePayload = inputRecords[0]!.payload as { type: string; role: string; text: string };
+    expect(envelopePayload.type).toBe("text");
+    const parsedEnv = JSON.parse(envelopePayload.text) as {
+      world: number;
+      text: string;
+      attachments: Array<{ kind: string; content: string; name?: string }>;
+    };
+    expect(parsedEnv.world).toBe(1);
+    expect(parsedEnv.text).toBe("帮我看下这张图和文档");
+    const fileEnv = parsedEnv.attachments.find((a) => a.kind === "file");
+    expect(fileEnv?.content).toContain("检查数据库迁移");
+
+    // Record 1: real multimodal image_url record with base64 data URL!
+    const imageRec = inputRecords.find(
+      (r) => (r.payload as { type?: string }).type === "image_url",
+    );
+    expect(imageRec).toBeDefined();
+    const imgUrl = (imageRec!.payload as { image_url: string }).image_url;
+    expect(imgUrl).toBe(`data:image/png;base64,${pngBytes.toString("base64")}`);
+
+    // Trailing record: canonical `[attached file: ...]` line for file tools
+    const fileLineRec = inputRecords.find(
+      (r) =>
+        (r.payload as { type?: string; text?: string }).type === "text" &&
+        typeof (r.payload as { text?: string }).text === "string" &&
+        (r.payload as { text: string }).text.includes("[attached file:"),
+    );
+    expect(fileLineRec).toBeDefined();
+  });
+
+  it("dispatches native Telegram approval button cards, enforces trusted-controller click auth, resolves idempotently, and edits card in-place", async () => {
+    const gateways = new MockPlatformGateways();
+    await gateways.start();
+    closers.push(() => gateways.stop());
+
+    const { client, controller, worldState, seedSession } = await createLiveHarness();
+    seedSession("sess-tg-grp");
+    const tgBotId = "90001";
+    const ownerId = "55667788";
+    const intruderId = "99990000";
+
+    await client.post("/api/world/accounts", {
+      name: "tg-appr-card",
+      platform: "telegram",
+      botId: tgBotId,
+      botLabel: "审批卡片机器人",
+      agentId: "default_agent",
+      enabled: true,
+      credentials: { botToken: DEFAULT_MOCK_CREDENTIALS.telegram.botToken },
+      config: {
+        liveTransport: true,
+        apiBaseUrl: gateways.apiBaseUrl("telegram"),
+        pollIntervalMs: 50,
+      },
+    });
+    await waitForCondition(() => controller.getTransportStatus("telegram", tgBotId).state === "connected");
+
+    // Grant owner as trusted controller with a Telegram private DM scope
+    const ownerDmScope = `telegram/${tgBotId}/private/${ownerId}`;
+    await client.post("/api/world/accounts/tg-appr-card/controllers", {
+      senderId: ownerId,
+      label: "Owner",
+      sourceScopeKey: ownerDmScope,
+      sourceChatLabel: "主人私聊",
+    });
+
+    const grpScope = `telegram/${tgBotId}/group/-100888999`;
+    await client.post("/api/world/bindings", {
+      name: "tg-card-grp",
+      scopeKey: grpScope,
+      sessionId: "sess-tg-grp",
+      botId: tgBotId,
+      platform: "telegram",
+      chatKind: "group",
+      chatLabel: "核心研发群",
+      on: "mention",
+      back: "reply",
+    });
+
+    // 1. Create approval & explicitly dispatch native card via POST /api/world/approvals/:id/card
+    const { approval } = controller.requestGroupReopenApproval(grpScope, {
+      reason: "切换新任务上下文",
+      requestedBy: "member_a",
+    });
+    const cardRes = await client.post(`/api/world/approvals/${approval.id}/card`, {
+      targetScopeKey: ownerDmScope,
+    });
+    expect(cardRes.status).toBe(200);
+    const cardBody = (await cardRes.json()) as {
+      ok: boolean;
+      dispatched: boolean;
+      messageId?: string;
+    };
+    expect(cardBody.ok).toBe(true);
+    expect(cardBody.dispatched).toBe(true);
+    expect(cardBody.messageId).toBeTruthy();
+
+    // Verify Telegram sendMessage payload included real inline_keyboard buttons with world_appr: callback_data
+    const sentWithButtons = gateways.outboundSends.find((s) => {
+      const rm = (s.body as Record<string, unknown> | undefined)?.reply_markup as
+        | { inline_keyboard?: Array<Array<{ text: string; callback_data: string }>> }
+        | undefined;
+      return Boolean(rm?.inline_keyboard?.length);
+    });
+    expect(sentWithButtons).toBeDefined();
+    const keyboard = (
+      (sentWithButtons!.body as Record<string, unknown>).reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+      }
+    ).inline_keyboard;
+    expect(keyboard[0]![0]!.callback_data).toBe(`world_appr:approve:${approval.id}:v1`);
+    expect(keyboard[0]![1]!.callback_data).toBe(`world_appr:reject:${approval.id}:v1`);
+    expect(keyboard[0]![0]!.callback_data.length).toBeLessThanOrEqual(64);
+
+    // 2. Untrusted user clicking Telegram button -> DENIED, approval stays pending!
+    const deniedClick = await controller.ingestFrame({
+      platform: "telegram",
+      botId: tgBotId,
+      frame: {
+        callback_query: {
+          id: "cb_intruder_1",
+          from: { id: Number(intruderId), first_name: "Stranger" },
+          message: {
+            message_id: Number(cardBody.messageId),
+            chat: { id: Number(ownerId), type: "private" },
+          },
+          data: `world_appr:approve:${approval.id}:v1`,
+        },
+      },
+    });
+    expect(deniedClick.outcome).toBe("denied");
+    expect(deniedClick.reason).toContain("权限不足");
+    expect(worldState.findApproval(approval.id)?.status).toBe("pending");
+
+    // 3. Trusted controller clicking Approve -> RESOLVED + idempotent replay + in-place editMessageText!
+    const okClick = await controller.ingestFrame({
+      platform: "telegram",
+      botId: tgBotId,
+      frame: {
+        callback_query: {
+          id: "cb_owner_1",
+          from: { id: Number(ownerId), first_name: "Owner" },
+          message: {
+            message_id: Number(cardBody.messageId),
+            chat: { id: Number(ownerId), type: "private" },
+          },
+          data: `world_appr:approve:${approval.id}:v1`,
+        },
+      },
+    });
+    expect(okClick.outcome).toBe("approval_resolved");
+    expect(okClick.approval?.status).toBe("approved");
+    expect(okClick.effect?.applied).toBe(true);
+    const rotatedSession = okClick.effect?.newSessionId;
+    expect(rotatedSession).toBeTruthy();
+
+    // Idempotent replay with same callback_query id -> duplicate, zero second side effect
+    const replayClick = await controller.ingestFrame({
+      platform: "telegram",
+      botId: tgBotId,
+      frame: {
+        callback_query: {
+          id: "cb_owner_1",
+          from: { id: Number(ownerId), first_name: "Owner" },
+          message: {
+            message_id: Number(cardBody.messageId),
+            chat: { id: Number(ownerId), type: "private" },
+          },
+          data: `world_appr:approve:${approval.id}:v1`,
+        },
+      },
+    });
+    expect(replayClick.outcome).toBe("duplicate");
+    expect(replayClick.duplicate).toBe(true);
+
+    // Verify original card was edited in-place with ✅ 已批准 and empty inline_keyboard
+    const editAction = gateways.actions.find(
+      (a) =>
+        a.platform === "telegram" &&
+        a.action === "telegram.message.edit" &&
+        String((a.body as Record<string, unknown> | undefined)?.message_id) === String(cardBody.messageId),
+    );
+    expect(editAction).toBeDefined();
+    const editBody = editAction!.body as {
+      text?: string;
+      reply_markup?: { inline_keyboard?: unknown[] };
+    };
+    expect(editBody.text).toContain("✅ 已批准");
+    expect(editBody.reply_markup?.inline_keyboard).toEqual([]);
+  });
+
+  it("normalizes GitHub Issue/PR comment frames and resolves repo/issue & repo/pr scope keys", async () => {
+    const { client, taskCalls } = await createLiveHarness();
+    const prScope = "github/123456/repo/octocat/penguin/pr/42";
+
+    await client.post("/api/world/bindings", {
+      name: "gh-pr-42",
+      scopeKey: prScope,
+      sessionId: "sess-main",
+      botId: "123456",
+      platform: "github",
+      chatKind: "group",
+      chatLabel: "octocat/penguin",
+      topicLabel: "#42 Fix auth flow",
+      on: "mention",
+      back: "reply",
+    });
+
+    const ingestRes = await client.post("/api/world/runtime/ingest", {
+      platform: "github",
+      botId: "123456",
+      waitForReplyMs: 3_000,
+      frame: {
+        owner: "octocat",
+        repo: "penguin",
+        number: 42,
+        isPullRequest: true,
+        issueTitle: "Fix auth flow",
+        commentId: 900123,
+        authorLogin: "octo-dev",
+        authorId: 778899,
+        body: "@penguin-bot 请帮我审查这个 PR 的安全边界",
+        mentioned: true,
+        url: "https://github.com/octocat/penguin/pull/42#issuecomment-900123",
+      },
+    });
+    expect(ingestRes.status).toBe(200);
+    const out = (await ingestRes.json()) as {
+      outcome: string;
+      scopeKey: string;
+      eventId: string;
+    };
+    expect(out.outcome).toBe("dispatched");
+    expect(out.scopeKey).toBe(prScope);
+    expect(out.eventId).toBe("900123");
+    expect(taskCalls).toHaveLength(1);
+    const env = JSON.parse((taskCalls[0]!.input[0]!.payload as { text: string }).text) as {
+      origin: { platform: string; scope: string; chatLabel: string; topicLabel?: string };
+      senderLabel?: string;
+    };
+    expect(env.origin.platform).toBe("github");
+    expect(env.origin.scope).toBe(prScope);
+    expect(env.origin.chatLabel).toBe("octocat/penguin");
+    expect(env.origin.topicLabel).toBe("#42 Fix auth flow");
+    expect(env.senderLabel).toBe("octo-dev");
+  });
 });

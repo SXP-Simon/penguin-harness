@@ -916,6 +916,26 @@ export class DiscordWorldTransport implements WorldPlatformTransport {
       for (let chunkIdx = 0; chunkIdx < chunks.length; chunkIdx++) {
         const chunkText = chunks[chunkIdx]!;
         const isFirst = chunkIdx === 0;
+        const isLast = chunkIdx === chunks.length - 1;
+        const components =
+          isLast && req.buttons && req.buttons.length > 0
+            ? req.buttons.slice(0, 5).map((row) => ({
+                type: 1,
+                components: row.slice(0, 5).map((btn) => ({
+                  type: 2,
+                  style:
+                    btn.style === "success"
+                      ? 3
+                      : btn.style === "danger"
+                        ? 4
+                        : btn.style === "secondary"
+                          ? 2
+                          : 1,
+                  label: btn.label.slice(0, 80),
+                  custom_id: btn.callbackData.slice(0, 100),
+                })),
+              }))
+            : undefined;
         const payloadObj: Record<string, unknown> = {
           ...(chunkText.trim() !== "" ? { content: chunkText } : {}),
           ...(isFirst && req.mode === "reply" && req.replyToMessageId
@@ -926,6 +946,7 @@ export class DiscordWorldTransport implements WorldPlatformTransport {
                 },
               }
             : {}),
+          ...(components ? { components } : {}),
         };
 
         let res: Response;
@@ -1278,12 +1299,20 @@ export class DiscordWorldTransport implements WorldPlatformTransport {
           };
         }
         const clipped = content.slice(0, DISCORD_MAX_MESSAGE_CHARS);
+        const editPayload: Record<string, unknown> = {
+          content: clipped,
+          ...(req.args?.clearButtons === true
+            ? { components: [] }
+            : Array.isArray(req.args?.components)
+              ? { components: req.args.components }
+              : {}),
+        };
         const res = await fetch(
           `${this.apiBaseUrl}/channels/${encodeURIComponent(targetChannel)}/messages/${encodeURIComponent(messageId)}`,
           {
             method: "PATCH",
             headers: this.authHeaders({ "content-type": "application/json" }),
-            body: JSON.stringify({ content: clipped }),
+            body: JSON.stringify(editPayload),
             signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
           },
         );

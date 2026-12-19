@@ -12,6 +12,7 @@
  * - `GET /api/world/approvals`, `POST /api/world/approvals`, `POST /api/world/approvals/:id/resolve`
  */
 import { randomUUID } from "node:crypto";
+import fs from "node:fs";
 import { Hono, type Context } from "hono";
 import type { AppEnv } from "@prismshadow/penguin-library-http";
 import { HttpError } from "@prismshadow/penguin-library-http";
@@ -24,7 +25,11 @@ import {
 } from "@prismshadow/penguin-library-http/validate";
 import type { MessagingBridge } from "./bridge.js";
 import type { MessagingBindings, MessagingHistory, WorldState } from "./messaging.js";
-import { WorldControllerError, type WorldLiveController } from "./world-live-controller.js";
+import {
+  WorldControllerError,
+  type WorldLiveController,
+  type WorldProactiveSendAttachment,
+} from "./world-live-controller.js";
 import {
   buildScopeCapabilityMatrix,
   checkBindingCompatibility,
@@ -38,6 +43,7 @@ import {
 import {
   normalizeWorldControllers,
   normalizeWorldMemberToolPolicy,
+  normalizeWorldSessionGranularity,
   type WorldAccountTestRequest,
   type WorldApprovalKind,
   type WorldApprovalStatus,
@@ -58,6 +64,7 @@ import {
   type WorldPlatform,
   type WorldRuntimeStatus,
   type WorldScopeNode,
+  type WorldSessionGranularity,
 } from "./world-vocabulary.js";
 
 export interface WorldRouteDeps {
@@ -73,27 +80,80 @@ interface RouteFallbackState {
   diagnostics: Map<string, WorldDiagnosticResult>;
 }
 
+function parseReposList(raw: unknown): string[] | undefined {
+  if (Array.isArray(raw)) {
+    const out = raw
+      .filter((item): item is string => typeof item === "string")
+      .map((s) => s.trim())
+      .filter((s) => s !== "");
+    return out.length > 0 ? [...new Set(out)] : undefined;
+  }
+  if (typeof raw === "string" && raw.trim() !== "") {
+    const out = raw
+      .split(/[\r\n,]+/)
+      .map((s) => s.trim())
+      .filter((s) => s !== "");
+    return out.length > 0 ? [...new Set(out)] : undefined;
+  }
+  return undefined;
+}
+
 function parseCredentialsInput(raw: unknown): WorldAccountTestRequest["credentials"] | undefined {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const obj = raw as Record<string, unknown>;
-  const pick = (key: string) =>
-    typeof obj[key] === "string" && obj[key].trim() !== "" ? obj[key].trim() : undefined;
+  const pick = (key: string) => {
+    const val = obj[key];
+    if (typeof val === "string" && val.trim() !== "") return val.trim();
+    if (typeof val === "number" && Number.isFinite(val)) return String(val);
+    return undefined;
+  };
   const appId = pick("appId");
   const appSecret = pick("appSecret");
   const token = pick("token");
   const botToken = pick("botToken");
-  if (!appId && !appSecret && !token && !botToken) return undefined;
+  const installationId = pick("installationId");
+  const privateKeyPath =
+    typeof obj.privateKeyPath === "string" && obj.privateKeyPath.trim() !== ""
+      ? obj.privateKeyPath.trim()
+      : undefined;
+  const privateKeyPem =
+    typeof obj.privateKeyPem === "string" && obj.privateKeyPem.trim() !== ""
+      ? obj.privateKeyPem.trim()
+      : undefined;
+  const repos = parseReposList(obj.repos);
+  if (
+    !appId &&
+    !appSecret &&
+    !token &&
+    !botToken &&
+    !installationId &&
+    !privateKeyPath &&
+    !privateKeyPem &&
+    !repos
+  ) {
+    return undefined;
+  }
   return {
     ...(appId ? { appId } : {}),
     ...(appSecret ? { appSecret } : {}),
     ...(token ? { token } : {}),
     ...(botToken ? { botToken } : {}),
+    ...(installationId ? { installationId } : {}),
+    ...(privateKeyPath ? { privateKeyPath } : {}),
+    ...(privateKeyPem ? { privateKeyPem } : {}),
+    ...(repos ? { repos } : {}),
   };
 }
 
 function hasSecretCredential(creds?: WorldAccountTestRequest["credentials"]): boolean {
   if (!creds) return false;
-  return Boolean(creds.appSecret || creds.token || creds.botToken);
+  return Boolean(
+    creds.appSecret ||
+      creds.token ||
+      creds.botToken ||
+      creds.privateKeyPath ||
+      creds.privateKeyPem,
+  );
 }
 
 function legacyRowHasCredentials(channel: string, config: Record<string, unknown>): boolean {
@@ -152,6 +212,7 @@ const PLATFORM_LABELS: Readonly<Record<WorldPlatform, string>> = {
   telegram: "Telegram",
   discord: "Discord",
   wechat: "微信",
+  github: "GitHub",
 };
 
 const PLATFORM_HINTS: Readonly<Record<WorldPlatform, string>> = {
@@ -160,10 +221,18 @@ const PLATFORM_HINTS: Readonly<Record<WorldPlatform, string>> = {
   telegram: "若需群内全量观察，请在 @BotFather 中关闭群组隐私模式（/setprivacy → Disable）。",
   discord: "请确保已在开发者后台开启 Message Content Intent 并授予频道读取与回复权限。",
   wechat: "微信机器人受平台主动消息窗口限制，建议通过互动触发及时回复。",
+  github: "配置 GitHub App（App ID、Installation ID、私钥与目标仓库）后，可在 Issue 与 PR 评论中实时响应并拉取上下文。",
 };
 
 function isWorldPlatform(v: unknown): v is WorldPlatform {
-  return v === "qq" || v === "feishu" || v === "telegram" || v === "discord" || v === "wechat";
+  return (
+    v === "qq" ||
+    v === "feishu" ||
+    v === "telegram" ||
+    v === "discord" ||
+    v === "wechat" ||
+    v === "github"
+  );
 }
 
 function isWorldOnMode(v: unknown): v is WorldOnMode {
@@ -326,6 +395,13 @@ function buildOverview(
             ...sp,
             isTrusted: controllers.some((c) => c.senderId === sp.senderId),
           }));
+    const sessionGranularity =
+      acc.sessionGranularity ?? normalizeWorldSessionGranularity(acc.config.sessionGranularity);
+    const accountSessionId =
+      acc.accountSessionId ??
+      (typeof acc.config.accountSessionId === "string" && acc.config.accountSessionId.trim() !== ""
+        ? acc.config.accountSessionId.trim()
+        : undefined);
     botMap.set(key, {
       botId: acc.botId,
       accountName: acc.name,
@@ -335,9 +411,13 @@ function buildOverview(
       state: acc.enabled ? "connected" : "disconnected",
       statusLabel: acc.enabled ? "已就绪" : "已停用",
       hint: acc.autoSession
-        ? `已开启自动按群建会话（目标助手：${acc.agentId}）。${PLATFORM_HINTS[acc.platform]}`
+        ? sessionGranularity === "per_account"
+          ? `已开启整号共享单一对话（目标助手：${acc.agentId}，回复严格回原渠道）。${PLATFORM_HINTS[acc.platform]}`
+          : `已开启自动按群建会话（目标助手：${acc.agentId}）。${PLATFORM_HINTS[acc.platform]}`
         : PLATFORM_HINTS[acc.platform],
       autoSession: acc.autoSession,
+      sessionGranularity,
+      ...(accountSessionId ? { accountSessionId } : {}),
       agentId: acc.agentId,
       scopeCount: 0,
       controllers,
@@ -505,9 +585,23 @@ function buildOverview(
     const rawPlatform = parts[0];
     const platform: WorldPlatform = isWorldPlatform(rawPlatform) ? rawPlatform : "qq";
     const botId = parts[1] || "default";
+    const isGithubRepoScope =
+      platform === "github" &&
+      (parts[2] === "repo" || parts[2] === "group") &&
+      Boolean(parts[3]) &&
+      Boolean(parts[4]);
     const chatKind: WorldChatKind = parts[2] === "private" || parts[2] === "dm" ? "private" : "group";
-    const chatLabel = parts[3] || (chatKind === "private" ? "私聊" : "群聊");
-    const topicLabel = parts[4] === "topic" && parts[5] ? parts[5] : undefined;
+    const chatLabel = isGithubRepoScope
+      ? `${parts[3]}/${parts[4]}`
+      : parts[3] || (chatKind === "private" ? "私聊" : "群聊");
+    const topicLabel = isGithubRepoScope
+      ? (parts[5] === "issue" || parts[5] === "pr" || parts[5] === "thread" || parts[5] === "topic") &&
+        parts[6]
+        ? `#${parts[6]}`
+        : undefined
+      : (parts[4] === "topic" || parts[4] === "thread") && parts[5]
+        ? parts[5]
+        : undefined;
     const count = deps.messagingHistory.countScope(scopeKey);
     const bKey = botKey(platform, botId);
     if (!botMap.has(bKey)) {
@@ -711,7 +805,7 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
     const body = await readJson(c);
     const rawPlatform = (body as { platform?: unknown }).platform;
     if (!isWorldPlatform(rawPlatform)) {
-      throw badRequest("platform 必须为 qq、feishu、telegram、discord 或 wechat 之一。");
+      throw badRequest("platform 必须为 qq、feishu、telegram、discord、wechat 或 github 之一。");
     }
     const rawFrame = (body as { frame?: unknown }).frame;
     if (rawFrame === null || typeof rawFrame !== "object" || Array.isArray(rawFrame)) {
@@ -761,7 +855,7 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
     }
     const rawPlatform = (body as { platform?: unknown }).platform;
     if (rawPlatform !== undefined && rawPlatform !== "board" && !isWorldPlatform(rawPlatform)) {
-      throw badRequest("platform 必须为 qq、feishu、telegram、discord、wechat 或 board 之一。");
+      throw badRequest("platform 必须为 qq、feishu、telegram、discord、wechat、github 或 board 之一。");
     }
     const rawEventType = (body as { eventType?: unknown }).eventType;
     if (
@@ -863,7 +957,7 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
     const scopeKey = c.req.query("scopeKey")?.trim();
     const rawPlatform = c.req.query("platform")?.trim();
     if (rawPlatform !== undefined && rawPlatform !== "" && !isWorldPlatform(rawPlatform)) {
-      throw badRequest("platform 必须为 qq、feishu、telegram、discord 或 wechat 之一。");
+      throw badRequest("platform 必须为 qq、feishu、telegram、discord、wechat 或 github 之一。");
     }
     const sessionId = c.req.query("sessionId")?.trim();
     const limitRaw = c.req.query("limit");
@@ -926,20 +1020,74 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
     }
     const body = await readJson(c);
     const scopeKey = requireString(body, "scopeKey", { minLen: 1, maxLen: 200 }).trim();
-    const text = requireString(body, "text", { minLen: 1, maxLen: 16_000 });
+    const rawText = optionalString(body, "text", { maxLen: 16_000 }) ?? "";
     const sessionId = optionalString(body, "sessionId", { maxLen: 200 })?.trim();
     const markdown = optionalBoolean(body, "markdown");
+    const allowUnbound = optionalBoolean(body, "allowUnbound");
     const simulateTargetDriftRaw = optionalString(body, "simulateTargetDrift", { maxLen: 32 });
     const simulateTargetDrift =
       simulateTargetDriftRaw === "account" || simulateTargetDriftRaw === "scope"
         ? simulateTargetDriftRaw
         : undefined;
 
+    const attachments: WorldProactiveSendAttachment[] = [];
+    const pushAttachment = (kind: "image" | "file" | "voice", rawPath: unknown, fileName?: string, mimeType?: string) => {
+      if (typeof rawPath !== "string" || rawPath.trim() === "") {
+        throw badRequest("附件路径 filePath 必须为非空字符串。");
+      }
+      const filePath = rawPath.trim();
+      if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+        throw badRequest(`本地附件不存在或不是有效文件：${filePath}`);
+      }
+      attachments.push({
+        kind,
+        filePath,
+        ...(fileName?.trim() ? { fileName: fileName.trim() } : {}),
+        ...(mimeType?.trim() ? { mimeType: mimeType.trim() } : {}),
+      });
+    };
+
+    const rawImages = (body as { images?: unknown }).images;
+    if (rawImages !== undefined) {
+      if (!Array.isArray(rawImages)) throw badRequest("images 必须为文件路径数组。");
+      for (const p of rawImages) pushAttachment("image", p);
+    }
+    const rawFiles = (body as { files?: unknown }).files;
+    if (rawFiles !== undefined) {
+      if (!Array.isArray(rawFiles)) throw badRequest("files 必须为文件路径数组。");
+      for (const p of rawFiles) pushAttachment("file", p);
+    }
+    const rawAttachments = (body as { attachments?: unknown }).attachments;
+    if (rawAttachments !== undefined) {
+      if (!Array.isArray(rawAttachments)) throw badRequest("attachments 必须为附件对象数组。");
+      for (const item of rawAttachments) {
+        if (item === null || typeof item !== "object" || Array.isArray(item)) {
+          throw badRequest("attachments 中每一项必须为对象。");
+        }
+        const rec = item as Record<string, unknown>;
+        const kindRaw = rec.kind;
+        const kind: "image" | "file" | "voice" =
+          kindRaw === "image" || kindRaw === "voice" ? kindRaw : "file";
+        pushAttachment(
+          kind,
+          rec.filePath,
+          typeof rec.fileName === "string" ? rec.fileName : undefined,
+          typeof rec.mimeType === "string" ? rec.mimeType : undefined,
+        );
+      }
+    }
+
+    if (rawText.trim() === "" && attachments.length === 0) {
+      throw badRequest("text 与附件（images/files/attachments）不能同时为空。");
+    }
+
     const result = await deps.controller.sendProactiveMessage({
       scopeKey,
-      text,
+      text: rawText,
       ...(sessionId ? { sessionId } : {}),
       ...(markdown !== undefined ? { markdown } : {}),
+      ...(allowUnbound !== undefined ? { allowUnbound } : {}),
+      ...(attachments.length > 0 ? { attachments } : {}),
       ...(simulateTargetDrift ? { simulateTargetDrift } : {}),
     });
     return c.json(result, 200);
@@ -1124,7 +1272,7 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
     const sessionId = requireString(body, "sessionId", { minLen: 1, maxLen: 200 }).trim();
     const rawPlatform = (body as { platform?: unknown }).platform;
     if (rawPlatform !== "board" && !isWorldPlatform(rawPlatform)) {
-      throw badRequest("platform 必须为 qq、feishu、telegram、discord 或 wechat 之一。");
+      throw badRequest("platform 必须为 qq、feishu、telegram、discord、wechat 或 github 之一。");
     }
     const botId =
       optionalString(body, "botId", { maxLen: 200 })?.trim() ||
@@ -1369,18 +1517,23 @@ function deriveBotIdFromCredentials(
     const body = await readJson(c);
     const rawPlatform = (body as { platform?: unknown }).platform;
     if (!isWorldPlatform(rawPlatform)) {
-      throw badRequest("platform 必须为 qq、feishu、telegram、discord 或 wechat 之一。");
+      throw badRequest("platform 必须为 qq、feishu、telegram、discord、wechat 或 github 之一。");
     }
     const credentials = parseCredentialsInput((body as { credentials?: unknown }).credentials);
     const rawBotId = optionalString(body, "botId", { maxLen: 200 })?.trim() ?? "";
-    const derivedBotId = rawBotId || deriveBotIdFromCredentials(rawPlatform, credentials) || "";
+    const topAppId = optionalString(body, "appId", { maxLen: 200 })?.trim();
+    const derivedBotId =
+      rawBotId ||
+      deriveBotIdFromCredentials(rawPlatform, credentials) ||
+      (rawPlatform === "github" ? topAppId : undefined) ||
+      "";
     const botId =
       derivedBotId ||
       (rawPlatform === "discord" && Boolean(credentials?.botToken || credentials?.token)
         ? "discord-pending"
         : "");
     if (!botId) {
-      throw badRequest("缺少 botId（或可自动识别身份的机器人 Token）。");
+      throw badRequest("缺少 botId（或可自动识别身份的机器人 Token / GitHub App ID）。");
     }
     const botLabel = optionalString(body, "botLabel", { maxLen: 120 })?.trim();
     const agentId = optionalString(body, "agentId", { maxLen: 200 })?.trim();
@@ -1439,13 +1592,24 @@ function deriveBotIdFromCredentials(
     const body = await readJson(c);
     const rawPlatform = (body as { platform?: unknown }).platform;
     if (!isWorldPlatform(rawPlatform)) {
-      throw badRequest("platform 必须为 qq、feishu、telegram、discord 或 wechat 之一。");
+      throw badRequest("platform 必须为 qq、feishu、telegram、discord、wechat 或 github 之一。");
     }
     const credentials = parseCredentialsInput((body as { credentials?: unknown }).credentials);
     const rawBotId = optionalString(body, "botId", { maxLen: 200 })?.trim() ?? "";
-    const botId = rawBotId || deriveBotIdFromCredentials(rawPlatform, credentials) || "";
+    const rawConfig = (body as { config?: unknown }).config;
+    const config =
+      rawConfig !== null && typeof rawConfig === "object" && !Array.isArray(rawConfig)
+        ? (rawConfig as Record<string, unknown>)
+        : {};
+    const cfgAppId = typeof config.appId === "string" && config.appId.trim() !== "" ? config.appId.trim() : undefined;
+    const topAppId = optionalString(body, "appId", { maxLen: 200 })?.trim();
+    const botId =
+      rawBotId ||
+      deriveBotIdFromCredentials(rawPlatform, credentials) ||
+      (rawPlatform === "github" ? (topAppId ?? cfgAppId) : undefined) ||
+      "";
     if (!botId) {
-      throw badRequest("缺少 botId（对于 Discord/Telegram，也可通过有效的 Bot Token 自动识别）。");
+      throw badRequest("缺少 botId（对于 Discord/Telegram/GitHub，也可通过 Token 或 App ID 自动识别）。");
     }
     const agentId = requireString(body, "agentId", { minLen: 1, maxLen: 200 }).trim();
     const botLabel =
@@ -1462,6 +1626,14 @@ function deriveBotIdFromCredentials(
     if (defaultBackRaw !== undefined && !isWorldBackMode(defaultBackRaw)) {
       throw badRequest("defaultBack 必须为 off、reply 或 send。");
     }
+    const rawGranularity = (body as { sessionGranularity?: unknown }).sessionGranularity;
+    if (
+      rawGranularity !== undefined &&
+      rawGranularity !== "per_channel" &&
+      rawGranularity !== "per_account"
+    ) {
+      throw badRequest('sessionGranularity 必须为 "per_channel" 或 "per_account"。');
+    }
 
     const autoSession = optionalBoolean(body, "autoSession") ?? true;
     const retainHistory = optionalBoolean(body, "retainHistory") ?? false;
@@ -1472,24 +1644,21 @@ function deriveBotIdFromCredentials(
     const topLiveTransport = optionalBoolean(body, "liveTransport");
     const topApiBaseUrl = optionalString(body, "apiBaseUrl", { maxLen: 500 })?.trim();
     const topGatewayUrl = optionalString(body, "gatewayUrl", { maxLen: 500 })?.trim();
-    const rawConfig = (body as { config?: unknown }).config;
-    const config =
-      rawConfig !== null && typeof rawConfig === "object" && !Array.isArray(rawConfig)
-        ? (rawConfig as Record<string, unknown>)
-        : {};
+    const topInstallationId = optionalString(body, "installationId", { maxLen: 100 })?.trim();
+    const topRepos = parseReposList((body as { repos?: unknown }).repos);
     const existingAccount = deps.worldState
       .listAccounts()
       .find((a) => a.name === name || (a.platform === rawPlatform && a.botId === botId));
     const existingSafeConfig: Record<string, unknown> = existingAccount
       ? Object.fromEntries(
-          Object.entries(existingAccount.config ?? {}).filter(([k]) => !/secret|token|password|key/i.test(k)),
+          Object.entries(existingAccount.config ?? {}).filter(([k]) => !/secret|token|password|key|pem/i.test(k)),
         )
       : {};
-    // Never persist raw secret fields via the World account metadata route.
-    // Non-secret transport endpoints (`liveTransport`, `apiBaseUrl`, `gatewayUrl`) are preserved safely
-    // and merged with existing config so toggling autoSession/enabled never wipes transport settings.
+    // Never persist raw secret fields (`appSecret`, `token`, `botToken`, `privateKeyPem`, `privateKeyPath`)
+    // via the World account metadata route. Non-secret metadata (`liveTransport`, `apiBaseUrl`, `gatewayUrl`,
+    // `appId`, `installationId`, `repos`, `sessionGranularity`) is preserved safely and merged with existing config.
     const incomingSafeConfig: Record<string, unknown> = Object.fromEntries(
-      Object.entries(config).filter(([k]) => !/secret|token|password|key/i.test(k)),
+      Object.entries(config).filter(([k]) => !/secret|token|password|key|pem/i.test(k)),
     );
     const safeConfig: Record<string, unknown> = {
       ...existingSafeConfig,
@@ -1498,6 +1667,16 @@ function deriveBotIdFromCredentials(
     if (topLiveTransport !== undefined) safeConfig.liveTransport = topLiveTransport;
     if (topApiBaseUrl) safeConfig.apiBaseUrl = topApiBaseUrl;
     if (topGatewayUrl) safeConfig.gatewayUrl = topGatewayUrl;
+    if (rawGranularity !== undefined) safeConfig.sessionGranularity = rawGranularity;
+    else if (typeof safeConfig.sessionGranularity === "string") {
+      safeConfig.sessionGranularity = normalizeWorldSessionGranularity(safeConfig.sessionGranularity);
+    }
+    const effectiveAppId = credentials?.appId ?? topAppId;
+    if (effectiveAppId) safeConfig.appId = effectiveAppId;
+    const effectiveInstallationId = credentials?.installationId ?? topInstallationId;
+    if (effectiveInstallationId) safeConfig.installationId = effectiveInstallationId;
+    const effectiveRepos = credentials?.repos ?? topRepos ?? parseReposList(config.repos);
+    if (effectiveRepos) safeConfig.repos = effectiveRepos;
 
     const key = `${rawPlatform}:${botId}`;
     const suppliedSecret = hasSecretCredential(credentials);
@@ -1786,6 +1965,54 @@ function deriveBotIdFromCredentials(
     return c.json({ ok: true, accountName: account.name, memberToolPolicy: policy });
   });
 
+  app.patch("/accounts/:name/granularity", async (c) => {
+    const name = safeDecodeParam(c.req.param("name")).trim();
+    const body = await readJson(c);
+    const rawGranularity = (body as { sessionGranularity?: unknown }).sessionGranularity;
+    if (rawGranularity !== "per_channel" && rawGranularity !== "per_account") {
+      throw badRequest('sessionGranularity 必须为 "per_channel" 或 "per_account"。');
+    }
+    const granularity: WorldSessionGranularity = rawGranularity;
+
+    if (deps.controller) {
+      try {
+        const res = deps.controller.setAccountSessionGranularity(name, granularity);
+        return c.json({
+          ok: true,
+          accountName: res.account.name,
+          sessionGranularity: res.sessionGranularity,
+          ...(res.accountSessionId ? { accountSessionId: res.accountSessionId } : {}),
+        });
+      } catch (err) {
+        rethrowControllerError(err);
+      }
+    }
+
+    const account = deps.worldState.findAccount(name);
+    if (!account) {
+      throw new HttpError(404, "world_account_not_found", `未找到机器人账号「${name}」。`);
+    }
+    const updated = deps.worldState.upsertAccount({
+      name: account.name,
+      platform: account.platform,
+      botId: account.botId,
+      botLabel: account.botLabel,
+      agentId: account.agentId,
+      autoSession: account.autoSession,
+      defaultOn: account.defaultOn,
+      defaultBack: account.defaultBack,
+      retainHistory: account.retainHistory,
+      enabled: account.enabled,
+      config: { ...account.config, sessionGranularity: granularity },
+    });
+    return c.json({
+      ok: true,
+      accountName: updated.name,
+      sessionGranularity: updated.sessionGranularity ?? granularity,
+      ...(updated.accountSessionId ? { accountSessionId: updated.accountSessionId } : {}),
+    });
+  });
+
   // ---- Local Visual Approvals ----
 
   app.get("/approvals", (c) => {
@@ -1835,6 +2062,23 @@ function deriveBotIdFromCredentials(
       payload,
     });
     return c.json({ approval }, 201);
+  });
+
+  app.post("/approvals/:id/card", async (c) => {
+    if (!deps.controller) {
+      throw new HttpError(503, "world_runtime_unavailable", "World 实时运行时未启动。");
+    }
+    const id = safeDecodeParam(c.req.param("id")).trim();
+    const approval = deps.worldState.findApproval(id);
+    if (!approval) {
+      throw new HttpError(404, "world_approval_not_found", "未找到对应的审批请求。");
+    }
+    const body = await readOptionalJson(c);
+    const targetScopeKey = optionalString(body, "targetScopeKey", { maxLen: 200 })?.trim();
+    const result = await deps.controller.dispatchNativeApprovalCard(approval, {
+      ...(targetScopeKey ? { targetScopeKey } : {}),
+    });
+    return c.json(result, result.ok ? 200 : 400);
   });
 
   app.post("/approvals/:id/resolve", async (c) => {
