@@ -84,6 +84,8 @@ function stubWorldServer(
     bindingsOverride?: Array<Record<string, unknown>>;
     cursorsOverride?: Array<Record<string, unknown>>;
     pendingOwnersOverride?: Array<Record<string, unknown>>;
+    filtersOverride?: Array<Record<string, unknown>>;
+    workersOverride?: Array<Record<string, unknown>>;
     historySource?: "remote" | "local_db" | "none";
     historyNotice?: string;
     historyAttachments?: Array<Record<string, unknown>>;
@@ -126,6 +128,14 @@ function stubWorldServer(
     ? [...opts.pendingOwnersOverride]
     : [];
   let lastClaimOwnerRequest: Record<string, unknown> | null = null;
+  let filters: Array<Record<string, unknown>> = opts.filtersOverride
+    ? [...opts.filtersOverride]
+    : [];
+  const workers: Array<Record<string, unknown>> = opts.workersOverride
+    ? [...opts.workersOverride]
+    : [];
+  let lastUpsertFilterRequest: Record<string, unknown> | null = null;
+  let deletedFilterNames: string[] = [];
 
   stubFetch(({ path, method, body }) => {
     if (path === "/api/projects") {
@@ -562,7 +572,30 @@ function stubWorldServer(
         ],
         ...(opts.cursorsOverride ? { cursors: opts.cursorsOverride } : {}),
         ...(pendingOwners.length > 0 ? { pendingOwners } : {}),
+        ...(filters.length > 0 ? { filters } : {}),
+        ...(workers.length > 0 ? { workers } : {}),
       });
+    }
+    if (path === "/api/world/filters" && method === "POST") {
+      const req = (body ?? {}) as Record<string, unknown>;
+      lastUpsertFilterRequest = req;
+      const rule = {
+        name: String(req.name ?? "default-debounce"),
+        scopeKey: String(req.scopeKey ?? "*"),
+        kind: req.kind === "command" ? "command" : "debounce",
+        config: (req.config as Record<string, unknown>) ?? {},
+        enabled: req.enabled !== false,
+        createdAt: "2026-12-19T17:00:00Z",
+        updatedAt: "2026-12-19T17:00:00Z",
+      };
+      filters = [...filters.filter((f) => f.name !== rule.name), rule];
+      return json({ filter: rule, filters });
+    }
+    if (path.startsWith("/api/world/filters/") && method === "DELETE") {
+      const name = decodeURIComponent(path.slice("/api/world/filters/".length));
+      deletedFilterNames = [...deletedFilterNames, name];
+      filters = filters.filter((f) => f.name !== name);
+      return json({ ok: true, name, removed: true });
     }
     if (path === "/api/world/accounts/acc-tg-42/controllers" && method === "POST") {
       const req = (body ?? {}) as {
@@ -863,6 +896,12 @@ function stubWorldServer(
     },
     get lastClaimOwnerRequest() {
       return lastClaimOwnerRequest;
+    },
+    get lastUpsertFilterRequest() {
+      return lastUpsertFilterRequest;
+    },
+    get deletedFilterNames() {
+      return deletedFilterNames;
     },
   };
 }
@@ -1974,5 +2013,129 @@ describe("World Workspace Panel inside MessagingPanel (Round 4)", () => {
     expect(document.body.textContent).toContain("仅旁听");
     expect(document.body.textContent).toContain("被 @ 才回复");
     expect(document.body.textContent).toContain("每句都回复");
+  });
+
+  it("Round 16: renders Worker status strip with navigation, Pre-Dispatch Filters quick debounce & delete, groupJoinPolicy selector, and Round 16 CLI shortcuts", async () => {
+    const server = stubWorldServer({
+      workersOverride: [
+        {
+          sessionId: "worker-sess-42",
+          scopeKey: "github/6296498/repo/SXP-Simon/world-sandbox-test/pr/44",
+          branch: "feat/fix-auth-flow",
+          status: "completed",
+          summary: "已完成 OAuth 回调修复并通过 12 项单测",
+          prUrl: "https://github.com/SXP-Simon/world-sandbox-test/pull/44",
+          startedAt: "2026-12-19T16:50:00Z",
+          updatedAt: "2026-12-19T16:55:00Z",
+        },
+        {
+          sessionId: "worker-sess-45",
+          scopeKey: "telegram/bot42/group/-10088/topic/7",
+          branch: "fix/debounce-queue",
+          status: "running",
+          summary: "正在排查连发合批队列边界条件",
+          startedAt: "2026-12-19T17:00:00Z",
+          updatedAt: "2026-12-19T17:01:00Z",
+        },
+      ],
+      filtersOverride: [
+        {
+          name: "custom-cmd-guard",
+          scopeKey: "telegram/bot42/group/-10088/topic/7",
+          kind: "command",
+          config: { command: "node ./scripts/filter.mjs" },
+          enabled: true,
+          createdAt: "2026-12-19T16:00:00Z",
+          updatedAt: "2026-12-19T16:00:00Z",
+        },
+      ],
+    });
+
+    await mount(inRoutedProject("/chat/s1", h(MessagingPanel, { sessionId: "s1", active: false })));
+    await waitFor(() => document.body.textContent?.includes("后台 Worker 运行状态") === true);
+
+    // 1. Active & completed Worker cards render status badges, worktree branch, summary, clickable prUrl, and one-click session jump
+    expect(document.body.textContent).toContain("已完成");
+    expect(document.body.textContent).toContain("运行中");
+    expect(document.body.textContent).toContain("feat/fix-auth-flow");
+    expect(document.body.textContent).toContain("fix/debounce-queue");
+    expect(document.body.textContent).toContain("已完成 OAuth 回调修复并通过 12 项单测");
+    const prLink = document.querySelector<HTMLAnchorElement>(
+      'a[href="https://github.com/SXP-Simon/world-sandbox-test/pull/44"]',
+    );
+    expect(prLink).not.toBeNull();
+    expect(prLink?.textContent).toContain("https://github.com/SXP-Simon/world-sandbox-test/pull/44");
+
+    const openWorkerButtons = [...document.querySelectorAll("button")].filter((b) =>
+      b.textContent?.includes("打开 Worker 对话 →"),
+    );
+    expect(openWorkerButtons.length).toBe(2);
+    await click(openWorkerButtons[0]!);
+    await waitFor(
+      () =>
+        document.querySelector('[data-testid="router-location"]')?.textContent ===
+        "/chat/worker-sess-42",
+    );
+
+    // 2. Persisted Filters list rendering, quick action "开启防连发合批 (4秒)", and "移除" button
+    expect(document.body.textContent).toContain("custom-cmd-guard");
+    expect(document.body.textContent).toContain("自定义脚本");
+    expect(document.body.textContent).toContain("penguin world filter set");
+
+    await click(button("开启防连发合批 (4秒)"));
+    await waitFor(() => server.lastUpsertFilterRequest !== null);
+    expect(server.lastUpsertFilterRequest).toEqual({
+      name: "default-debounce",
+      scopeKey: "telegram/bot42/group/-10088/topic/7",
+      kind: "debounce",
+      config: { windowMs: 4000 },
+    });
+    await waitFor(() => document.body.textContent?.includes("default-debounce") === true);
+    expect(document.body.textContent).toContain("debounce");
+
+    // Remove the first filter ("custom-cmd-guard") -> calls DELETE /api/world/filters/custom-cmd-guard
+    const removeButtons = [...document.querySelectorAll("button")].filter(
+      (b) => b.textContent?.trim() === "移除",
+    );
+    expect(removeButtons.length).toBeGreaterThanOrEqual(2);
+    await click(removeButtons[0]!);
+    await waitFor(() => server.deletedFilterNames.includes("custom-cmd-guard"));
+    await waitFor(() => !document.body.textContent?.includes("custom-cmd-guard"));
+
+    // 3. Round 16 CLI shortcuts inside "技术详情"
+    await click(button("技术详情"));
+    expect(document.body.textContent).toContain("auth set telegram --prompt");
+    expect(document.body.textContent).toContain("auth onetime telegram");
+    expect(document.body.textContent).toContain("filter ls");
+    expect(document.body.textContent).toContain("workers ls");
+
+    // 4. First-time groupJoinPolicy toggle in Setup Wizard (defaults to discover_only, switchable to auto_session)
+    await click(button("添加机器人"));
+    await waitFor(() => document.body.textContent?.includes("新拉进陌生群时的行为") === true);
+    expect(document.body.textContent).toContain("先静默发现再通知我（防社死推荐）");
+    expect(document.body.textContent).toContain("自动建对话并按规则回复");
+    expect(button("先静默发现再通知我（防社死推荐）").getAttribute("aria-pressed")).toBe("true");
+    expect(button("自动建对话并按规则回复").getAttribute("aria-pressed")).toBe("false");
+
+    // Switch to Telegram so manual fields are visible
+    await click(button("Telegram"));
+    const tokenInput = document.querySelector<HTMLInputElement>(
+      'input[placeholder*="7412345678:AAHxxxxxxx"]',
+    );
+    expect(tokenInput).not.toBeNull();
+    await type(tokenInput!, "7412345678:AAHtestTokenForR16");
+
+    // Toggle groupJoinPolicy to auto_session and save
+    await click(button("自动建对话并按规则回复"));
+    expect(button("自动建对话并按规则回复").getAttribute("aria-pressed")).toBe("true");
+    await click(button("保存并启用机器人"));
+    await waitFor(() => server.lastCreateAccountRequest !== null);
+    expect(server.lastCreateAccountRequest?.groupJoinPolicy).toBe("auto_session");
+
+    // 5. Account settings in "回复规则" also exposes groupJoinPolicy toggle
+    await click(button("回复规则"));
+    await waitFor(() => document.body.textContent?.includes("机器人整号规则") === true);
+    expect(document.body.textContent).toContain("新拉进陌生群时的行为");
+    expect(document.body.textContent).toContain("先静默发现再通知我（防社死推荐）");
   });
 });

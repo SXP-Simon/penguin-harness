@@ -35,6 +35,7 @@ import {
   createWorldBinding,
   deleteWorldAccount,
   deleteWorldBinding,
+  deleteWorldInboundFilter,
   friendlyWorldError,
   getTransportBadgeMeta,
   getWorldOverview,
@@ -42,11 +43,13 @@ import {
   requestCrossGroupShare,
   resolveWorldApproval,
   splitScopeIndependent,
+  upsertWorldInboundFilter,
   WORLD_PLATFORM_META,
   type ClaimWorldFirstOwnerResponse,
   type CreateWorldAccountPayload,
   type CreateWorldBindingPayload,
   type PatchWorldBindingPayload,
+  type UpsertWorldInboundFilterInput,
 } from "./world-api";
 import {
   WorldApprovalModal,
@@ -303,6 +306,36 @@ export function WorldWorkspacePanel({
       await refresh();
     } catch (err) {
       toastError(friendlyWorldError(err, "移除机器人失败，请稍后重试。"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUpsertInboundFilter = async (input: UpsertWorldInboundFilterInput) => {
+    setBusy(true);
+    try {
+      await upsertWorldInboundFilter(input);
+      toastSuccess(
+        input.kind === "debounce"
+          ? "已开启防连发合批规则"
+          : `已保存入站过滤规则「${input.name}」`,
+      );
+      await refresh();
+    } catch (err) {
+      toastError(friendlyWorldError(err, "保存入站过滤规则失败，请稍后重试。"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteInboundFilter = async (name: string) => {
+    setBusy(true);
+    try {
+      await deleteWorldInboundFilter(name);
+      toastSuccess(`已移除过滤规则「${name}」`);
+      await refresh();
+    } catch (err) {
+      toastError(friendlyWorldError(err, "移除入站过滤规则失败，请稍后重试。"));
     } finally {
       setBusy(false);
     }
@@ -598,7 +631,19 @@ export function WorldWorkspacePanel({
             ];
   const cliCommands = [
     { id: "auth-status", label: "查看全部机器人接入与主人授权状态", cmd: `${cliPrefix} auth status` },
+    {
+      id: "auth-set-prompt",
+      label: "终端安全无回显录入 Telegram 凭据",
+      cmd: `${cliPrefix} auth set telegram --prompt`,
+    },
+    {
+      id: "auth-onetime",
+      label: "生成一次性本机凭据提交链接",
+      cmd: `${cliPrefix} auth onetime telegram`,
+    },
     { id: "ls", label: "查看所有群与机器人", cmd: `${cliPrefix} ls` },
+    { id: "filter-ls", label: "查看入站前过滤与防连发合批规则", cmd: `${cliPrefix} filter ls` },
+    { id: "workers-ls", label: "查看活跃与最近完成的 Worker 运行状态", cmd: `${cliPrefix} workers ls` },
     { id: "cursor-ls", label: "查看各群持久化已读游标", cmd: `${cliPrefix} cursor ls` },
     {
       id: "history",
@@ -910,6 +955,8 @@ export function WorldWorkspacePanel({
                 handleRequestCrossGroupShare(scope.scopeKey, targetScopeKey)
               }
               onClaimFirstOwner={handleClaimFirstOwner}
+              onUpsertFilter={handleUpsertInboundFilter}
+              onDeleteFilter={handleDeleteInboundFilter}
               onSelectScopeKey={setSelectedScopeKey}
               onOpenSession={openSession}
               onRefresh={refresh}

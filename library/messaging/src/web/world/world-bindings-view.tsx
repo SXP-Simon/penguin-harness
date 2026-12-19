@@ -22,6 +22,7 @@ import type {
   WorldBindingRecord,
   WorldChatKind,
   WorldEmitMode,
+  WorldGroupJoinPolicy,
   WorldOverviewResponse,
   WorldPlatform,
   WorldScopeIsolationInfo,
@@ -238,6 +239,8 @@ export function WorldBindingsView({
   const [accBotLabel, setAccBotLabel] = useState("");
   const [accAgentId, setAccAgentId] = useState(defaultAgentId || agents[0]?.agentId || "default_agent");
   const [accAutoSession, setAccAutoSession] = useState(true);
+  const [accGroupJoinPolicy, setAccGroupJoinPolicy] =
+    useState<WorldGroupJoinPolicy>("discover_only");
   const [accGranularity, setAccGranularity] = useState<WorldSessionGranularity>("per_channel");
 
   const handleAddBinding = async () => {
@@ -311,11 +314,12 @@ export function WorldBindingsView({
       agentId,
       autoSession: accAutoSession,
       sessionGranularity: accGranularity,
+      groupJoinPolicy: accGroupJoinPolicy,
       defaultOn: "mention",
       defaultBack: accPlatform === "qq" ? "reply" : "send",
       retainHistory: false,
       enabled: true,
-      config: { sessionGranularity: accGranularity },
+      config: { sessionGranularity: accGranularity, groupJoinPolicy: accGroupJoinPolicy },
     });
     setAccBotId("");
     setAccBotLabel("");
@@ -892,6 +896,18 @@ export function WorldBindingsView({
                 />
               </div>
             </div>
+            <div className="space-y-1">
+              <FieldLabel>新拉进陌生群时的行为</FieldLabel>
+              <Segmented<WorldGroupJoinPolicy>
+                cols={2}
+                value={accGroupJoinPolicy}
+                onChange={setAccGroupJoinPolicy}
+                options={[
+                  { value: "discover_only", label: "先静默发现再通知我（防社死推荐）" },
+                  { value: "auto_session", label: "自动建对话并按规则回复" },
+                ]}
+              />
+            </div>
             <div className="flex items-center justify-between gap-2 rounded-lg border border-line/70 bg-surface px-2.5 py-2">
               <span className="text-xs text-fg">新群发来消息时自动新建对话</span>
               <Switch checked={accAutoSession} onChange={setAccAutoSession} />
@@ -943,6 +959,11 @@ export function WorldBindingsView({
                     (acc.config?.sessionGranularity === "per_account"
                       ? "per_account"
                       : "per_channel");
+                  const groupJoinPolicy: WorldGroupJoinPolicy =
+                    acc.groupJoinPolicy ??
+                    (acc.config?.groupJoinPolicy === "auto_session"
+                      ? "auto_session"
+                      : "discover_only");
                   void onCreateAccount({
                     name: acc.name,
                     platform: acc.platform,
@@ -951,6 +972,7 @@ export function WorldBindingsView({
                     agentId: acc.agentId,
                     autoSession,
                     sessionGranularity: granularity,
+                    groupJoinPolicy,
                     defaultOn: acc.defaultOn,
                     defaultBack: acc.defaultBack,
                     retainHistory: acc.retainHistory,
@@ -958,10 +980,16 @@ export function WorldBindingsView({
                     config: {
                       ...acc.config,
                       sessionGranularity: granularity,
+                      groupJoinPolicy,
                     },
                   });
                 }}
-                onChangeGranularity={(sessionGranularity) =>
+                onChangeGranularity={(sessionGranularity) => {
+                  const groupJoinPolicy: WorldGroupJoinPolicy =
+                    acc.groupJoinPolicy ??
+                    (acc.config?.groupJoinPolicy === "auto_session"
+                      ? "auto_session"
+                      : "discover_only");
                   void onCreateAccount({
                     name: acc.name,
                     platform: acc.platform,
@@ -970,6 +998,7 @@ export function WorldBindingsView({
                     agentId: acc.agentId,
                     autoSession: acc.autoSession,
                     sessionGranularity,
+                    groupJoinPolicy,
                     defaultOn: acc.defaultOn,
                     defaultBack: acc.defaultBack,
                     retainHistory: acc.retainHistory,
@@ -977,9 +1006,36 @@ export function WorldBindingsView({
                     config: {
                       ...acc.config,
                       sessionGranularity,
+                      groupJoinPolicy,
                     },
-                  })
-                }
+                  });
+                }}
+                onChangeGroupJoinPolicy={(groupJoinPolicy) => {
+                  const granularity: WorldSessionGranularity =
+                    acc.sessionGranularity ??
+                    (acc.config?.sessionGranularity === "per_account"
+                      ? "per_account"
+                      : "per_channel");
+                  void onCreateAccount({
+                    name: acc.name,
+                    platform: acc.platform,
+                    botId: acc.botId,
+                    botLabel: acc.botLabel,
+                    agentId: acc.agentId,
+                    autoSession: acc.autoSession,
+                    sessionGranularity: granularity,
+                    groupJoinPolicy,
+                    defaultOn: acc.defaultOn,
+                    defaultBack: acc.defaultBack,
+                    retainHistory: acc.retainHistory,
+                    enabled: acc.enabled,
+                    config: {
+                      ...acc.config,
+                      sessionGranularity: granularity,
+                      groupJoinPolicy,
+                    },
+                  });
+                }}
                 onDelete={() => void onDeleteAccount(acc.name)}
               />
             ))}
@@ -1016,17 +1072,22 @@ function AccountRuleCard({
   busy,
   onToggleAutoSession,
   onChangeGranularity,
+  onChangeGroupJoinPolicy,
   onDelete,
 }: {
   account: WorldAccountRecord;
   busy: boolean;
   onToggleAutoSession: (next: boolean) => void;
   onChangeGranularity: (next: WorldSessionGranularity) => void;
+  onChangeGroupJoinPolicy: (next: WorldGroupJoinPolicy) => void;
   onDelete: () => void;
 }) {
   const granularity: WorldSessionGranularity =
     account.sessionGranularity ??
     (account.config?.sessionGranularity === "per_account" ? "per_account" : "per_channel");
+  const groupJoinPolicy: WorldGroupJoinPolicy =
+    account.groupJoinPolicy ??
+    (account.config?.groupJoinPolicy === "auto_session" ? "auto_session" : "discover_only");
   return (
     <div className="space-y-2 rounded-xl border border-line bg-surface p-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1061,6 +1122,27 @@ function AccountRuleCard({
           />
           <Button variant="secondary" size="sm" disabled={busy} onClick={onDelete}>
             移除
+          </Button>
+        </div>
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line/60 pt-2">
+        <span className="text-[11px] font-medium text-fg-subtle">新拉进陌生群时的行为</span>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Button
+            variant={groupJoinPolicy === "discover_only" ? "primary" : "secondary"}
+            size="sm"
+            disabled={busy}
+            onClick={() => onChangeGroupJoinPolicy("discover_only")}
+          >
+            先静默发现再通知我（防社死推荐）
+          </Button>
+          <Button
+            variant={groupJoinPolicy === "auto_session" ? "primary" : "secondary"}
+            size="sm"
+            disabled={busy}
+            onClick={() => onChangeGroupJoinPolicy("auto_session")}
+          >
+            自动建对话并按规则回复
           </Button>
         </div>
       </div>

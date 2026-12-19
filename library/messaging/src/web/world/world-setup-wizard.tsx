@@ -21,6 +21,7 @@ import {
 } from "@prismshadow/penguin-ui";
 import type {
   WorldDiagnosticResult,
+  WorldGroupJoinPolicy,
   WorldOverviewResponse,
   WorldPlatform,
   WorldPlatformSetupGuide,
@@ -500,6 +501,7 @@ export function WorldSetupWizard({
   const [botLabel, setBotLabel] = useState("");
   const [agentId, setAgentId] = useState(defaultAgentId || agents[0]?.agentId || "default_agent");
   const [autoSession, setAutoSession] = useState(false);
+  const [groupJoinPolicy, setGroupJoinPolicy] = useState<WorldGroupJoinPolicy>("discover_only");
   const [sessionGranularity, setSessionGranularity] =
     useState<WorldSessionGranularity>("per_channel");
   const [retainHistory, setRetainHistory] = useState(false);
@@ -569,6 +571,7 @@ export function WorldSetupWizard({
       agentId: agentId.trim() || defaultAgentId || "default_agent",
       autoSession,
       sessionGranularity,
+      groupJoinPolicy,
       defaultOn: "mention",
       defaultBack: boundPlatform === "qq" ? "reply" : "send",
       retainHistory,
@@ -579,6 +582,7 @@ export function WorldSetupWizard({
         viaQrScan: true,
         liveTransport: true,
         sessionGranularity,
+        groupJoinPolicy,
       },
     });
     toastSuccess(`${displayName} 扫码接入完成，已自动注册到「我的机器人与群」`);
@@ -648,6 +652,7 @@ export function WorldSetupWizard({
       agentId: agentId.trim(),
       autoSession,
       sessionGranularity,
+      groupJoinPolicy,
       defaultOn: "mention",
       defaultBack: platform === "qq" ? "reply" : "send",
       retainHistory,
@@ -658,6 +663,7 @@ export function WorldSetupWizard({
         checklistCompleted: allChecked,
         liveTransport,
         sessionGranularity,
+        groupJoinPolicy,
         ...(githubInstallationId ? { installationId: githubInstallationId } : {}),
         ...(githubRepos.length > 0 ? { repos: githubRepos } : {}),
         ...(cleanApiBaseUrl ? { apiBaseUrl: cleanApiBaseUrl } : {}),
@@ -1009,6 +1015,55 @@ export function WorldSetupWizard({
           <strong>不用手填复杂的群 ID！</strong>
           保存后把机器人拉进群发一句话，那个群就会自动出现在「我的机器人与群」里（默认不会乱插嘴，等你绑定对话后才会开始回复）。
         </Notice>
+
+        {/* First-Time Group Join Policy Toggle (1F Zero-Spam Default) */}
+        <div className="space-y-2 rounded-lg border border-line/70 bg-surface-subtle/40 p-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-1.5">
+            <span className="text-xs font-medium text-fg">新拉进陌生群时的行为</span>
+            <Badge
+              tone={groupJoinPolicy === "discover_only" ? "success" : "attention"}
+              size="sm"
+            >
+              {groupJoinPolicy === "discover_only" ? "先静默发现（防社死）" : "自动建对话回复"}
+            </Badge>
+          </div>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <button
+              type="button"
+              aria-pressed={groupJoinPolicy === "discover_only"}
+              aria-label="先静默发现再通知我（防社死推荐）"
+              onClick={() => setGroupJoinPolicy("discover_only")}
+              className={`rounded-lg border p-2.5 text-left transition-colors ${
+                groupJoinPolicy === "discover_only"
+                  ? "border-accent bg-accent/10"
+                  : "border-line/70 bg-surface hover:bg-surface-subtle/70"
+              }`}
+            >
+              <div className="text-xs font-medium text-fg">
+                先静默发现再通知我（防社死推荐）
+              </div>
+              <div className="mt-1 text-[11px] leading-relaxed text-fg-muted">
+                陌生群首次发消息时仅静默登记并提醒你确认，绝不在陌生大群突然插话。
+              </div>
+            </button>
+            <button
+              type="button"
+              aria-pressed={groupJoinPolicy === "auto_session"}
+              aria-label="自动建对话并按规则回复"
+              onClick={() => setGroupJoinPolicy("auto_session")}
+              className={`rounded-lg border p-2.5 text-left transition-colors ${
+                groupJoinPolicy === "auto_session"
+                  ? "border-accent bg-accent/10"
+                  : "border-line/70 bg-surface hover:bg-surface-subtle/70"
+              }`}
+            >
+              <div className="text-xs font-medium text-fg">自动建对话并按规则回复</div>
+              <div className="mt-1 text-[11px] leading-relaxed text-fg-muted">
+                收到新群消息后立即自动分配 AI 对话并按默认规则开始响应。
+              </div>
+            </button>
+          </div>
+        </div>
 
         <div className="flex items-center justify-between gap-2 rounded-lg border border-line/70 bg-surface-subtle/40 px-2.5 py-2">
           <div className="min-w-0">

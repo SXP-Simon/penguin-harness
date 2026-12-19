@@ -27,6 +27,7 @@ import type {
   WorldDeliveryRecord,
   WorldDiagnosticResult,
   WorldHistoryAttachment,
+  WorldInboundFilterRule,
   WorldOverviewResponse,
   WorldPendingOwnerClaim,
   WorldPlatform,
@@ -35,10 +36,13 @@ import type {
   WorldScopeMessagesResponse,
   WorldScopeNode,
   WorldSessionGranularity,
+  WorldWorkerRunRecord,
+  WorldWorkerRunStatus,
 } from "../../world-vocabulary";
 import {
   claimWorldFirstOwner,
   COMPATIBILITY_BADGE_META,
+  deleteWorldInboundFilter,
   DELIVERY_BADGE_META,
   friendlyWorldError,
   getGitHubResourceBadgeMeta,
@@ -49,11 +53,13 @@ import {
   purgeScopeMessages,
   setScopeHistoryPolicy,
   testWorldAccountConnection,
+  upsertWorldInboundFilter,
   WORLD_PLATFORM_META,
   type ClaimWorldFirstOwnerResponse,
   type CreateWorldAccountPayload,
   type CreateWorldBindingPayload,
   type GitHubResourceBadgeMeta,
+  type UpsertWorldInboundFilterInput,
 } from "./world-api";
 import { WorldDiagnosticCard } from "./world-diagnostic-card";
 import { WorldPlaybookCards } from "./world-playbook-cards";
@@ -273,6 +279,22 @@ function isScopePassThrough(
 
 const PASS_THROUGH_TOOLTIP = "精确绑定优先于账号级 Router 默认会话，摘绑后自动回落";
 
+const WORKER_STATUS_META: Readonly<
+  Record<WorldWorkerRunStatus, { label: string; tone: "info" | "success" | "attention" | "danger" }>
+> = {
+  running: { label: "运行中", tone: "info" },
+  completed: { label: "已完成", tone: "success" },
+  awaiting_human: { label: "等待人工确认", tone: "attention" },
+  failed: { label: "失败", tone: "danger" },
+};
+
+function formatDebounceWindowLabel(config?: Record<string, unknown>): string | null {
+  const ms = typeof config?.windowMs === "number" ? config.windowMs : undefined;
+  if (!ms || ms <= 0) return null;
+  if (ms >= 1000 && ms % 1000 === 0) return `${ms / 1000}秒合批`;
+  return `${ms}ms`;
+}
+
 export function WorldTreeView({
   overview,
   currentSessionId,
@@ -284,6 +306,8 @@ export function WorldTreeView({
   onSplitIndependent,
   onRequestCrossGroupShare,
   onClaimFirstOwner,
+  onUpsertFilter,
+  onDeleteFilter,
   onSelectScopeKey,
   onOpenSession,
   onRefresh,
@@ -303,6 +327,8 @@ export function WorldTreeView({
   onClaimFirstOwner?: (
     claim: WorldPendingOwnerClaim,
   ) => Promise<ClaimWorldFirstOwnerResponse | void>;
+  onUpsertFilter?: (input: UpsertWorldInboundFilterInput) => Promise<void>;
+  onDeleteFilter?: (name: string) => Promise<void>;
   onSelectScopeKey?: (scopeKey: string | null) => void;
   onOpenSession?: (sessionId: string) => void;
   onRefresh: () => Promise<void>;
@@ -331,6 +357,7 @@ export function WorldTreeView({
     summary: string;
   } | null>(null);
   const [claimingOwnerKey, setClaimingOwnerKey] = useState<string | null>(null);
+  const [filterBusy, setFilterBusy] = useState(false);
   const [claimSuccessBanner, setClaimSuccessBanner] = useState<{
     senderDisplay: string;
     botLabel: string;
@@ -339,6 +366,8 @@ export function WorldTreeView({
   } | null>(null);
 
   const pendingOwners = overview.pendingOwners ?? [];
+  const workers: WorldWorkerRunRecord[] = overview.workers ?? [];
+  const inboundFilters: WorldInboundFilterRule[] = overview.filters ?? [];
 
   const selectedScope = useMemo(
     () => overview.scopes.find((s) => s.scopeKey === selectedScopeKey) ?? overview.scopes[0] ?? null,
@@ -500,6 +529,7 @@ export function WorldTreeView({
         (bot.accountName && a.name === bot.accountName) ||
         (a.platform === bot.platform && a.botId === bot.botId),
     );
+    const groupJoinPolicy = acc?.groupJoinPolicy ?? bot.groupJoinPolicy;
     await onUpdateAccount({
       ...(acc?.name ? { name: acc.name } : bot.accountName ? { name: bot.accountName } : {}),
       platform: bot.platform,
@@ -508,6 +538,7 @@ export function WorldTreeView({
       agentId: acc?.agentId ?? bot.agentId ?? "default_agent",
       autoSession: acc?.autoSession ?? bot.autoSession,
       sessionGranularity: nextGranularity,
+      ...(groupJoinPolicy ? { groupJoinPolicy } : {}),
       defaultOn: acc?.defaultOn ?? "mention",
       defaultBack: acc?.defaultBack ?? (bot.platform === "qq" ? "reply" : "send"),
       retainHistory: acc?.retainHistory ?? false,
@@ -643,6 +674,198 @@ export function WorldTreeView({
     }
   };
 
+  const handleEnableDefaultDebounce = async () => {
+    const input: UpsertWorldInboundFilterInput = {
+      name: "default-debounce",
+      scopeKey: selectedScope?.scopeKey || "*",
+      kind: "debounce",
+      config: { windowMs: 4000 },
+    };
+    setFilterBusy(true);
+    try {
+      if (onUpsertFilter) {
+        await onUpsertFilter(input);
+      } else {
+        await upsertWorldInboundFilter(input);
+        toastSuccess("已开启防连发合批 (4秒)");
+        await onRefresh();
+      }
+    } catch (err) {
+      if (!onUpsertFilter) {
+        toastError(friendlyWorldError(err, "开启防连发合批失败，请稍后重试。"));
+      }
+    } finally {
+      setFilterBusy(false);
+    }
+  };
+
+  const handleDeleteFilter = async (name: string) => {
+    setFilterBusy(true);
+    try {
+      if (onDeleteFilter) {
+        await onDeleteFilter(name);
+      } else {
+        await deleteWorldInboundFilter(name);
+        toastSuccess(`已移除过滤规则「${name}」`);
+        await onRefresh();
+      }
+    } catch (err) {
+      if (!onDeleteFilter) {
+        toastError(friendlyWorldError(err, "移除过滤规则失败，请稍后重试。"));
+      }
+    } finally {
+      setFilterBusy(false);
+    }
+  };
+
+  const workersStripSection =
+    workers.length > 0 ? (
+      <div className="space-y-2 rounded-xl border border-line/80 bg-surface-subtle/40 p-2.5 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="font-semibold text-fg">后台 Worker 运行状态</span>
+            <Badge tone="info" size="sm">
+              {workers.length} 个任务
+            </Badge>
+          </div>
+          <span className="text-[11px] text-fg-muted">
+            运行中 {workers.filter((w) => w.status === "running").length} · 已完成{" "}
+            {workers.filter((w) => w.status === "completed").length}
+          </span>
+        </div>
+        <div className="space-y-1.5">
+          {workers.map((worker) => {
+            const statusMeta = WORKER_STATUS_META[worker.status] ?? WORKER_STATUS_META.running;
+            const summaryLine = worker.summary || worker.promptPreview;
+            return (
+              <div
+                key={`${worker.sessionId}:${worker.scopeKey}`}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line/70 bg-surface px-2.5 py-2"
+              >
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Badge tone={statusMeta.tone} size="sm">
+                      {statusMeta.label}
+                    </Badge>
+                    {worker.branch && (
+                      <Badge tone="neutral" size="sm">
+                        🌿 {worker.branch}
+                      </Badge>
+                    )}
+                    <span className="truncate font-mono text-[11px] text-fg-muted">
+                      {worker.scopeKey}
+                    </span>
+                  </div>
+                  {summaryLine && (
+                    <div className="truncate text-[11px] leading-relaxed text-fg-subtle">
+                      {summaryLine}
+                    </div>
+                  )}
+                  {worker.prUrl && (
+                    <div className="truncate text-[11px]">
+                      <a
+                        href={worker.prUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="font-medium text-accent underline-offset-2 hover:underline"
+                      >
+                        {worker.prUrl}
+                      </a>
+                    </div>
+                  )}
+                </div>
+                {worker.sessionId && onOpenSession && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => onOpenSession(worker.sessionId)}
+                  >
+                    打开 Worker 对话 →
+                  </Button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    ) : null;
+
+  const inboundFiltersSection = (
+    <div className="space-y-2 rounded-xl border border-line/80 bg-surface-subtle/40 p-2.5 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="font-semibold text-fg">入站前防连发与过滤</span>
+          {inboundFilters.length > 0 && (
+            <Badge tone="info" size="sm">
+              {inboundFilters.length} 条规则
+            </Badge>
+          )}
+        </div>
+        <Button
+          variant="secondary"
+          size="sm"
+          disabled={busy || filterBusy}
+          onClick={() => void handleEnableDefaultDebounce()}
+        >
+          开启防连发合批 (4秒)
+        </Button>
+      </div>
+
+      {inboundFilters.length > 0 ? (
+        <div className="space-y-1.5">
+          {inboundFilters.map((rule) => {
+            const windowLabel =
+              rule.kind === "debounce" ? formatDebounceWindowLabel(rule.config) : null;
+            return (
+              <div
+                key={rule.name}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line/70 bg-surface px-2.5 py-1.5"
+              >
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-medium text-fg">{rule.name}</span>
+                    <Badge tone={rule.kind === "debounce" ? "info" : "neutral"} size="sm">
+                      {rule.kind === "debounce" ? "debounce" : "自定义脚本"}
+                    </Badge>
+                    {windowLabel && (
+                      <Badge tone="neutral" size="sm">
+                        {windowLabel}
+                      </Badge>
+                    )}
+                    <Badge tone={rule.enabled ? "success" : "neutral"} size="sm">
+                      {rule.enabled ? "已启用" : "已暂停"}
+                    </Badge>
+                  </div>
+                  <div className="truncate font-mono text-[11px] text-fg-muted">
+                    作用范围：{rule.scopeKey}
+                  </div>
+                </div>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={busy || filterBusy}
+                  onClick={() => void handleDeleteFilter(rule.name)}
+                >
+                  移除
+                </Button>
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="text-[11px] text-fg-muted">
+          暂未配置防连发或过滤规则；需要把连发消息自动合并后再唤醒 AI 时，点右上角一键开启即可。
+        </div>
+      )}
+
+      <div className="text-[11px] leading-relaxed text-fg-muted">
+        提示：如需挂载自定义过滤脚本，可在终端执行{" "}
+        <code className="rounded bg-surface px-1 font-mono text-fg">penguin world filter set</code>
+        。
+      </div>
+    </div>
+  );
+
   const pendingOwnersSection = (
     <>
       {claimSuccessBanner && (
@@ -731,6 +954,7 @@ export function WorldTreeView({
     return (
       <div className="space-y-3">
         {pendingOwnersSection}
+        {workersStripSection}
         <EmptyState
           title="还没有添加任何聊天机器人"
           description="点下方按钮，按 3 步引导接入 QQ、微信、飞书、Telegram、Discord 或 GitHub，完全不用敲命令。"
@@ -740,6 +964,7 @@ export function WorldTreeView({
             </Button>
           }
         />
+        {inboundFiltersSection}
         <WorldPlaybookCards />
       </div>
     );
@@ -751,6 +976,7 @@ export function WorldTreeView({
   return (
     <div className="space-y-2.5">
       {pendingOwnersSection}
+      {workersStripSection}
       {/* Compact switcher & fold bar for split-pane comfort */}
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line/80 bg-surface-subtle/40 px-2.5 py-1.5">
         {treeCollapsed ? (
@@ -1714,6 +1940,9 @@ export function WorldTreeView({
           )}
         </div>
       )}
+
+      {/* Lightweight Pre-Dispatch Filters Block */}
+      {inboundFiltersSection}
 
       {/* Hands-on Conversational Playbook Cards */}
       <WorldPlaybookCards

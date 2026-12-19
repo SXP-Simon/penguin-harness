@@ -24,8 +24,11 @@ import {
   type WorldExplainRequest,
   type WorldExplainResponse,
   type WorldGitHubResourceKind,
+  type WorldGroupJoinPolicy,
   type WorldHistoryPolicy,
   type WorldHistorySource,
+  type WorldInboundFilterKind,
+  type WorldInboundFilterRule,
   type WorldMemberToolPolicy,
   type WorldOnMode,
   type WorldOverviewResponse,
@@ -37,10 +40,20 @@ import {
   type WorldScopeMessagesResponse,
   type WorldSessionGranularity,
   type WorldTrustedControllerRecord,
+  type WorldWorkerRunRecord,
+  type WorldWorkerRunStatus,
 } from "../../world-vocabulary";
 import { apiFetch } from "@prismshadow/penguin-web/internal";
 
-export type { WorldAccountCredentialsInput, WorldSessionGranularity };
+export type {
+  WorldAccountCredentialsInput,
+  WorldGroupJoinPolicy,
+  WorldInboundFilterKind,
+  WorldInboundFilterRule,
+  WorldSessionGranularity,
+  WorldWorkerRunRecord,
+  WorldWorkerRunStatus,
+};
 
 export const WORLD_PLATFORM_META: Readonly<
   Record<
@@ -294,8 +307,47 @@ export async function getWorldOverview(): Promise<WorldOverviewResponse> {
     ...(Array.isArray(raw?.discoveredScopes) ? { discoveredScopes: raw.discoveredScopes } : {}),
     ...(Array.isArray(raw?.cursors) ? { cursors: raw.cursors } : {}),
     ...(Array.isArray(raw?.pendingOwners) ? { pendingOwners: raw.pendingOwners } : {}),
+    ...(Array.isArray(raw?.filters) ? { filters: raw.filters } : {}),
+    ...(Array.isArray(raw?.workers) ? { workers: raw.workers } : {}),
     recentActivity: Array.isArray(raw?.recentActivity) ? raw.recentActivity : [],
   };
+}
+
+export interface UpsertWorldInboundFilterInput {
+  name: string;
+  scopeKey: string;
+  kind: WorldInboundFilterKind;
+  config?: Record<string, unknown>;
+  enabled?: boolean;
+}
+
+export function upsertWorldInboundFilter(
+  input: UpsertWorldInboundFilterInput,
+): Promise<{ filter: WorldInboundFilterRule; filters?: WorldInboundFilterRule[] }> {
+  return apiFetch("/api/world/filters", {
+    method: "POST",
+    body: {
+      name: input.name,
+      scopeKey: input.scopeKey,
+      kind: input.kind,
+      ...(input.config !== undefined ? { config: input.config } : {}),
+      ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
+    },
+    server: null,
+  });
+}
+
+export function deleteWorldInboundFilter(
+  name: string,
+): Promise<{ ok: true; name: string; removed?: boolean }> {
+  return apiFetch(`/api/world/filters/${encodeURIComponent(name)}`, {
+    method: "DELETE",
+    server: null,
+  });
+}
+
+export function getWorldWorkers(): Promise<{ workers: WorldWorkerRunRecord[]; count?: number }> {
+  return apiFetch("/api/world/runtime/workers", { server: null });
 }
 
 export function getWorldActivity(
@@ -490,6 +542,7 @@ export interface WorldAccountTransportConfig {
   apiBaseUrl?: string;
   gatewayUrl?: string;
   sessionGranularity?: WorldSessionGranularity;
+  groupJoinPolicy?: WorldGroupJoinPolicy;
   installationId?: string;
   repos?: string[];
 }
@@ -502,6 +555,7 @@ export interface CreateWorldAccountPayload {
   agentId: string;
   autoSession?: boolean;
   sessionGranularity?: WorldSessionGranularity;
+  groupJoinPolicy?: WorldGroupJoinPolicy;
   defaultOn?: WorldOnMode;
   defaultBack?: WorldBackMode;
   retainHistory?: boolean;
@@ -516,6 +570,8 @@ export function createWorldAccount(
 ): Promise<{ account: WorldAccountRecord }> {
   return apiFetch("/api/world/accounts", { method: "POST", body, server: null });
 }
+
+export const saveWorldAccount = createWorldAccount;
 
 export interface WorldAccountControllersResponse {
   ok?: boolean;
