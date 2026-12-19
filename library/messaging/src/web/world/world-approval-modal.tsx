@@ -6,7 +6,10 @@
  */
 import { useState } from "react";
 import { Badge, Button, EmptyState, Input, Modal, Notice } from "@prismshadow/penguin-ui";
-import type { WorldApprovalRecord } from "../../world-vocabulary";
+import type {
+  WorldApprovalDeliveryResult,
+  WorldApprovalRecord,
+} from "../../world-vocabulary";
 
 const KIND_TONE = {
   cross_group_share: "attention",
@@ -49,6 +52,7 @@ export interface ApprovedResultNotice {
   title: string;
   summary: string;
   newSessionId?: string;
+  deliveryResults?: WorldApprovalDeliveryResult[];
 }
 
 export function WorldApprovalModal({
@@ -139,6 +143,25 @@ export function WorldApprovalModal({
                 <div className="text-xs leading-relaxed text-fg-subtle">
                   {lastApprovedResult.summary}
                 </div>
+                {lastApprovedResult.deliveryResults &&
+                  lastApprovedResult.deliveryResults.length > 0 && (
+                    <div className="mt-1.5 space-y-1">
+                      {lastApprovedResult.deliveryResults.map((item) => (
+                        <div
+                          key={item.scopeKey}
+                          className="flex flex-wrap items-start gap-1.5 rounded-md border border-line/60 bg-surface/80 px-2 py-1 text-[11px]"
+                        >
+                          <Badge tone={item.delivered ? "success" : "attention"} size="sm">
+                            {item.delivered ? "✅ 已通知进群" : "⚠️ 未发进群通知"}
+                          </Badge>
+                          <span className="font-medium text-fg">「{item.chatLabel}」</span>
+                          {!item.delivered && item.reason && (
+                            <span className="text-fg-muted">{item.reason}</span>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
               </div>
             </div>
             <div className="flex flex-wrap items-center justify-end gap-2">

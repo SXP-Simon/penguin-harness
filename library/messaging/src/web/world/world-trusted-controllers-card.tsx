@@ -6,9 +6,10 @@
  * - Provides a compact collapsible manual ID input for advanced users without cluttering split-pane height.
  */
 import { useState } from "react";
-import { Badge, Button, Input, toastError, toastSuccess } from "@prismshadow/penguin-ui";
+import { Badge, Button, Input, Notice, toastError, toastSuccess } from "@prismshadow/penguin-ui";
 import type {
   WorldBotInfo,
+  WorldMemberToolPolicy,
   WorldRecentSpeakerRecord,
   WorldTrustedControllerRecord,
 } from "../../world-vocabulary";
@@ -16,7 +17,30 @@ import {
   friendlyWorldError,
   grantWorldAccountController,
   revokeWorldAccountController,
+  updateWorldAccountSecurity,
 } from "./world-api";
+
+const MEMBER_TOOL_POLICY_OPTIONS: ReadonlyArray<{
+  value: WorldMemberToolPolicy;
+  label: string;
+  desc: string;
+}> = [
+  {
+    value: "chat_only",
+    label: "🛡️ 纯聊天最安全（推荐）",
+    desc: "普通群友只能正常聊天问答，绝不能指挥 AI 看你电脑文件或跑命令。",
+  },
+  {
+    value: "workspace_readonly",
+    label: "📖 仅允许只读查资料",
+    desc: "允许普通群友让 AI 只读查看项目资料，依然严禁改文件、删东西或跑终端命令。",
+  },
+  {
+    value: "inherit",
+    label: "⚙️ 跟随电脑端设置",
+    desc: "仅建议用于完全信任的内部小群：普通群友将与电脑端共享本机工具权限。",
+  },
+];
 
 function shortId(id: string): string {
   if (id.length <= 16) return id;
@@ -33,14 +57,38 @@ export function WorldTrustedControllersCard({
   onRefresh: () => Promise<void>;
 }) {
   const [workingId, setWorkingId] = useState<string | null>(null);
+  const [savingPolicy, setSavingPolicy] = useState(false);
   const [manualId, setManualId] = useState("");
   const [manualLabel, setManualLabel] = useState("");
 
   const controllers: WorldTrustedControllerRecord[] = bot.controllers ?? [];
   const recentSpeakers: WorldRecentSpeakerRecord[] = bot.recentSpeakers ?? [];
+  const memberToolPolicy: WorldMemberToolPolicy = bot.memberToolPolicy ?? "chat_only";
+  const activePolicyMeta =
+    MEMBER_TOOL_POLICY_OPTIONS.find((o) => o.value === memberToolPolicy) ??
+    MEMBER_TOOL_POLICY_OPTIONS[0]!;
   const untrustedSpeakers = recentSpeakers.filter(
     (sp) => !sp.isTrusted && !controllers.some((c) => c.senderId === sp.senderId),
   );
+
+  const handlePolicyChange = async (nextPolicy: WorldMemberToolPolicy) => {
+    if (!accountName) {
+      toastError("请先在「添加机器人」保存该机器人账号，再调整群友安全档位。");
+      return;
+    }
+    if (nextPolicy === memberToolPolicy) return;
+    setSavingPolicy(true);
+    try {
+      await updateWorldAccountSecurity(accountName, { memberToolPolicy: nextPolicy });
+      const chosen = MEMBER_TOOL_POLICY_OPTIONS.find((o) => o.value === nextPolicy);
+      toastSuccess(`已切换群友安全档位：${chosen?.label ?? nextPolicy}`);
+      await onRefresh();
+    } catch (err) {
+      toastError(friendlyWorldError(err, "更新普通群友安全档位失败，请稍后重试。"));
+    } finally {
+      setSavingPolicy(false);
+    }
+  };
 
   const handleGrant = async (input: {
     senderId: string;
@@ -104,6 +152,52 @@ export function WorldTrustedControllersCard({
         @ 它发 <code className="rounded bg-surface px-1">/new</code> 才会直接生效，也可私聊发{" "}
         <code className="rounded bg-surface px-1">/confirm</code> 确认审批，其他群友怎么 @ 都改不动设置。
       </p>
+
+      {/* Untrusted Group Member Local-Tool Sandbox Policy */}
+      <div className="space-y-1.5 rounded-lg border border-line/70 bg-surface/70 p-2">
+        <div className="flex flex-wrap items-center justify-between gap-1.5">
+          <span className="text-[11px] font-medium text-fg">普通群友能用哪些电脑能力</span>
+          <Badge
+            tone={
+              memberToolPolicy === "chat_only"
+                ? "success"
+                : memberToolPolicy === "workspace_readonly"
+                  ? "info"
+                  : "attention"
+            }
+            size="sm"
+          >
+            {memberToolPolicy === "chat_only"
+              ? "最安全"
+              : memberToolPolicy === "workspace_readonly"
+                ? "只读受控"
+                : "高权限注意"}
+          </Badge>
+        </div>
+        <div className="flex flex-wrap gap-1.5">
+          {MEMBER_TOOL_POLICY_OPTIONS.map((opt) => {
+            const active = opt.value === memberToolPolicy;
+            return (
+              <Button
+                key={opt.value}
+                variant={active ? "primary" : "secondary"}
+                size="sm"
+                disabled={!accountName || savingPolicy}
+                onClick={() => void handlePolicyChange(opt.value)}
+              >
+                {opt.label}
+              </Button>
+            );
+          })}
+        </div>
+        <div className="text-[11px] leading-relaxed text-fg-muted">{activePolicyMeta.desc}</div>
+        {memberToolPolicy === "inherit" && (
+          <Notice tone="attention">
+            注意：当前已允许普通群友跟随电脑端权限。如该机器人位于公开群或多人测试群，建议立即切回「🛡️
+            纯聊天最安全（推荐）」，防止陌生人诱导 AI 访问本机文件或运行命令。
+          </Notice>
+        )}
+      </div>
 
       {/* Current Trusted Controllers */}
       <div className="space-y-1.5">

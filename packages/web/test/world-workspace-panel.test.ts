@@ -86,6 +86,7 @@ function stubWorldServer(
   let purged = false;
   let conflictMode = opts.conflictOnResolve === true;
   let sharedMode = opts.sharedIsolation === true;
+  let memberToolPolicy: "chat_only" | "workspace_readonly" | "inherit" = "chat_only";
   let controllers: Array<{
     senderId: string;
     label?: string;
@@ -239,6 +240,7 @@ function stubWorldServer(
             scopeCount: 2,
             hasCredentials: true,
             controllers: [...controllers],
+            memberToolPolicy,
             recentSpeakers: baseRecentSpeakers.map((s) => ({
               ...s,
               isTrusted: controllers.some((c) => c.senderId === s.senderId),
@@ -560,6 +562,13 @@ function stubWorldServer(
         })),
       });
     }
+    if (path === "/api/world/accounts/acc-tg-42/security" && method === "PATCH") {
+      const req = (body ?? {}) as { memberToolPolicy?: "chat_only" | "workspace_readonly" | "inherit" };
+      if (req.memberToolPolicy) {
+        memberToolPolicy = req.memberToolPolicy;
+      }
+      return json({ ok: true, accountName: "acc-tg-42", memberToolPolicy });
+    }
     if (path === "/api/world/runtime/explain" && method === "POST") {
       const req = (body ?? {}) as { preset?: string };
       if (req.preset === "board_event") {
@@ -760,6 +769,19 @@ function stubWorldServer(
                 kind: "cross_group_share",
                 summary: "已为该群切换至全新对话，原聊天记录已安全保留。",
                 newSessionId: opts.approvalNewSessionId,
+                deliveryResults: [
+                  {
+                    scopeKey: "qq/1906706705/group/g5",
+                    chatLabel: "5人",
+                    delivered: true,
+                  },
+                  {
+                    scopeKey: "qq/1906706705/group/g4",
+                    chatLabel: "4人",
+                    delivered: false,
+                    reason: "未开启 QQ 群主动发言开关，未发送进群通知（共享已生效，不影响在群里 @ 机器人正常聊天）",
+                  },
+                ],
               },
             }
           : {}),
@@ -1210,5 +1232,30 @@ describe("World Workspace Panel inside MessagingPanel (Round 4)", () => {
     await click(button("撤销权限"));
     await waitFor(() => document.body.textContent?.includes("仅电脑端可改") === true);
     expect(document.body.textContent).toContain("设为可信主人");
+
+    // Round 9: untrusted member tool sandbox policy selector
+    expect(document.body.textContent).toContain("普通群友能用哪些电脑能力");
+    expect(document.body.textContent).toContain("最安全");
+    await click(button("📖 仅允许只读查资料"));
+    await waitFor(() => document.body.textContent?.includes("只读受控") === true);
+    await click(button("⚙️ 跟随电脑端设置"));
+    await waitFor(() => document.body.textContent?.includes("高权限注意") === true);
+    expect(document.body.textContent).toContain("防止陌生人诱导 AI 访问本机文件或运行命令");
+  });
+
+  it("displays Round 9 partial-delivery per-group receipt breakdown inside post-approval confirmation card", async () => {
+    stubWorldServer({ approvalNewSessionId: "session-shared-r9" });
+    await mount(inRoutedProject("/chat/s1", h(MessagingPanel, { sessionId: "s1", active: false })));
+
+    await waitFor(() => document.body.textContent?.includes("立即审核") === true);
+    await click(button("立即审核"));
+    await waitFor(() => document.body.textContent?.includes("批准执行") === true);
+    await click(button("批准执行"));
+    await waitFor(() => document.body.textContent?.includes("操作已批准生效") === true);
+    expect(document.body.textContent).toContain("✅ 已通知进群");
+    expect(document.body.textContent).toContain("「5人」");
+    expect(document.body.textContent).toContain("⚠️ 未发进群通知");
+    expect(document.body.textContent).toContain("「4人」");
+    expect(document.body.textContent).toContain("未开启 QQ 群主动发言开关");
   });
 });

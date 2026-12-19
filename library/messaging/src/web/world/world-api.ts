@@ -22,6 +22,7 @@ import type {
   WorldExplainResponse,
   WorldHistoryPolicy,
   WorldHistorySource,
+  WorldMemberToolPolicy,
   WorldOnMode,
   WorldOverviewResponse,
   WorldPlatform,
@@ -417,6 +418,17 @@ export function revokeWorldAccountController(
       server: null,
     },
   );
+}
+
+export function updateWorldAccountSecurity(
+  accountName: string,
+  body: { memberToolPolicy: WorldMemberToolPolicy },
+): Promise<{ ok: true; accountName: string; memberToolPolicy: WorldMemberToolPolicy }> {
+  return apiFetch(`/api/world/accounts/${encodeURIComponent(accountName)}/security`, {
+    method: "PATCH",
+    body,
+    server: null,
+  });
 }
 
 export function deleteWorldAccount(name: string): Promise<{ ok: true; name: string }> {

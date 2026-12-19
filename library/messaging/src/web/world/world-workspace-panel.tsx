@@ -382,6 +382,9 @@ export function WorldWorkspacePanel({
           title,
           summary,
           ...(effect?.newSessionId ? { newSessionId: effect.newSessionId } : {}),
+          ...(effect?.deliveryResults && effect.deliveryResults.length > 0
+            ? { deliveryResults: effect.deliveryResults }
+            : {}),
         });
         toastSuccess(effect?.newSessionId ? "已批准并生成新对话" : summary);
       } else {
