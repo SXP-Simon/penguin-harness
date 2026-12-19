@@ -38,6 +38,7 @@ import {
   requestCrossGroupShare,
   resolveWorldApproval,
   splitScopeIndependent,
+  WORLD_PLATFORM_META,
   type CreateWorldAccountPayload,
   type CreateWorldBindingPayload,
   type PatchWorldBindingPayload,
@@ -117,6 +118,7 @@ export function WorldWorkspacePanel({
   const navigateRef = useRef<((to: string) => void) | null>(null);
 
   const [subView, setSubView] = useState<WorldSubView>("tree");
+  const [selectedScopeKey, setSelectedScopeKey] = useState<string | null>(null);
   const [overview, setOverview] = useState<WorldOverviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -427,7 +429,10 @@ export function WorldWorkspacePanel({
   const summaryTransportBadge = summaryTransportBot
     ? getTransportBadgeMeta(summaryTransportBot)
     : null;
-  const sampleScope = overview?.scopes?.[0];
+  const sampleScope =
+    (selectedScopeKey
+      ? overview?.scopes?.find((s) => s.scopeKey === selectedScopeKey)
+      : undefined) ?? overview?.scopes?.[0];
   const sampleScopeKey = sampleScope?.scopeKey || "qq/10088001/group/demo";
   const sampleAccountName =
     overview?.bots?.[0]?.accountName || overview?.accounts?.[0]?.name || "qq-10088001";
@@ -451,11 +456,17 @@ export function WorldWorkspacePanel({
           label: "实网核验当前 QQ 群权限状态",
           cmd: `${cliPrefix} call qq.group.state ${sampleScopeKey}`,
         }
-      : {
-          id: "explain",
-          label: "无副作用演练当前群路由规则",
-          cmd: `${cliPrefix} explain --scope ${sampleScopeKey} --mention`,
-        },
+      : sampleScope?.platform === "github"
+        ? {
+            id: "action",
+            label: "查看当前 GitHub Issue / PR 详情",
+            cmd: `${cliPrefix} call github.issue.info ${sampleScopeKey}`,
+          }
+        : {
+            id: "explain",
+            label: "无副作用演练当前群路由规则",
+            cmd: `${cliPrefix} explain --scope ${sampleScopeKey} --mention`,
+          },
     {
       id: "controllers",
       label: "查看可信主人与最近发言成员",
@@ -560,6 +571,14 @@ export function WorldWorkspacePanel({
                           aria-hidden="true"
                         />
                         <span className="truncate font-medium text-fg">{entry.summary}</span>
+                        {entry.platform && (
+                          <Badge
+                            tone={WORLD_PLATFORM_META[entry.platform]?.tone ?? "neutral"}
+                            size="sm"
+                          >
+                            {WORLD_PLATFORM_META[entry.platform]?.badgeLabel ?? entry.platform}
+                          </Badge>
+                        )}
                         {entry.chatLabel && (
                           <Badge tone="neutral" size="sm">
                             {entry.chatLabel}
@@ -645,7 +664,7 @@ export function WorldWorkspacePanel({
           <ol className="space-y-1 text-[11px] leading-relaxed text-fg-subtle">
             <li>
               <strong className="text-fg">① 添加机器人：</strong>
-              选 QQ / 微信 / 飞书 / Telegram / Discord，支持手机扫码或填密钥一键检测
+              选 QQ / 微信 / 飞书 / Telegram / Discord / GitHub，支持手机扫码或填密钥一键检测
             </li>
             <li>
               <strong className="text-fg">② 群里发句话：</strong>
@@ -719,10 +738,12 @@ export function WorldWorkspacePanel({
               busy={busy}
               onBindSession={handleCreateBinding}
               onCreateSessionAndBind={handleCreateSessionAndBind}
+              onUpdateAccount={handleCreateAccount}
               onSplitIndependent={(scope) => handleSplitIndependent(scope.scopeKey)}
               onRequestCrossGroupShare={(scope, targetScopeKey) =>
                 handleRequestCrossGroupShare(scope.scopeKey, targetScopeKey)
               }
+              onSelectScopeKey={setSelectedScopeKey}
               onOpenSession={openSession}
               onRefresh={refresh}
               onOpenWizard={() => setSubView("wizard")}

@@ -10,6 +10,7 @@ import type {
   WorldApprovalDeliveryResult,
   WorldApprovalRecord,
 } from "../../world-vocabulary";
+import { parseGitHubScopeKey } from "./world-api";
 
 const KIND_TONE = {
   cross_group_share: "attention",
@@ -29,10 +30,16 @@ const PLATFORM_NAMES: Record<string, string> = {
   telegram: "Telegram",
   discord: "Discord",
   wechat: "微信",
+  github: "GitHub 代码仓",
 };
 
 function formatFriendlyScope(scopeKey?: string): string {
   if (!scopeKey) return "";
+  const gh = parseGitHubScopeKey(scopeKey);
+  if (gh) {
+    const item = gh.itemNumber ? ` / #${gh.itemNumber}` : "";
+    return `GitHub 代码仓 · 仓库 ${gh.repo}${item}`;
+  }
   const parts = scopeKey.split("/").filter(Boolean);
   if (parts.length < 4) return scopeKey;
   const platform = PLATFORM_NAMES[parts[0]!] ?? parts[0]!;

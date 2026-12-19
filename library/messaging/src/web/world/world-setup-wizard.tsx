@@ -24,6 +24,7 @@ import type {
   WorldOverviewResponse,
   WorldPlatform,
   WorldPlatformSetupGuide,
+  WorldSessionGranularity,
 } from "../../world-vocabulary";
 import { QQScanConnect } from "../qq-scan-connect";
 import { WeChatScanConnect } from "../wechat-scan-connect";
@@ -287,7 +288,92 @@ const FALLBACK_GUIDES: Readonly<Record<WizardPlatform, WorldPlatformSetupGuide>>
     friendlyHint: "微信机器人直接通过手机扫码完成授权，不需要自己申请任何 App ID 或密钥。",
     capabilitiesSummary: ["手机扫码一键接入", "凭据仅存本机", "免填密钥"],
   },
+  github: {
+    displayName: "GitHub",
+    tagline: "连接 GitHub App，监听代码仓的 Issue 与 PR 讨论并自动回复协作（非 IM 外部系统）",
+    helpUrl: "https://github.com/settings/apps",
+    helpLabel: "前往 GitHub Apps 获取配置 ↗",
+    supportsQrScan: false,
+    quickstartSteps: [
+      "在 GitHub Settings → Developer settings → GitHub Apps 创建应用，复制 App ID 并下载 .pem 私钥到本机",
+      "把该 App 安装到目标仓库，从安装页面网址末尾复制 Installation ID，并填写要监听的 owner/repo",
+      "填好下方信息点「先测试连接」验证私钥与仓库权限，通过后点「立即保存并启用机器人」",
+    ],
+    fields: [
+      {
+        key: "appId",
+        label: "GitHub App ID",
+        placeholder: "例如 6296498",
+        hint: "一串数字，在 GitHub App 的 General 设置页顶部查看",
+        required: true,
+      },
+      {
+        key: "installationId",
+        label: "安装编号 Installation ID",
+        placeholder: "例如 194791610",
+        hint: "安装 App 到仓库后，页面网址末尾 /installations/ 后面的数字",
+        required: true,
+      },
+      {
+        key: "repos",
+        label: "要监听的仓库（逗号分隔）",
+        placeholder: "例如 SXP-Simon/world-sandbox-test",
+        hint: "格式为 owner/repo，多个仓库可用逗号或空格分隔",
+        required: true,
+      },
+      {
+        key: "privateKeyPath",
+        label: "本机私钥文件路径 (.pem)",
+        placeholder: "例如 C:\\Users\\...\\your-app.private-key.pem",
+        hint: "填写下载到本地的 .pem 文件路径，仅本机读取绝不上传",
+        required: true,
+      },
+      {
+        key: "privateKeyPem",
+        label: "或直接粘贴私钥内容（选填）",
+        placeholder: "-----BEGIN RSA PRIVATE KEY----- ...",
+        hint: "如已填上方文件路径则留空",
+        required: false,
+        secret: true,
+      },
+    ],
+    checklist: [
+      {
+        id: "gh-app",
+        title: "已创建 GitHub App 并下载本机 .pem 私钥文件",
+        detail: "私钥仅在本机用于签发临时访问令牌，不会上传到任何第三方服务。",
+      },
+      {
+        id: "gh-install",
+        title: "已将 App 安装到目标仓库并授予 Issues / Pull requests 读写权限",
+        detail: "记下安装页网址末尾的 Installation ID 填在下方即可。",
+      },
+    ],
+    troubleshooting: [
+      {
+        symptom: "测试连接提示私钥读取失败或签名无效",
+        cause: "本机 .pem 路径填写有误，或文件没有读取权限。",
+        fix: "核对 .pem 文件完整路径（Windows 支持反斜杠），或把私钥内容粘贴到下方选填框中重试。",
+      },
+      {
+        symptom: "连接正常但收不到仓库 Issue 评论",
+        cause: "仓库名格式不是 owner/repo，或 App 未安装到该仓库。",
+        fix: "确认仓库名写成 owner/repo（如 SXP-Simon/world-sandbox-test），并在 GitHub App Installation 中勾选该仓库。",
+      },
+    ],
+    friendlyHint:
+      "GitHub 是非 IM 外部系统：每个仓库下的 Issue / PR 会像独立话题一样自动出现，方便 AI 直接跟进代码讨论。",
+    capabilitiesSummary: ["非 IM 外部系统", "监听 Issue / PR", "本机私钥签名"],
+  },
 };
+
+function parseRepoList(raw?: string): string[] {
+  if (!raw) return [];
+  return raw
+    .split(/[\s,，;；]+/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
 
 function extractScannedBotId(platform: "qq" | "wechat", binding: MessagingBindingInfo): string {
   const rec = binding as unknown as Record<string, unknown>;
@@ -325,6 +411,9 @@ function extractBotId(
   values: Record<string, string>,
   probedBotId = "",
 ): string {
+  if (platform === "github") {
+    return (values.appId || values.botId || "").trim();
+  }
   const explicit = (values.botId || values.appId || "").trim();
   if (explicit) return explicit;
   if (platform === "telegram") {
@@ -371,6 +460,16 @@ function buildCredentials(
       creds.token = botToken;
     }
   }
+  if (platform === "github") {
+    const installationId = (values.installationId || "").trim();
+    const privateKeyPath = (values.privateKeyPath || "").trim();
+    const privateKeyPem = (values.privateKeyPem || "").trim();
+    const repos = parseRepoList(values.repos);
+    if (installationId) creds.installationId = installationId;
+    if (privateKeyPath) creds.privateKeyPath = privateKeyPath;
+    if (privateKeyPem) creds.privateKeyPem = privateKeyPem;
+    if (repos.length > 0) creds.repos = repos;
+  }
   return Object.keys(creds).length > 0 ? creds : undefined;
 }
 
@@ -401,6 +500,8 @@ export function WorldSetupWizard({
   const [botLabel, setBotLabel] = useState("");
   const [agentId, setAgentId] = useState(defaultAgentId || agents[0]?.agentId || "default_agent");
   const [autoSession, setAutoSession] = useState(false);
+  const [sessionGranularity, setSessionGranularity] =
+    useState<WorldSessionGranularity>("per_channel");
   const [retainHistory, setRetainHistory] = useState(false);
   const [liveTransport, setLiveTransport] = useState(true);
   const [apiBaseUrl, setApiBaseUrl] = useState("");
@@ -467,6 +568,7 @@ export function WorldSetupWizard({
       botLabel: cleanLabel,
       agentId: agentId.trim() || defaultAgentId || "default_agent",
       autoSession,
+      sessionGranularity,
       defaultOn: "mention",
       defaultBack: boundPlatform === "qq" ? "reply" : "send",
       retainHistory,
@@ -476,6 +578,7 @@ export function WorldSetupWizard({
         checklistCompleted: allChecked,
         viaQrScan: true,
         liveTransport: true,
+        sessionGranularity,
       },
     });
     toastSuccess(`${displayName} 扫码接入完成，已自动注册到「我的机器人与群」`);
@@ -534,6 +637,9 @@ export function WorldSetupWizard({
     const credentials = buildCredentials(platform, fieldValues);
     const cleanApiBaseUrl = apiBaseUrl.trim();
     const cleanGatewayUrl = gatewayUrl.trim();
+    const githubInstallationId =
+      platform === "github" ? (fieldValues.installationId || "").trim() : "";
+    const githubRepos = platform === "github" ? parseRepoList(fieldValues.repos) : [];
 
     await onCreateAccount({
       platform,
@@ -541,6 +647,7 @@ export function WorldSetupWizard({
       botLabel: cleanLabel,
       agentId: agentId.trim(),
       autoSession,
+      sessionGranularity,
       defaultOn: "mention",
       defaultBack: platform === "qq" ? "reply" : "send",
       retainHistory,
@@ -550,6 +657,9 @@ export function WorldSetupWizard({
       config: {
         checklistCompleted: allChecked,
         liveTransport,
+        sessionGranularity,
+        ...(githubInstallationId ? { installationId: githubInstallationId } : {}),
+        ...(githubRepos.length > 0 ? { repos: githubRepos } : {}),
         ...(cleanApiBaseUrl ? { apiBaseUrl: cleanApiBaseUrl } : {}),
         ...(cleanGatewayUrl ? { gatewayUrl: cleanGatewayUrl } : {}),
       },
@@ -593,25 +703,70 @@ export function WorldSetupWizard({
     <div className="space-y-3">
       {/* Step 1: Choose platform */}
       <div className="space-y-2 rounded-xl border border-line bg-surface p-3">
-        <div className="text-xs font-semibold text-fg">第 1 步：选聊天软件</div>
-        <div className="min-w-0 overflow-x-auto">
-          <Segmented<WizardPlatform>
-            cols={5}
-            value={platform}
-            onChange={handlePlatformChange}
-            options={[
+        <div className="flex flex-wrap items-center justify-between gap-1.5">
+          <div className="text-xs font-semibold text-fg">第 1 步：选聊天软件或外部系统</div>
+          <span className="text-[11px] text-fg-muted">支持 5 款 IM 与 GitHub 非 IM 代码仓</span>
+        </div>
+        <div
+          role="group"
+          aria-label="选择要接入的平台"
+          className="grid grid-cols-2 gap-1 rounded-control bg-control-well p-1 sm:grid-cols-3"
+        >
+          {(
+            [
               { value: "qq", label: "QQ" },
               { value: "feishu", label: "飞书" },
-              { value: "telegram", label: "Telegram", shortLabel: "TG" },
-              { value: "discord", label: "Discord", shortLabel: "DC" },
+              { value: "telegram", label: "Telegram" },
+              { value: "discord", label: "Discord" },
               { value: "wechat", label: "微信" },
-            ]}
-          />
+              {
+                value: "github",
+                label: "GitHub（代码仓）",
+                ariaLabel: "GitHub",
+                tag: "非 IM 外部系统",
+              },
+            ] as ReadonlyArray<{
+              value: WizardPlatform;
+              label: string;
+              ariaLabel?: string;
+              tag?: string;
+            }>
+          ).map((opt) => {
+            const active = platform === opt.value;
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                aria-label={opt.ariaLabel}
+                aria-pressed={active}
+                onClick={() => handlePlatformChange(opt.value)}
+                className={`flex items-center justify-center gap-1 rounded-[max(0px,calc(var(--ui-radius-control)_-_var(--ui-space-unit)))] px-2 py-1.5 text-xs transition-colors duration-150 ${
+                  active
+                    ? "bg-control-choice font-medium text-fg shadow-sm"
+                    : "text-fg-muted hover:bg-control-hover hover:text-fg"
+                }`}
+              >
+                <span className="truncate">{opt.label}</span>
+                {opt.tag && (
+                  <span className="hidden shrink-0 rounded bg-surface-subtle px-1 py-0.5 text-[10px] font-normal text-fg-muted sm:inline">
+                    {opt.tag}
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </div>
 
         <div className="space-y-2 rounded-lg border border-line/70 bg-surface-subtle/50 p-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-fg">{guide.displayName} 接入说明</span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-xs font-semibold text-fg">{guide.displayName} 接入说明</span>
+              {platform === "github" && (
+                <Badge tone="neutral" size="sm">
+                  非 IM 外部系统
+                </Badge>
+              )}
+            </div>
             <div className="flex flex-wrap items-center gap-1.5">
               {guide.helpUrl && (
                 <a
@@ -857,13 +1012,71 @@ export function WorldSetupWizard({
 
         <div className="flex items-center justify-between gap-2 rounded-lg border border-line/70 bg-surface-subtle/40 px-2.5 py-2">
           <div className="min-w-0">
-            <div className="text-xs font-medium text-fg">新群自动开独立对话</div>
+            <div className="text-xs font-medium text-fg">新群 / 新话题自动开启对话</div>
             <div className="text-[11px] text-fg-muted">
-              关闭时更安全（新群先等你确认再回复）；开启后每拉进一个新群会自动新建专属对话。
+              关闭时更安全（新群先等你确认再回复）；开启后收到消息会自动分配 AI 对话。
             </div>
           </div>
-          <Switch checked={autoSession} onChange={setAutoSession} />
+          <Switch
+            aria-label="新群自动开独立对话"
+            checked={autoSession}
+            onChange={setAutoSession}
+          />
         </div>
+
+        {autoSession && (
+          <div className="space-y-2 rounded-lg border border-line/70 bg-surface-subtle/35 p-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
+              <span className="text-xs font-medium text-fg">对话隔离粒度</span>
+              <Badge
+                tone={sessionGranularity === "per_account" ? "info" : "neutral"}
+                size="sm"
+              >
+                {sessionGranularity === "per_account"
+                  ? "🧭 整号单会话 · 原路回发"
+                  : "🔒 按群独立会话"}
+              </Badge>
+            </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <button
+                type="button"
+                aria-pressed={sessionGranularity === "per_channel"}
+                aria-label="每个群 / 话题独立对话（默认推荐）"
+                onClick={() => setSessionGranularity("per_channel")}
+                className={`rounded-lg border p-2.5 text-left transition-colors ${
+                  sessionGranularity === "per_channel"
+                    ? "border-accent bg-accent/10"
+                    : "border-line/70 bg-surface hover:bg-surface-subtle/70"
+                }`}
+              >
+                <div className="text-xs font-medium text-fg">
+                  🔒 每个群 / 话题独立对话（默认推荐）
+                </div>
+                <div className="mt-1 text-[11px] leading-relaxed text-fg-muted">
+                  不同群聊、子帖或 Issue 各自独立记忆，互不串话。
+                </div>
+              </button>
+              <button
+                type="button"
+                aria-pressed={sessionGranularity === "per_account"}
+                aria-label="整号共用一个对话（自动原路回发）"
+                onClick={() => setSessionGranularity("per_account")}
+                className={`rounded-lg border p-2.5 text-left transition-colors ${
+                  sessionGranularity === "per_account"
+                    ? "border-accent bg-accent/10"
+                    : "border-line/70 bg-surface hover:bg-surface-subtle/70"
+                }`}
+              >
+                <div className="text-xs font-medium text-fg">
+                  🧭 整号共用一个对话（自动原路回发）
+                </div>
+                <div className="mt-1 text-[11px] leading-relaxed text-fg-muted">
+                  这个机器人收到的所有聊天汇总到同一个 AI 对话里，但回复时依然严格发回发消息的那个群或话题。
+                </div>
+              </button>
+            </div>
+          </div>
+        )}
 
         <div className="flex items-center justify-between gap-2 rounded-lg border border-line/70 bg-surface-subtle/40 px-2.5 py-2">
           <div className="min-w-0">

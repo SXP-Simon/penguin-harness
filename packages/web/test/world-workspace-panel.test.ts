@@ -17,7 +17,7 @@ import { MessagingPanel } from "@prismshadow/penguin-library-messaging/web/messa
 import { ChatSessionContext, type ChatSession } from "../src/lib/chat-session";
 import { ProjectProvider } from "../src/state/project";
 import { json, stubFetch } from "./helpers/fetch";
-import { button, click, mount, type, unmountAll, waitFor } from "./helpers/dom";
+import { button, click, mount, switchNamed, type, unmountAll, waitFor } from "./helpers/dom";
 import { stubLocalStorage } from "./helpers/storage";
 
 const inProject = (...children: ReactNode[]) =>
@@ -75,6 +75,7 @@ function stubWorldServer(
     approvalNewSessionId?: string;
     sharedIsolation?: boolean;
     botsOverride?: Array<Record<string, unknown>>;
+    scopesOverride?: Array<Record<string, unknown>>;
     historySource?: "remote" | "local_db" | "none";
     historyNotice?: string;
     historyAttachments?: Array<Record<string, unknown>>;
@@ -247,7 +248,7 @@ function stubWorldServer(
             })),
           },
         ],
-        scopes: [
+        scopes: opts.scopesOverride ?? [
           {
             scopeKey: "telegram/bot42/group/-10088/topic/7",
             botId: "bot42",
@@ -1289,5 +1290,135 @@ describe("World Workspace Panel inside MessagingPanel (Round 4)", () => {
     await waitFor(() => document.body.textContent?.includes("连接测试已通过！") === true);
     expect(document.body.textContent).toContain("立即保存并启用机器人");
     expect(document.body.textContent).toContain("1380578081592442992");
+  });
+
+  it("Round 13: supports GitHub App setup wizard + per_account sessionGranularity + GitHub resource tree & CLI shortcut", async () => {
+    const server = stubWorldServer({
+      liveProbeMode: "live",
+      liveProbeIdentity: "GitHub App #6296498",
+      botsOverride: [
+        {
+          botId: "6296498",
+          accountName: "github-6296498",
+          platform: "github",
+          platformLabel: "GitHub",
+          label: "沙箱仓库助手",
+          state: "connected",
+          statusLabel: "已就绪",
+          hint: "监听 SXP-Simon/world-sandbox-test 的 Issue / PR",
+          autoSession: true,
+          sessionGranularity: "per_account",
+          accountSessionId: "s1",
+          agentId: "agent-ops",
+          scopeCount: 1,
+          hasCredentials: true,
+          transportMode: "live",
+          transportState: "connected",
+          identityLabel: "penguin-sandbox-bot[bot]",
+        },
+      ],
+      scopesOverride: [
+        {
+          scopeKey: "github/6296498/repo/SXP-Simon/world-sandbox-test/issue/1",
+          botId: "6296498",
+          platform: "github",
+          platformLabel: "GitHub",
+          chatKind: "group",
+          chatLabel: "SXP-Simon/world-sandbox-test",
+          topicLabel: "#1 沙箱联调 Issue",
+          statusLabel: "已挂载",
+          hint: "GitHub 非 IM 外部系统讨论",
+          capabilities: {
+            mentionOnly: true,
+            observeAll: false,
+            proactiveSend: true,
+            localHistoryEnabled: false,
+            localHistoryCount: 0,
+          },
+          boundSessionIds: ["s1"],
+          bindingNames: ["gh-issue-1"],
+        },
+      ],
+    });
+
+    await mount(inProject(h(MessagingPanel, { sessionId: "s1", active: false })));
+    await waitFor(() => document.body.textContent?.includes("仓库 SXP-Simon/world-sandbox-test") === true);
+
+    // 1. Resource tree & bot card render GitHub scope + per_account granularity badge cleanly
+    expect(document.body.textContent).toContain("GitHub 代码仓");
+    expect(document.body.textContent).toContain("仓库 SXP-Simon/world-sandbox-test");
+    expect(document.body.textContent).toContain("#1 沙箱联调 Issue");
+    expect(document.body.textContent).toContain("🧭 整号单会话 · 原路回发");
+
+    // 2. Technical Details -> World CLI shortcut renders `call github.issue.info <scopeKey>`
+    await click(button("技术详情"));
+    expect(document.body.textContent).toContain(
+      "call github.issue.info github/6296498/repo/SXP-Simon/world-sandbox-test/issue/1",
+    );
+
+    // 3. Setup Wizard: GitHub App fields + liveProbe + 对话隔离粒度 (per_channel vs per_account)
+    await click(button("添加机器人"));
+    await waitFor(() => document.body.textContent?.includes("GitHub（代码仓）") === true);
+    await click(button("GitHub"));
+
+    expect(document.body.textContent).toContain("非 IM 外部系统");
+    expect(document.body.textContent).toContain("GitHub App ID");
+    expect(document.body.textContent).toContain("安装编号 Installation ID");
+    expect(document.body.textContent).toContain("要监听的仓库（逗号分隔）");
+    expect(document.body.textContent).toContain("本机私钥文件路径 (.pem)");
+
+    const appIdInput = document.querySelector<HTMLInputElement>('input[placeholder*="6296498"]');
+    const installIdInput = document.querySelector<HTMLInputElement>(
+      'input[placeholder*="194791610"]',
+    );
+    const reposInput = document.querySelector<HTMLInputElement>(
+      'input[placeholder*="SXP-Simon/world-sandbox-test"]',
+    );
+    const pemPathInput = document.querySelector<HTMLInputElement>(
+      'input[placeholder*="private-key.pem"]',
+    );
+    expect(appIdInput).not.toBeNull();
+    expect(installIdInput).not.toBeNull();
+    expect(reposInput).not.toBeNull();
+    expect(pemPathInput).not.toBeNull();
+
+    await type(appIdInput!, "6296498");
+    await type(installIdInput!, "194791610");
+    await type(reposInput!, "SXP-Simon/world-sandbox-test");
+    await type(pemPathInput!, "C:\\Users\\Simon\\sandbox-app.private-key.pem");
+
+    // Enable autoSession -> reveals 对话隔离粒度 (per_channel vs per_account)
+    await click(switchNamed("新群自动开独立对话"));
+    await waitFor(() => document.body.textContent?.includes("对话隔离粒度") === true);
+    expect(document.body.textContent).toContain("🔒 每个群 / 话题独立对话（默认推荐）");
+    expect(document.body.textContent).toContain("🧭 整号共用一个对话（自动原路回发）");
+    await click(button("整号共用一个对话（自动原路回发）"));
+
+    // Test connection -> sends liveProbe: true & GitHub credentials
+    await click(button("先测试连接"));
+    await waitFor(() => server.lastTestRequest !== null);
+    expect(server.lastTestRequest?.platform).toBe("github");
+    expect(server.lastTestRequest?.botId).toBe("6296498");
+    expect(server.lastTestRequest?.liveProbe).toBe(true);
+    expect(server.lastTestRequest?.credentials).toEqual({
+      appId: "6296498",
+      installationId: "194791610",
+      privateKeyPath: "C:\\Users\\Simon\\sandbox-app.private-key.pem",
+      repos: ["SXP-Simon/world-sandbox-test"],
+    });
+
+    // Save & enable -> sends sessionGranularity: "per_account" (top-level & config) + GitHub metadata
+    await waitFor(() => document.body.textContent?.includes("立即保存并启用机器人") === true);
+    await click(button("立即保存并启用机器人"));
+    await waitFor(() => server.lastCreateAccountRequest !== null);
+    expect(server.lastCreateAccountRequest?.platform).toBe("github");
+    expect(server.lastCreateAccountRequest?.botId).toBe("6296498");
+    expect(server.lastCreateAccountRequest?.autoSession).toBe(true);
+    expect(server.lastCreateAccountRequest?.sessionGranularity).toBe("per_account");
+    expect(server.lastCreateAccountRequest?.config).toMatchObject({
+      sessionGranularity: "per_account",
+      installationId: "194791610",
+      repos: ["SXP-Simon/world-sandbox-test"],
+    });
   });
 });

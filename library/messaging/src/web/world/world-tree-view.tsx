@@ -20,16 +20,19 @@ import {
   toastSuccess,
 } from "@prismshadow/penguin-ui";
 import type {
+  WorldAccountRecord,
   WorldBindingRecord,
   WorldBotInfo,
   WorldDeliveryRecord,
   WorldDiagnosticResult,
   WorldHistoryAttachment,
   WorldOverviewResponse,
+  WorldPlatform,
   WorldScopeCapabilityItem,
   WorldScopeIsolationInfo,
   WorldScopeMessagesResponse,
   WorldScopeNode,
+  WorldSessionGranularity,
 } from "../../world-vocabulary";
 import {
   COMPATIBILITY_BADGE_META,
@@ -38,9 +41,12 @@ import {
   getScopeMessages,
   getTransportBadgeMeta,
   HISTORY_SOURCE_BADGE_META,
+  parseGitHubScopeKey,
   purgeScopeMessages,
   setScopeHistoryPolicy,
   testWorldAccountConnection,
+  WORLD_PLATFORM_META,
+  type CreateWorldAccountPayload,
   type CreateWorldBindingPayload,
 } from "./world-api";
 import { WorldDiagnosticCard } from "./world-diagnostic-card";
@@ -51,7 +57,69 @@ interface ChatGroup {
   chatKey: string;
   chatLabel: string;
   chatKind: "private" | "group";
+  platform: WorldPlatform;
   scopes: WorldScopeNode[];
+}
+
+function getPlatformBadgeMeta(
+  platform: WorldPlatform,
+  platformLabel?: string,
+): { label: string; tone: "info" | "neutral" } {
+  const meta = WORLD_PLATFORM_META[platform];
+  if (platform === "github") {
+    return { label: meta.badgeLabel, tone: "neutral" };
+  }
+  return { label: platformLabel || meta.badgeLabel, tone: meta.tone };
+}
+
+function formatGitHubScopeDisplay(scope: WorldScopeNode): {
+  repoName: string;
+  repoDisplay: string;
+  itemLabel?: string;
+} {
+  const parsed = parseGitHubScopeKey(scope.scopeKey);
+  const rawChat = scope.chatLabel.replace(/^仓库\s+/, "").trim();
+  const repoName = parsed?.repo || rawChat || scope.chatLabel;
+  const repoDisplay = `仓库 ${repoName}`;
+  const rawTopic = scope.topicLabel?.trim();
+  let itemLabel: string | undefined;
+  if (rawTopic) {
+    if (rawTopic.startsWith("#")) {
+      itemLabel = rawTopic;
+    } else if (parsed?.itemNumber) {
+      itemLabel = `#${parsed.itemNumber} ${rawTopic}`;
+    } else {
+      itemLabel = rawTopic;
+    }
+  } else if (parsed?.itemNumber) {
+    itemLabel = `#${parsed.itemNumber}${parsed.itemKind === "PR" ? " PR" : " Issue"}`;
+  }
+  return { repoName, repoDisplay, ...(itemLabel ? { itemLabel } : {}) };
+}
+
+function formatScopeHeaderTitle(scope: WorldScopeNode): string {
+  if (scope.platform === "github") {
+    const gh = formatGitHubScopeDisplay(scope);
+    return gh.itemLabel ? `${gh.repoDisplay} → ${gh.itemLabel}` : gh.repoDisplay;
+  }
+  return `${scope.chatLabel}${scope.topicLabel ? ` / ${scope.topicLabel}` : ""}`;
+}
+
+function resolveBotGranularity(
+  bot: WorldBotInfo,
+  accounts: readonly WorldAccountRecord[],
+): WorldSessionGranularity {
+  if (bot.sessionGranularity === "per_account" || bot.sessionGranularity === "per_channel") {
+    return bot.sessionGranularity;
+  }
+  const acc = accounts.find(
+    (a) =>
+      (bot.accountName && a.name === bot.accountName) ||
+      (a.platform === bot.platform && a.botId === bot.botId),
+  );
+  if (acc?.sessionGranularity === "per_account") return "per_account";
+  if (acc?.config?.sessionGranularity === "per_account") return "per_account";
+  return "per_channel";
 }
 
 type InspectorTab = "overview" | "sessions" | "history" | "deliveries";
@@ -176,8 +244,10 @@ export function WorldTreeView({
   busy,
   onBindSession,
   onCreateSessionAndBind,
+  onUpdateAccount,
   onSplitIndependent,
   onRequestCrossGroupShare,
+  onSelectScopeKey,
   onOpenSession,
   onRefresh,
   onOpenWizard,
@@ -188,10 +258,12 @@ export function WorldTreeView({
   busy: boolean;
   onBindSession: (payload: CreateWorldBindingPayload) => Promise<void>;
   onCreateSessionAndBind: (scope: WorldScopeNode) => Promise<void>;
+  onUpdateAccount?: (payload: CreateWorldAccountPayload) => Promise<void>;
   onSplitIndependent?: (
     scope: WorldScopeNode,
   ) => Promise<{ newSessionId?: string; summary?: string } | void>;
   onRequestCrossGroupShare?: (scope: WorldScopeNode, targetScopeKey?: string) => Promise<void>;
+  onSelectScopeKey?: (scopeKey: string | null) => void;
   onOpenSession?: (sessionId: string) => void;
   onRefresh: () => Promise<void>;
   onOpenWizard: () => void;
@@ -223,6 +295,10 @@ export function WorldTreeView({
     () => overview.scopes.find((s) => s.scopeKey === selectedScopeKey) ?? overview.scopes[0] ?? null,
     [overview.scopes, selectedScopeKey],
   );
+
+  useEffect(() => {
+    onSelectScopeKey?.(selectedScope?.scopeKey ?? null);
+  }, [onSelectScopeKey, selectedScope?.scopeKey]);
 
   const activeBot: WorldBotInfo | null = useMemo(() => {
     if (selectedScope) {
@@ -324,7 +400,7 @@ export function WorldTreeView({
     };
   }, [selectedScope?.scopeKey, selectedScope?.capabilities.localHistoryCount]);
 
-  // Group scopes under (bot -> chat -> optional topics).
+  // Group scopes under (bot -> chat/repo -> optional topics/issues).
   const tree = useMemo(() => {
     return overview.bots.map((bot) => {
       const botScopes = overview.scopes.filter(
@@ -332,10 +408,18 @@ export function WorldTreeView({
       );
       const chatMap = new Map<string, ChatGroup>();
       for (const s of botScopes) {
-        const chatKey = `${bot.platform}:${bot.botId}:${s.chatKind}:${s.chatLabel}`;
+        const displayChatLabel =
+          s.platform === "github" ? formatGitHubScopeDisplay(s).repoDisplay : s.chatLabel;
+        const chatKey = `${bot.platform}:${bot.botId}:${s.chatKind}:${displayChatLabel}`;
         let group = chatMap.get(chatKey);
         if (!group) {
-          group = { chatKey, chatLabel: s.chatLabel, chatKind: s.chatKind, scopes: [] };
+          group = {
+            chatKey,
+            chatLabel: displayChatLabel,
+            chatKind: s.chatKind,
+            platform: s.platform,
+            scopes: [],
+          };
           chatMap.set(chatKey, group);
         }
         group.scopes.push(s);
@@ -343,6 +427,35 @@ export function WorldTreeView({
       return { bot, chats: [...chatMap.values()] };
     });
   }, [overview.bots, overview.scopes]);
+
+  const handleChangeBotGranularity = async (
+    bot: WorldBotInfo,
+    nextGranularity: WorldSessionGranularity,
+  ) => {
+    if (!onUpdateAccount) return;
+    const acc = overview.accounts.find(
+      (a) =>
+        (bot.accountName && a.name === bot.accountName) ||
+        (a.platform === bot.platform && a.botId === bot.botId),
+    );
+    await onUpdateAccount({
+      ...(acc?.name ? { name: acc.name } : bot.accountName ? { name: bot.accountName } : {}),
+      platform: bot.platform,
+      botId: bot.botId,
+      botLabel: acc?.botLabel ?? bot.label,
+      agentId: acc?.agentId ?? bot.agentId ?? "default_agent",
+      autoSession: acc?.autoSession ?? bot.autoSession,
+      sessionGranularity: nextGranularity,
+      defaultOn: acc?.defaultOn ?? "mention",
+      defaultBack: acc?.defaultBack ?? (bot.platform === "qq" ? "reply" : "send"),
+      retainHistory: acc?.retainHistory ?? false,
+      enabled: acc?.enabled ?? true,
+      config: {
+        ...(acc?.config ?? {}),
+        sessionGranularity: nextGranularity,
+      },
+    });
+  };
 
   const handleTestBot = async (bot: WorldBotInfo) => {
     const key = `${bot.platform}:${bot.botId}`;
@@ -436,7 +549,7 @@ export function WorldTreeView({
       <div className="space-y-3">
         <EmptyState
           title="还没有添加任何聊天机器人"
-          description="点下方按钮，按 3 步引导接入 QQ、微信、飞书、Telegram 或 Discord，完全不用敲命令。"
+          description="点下方按钮，按 3 步引导接入 QQ、微信、飞书、Telegram、Discord 或 GitHub，完全不用敲命令。"
           action={
             <Button variant="primary" size="sm" onClick={onOpenWizard}>
               + 添加第一个机器人
@@ -467,8 +580,8 @@ export function WorldTreeView({
               >
                 {overview.scopes.map((s) => (
                   <option key={s.scopeKey} value={s.scopeKey}>
-                    [{s.platformLabel}] {s.chatLabel}
-                    {s.topicLabel ? ` / ${s.topicLabel}` : ""}
+                    [{getPlatformBadgeMeta(s.platform, s.platformLabel).label}]{" "}
+                    {formatScopeHeaderTitle(s)}
                     {s.discovered ? "（刚发现 · 待绑定）" : ""}
                   </option>
                 ))}
@@ -517,6 +630,8 @@ export function WorldTreeView({
             const botDiag =
               localDiagnostics[bKey] ?? overview.diagnosticsByBot?.[bKey] ?? bot.lastDiagnostic;
             const transportBadge = getTransportBadgeMeta(bot);
+            const platformBadge = getPlatformBadgeMeta(bot.platform, bot.platformLabel);
+            const botGranularity = resolveBotGranularity(bot, overview.accounts);
             return (
               <div key={bKey} className="rounded-xl border border-line bg-surface-subtle/40">
                 <button
@@ -529,8 +644,8 @@ export function WorldTreeView({
                 >
                   <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                     <span className="shrink-0 text-xs text-fg-muted">{botOpen ? "▾" : "▸"}</span>
-                    <Badge tone="info" size="sm">
-                      {bot.platformLabel}
+                    <Badge tone={platformBadge.tone} size="sm">
+                      {platformBadge.label}
                     </Badge>
                     <span className="truncate text-xs font-medium text-fg">{bot.label}</span>
                     {bot.transportState === "connected" && bot.identityLabel && (
@@ -543,6 +658,14 @@ export function WorldTreeView({
                         新群自动开对话
                       </Badge>
                     )}
+                    <Badge
+                      tone={botGranularity === "per_account" ? "info" : "neutral"}
+                      size="sm"
+                    >
+                      {botGranularity === "per_account"
+                        ? "🧭 整号单会话 · 原路回发"
+                        : "🔒 按群独立会话"}
+                    </Badge>
                     {botDiag && (
                       <Badge
                         tone={
@@ -583,7 +706,11 @@ export function WorldTreeView({
                       </div>
                     ) : (
                       chats.map((chat) => {
-                        const hasTopics = chat.scopes.some((s) => Boolean(s.topicLabel));
+                        const hasTopics = chat.scopes.some((s) =>
+                          s.platform === "github"
+                            ? Boolean(formatGitHubScopeDisplay(s).itemLabel)
+                            : Boolean(s.topicLabel),
+                        );
                         const chatOpen = expandedChats[chat.chatKey] ?? true;
 
                         if (!hasTopics && chat.scopes.length === 1) {
@@ -614,11 +741,13 @@ export function WorldTreeView({
                             >
                               <span className="flex min-w-0 items-center gap-1.5 font-medium text-fg">
                                 <span className="text-fg-muted">{chatOpen ? "▾" : "▸"}</span>
-                                <span>{chat.chatKind === "private" ? "私聊" : "群/频道"}</span>
+                                {chat.platform !== "github" && (
+                                  <span>{chat.chatKind === "private" ? "私聊" : "群/频道"}</span>
+                                )}
                                 <span className="truncate">{chat.chatLabel}</span>
                               </span>
                               <Badge tone="neutral" size="sm">
-                                {chat.scopes.length} 个话题
+                                {chat.scopes.length} {chat.platform === "github" ? "个讨论" : "个话题"}
                               </Badge>
                             </button>
 
@@ -652,12 +781,17 @@ export function WorldTreeView({
       {/* Fallback bot inspector when bots exist but no group/DM scope has arrived yet */}
       {!selectedScope && activeBot && (() => {
         const activeTransport = getTransportBadgeMeta(activeBot);
+        const activePlatformBadge = getPlatformBadgeMeta(
+          activeBot.platform,
+          activeBot.platformLabel,
+        );
+        const activeGranularity = resolveBotGranularity(activeBot, overview.accounts);
         return (
           <div className="space-y-2.5 rounded-xl border border-line bg-surface p-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                <Badge tone="info" size="sm">
-                  {activeBot.platformLabel}
+                <Badge tone={activePlatformBadge.tone} size="sm">
+                  {activePlatformBadge.label}
                 </Badge>
                 <span className="truncate text-sm font-medium text-fg">{activeBot.label}</span>
                 {activeBot.transportState === "connected" && activeBot.identityLabel && (
@@ -673,6 +807,15 @@ export function WorldTreeView({
                 </Badge>
               </div>
             </div>
+            {onUpdateAccount && (
+              <BotGranularityRow
+                granularity={activeGranularity}
+                accountSessionId={activeBot.accountSessionId}
+                busy={busy}
+                onChange={(next) => void handleChangeBotGranularity(activeBot, next)}
+                onOpenSession={onOpenSession}
+              />
+            )}
             {activeBot.transportState === "error" && activeBot.lastTransportError && (
               <Notice tone="danger">{activeBot.lastTransportError}</Notice>
             )}
@@ -697,12 +840,19 @@ export function WorldTreeView({
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-1.5">
-                <Badge tone="info" size="sm">
-                  {selectedScope.platformLabel}
-                </Badge>
+                {(() => {
+                  const scopePlatformBadge = getPlatformBadgeMeta(
+                    selectedScope.platform,
+                    selectedScope.platformLabel,
+                  );
+                  return (
+                    <Badge tone={scopePlatformBadge.tone} size="sm">
+                      {scopePlatformBadge.label}
+                    </Badge>
+                  );
+                })()}
                 <span className="text-sm font-medium text-fg">
-                  {selectedScope.chatLabel}
-                  {selectedScope.topicLabel ? ` / ${selectedScope.topicLabel}` : ""}
+                  {formatScopeHeaderTitle(selectedScope)}
                 </span>
                 {selectedScope.discovered && (
                   <Badge tone="attention" variant="solid" size="sm">
@@ -802,31 +952,43 @@ export function WorldTreeView({
           {/* Tab 1: 概览与连接 */}
           {inspectorTab === "overview" && (
             <div className="space-y-2.5">
-              {/* Real transport supervision status strip */}
+              {/* Real transport supervision status strip + session granularity toggle */}
               {activeBot && (() => {
                 const activeTransport = getTransportBadgeMeta(activeBot);
+                const activeGranularity = resolveBotGranularity(activeBot, overview.accounts);
                 return (
-                  <div className="space-y-1 rounded-lg border border-line/70 bg-surface-subtle/40 px-2.5 py-2 text-xs">
-                    <div className="flex flex-wrap items-center justify-between gap-1.5">
-                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                        <span className="shrink-0 font-medium text-fg-subtle">连接通道</span>
-                        <Badge tone={activeTransport.tone} size="sm">
-                          {activeTransport.label}
-                        </Badge>
-                        {activeBot.transportState === "connected" && activeBot.identityLabel && (
-                          <span className="truncate text-[11px] font-medium text-fg">
-                            {activeBot.identityLabel}
-                          </span>
-                        )}
+                  <div className="space-y-2">
+                    <div className="space-y-1 rounded-lg border border-line/70 bg-surface-subtle/40 px-2.5 py-2 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                          <span className="shrink-0 font-medium text-fg-subtle">连接通道</span>
+                          <Badge tone={activeTransport.tone} size="sm">
+                            {activeTransport.label}
+                          </Badge>
+                          {activeBot.transportState === "connected" && activeBot.identityLabel && (
+                            <span className="truncate text-[11px] font-medium text-fg">
+                              {activeBot.identityLabel}
+                            </span>
+                          )}
+                        </div>
+                        <span className="shrink-0 text-[11px] text-fg-muted">
+                          {activeBot.label}
+                        </span>
                       </div>
-                      <span className="shrink-0 text-[11px] text-fg-muted">
-                        {activeBot.label}
-                      </span>
+                      {activeBot.transportState === "error" && activeBot.lastTransportError && (
+                        <div className="break-words text-[11px] leading-relaxed text-red-700 dark:text-red-300">
+                          {activeBot.lastTransportError}
+                        </div>
+                      )}
                     </div>
-                    {activeBot.transportState === "error" && activeBot.lastTransportError && (
-                      <div className="break-words text-[11px] leading-relaxed text-red-700 dark:text-red-300">
-                        {activeBot.lastTransportError}
-                      </div>
+                    {onUpdateAccount && (
+                      <BotGranularityRow
+                        granularity={activeGranularity}
+                        accountSessionId={activeBot.accountSessionId}
+                        busy={busy}
+                        onChange={(next) => void handleChangeBotGranularity(activeBot, next)}
+                        onOpenSession={onOpenSession}
+                      />
                     )}
                   </div>
                 );
@@ -1318,6 +1480,56 @@ export function WorldTreeView({
   );
 }
 
+function BotGranularityRow({
+  granularity,
+  accountSessionId,
+  busy,
+  onChange,
+  onOpenSession,
+}: {
+  granularity: WorldSessionGranularity;
+  accountSessionId?: string;
+  busy: boolean;
+  onChange: (next: WorldSessionGranularity) => void;
+  onOpenSession?: (sessionId: string) => void;
+}) {
+  return (
+    <div className="space-y-1.5 rounded-lg border border-line/70 bg-surface-subtle/40 px-2.5 py-2 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="font-medium text-fg-subtle">对话隔离粒度</span>
+          <Badge tone={granularity === "per_account" ? "info" : "neutral"} size="sm">
+            {granularity === "per_account" ? "🧭 整号单会话 · 原路回发" : "🔒 按群独立会话"}
+          </Badge>
+        </div>
+        {granularity === "per_account" && accountSessionId && onOpenSession && (
+          <Button variant="secondary" size="sm" onClick={() => onOpenSession(accountSessionId)}>
+            打开整号共用对话 →
+          </Button>
+        )}
+      </div>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <Button
+          variant={granularity === "per_channel" ? "primary" : "secondary"}
+          size="sm"
+          disabled={busy || granularity === "per_channel"}
+          onClick={() => onChange("per_channel")}
+        >
+          🔒 按群独立会话
+        </Button>
+        <Button
+          variant={granularity === "per_account" ? "primary" : "secondary"}
+          size="sm"
+          disabled={busy || granularity === "per_account"}
+          onClick={() => onChange("per_account")}
+        >
+          🧭 整号单会话 · 原路回发
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 function ScopeTreeRow({
   scope,
   isolation,
@@ -1337,6 +1549,15 @@ function ScopeTreeRow({
   const deliveryMeta = latestDelivery ? DELIVERY_BADGE_META[latestDelivery.state] : null;
   const compat = scope.compatibility;
   const isoBadge = formatIsolationBadge(isolation);
+  const rowTitle = (() => {
+    if (scope.platform === "github") {
+      const gh = formatGitHubScopeDisplay(scope);
+      if (nestedTopic) return gh.itemLabel || gh.repoDisplay;
+      return gh.itemLabel ? `${gh.repoDisplay} → ${gh.itemLabel}` : gh.repoDisplay;
+    }
+    if (nestedTopic) return `# ${scope.topicLabel || "默认话题"}`;
+    return `${scope.chatKind === "private" ? "私聊" : "群聊"} · ${scope.chatLabel}`;
+  })();
   return (
     <button
       type="button"
@@ -1350,11 +1571,7 @@ function ScopeTreeRow({
       }`}
     >
       <div className="flex flex-wrap items-center justify-between gap-1.5">
-        <span className="truncate text-xs font-medium text-fg">
-          {nestedTopic
-            ? `# ${scope.topicLabel || "默认话题"}`
-            : `${scope.chatKind === "private" ? "私聊" : "群聊"} · ${scope.chatLabel}`}
-        </span>
+        <span className="truncate text-xs font-medium text-fg">{rowTitle}</span>
         {scope.discovered ? (
           <Badge tone="attention" variant="solid" size="sm">
             刚发现 · 待绑定

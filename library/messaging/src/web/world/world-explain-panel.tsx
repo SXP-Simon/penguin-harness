@@ -179,6 +179,8 @@ export function WorldExplainPanel({ overview }: { overview: WorldOverviewRespons
               <option value="feishu">飞书</option>
               <option value="telegram">Telegram</option>
               <option value="discord">Discord</option>
+              <option value="wechat">微信</option>
+              <option value="github">GitHub（代码仓）</option>
               <option value="board">只读看板（不支持聊天示例）</option>
             </select>
           </div>

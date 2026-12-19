@@ -25,6 +25,7 @@ import type {
   WorldOverviewResponse,
   WorldPlatform,
   WorldScopeIsolationInfo,
+  WorldSessionGranularity,
 } from "../../world-vocabulary";
 import {
   COMPATIBILITY_BADGE_META,
@@ -42,6 +43,7 @@ const PLATFORM_LABELS: Readonly<Record<WorldPlatform, string>> = {
   telegram: "Telegram",
   discord: "Discord",
   wechat: "微信",
+  github: "GitHub 代码仓",
 };
 
 const TRIGGER_HELP: Readonly<Record<InboundTriggerChoice, string>> = {
@@ -67,10 +69,14 @@ const PLATFORM_CHAT_ID_PLACEHOLDERS: Readonly<Record<WorldPlatform, string>> = {
   telegram: "例如：-1001234567890（Telegram chat_id，留空仅限本地模拟）",
   discord: "例如：123456789012345678（频道 ID，留空仅限本地模拟）",
   wechat: "例如：微信号/对端标识（留空仅限本地模拟）",
+  github: "例如：SXP-Simon/world-sandbox-test（owner/repo 代码仓标识）",
 };
 
 function extractChatIdFromScopeKey(scopeKey: string): string {
   const parts = scopeKey.split("/");
+  if (parts[0] === "github" && parts[2] === "repo" && parts[3] && parts[4]) {
+    return `${parts[3]}/${parts[4]}`;
+  }
   return parts[3] ?? "";
 }
 
@@ -231,6 +237,7 @@ export function WorldBindingsView({
   const [accBotLabel, setAccBotLabel] = useState("");
   const [accAgentId, setAccAgentId] = useState(defaultAgentId || agents[0]?.agentId || "default_agent");
   const [accAutoSession, setAccAutoSession] = useState(true);
+  const [accGranularity, setAccGranularity] = useState<WorldSessionGranularity>("per_channel");
 
   const handleAddBinding = async () => {
     const label = newChatLabel.trim();
@@ -248,9 +255,15 @@ export function WorldBindingsView({
       (explicitChatId === "" || explicitChatId === extractChatIdFromScopeKey(chosenExisting.scopeKey)) &&
       topic === (chosenExisting.topicLabel ?? "")
         ? chosenExisting.scopeKey
-        : topic
-          ? `${newPlatform}/${botId}/${newChatKind}/${chatSegment}/topic/${topic.replace(/\s+/g, "-")}`
-          : `${newPlatform}/${botId}/${newChatKind}/${chatSegment}`;
+        : newPlatform === "github"
+          ? topic
+            ? /^\d+$/.test(topic.replace(/^#/, ""))
+              ? `github/${botId}/repo/${chatSegment}/issue/${topic.replace(/^#/, "")}`
+              : `github/${botId}/repo/${chatSegment}/topic/${topic.replace(/\s+/g, "-")}`
+            : `github/${botId}/repo/${chatSegment}`
+          : topic
+            ? `${newPlatform}/${botId}/${newChatKind}/${chatSegment}/topic/${topic.replace(/\s+/g, "-")}`
+            : `${newPlatform}/${botId}/${newChatKind}/${chatSegment}`;
 
     await onCreateBinding({
       scopeKey,
@@ -296,10 +309,12 @@ export function WorldBindingsView({
       botLabel: accBotLabel.trim() || `${PLATFORM_LABELS[accPlatform]} 机器人 (${botId})`,
       agentId,
       autoSession: accAutoSession,
+      sessionGranularity: accGranularity,
       defaultOn: "mention",
       defaultBack: accPlatform === "qq" ? "reply" : "send",
       retainHistory: false,
       enabled: true,
+      config: { sessionGranularity: accGranularity },
     });
     setAccBotId("");
     setAccBotLabel("");
@@ -397,6 +412,7 @@ export function WorldBindingsView({
                   <option value="telegram">Telegram</option>
                   <option value="discord">Discord</option>
                   <option value="wechat">微信</option>
+                  <option value="github">GitHub（代码仓）</option>
                 </select>
               </div>
               <div className="space-y-1">
@@ -509,7 +525,7 @@ export function WorldBindingsView({
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                      <Badge tone="info" size="sm">
+                      <Badge tone={b.platform === "github" ? "neutral" : "info"} size="sm">
                         {PLATFORM_LABELS[b.platform]}
                       </Badge>
                       {renamingName === b.name ? (
@@ -805,6 +821,7 @@ export function WorldBindingsView({
                   <option value="telegram">Telegram</option>
                   <option value="discord">Discord</option>
                   <option value="wechat">微信</option>
+                  <option value="github">GitHub（代码仓）</option>
                 </select>
               </div>
               <div className="space-y-1">
@@ -849,9 +866,23 @@ export function WorldBindingsView({
               </div>
             </div>
             <div className="flex items-center justify-between gap-2 rounded-lg border border-line/70 bg-surface px-2.5 py-2">
-              <span className="text-xs text-fg">新群发来消息时自动新建独立对话</span>
+              <span className="text-xs text-fg">新群发来消息时自动新建对话</span>
               <Switch checked={accAutoSession} onChange={setAccAutoSession} />
             </div>
+            {accAutoSession && (
+              <div className="space-y-1">
+                <FieldLabel>对话隔离粒度</FieldLabel>
+                <Segmented<WorldSessionGranularity>
+                  cols={2}
+                  value={accGranularity}
+                  onChange={setAccGranularity}
+                  options={[
+                    { value: "per_channel", label: "🔒 按群独立会话" },
+                    { value: "per_account", label: "🧭 整号单会话 · 原路回发" },
+                  ]}
+                />
+              </div>
+            )}
             <div className="flex justify-end gap-2">
               <Button variant="secondary" size="sm" onClick={() => setAddingAccount(false)}>
                 取消
@@ -879,7 +910,12 @@ export function WorldBindingsView({
                 key={acc.name}
                 account={acc}
                 busy={busy}
-                onToggleAutoSession={(autoSession) =>
+                onToggleAutoSession={(autoSession) => {
+                  const granularity: WorldSessionGranularity =
+                    acc.sessionGranularity ??
+                    (acc.config?.sessionGranularity === "per_account"
+                      ? "per_account"
+                      : "per_channel");
                   void onCreateAccount({
                     name: acc.name,
                     platform: acc.platform,
@@ -887,10 +923,34 @@ export function WorldBindingsView({
                     botLabel: acc.botLabel,
                     agentId: acc.agentId,
                     autoSession,
+                    sessionGranularity: granularity,
                     defaultOn: acc.defaultOn,
                     defaultBack: acc.defaultBack,
                     retainHistory: acc.retainHistory,
                     enabled: acc.enabled,
+                    config: {
+                      ...acc.config,
+                      sessionGranularity: granularity,
+                    },
+                  });
+                }}
+                onChangeGranularity={(sessionGranularity) =>
+                  void onCreateAccount({
+                    name: acc.name,
+                    platform: acc.platform,
+                    botId: acc.botId,
+                    botLabel: acc.botLabel,
+                    agentId: acc.agentId,
+                    autoSession: acc.autoSession,
+                    sessionGranularity,
+                    defaultOn: acc.defaultOn,
+                    defaultBack: acc.defaultBack,
+                    retainHistory: acc.retainHistory,
+                    enabled: acc.enabled,
+                    config: {
+                      ...acc.config,
+                      sessionGranularity,
+                    },
                   })
                 }
                 onDelete={() => void onDeleteAccount(acc.name)}
@@ -928,40 +988,75 @@ function AccountRuleCard({
   account,
   busy,
   onToggleAutoSession,
+  onChangeGranularity,
   onDelete,
 }: {
   account: WorldAccountRecord;
   busy: boolean;
   onToggleAutoSession: (next: boolean) => void;
+  onChangeGranularity: (next: WorldSessionGranularity) => void;
   onDelete: () => void;
 }) {
+  const granularity: WorldSessionGranularity =
+    account.sessionGranularity ??
+    (account.config?.sessionGranularity === "per_account" ? "per_account" : "per_channel");
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-surface p-3">
-      <div className="min-w-0 space-y-1">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <Badge tone="info" size="sm">
-            {PLATFORM_LABELS[account.platform]}
-          </Badge>
-          <span className="truncate text-xs font-medium text-fg">{account.botLabel}</span>
-          <Badge tone="neutral" size="sm">
-            AI 助手：{account.agentId}
-          </Badge>
+    <div className="space-y-2 rounded-xl border border-line bg-surface p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="min-w-0 space-y-1">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Badge tone={account.platform === "github" ? "neutral" : "info"} size="sm">
+              {PLATFORM_LABELS[account.platform]}
+            </Badge>
+            <span className="truncate text-xs font-medium text-fg">{account.botLabel}</span>
+            <Badge tone="neutral" size="sm">
+              AI 助手：{account.agentId}
+            </Badge>
+            <Badge tone={granularity === "per_account" ? "info" : "neutral"} size="sm">
+              {granularity === "per_account"
+                ? "🧭 整号单会话 · 原路回发"
+                : "🔒 按群独立会话"}
+            </Badge>
+          </div>
+          <div className="text-[11px] text-fg-muted">
+            {account.autoSession
+              ? granularity === "per_account"
+                ? "已开启整号单会话：这个机器人收到的消息汇总到同一个 AI 对话，回复时原路发回原群或话题。"
+                : "已开启新群自动开对话：拉进新群后会自动分配专属独立对话，互不串话。"
+              : "安全白名单模式：新群会先出现在列表里，等你手动绑定才会回复。"}
+          </div>
         </div>
-        <div className="text-[11px] text-fg-muted">
-          {account.autoSession
-            ? "已开启新群自动开对话：拉进新群后会自动分配专属对话。"
-            : "安全白名单模式：新群会先出现在列表里，等你手动绑定才会回复。"}
+        <div className="flex items-center gap-2">
+          <Switch
+            checked={account.autoSession}
+            disabled={busy}
+            onChange={onToggleAutoSession}
+          />
+          <Button variant="secondary" size="sm" disabled={busy} onClick={onDelete}>
+            移除
+          </Button>
         </div>
       </div>
-      <div className="flex items-center gap-2">
-        <Switch
-          checked={account.autoSession}
-          disabled={busy}
-          onChange={onToggleAutoSession}
-        />
-        <Button variant="secondary" size="sm" disabled={busy} onClick={onDelete}>
-          移除
-        </Button>
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line/60 pt-2">
+        <span className="text-[11px] font-medium text-fg-subtle">对话隔离粒度</span>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Button
+            variant={granularity === "per_channel" ? "primary" : "secondary"}
+            size="sm"
+            disabled={busy}
+            onClick={() => onChangeGranularity("per_channel")}
+          >
+            🔒 按群独立会话
+          </Button>
+          <Button
+            variant={granularity === "per_account" ? "primary" : "secondary"}
+            size="sm"
+            disabled={busy}
+            onClick={() => onChangeGranularity("per_account")}
+          >
+            🧭 整号单会话 · 原路回发
+          </Button>
+        </div>
       </div>
     </div>
   );

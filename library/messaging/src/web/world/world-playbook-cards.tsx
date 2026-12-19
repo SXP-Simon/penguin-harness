@@ -32,6 +32,7 @@ const PLATFORM_NAMES: Readonly<Record<WorldPlatform, string>> = {
   telegram: "Telegram",
   discord: "Discord",
   wechat: "微信",
+  github: "GitHub 代码仓",
 };
 
 function resolveChatLabel(
@@ -41,6 +42,7 @@ function resolveChatLabel(
   if (scope) {
     return `${scope.chatLabel}${scope.topicLabel ? ` / ${scope.topicLabel}` : ""}`;
   }
+  if (platform === "github") return "这个 GitHub 仓库 / Issue";
   return platform ? `这个 ${PLATFORM_NAMES[platform]} 群` : "这个群";
 }
 

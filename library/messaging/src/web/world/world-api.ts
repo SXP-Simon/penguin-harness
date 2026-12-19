@@ -4,6 +4,7 @@
  * and machine routing behave identically to every other panel.
  */
 import type {
+  WorldAccountCredentialsInput,
   WorldAccountRecord,
   WorldAccountTestRequest,
   WorldActivityEntry,
@@ -30,9 +31,62 @@ import type {
   WorldResolveApprovalResponse,
   WorldRuntimeStatus,
   WorldScopeMessagesResponse,
+  WorldSessionGranularity,
   WorldTrustedControllerRecord,
 } from "../../world-vocabulary";
 import { apiFetch } from "@prismshadow/penguin-web/internal";
+
+export type { WorldAccountCredentialsInput, WorldSessionGranularity };
+
+export const WORLD_PLATFORM_META: Readonly<
+  Record<
+    WorldPlatform,
+    {
+      label: string;
+      badgeLabel: string;
+      tone: "info" | "neutral";
+      nonIm?: boolean;
+    }
+  >
+> = {
+  qq: { label: "QQ", badgeLabel: "QQ", tone: "info" },
+  feishu: { label: "飞书", badgeLabel: "飞书", tone: "info" },
+  telegram: { label: "Telegram", badgeLabel: "Telegram", tone: "info" },
+  discord: { label: "Discord", badgeLabel: "Discord", tone: "info" },
+  wechat: { label: "微信", badgeLabel: "微信", tone: "info" },
+  github: {
+    label: "GitHub",
+    badgeLabel: "GitHub 代码仓",
+    tone: "neutral",
+    nonIm: true,
+  },
+};
+
+export interface ParsedGitHubScope {
+  repo: string;
+  itemKind?: "Issue" | "PR";
+  itemNumber?: string;
+}
+
+/**
+ * Extracts structured repository + optional issue/PR info from a GitHub World scopeKey
+ * such as `github/6296498/repo/SXP-Simon/world-sandbox-test/issue/1`.
+ */
+export function parseGitHubScopeKey(scopeKey?: string): ParsedGitHubScope | null {
+  if (!scopeKey) return null;
+  const parts = scopeKey.split("/").filter(Boolean);
+  if (parts[0] !== "github" || parts[2] !== "repo" || parts.length < 5) return null;
+  const repo = `${parts[3]}/${parts[4]}`;
+  const kindRaw = parts[5]?.toLowerCase();
+  const num = parts[6];
+  if ((kindRaw === "issue" || kindRaw === "issues") && num) {
+    return { repo, itemKind: "Issue", itemNumber: num };
+  }
+  if ((kindRaw === "pr" || kindRaw === "pull" || kindRaw === "pulls") && num) {
+    return { repo, itemKind: "PR", itemNumber: num };
+  }
+  return { repo };
+}
 
 export const DELIVERY_BADGE_META: Readonly<
   Record<
@@ -348,17 +402,13 @@ export function deleteWorldBinding(
   });
 }
 
-export interface WorldAccountCredentialsInput {
-  appId?: string;
-  appSecret?: string;
-  token?: string;
-  botToken?: string;
-}
-
 export interface WorldAccountTransportConfig {
   liveTransport?: boolean;
   apiBaseUrl?: string;
   gatewayUrl?: string;
+  sessionGranularity?: WorldSessionGranularity;
+  installationId?: string;
+  repos?: string[];
 }
 
 export interface CreateWorldAccountPayload {
@@ -368,6 +418,7 @@ export interface CreateWorldAccountPayload {
   botLabel: string;
   agentId: string;
   autoSession?: boolean;
+  sessionGranularity?: WorldSessionGranularity;
   defaultOn?: WorldOnMode;
   defaultBack?: WorldBackMode;
   retainHistory?: boolean;
@@ -461,6 +512,29 @@ export function resolveWorldApproval(
     },
     server: null,
   });
+}
+
+export interface SendWorldApprovalCardResponse {
+  ok: boolean;
+  approvalId?: string;
+  targetScopeKey?: string;
+  delivered?: boolean;
+  receiptId?: string;
+  reason?: string;
+}
+
+export function sendApprovalCardToIm(
+  approvalId: string,
+  targetScopeKey?: string,
+): Promise<SendWorldApprovalCardResponse> {
+  return apiFetch<SendWorldApprovalCardResponse>(
+    `/api/world/approvals/${encodeURIComponent(approvalId)}/card`,
+    {
+      method: "POST",
+      body: targetScopeKey ? { targetScopeKey } : {},
+      server: null,
+    },
+  );
 }
 
 /** Human-friendly Chinese fallback error message (never exposes raw technical codes). */
