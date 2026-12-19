@@ -3,7 +3,34 @@
  * and persistent local message history (Contract 2).
  */
 
-export type WorldPlatform = "qq" | "feishu" | "telegram" | "discord" | "wechat";
+export type WorldPlatform = "qq" | "feishu" | "telegram" | "discord" | "wechat" | "github";
+
+export type WorldSessionGranularity = "per_channel" | "per_account";
+
+export function normalizeWorldSessionGranularity(raw: unknown): WorldSessionGranularity {
+  return raw === "per_account" ? "per_account" : "per_channel";
+}
+
+export interface WorldOutboundButton {
+  label: string;
+  callbackData: string;
+  style?: "primary" | "success" | "danger" | "secondary";
+}
+
+export interface WorldAccountCredentialsInput {
+  appId?: string;
+  appSecret?: string;
+  token?: string;
+  botToken?: string;
+  /** GitHub App Installation ID (numeric string). */
+  installationId?: string;
+  /** Controlled local `.pem` private key file path for GitHub App RS256 signing (never echoed). */
+  privateKeyPath?: string;
+  /** Raw PEM private key content for GitHub App RS256 signing (never echoed or persisted in SQLite). */
+  privateKeyPem?: string;
+  /** Target GitHub repositories (`owner/repo`) watched by the GitHub App transport. */
+  repos?: string[];
+}
 
 export type WorldResourceKind = "private" | "group" | "resource" | "video" | "post" | "board";
 
@@ -494,6 +521,10 @@ export interface WorldBotInfo {
   statusLabel: string;
   hint: string;
   autoSession: boolean;
+  /** Session granularity: per_channel (isolated per group/topic) or per_account (shared account session with origin-tracked reply). */
+  sessionGranularity?: WorldSessionGranularity;
+  /** Persisted shared session ID when sessionGranularity === "per_account". */
+  accountSessionId?: string;
   agentId?: string;
   scopeCount: number;
   hasCredentials?: boolean;
@@ -582,6 +613,10 @@ export interface WorldAccountRecord {
   botLabel: string;
   agentId: string;
   autoSession: boolean;
+  /** Session granularity: per_channel (default) or per_account (shared single session with origin reply). */
+  sessionGranularity?: WorldSessionGranularity;
+  /** Shared session ID when sessionGranularity === "per_account". */
+  accountSessionId?: string;
   defaultOn: WorldOnMode;
   defaultBack: WorldBackMode;
   retainHistory: boolean;
@@ -691,12 +726,7 @@ export interface WorldAccountTestRequest {
   botId: string;
   botLabel?: string;
   agentId?: string;
-  credentials?: {
-    appId?: string;
-    appSecret?: string;
-    token?: string;
-    botToken?: string;
-  };
+  credentials?: WorldAccountCredentialsInput;
   /** When true, performs lightweight real protocol probe against platform API (or configured apiBaseUrl). */
   liveProbe?: boolean;
   /** Optional custom REST API base URL (defaults to official platform API; tests point to local mock gateway). */

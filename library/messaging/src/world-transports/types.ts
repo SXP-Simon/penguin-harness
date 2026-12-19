@@ -3,10 +3,12 @@
  * for the unified 5-platform World transport layer (QQ, Feishu, Telegram, Discord, WeChat).
  */
 import type {
+  WorldAccountCredentialsInput,
   WorldChatKind,
   WorldDiagnosticStage,
   WorldHistoryAttachment,
   WorldHistoryMessage,
+  WorldOutboundButton,
   WorldPlatform,
   WorldTransportState,
   WorldTransportStatusInfo,
@@ -19,6 +21,7 @@ export const OFFICIAL_API_BASE_URLS: Readonly<Record<WorldPlatform, string>> = {
   telegram: "https://api.telegram.org",
   discord: "https://discord.com/api/v10",
   wechat: "https://ilinkai.weixin.qq.com",
+  github: "https://api.github.com",
 };
 
 /** Official Discord Gateway v10 WebSocket fallback URL. */
@@ -35,12 +38,7 @@ export const TRANSPORT_STATE_LABELS: Readonly<Record<WorldTransportState, string
 };
 
 /** Credentials stored in the isolated credential vault (never persisted in SQLite config_json). */
-export interface WorldTransportCredentials {
-  appId?: string;
-  appSecret?: string;
-  token?: string;
-  botToken?: string;
-}
+export type WorldTransportCredentials = WorldAccountCredentialsInput;
 
 /** Per-account configurable transport endpoints and timing knobs. */
 export interface WorldTransportEndpointConfig {
@@ -90,6 +88,8 @@ export interface WorldTransportOutboundRequest {
     fileName?: string;
     mimeType?: string;
   }>;
+  /** Optional native interactive button rows (Telegram inline_keyboard / Discord Action Row components). */
+  buttons?: WorldOutboundButton[][];
   contextToken?: string;
 }
 
@@ -217,7 +217,7 @@ export function normalizeBaseUrl(url: string | undefined, fallback: string): str
 export function collectCredentialSecrets(creds?: WorldTransportCredentials | null): string[] {
   if (!creds) return [];
   const secrets: string[] = [];
-  for (const val of [creds.appSecret, creds.token, creds.botToken]) {
+  for (const val of [creds.appSecret, creds.token, creds.botToken, creds.privateKeyPem]) {
     if (typeof val === "string" && val.trim().length >= 4) {
       secrets.push(val.trim());
     }
@@ -227,7 +227,8 @@ export function collectCredentialSecrets(creds?: WorldTransportCredentials | nul
 
 /**
  * Redacts all known credentials plus common wire token patterns (`/bot<token>`,
- * `Authorization: Bot/Bearer/QQBot <token>`) from any text before returning or logging.
+ * `Authorization: Bot/Bearer/QQBot <token>`, PEM private keys, GitHub tokens)
+ * from any text before returning or logging.
  */
 export function redactSecrets(text: string, secrets: readonly string[]): string {
   let out = text;
@@ -241,6 +242,13 @@ export function redactSecrets(text: string, secrets: readonly string[]): string 
       out = out.split(encoded).join("[REDACTED]");
     }
   }
+  // Redact PEM private key blocks unconditionally
+  out = out.replace(
+    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    "[REDACTED_PRIVATE_KEY]",
+  );
+  // Redact GitHub App / OAuth / PAT tokens (ghs_, ghp_, gho_, ghu_, github_pat_)
+  out = out.replace(/\b(?:gh[pous]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,})\b/g, "[REDACTED_GH_TOKEN]");
   // Redact Telegram URL-embedded bot tokens (/bot12345:SECRET/...)
   out = out.replace(/\/bot[0-9]{4,}:[^/\s?#]+/gi, "/bot[REDACTED]");
   // Redact explicit Authorization header tokens if echoed

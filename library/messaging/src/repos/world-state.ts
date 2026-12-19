@@ -7,9 +7,10 @@ import { randomUUID } from "node:crypto";
 import { Component, Use } from "@prismshadow/penguin-core/kernel";
 import type { Db } from "@prismshadow/penguin-library-db";
 import type { WorldState } from "../messaging.js";
-import type {
-  WorldAccountRecord,
-  WorldApprovalEffect,
+import {
+  normalizeWorldSessionGranularity,
+  type WorldAccountRecord,
+  type WorldApprovalEffect,
   WorldApprovalKind,
   WorldApprovalRecord,
   WorldApprovalStatus,
@@ -74,6 +75,12 @@ function mapBindingRow(r: Record<string, unknown>): WorldBindingRecord {
 }
 
 function mapAccountRow(r: Record<string, unknown>): WorldAccountRecord {
+  const config = parseJsonObject(r.config_json);
+  const sessionGranularity = normalizeWorldSessionGranularity(config.sessionGranularity);
+  const accountSessionId =
+    typeof config.accountSessionId === "string" && config.accountSessionId.trim() !== ""
+      ? config.accountSessionId.trim()
+      : undefined;
   return {
     name: r.name as string,
     platform: r.platform as WorldPlatform,
@@ -81,6 +88,8 @@ function mapAccountRow(r: Record<string, unknown>): WorldAccountRecord {
     botLabel: r.bot_label as string,
     agentId: r.agent_id as string,
     autoSession: Number(r.auto_session) === 1,
+    sessionGranularity,
+    ...(accountSessionId ? { accountSessionId } : {}),
     defaultOn: (r.default_on_mode === "off" || r.default_on_mode === "all"
       ? r.default_on_mode
       : "mention") as WorldOnMode,
@@ -89,7 +98,7 @@ function mapAccountRow(r: Record<string, unknown>): WorldAccountRecord {
       : "reply") as WorldBackMode,
     retainHistory: Number(r.retain_history) === 1,
     enabled: Number(r.enabled) === 1,
-    config: parseJsonObject(r.config_json),
+    config,
     createdAt: r.created_at as string,
     updatedAt: r.updated_at as string,
   };
