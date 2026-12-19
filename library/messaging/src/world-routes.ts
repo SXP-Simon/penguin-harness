@@ -26,10 +26,13 @@ import {
 import type { MessagingBridge } from "./bridge.js";
 import type { MessagingBindings, MessagingHistory, WorldState } from "./messaging.js";
 import {
+  buildWorldAuthChallenge,
+  getWorldAuthChallengeKind,
   WorldControllerError,
   type WorldLiveController,
   type WorldProactiveSendAttachment,
 } from "./world-live-controller.js";
+import { getWorldGuideRecipes } from "./world-recipes.js";
 import {
   buildScopeCapabilityMatrix,
   checkBindingCompatibility,
@@ -45,14 +48,17 @@ import {
   normalizeWorldMemberToolPolicy,
   normalizeWorldSessionGranularity,
   parseGitHubScopePath,
+  type WorldAccountRecord,
   type WorldAccountTestRequest,
   type WorldApprovalKind,
   type WorldApprovalStatus,
+  type WorldAuthAccountSummary,
   type WorldBackMode,
   type WorldBindingRecord,
   type WorldBotInfo,
   type WorldChatKind,
   type WorldCompatibilityResult,
+  type WorldCursorRecord,
   type WorldDeliveryState,
   type WorldDiagnosticResult,
   type WorldEmitMode,
@@ -62,6 +68,7 @@ import {
   type WorldMessagePart,
   type WorldOnMode,
   type WorldOverviewResponse,
+  type WorldPendingOwnerClaim,
   type WorldPlatform,
   type WorldRuntimeStatus,
   type WorldScopeNode,
@@ -360,25 +367,115 @@ function friendlyBotState(
   return { state: "configured", statusLabel: "已配置待激活" };
 }
 
+const AUTH_PLATFORMS_ORDER: readonly WorldPlatform[] = [
+  "qq",
+  "wechat",
+  "telegram",
+  "discord",
+  "feishu",
+  "github",
+] as const;
+
+function computeFallbackPendingOwnerClaims(worldState: WorldState): WorldPendingOwnerClaim[] {
+  const accounts = worldState.listAccounts();
+  const discoveredByScope = new Map(
+    worldState.listDiscoveredScopes().map((d) => [d.scopeKey, d]),
+  );
+  const out: WorldPendingOwnerClaim[] = [];
+  const seen = new Set<string>();
+
+  for (const acc of accounts) {
+    if (normalizeWorldControllers(acc.config.controllers).length > 0) continue;
+    const speakers = worldState.listRecentSpeakers({
+      platform: acc.platform,
+      botId: acc.botId,
+    });
+    for (const sp of speakers) {
+      const sid = sp.senderId.trim();
+      if (!sid || sid.startsWith("bot:") || sid === "system") continue;
+      const dedupeKey = `${acc.platform}:${acc.botId}:${sid}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      const discovered = discoveredByScope.get(sp.scopeKey);
+      const parts = sp.scopeKey.split("/");
+      const inferredKind: WorldChatKind =
+        discovered?.chatKind ?? (parts[2] === "private" || parts[2] === "dm" ? "private" : "group");
+      out.push({
+        platform: acc.platform,
+        platformLabel: PLATFORM_LABELS[acc.platform],
+        botId: acc.botId,
+        accountName: acc.name,
+        botLabel: acc.botLabel,
+        senderId: sid,
+        ...(sp.senderLabel ? { senderLabel: sp.senderLabel } : {}),
+        scopeKey: sp.scopeKey,
+        chatKind: inferredKind,
+        chatLabel: sp.chatLabel || discovered?.chatLabel || (inferredKind === "private" ? "私聊" : "群聊"),
+        ...(discovered?.firstMessagePreview
+          ? { firstMessagePreview: discovered.firstMessagePreview }
+          : {}),
+        messageCount: sp.messageCount,
+        lastSeenAt: sp.lastSeenAt,
+      });
+    }
+  }
+
+  return out.sort((a, b) => {
+    if (a.chatKind !== b.chatKind) return a.chatKind === "private" ? -1 : 1;
+    return b.lastSeenAt.localeCompare(a.lastSeenAt);
+  });
+}
+
 function buildOverview(
   deps: WorldRouteDeps,
   fallbackState: RouteFallbackState,
 ): WorldOverviewResponse {
   const rawBindings = deps.worldState.listBindings();
-  const bindings: WorldBindingRecord[] = rawBindings.map((b) => ({
-    ...b,
-    compatibility: evaluateCompatibility(deps, {
-      platform: b.platform,
-      scopeKey: b.scopeKey,
-      chatKind: b.chatKind,
-      topicLabel: b.topicLabel,
-      on: b.on,
-      observe: b.observe,
-      back: b.back,
-    }),
-  }));
   const accounts = deps.worldState.listAccounts();
+  const accountByBot = new Map<string, WorldAccountRecord>();
+  for (const acc of accounts) {
+    const key = `${acc.platform}:${acc.botId}`;
+    if (!accountByBot.has(key) || acc.enabled) {
+      accountByBot.set(key, acc);
+    }
+  }
+
+  const bindings: WorldBindingRecord[] = rawBindings.map((b) => {
+    const acc = accountByBot.get(`${b.platform}:${b.botId}`);
+    const accGranularity = acc
+      ? (acc.sessionGranularity ?? normalizeWorldSessionGranularity(acc.config.sessionGranularity))
+      : "per_channel";
+    const accSessionId = acc
+      ? (acc.accountSessionId ??
+          (typeof acc.config.accountSessionId === "string" && acc.config.accountSessionId.trim() !== ""
+            ? acc.config.accountSessionId.trim()
+            : undefined))
+      : undefined;
+    const isPassThrough = Boolean(
+      b.enabled && acc && accGranularity === "per_account" && accSessionId && b.sessionId !== accSessionId,
+    );
+    return {
+      ...b,
+      ...(isPassThrough ? { isPassThrough: true } : {}),
+      compatibility: evaluateCompatibility(deps, {
+        platform: b.platform,
+        scopeKey: b.scopeKey,
+        chatKind: b.chatKind,
+        topicLabel: b.topicLabel,
+        on: b.on,
+        observe: b.observe,
+        back: b.back,
+      }),
+    };
+  });
   const approvals = deps.worldState.listApprovals();
+  const cursors = deps.worldState.listCursors();
+  const cursorsByScope = new Map<string, WorldCursorRecord[]>();
+  for (const cur of cursors) {
+    const list = cursorsByScope.get(cur.scopeKey) ?? [];
+    list.push(cur);
+    cursorsByScope.set(cur.scopeKey, list);
+  }
   const policies = new Map(
     deps.messagingHistory.listPolicies().map((p) => [p.scopeKey, p]),
   );
@@ -752,6 +849,13 @@ function buildOverview(
     scope.promptExamples = deps.controller
       ? deps.controller.getScopePromptExamples(scope.platform, scope.chatLabel)
       : getScopePromptExamples(scope.platform, scope.chatLabel);
+    if (bindings.some((b) => b.scopeKey === scope.scopeKey && b.isPassThrough === true)) {
+      scope.isPassThrough = true;
+    }
+    const scopeCursors = cursorsByScope.get(scope.scopeKey);
+    if (scopeCursors && scopeCursors.length > 0) {
+      scope.cursors = scopeCursors;
+    }
   }
 
   for (const b of bindings) {
@@ -761,6 +865,9 @@ function buildOverview(
   }
 
   const recentActivity = deps.controller?.getRecentActivity({ limit: 25 }) ?? [];
+  const pendingOwners = deps.controller
+    ? deps.controller.listPendingOwnerClaims()
+    : computeFallbackPendingOwnerClaims(deps.worldState);
 
   return {
     bots: [...botMap.values()],
@@ -774,6 +881,8 @@ function buildOverview(
     discoveredScopes,
     diagnosticsByBot,
     recentActivity,
+    cursors,
+    pendingOwners,
   };
 }
 
@@ -1034,6 +1143,7 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
     const scopeKey = requireString(body, "scopeKey", { minLen: 1, maxLen: 200 }).trim();
     const rawText = optionalString(body, "text", { maxLen: 16_000 }) ?? "";
     const sessionId = optionalString(body, "sessionId", { maxLen: 200 })?.trim();
+    const replyToMessageId = optionalString(body, "replyToMessageId", { maxLen: 200 })?.trim();
     const markdown = optionalBoolean(body, "markdown");
     const allowUnbound = optionalBoolean(body, "allowUnbound");
     const simulateTargetDriftRaw = optionalString(body, "simulateTargetDrift", { maxLen: 32 });
@@ -1097,6 +1207,7 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
       scopeKey,
       text: rawText,
       ...(sessionId ? { sessionId } : {}),
+      ...(replyToMessageId ? { replyToMessageId } : {}),
       ...(markdown !== undefined ? { markdown } : {}),
       ...(allowUnbound !== undefined ? { allowUnbound } : {}),
       ...(attachments.length > 0 ? { attachments } : {}),
@@ -1105,29 +1216,337 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
     return c.json(result, 200);
   });
 
-  // ---- Local / remote message history per scope ----
+  app.post("/runtime/handover", async (c) => {
+    if (!deps.controller) {
+      throw new HttpError(503, "world_runtime_unavailable", "World 实时运行时未启动。");
+    }
+    const body = await readJson(c);
+    const scopeKey = requireString(body, "scopeKey", { minLen: 1, maxLen: 240 }).trim();
+    const rawAction = optionalString(body, "action", { maxLen: 24 })?.trim();
+    if (rawAction !== undefined && rawAction !== "handover" && rawAction !== "release") {
+      throw badRequest('action 必须为 "handover" 或 "release"。');
+    }
+    const action: "handover" | "release" | undefined = rawAction;
+    const sessionId = optionalString(body, "sessionId", { maxLen: 200 })?.trim();
+    const title = optionalString(body, "title", { maxLen: 200 })?.trim();
+    const chatLabel = optionalString(body, "chatLabel", { maxLen: 120 })?.trim();
+    const topicLabel = optionalString(body, "topicLabel", { maxLen: 120 })?.trim();
+    const onRaw = (body as { on?: unknown }).on;
+    if (onRaw !== undefined && !isWorldOnMode(onRaw)) {
+      throw badRequest("on 必须为 off、mention 或 all。");
+    }
+    const backRaw = (body as { back?: unknown }).back;
+    if (backRaw !== undefined && !isWorldBackMode(backRaw)) {
+      throw badRequest("back 必须为 off、reply 或 send。");
+    }
+    const retainHistory = optionalBoolean(body, "retainHistory");
+    try {
+      const result = await deps.controller.handoverScope({
+        scopeKey,
+        ...(action ? { action } : {}),
+        ...(sessionId ? { sessionId } : {}),
+        ...(title ? { title } : {}),
+        ...(chatLabel ? { chatLabel } : {}),
+        ...(topicLabel ? { topicLabel } : {}),
+        ...(onRaw !== undefined ? { on: onRaw } : {}),
+        ...(backRaw !== undefined ? { back: backRaw } : {}),
+        ...(retainHistory !== undefined ? { retainHistory } : {}),
+      });
+      return c.json(result, 200);
+    } catch (err) {
+      rethrowControllerError(err);
+    }
+  });
 
-  app.get("/scopes/:scopeKey/messages", async (c) => {
-    const scopeKey = safeDecodeParam(c.req.param("scopeKey")).trim();
-    if (scopeKey === "") throw badRequest("scopeKey 不能为空。");
+  // ---- Local / remote message history per scope (with monotonic seq cursor pagination) ----
+
+  const queryScopeMessages = async (c: Context<AppEnv>, scopeKey: string) => {
     const limitRaw = c.req.query("limit");
     const sinceRaw = c.req.query("since");
+    const sinceSeqRaw = c.req.query("sinceSeq") ?? c.req.query("sinceId");
+    const beforeSeqRaw = c.req.query("beforeSeq") ?? c.req.query("beforeId");
     const limit = limitRaw !== undefined ? Number(limitRaw) : 30;
     const sinceMs = sinceRaw !== undefined ? Number(sinceRaw) : undefined;
+    const sinceSeq = sinceSeqRaw !== undefined && sinceSeqRaw !== "" ? Number(sinceSeqRaw) : undefined;
+    const beforeSeq = beforeSeqRaw !== undefined && beforeSeqRaw !== "" ? Number(beforeSeqRaw) : undefined;
+
     if (!Number.isFinite(limit) || limit < 1) {
       throw badRequest("limit 必须为正整数。");
     }
     if (sinceMs !== undefined && !Number.isFinite(sinceMs)) {
       throw badRequest("since 必须为毫秒时间戳。");
     }
+    if (sinceSeq !== undefined && (!Number.isFinite(sinceSeq) || sinceSeq < 0)) {
+      throw badRequest("sinceSeq / sinceId 必须为非负整数。");
+    }
+    if (beforeSeq !== undefined && (!Number.isFinite(beforeSeq) || beforeSeq < 1)) {
+      throw badRequest("beforeSeq / beforeId 必须为正整数。");
+    }
     const queryOpts = {
       limit: Math.min(500, Math.floor(limit)),
       ...(sinceMs !== undefined ? { sinceMs: Math.floor(sinceMs) } : {}),
+      ...(sinceSeq !== undefined ? { sinceSeq: Math.floor(sinceSeq) } : {}),
+      ...(beforeSeq !== undefined ? { beforeSeq: Math.floor(beforeSeq) } : {}),
     };
     if (deps.controller) {
       return c.json(await deps.controller.getScopeHistory(scopeKey, queryOpts));
     }
     return c.json(deps.messagingHistory.query(scopeKey, queryOpts));
+  };
+
+  app.get("/messages", async (c) => {
+    const scopeKey = c.req.query("scopeKey")?.trim() ?? "";
+    if (scopeKey === "") throw badRequest("scopeKey 不能为空。");
+    return await queryScopeMessages(c, scopeKey);
+  });
+
+  app.get("/scopes/:scopeKey/messages", async (c) => {
+    const scopeKey = safeDecodeParam(c.req.param("scopeKey")).trim();
+    if (scopeKey === "") throw badRequest("scopeKey 不能为空。");
+    return await queryScopeMessages(c, scopeKey);
+  });
+
+  // ---- Persistent Consumer Cursors (`world_cursors`) ----
+
+  app.get("/cursors", (c) => {
+    const consumer = c.req.query("consumer")?.trim() || undefined;
+    const scopeKey = c.req.query("scopeKey")?.trim() || undefined;
+    const cursors = deps.worldState.listCursors({
+      ...(consumer ? { consumer } : {}),
+      ...(scopeKey ? { scopeKey } : {}),
+    });
+    return c.json({ cursors });
+  });
+
+  app.put("/cursors", async (c) => {
+    const body = await readJson(c);
+    const consumer = requireString(body, "consumer", { minLen: 1, maxLen: 160 }).trim();
+    const scopeKey = requireString(body, "scopeKey", { minLen: 1, maxLen: 240 }).trim();
+    const rawSeq = (body as { cursorSeq?: unknown }).cursorSeq;
+    if (typeof rawSeq !== "number" || !Number.isFinite(rawSeq) || rawSeq < 0) {
+      throw badRequest("cursorSeq 必须为非负整数。");
+    }
+    const rawMeta = (body as { metadata?: unknown }).metadata;
+    if (
+      rawMeta !== undefined &&
+      (rawMeta === null || typeof rawMeta !== "object" || Array.isArray(rawMeta))
+    ) {
+      throw badRequest("metadata 必须为 JSON 对象。");
+    }
+    const cursor = deps.worldState.upsertCursor({
+      consumer,
+      scopeKey,
+      cursorSeq: Math.floor(rawSeq),
+      ...(rawMeta ? { metadata: rawMeta as Record<string, unknown> } : {}),
+    });
+    return c.json({ cursor });
+  });
+
+  app.delete("/cursors", (c) => {
+    const consumer = c.req.query("consumer")?.trim() ?? "";
+    const scopeKey = c.req.query("scopeKey")?.trim() ?? "";
+    if (consumer === "" || scopeKey === "") {
+      throw badRequest("consumer 与 scopeKey 均不能为空。");
+    }
+    const deleted = deps.worldState.deleteCursor(consumer, scopeKey);
+    return c.json({ deleted, consumer, scopeKey });
+  });
+
+  // ---- CLI-First Unified `world auth`, First-Message Owner Claim & Built-in Guide Recipes ----
+
+  const buildFallbackAuthAccounts = (): WorldAuthAccountSummary[] =>
+    deps.worldState.listAccounts().map((acc) => {
+      const key = `${acc.platform}:${acc.botId}`;
+      const legacyHasCreds = (deps.messagingRepo?.listAll() ?? []).some(
+        (row) =>
+          row.channel === acc.platform &&
+          row.accountId === acc.botId &&
+          legacyRowHasCredentials(row.channel, row.config),
+      );
+      const hasCredentials = Boolean(fallbackState.credentialPresence.get(key) || legacyHasCreds);
+      const controllers = normalizeWorldControllers(acc.config.controllers);
+      const sessionGranularity =
+        acc.sessionGranularity ?? normalizeWorldSessionGranularity(acc.config.sessionGranularity);
+      return {
+        name: acc.name,
+        platform: acc.platform,
+        platformLabel: PLATFORM_LABELS[acc.platform],
+        botId: acc.botId,
+        botLabel: acc.botLabel,
+        enabled: acc.enabled,
+        hasCredentials,
+        connected: false,
+        transportState: acc.enabled ? "disconnected" : "disconnected",
+        controllerCount: controllers.length,
+        sessionGranularity,
+      };
+    });
+
+  app.get("/auth/status", (c) => {
+    if (deps.controller) {
+      return c.json(deps.controller.getAuthStatus());
+    }
+    const accounts = buildFallbackAuthAccounts();
+    const pendingOwners = computeFallbackPendingOwnerClaims(deps.worldState);
+    const platforms = AUTH_PLATFORMS_ORDER.map((platform) => {
+      const matching = accounts.filter((a) => a.platform === platform);
+      return {
+        platform,
+        platformLabel: PLATFORM_LABELS[platform],
+        kind: getWorldAuthChallengeKind(platform),
+        qrSupported: platform === "qq" || platform === "wechat",
+        accountCount: matching.length,
+        connectedCount: matching.filter((a) => a.connected).length,
+      };
+    });
+    return c.json({ accounts, pendingOwners, platforms });
+  });
+
+  app.post("/auth/start", async (c) => {
+    const body = await readJson(c);
+    const rawPlatform = (body as { platform?: unknown }).platform;
+    if (!isWorldPlatform(rawPlatform)) {
+      throw badRequest("platform 必须为 qq、feishu、telegram、discord、wechat 或 github 之一。");
+    }
+    const explicitServerUrl = optionalString(body, "serverUrl", { maxLen: 400 })?.trim();
+    let defaultOrigin = "http://127.0.0.1:4096";
+    try {
+      defaultOrigin = new URL(c.req.url).origin;
+    } catch {
+      // fallback defaultOrigin
+    }
+    const serverUrl = explicitServerUrl || defaultOrigin;
+
+    if (deps.controller) {
+      const started = deps.controller.startAuthFlow(rawPlatform, { serverUrl });
+      return c.json({
+        challenge: started.challenge,
+        existingAccounts: started.existingAccounts,
+      });
+    }
+    const challenge = buildWorldAuthChallenge(rawPlatform, { serverUrl });
+    const existingAccounts = buildFallbackAuthAccounts().filter((a) => a.platform === rawPlatform);
+    return c.json({ challenge, existingAccounts });
+  });
+
+  app.get("/auth/pending-owners", (c) => {
+    const pendingOwners = deps.controller
+      ? deps.controller.listPendingOwnerClaims()
+      : computeFallbackPendingOwnerClaims(deps.worldState);
+    return c.json({ pendingOwners, count: pendingOwners.length });
+  });
+
+  app.post("/auth/claim-owner", async (c) => {
+    const body = await readJson(c);
+    const rawPlatform = (body as { platform?: unknown }).platform;
+    if (!isWorldPlatform(rawPlatform)) {
+      throw badRequest("platform 必须为 qq、feishu、telegram、discord、wechat 或 github 之一。");
+    }
+    const botId = requireString(body, "botId", { minLen: 1, maxLen: 200 }).trim();
+    const senderId = requireString(body, "senderId", { minLen: 1, maxLen: 200 }).trim();
+    const label = optionalString(body, "label", { maxLen: 120 })?.trim();
+    const bindPrivateChat = optionalBoolean(body, "bindPrivateChat");
+
+    if (deps.controller) {
+      try {
+        const res = await deps.controller.claimFirstOwner({
+          platform: rawPlatform,
+          botId,
+          senderId,
+          ...(label ? { label } : {}),
+          ...(bindPrivateChat !== undefined ? { bindPrivateChat } : {}),
+        });
+        return c.json(res, 200);
+      } catch (err) {
+        rethrowControllerError(err);
+      }
+    }
+
+    const matchingAccounts = deps.worldState
+      .listAccounts()
+      .filter((a) => a.platform === rawPlatform && a.botId === botId);
+    const account = matchingAccounts.find((a) => a.enabled) ?? matchingAccounts[0];
+    if (!account) {
+      throw new HttpError(404, "world_account_not_found", `未找到机器人账号（${rawPlatform}:${botId}）。`);
+    }
+    const recentSpeaker = deps.worldState
+      .listRecentSpeakers({ platform: rawPlatform, botId })
+      .find((sp) => sp.senderId === senderId);
+    const effectiveLabel = label || recentSpeaker?.senderLabel;
+    const existingControllers = normalizeWorldControllers(account.config.controllers);
+    const controller = {
+      senderId,
+      ...(effectiveLabel ? { label: effectiveLabel } : {}),
+      ...(recentSpeaker?.scopeKey ? { sourceScopeKey: recentSpeaker.scopeKey } : {}),
+      ...(recentSpeaker?.chatLabel ? { sourceChatLabel: recentSpeaker.chatLabel } : {}),
+      grantedAt: new Date().toISOString(),
+    };
+    const nextControllers = [
+      ...existingControllers.filter((item) => item.senderId !== senderId),
+      controller,
+    ];
+    deps.worldState.upsertAccount({
+      name: account.name,
+      platform: account.platform,
+      botId: account.botId,
+      botLabel: account.botLabel,
+      agentId: account.agentId,
+      autoSession: account.autoSession,
+      defaultOn: account.defaultOn,
+      defaultBack: account.defaultBack,
+      retainHistory: account.retainHistory,
+      enabled: account.enabled,
+      config: { ...account.config, controllers: nextControllers },
+    });
+
+    let binding: WorldBindingRecord | undefined;
+    let sessionId: string | undefined;
+    if (bindPrivateChat !== false) {
+      const privateScopeKey = `${rawPlatform}/${botId}/private/${senderId}`;
+      const existingPrivate = deps.worldState
+        .listBindings()
+        .find((b) => b.enabled && b.scopeKey === privateScopeKey);
+      if (existingPrivate) {
+        binding = existingPrivate;
+        sessionId = existingPrivate.sessionId;
+      } else {
+        sessionId = `sess_owner_${sanitizeSlug(`${rawPlatform}-${botId}`)}`;
+        binding = deps.worldState.upsertBinding({
+          name: sanitizeSlug(`owner-${rawPlatform}-${botId.slice(-8)}-${senderId.slice(-6)}`),
+          scopeKey: privateScopeKey,
+          sessionId,
+          botId,
+          platform: rawPlatform,
+          chatKind: "private",
+          chatLabel: effectiveLabel ? `${effectiveLabel}（主人私聊）` : `${PLATFORM_LABELS[rawPlatform]} 主人私聊`,
+          on: "all",
+          observe: false,
+          back: "reply",
+          emit: "final",
+          split: false,
+          markdown: true,
+          retainHistory: account.retainHistory,
+          allowProactiveTool: true,
+          enabled: true,
+        });
+        deps.worldState.deleteDiscoveredScope(privateScopeKey);
+      }
+    }
+    return c.json({
+      ok: true,
+      accountName: account.name,
+      controller,
+      ...(binding ? { binding } : {}),
+      ...(sessionId ? { sessionId } : {}),
+      summary: binding
+        ? `已将「${effectiveLabel || senderId}」设为可信主人并自动绑定私聊会话（${sessionId}）。`
+        : `已将「${effectiveLabel || senderId}」设为可信主人。`,
+    });
+  });
+
+  app.get("/guide", (c) => {
+    const topic = c.req.query("topic")?.trim() || undefined;
+    return c.json(getWorldGuideRecipes(topic));
   });
 
   app.delete("/scopes/:scopeKey/messages", (c) => {

@@ -32,6 +32,8 @@ import {
   createWorldHostToolGuard,
 } from "../src/world-agent-tools.js";
 import {
+  createDebounceInboundFilter,
+  isNoReplyText,
   WorldControllerError,
   WorldLiveController,
   type WorldSessionRecord,
@@ -4072,5 +4074,667 @@ describe("Round 7: WorldLiveController real 5-platform transport integration (Mo
     expect(shareRes.approval?.kind).toBe("cross_group_share");
     expect(shareRes.approval?.status).toBe("pending");
     expect(shareRes.approval?.targetScopeKey).toBe(dcPeerScope);
+  });
+
+  // ============================================================================
+  // Round 15: 4 Orthogonal Stateful Group Primitives + Pass-Through + Auth/Claim
+  // ============================================================================
+
+  it("Round 15 Case 1 (question unanswered for 3 min): on=off buffer + world_cursors + sinceSeq/beforeSeq + explicit replyToMessageId even when back=off", async () => {
+    const { controller, worldState, messagingHistory, taskCalls } = await createLiveHarness();
+    await controller.start();
+
+    const scopeKey = "telegram/tg-r15/group/-100555";
+    worldState.upsertBinding({
+      name: "tg-buffer-only",
+      scopeKey,
+      sessionId: "sess-main",
+      botId: "tg-r15",
+      platform: "telegram",
+      chatKind: "group",
+      chatLabel: "技术问答群",
+      on: "off",
+      back: "off",
+      retainHistory: true,
+      enabled: true,
+    });
+    messagingHistory.setPolicy(scopeKey, { retain: true });
+    controller.sync();
+
+    const r1 = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-r15",
+      scopeKey,
+      frame: {
+        message: {
+          message_id: 101,
+          chat: { id: -100555, type: "supergroup", title: "技术问答群" },
+          from: { id: 1001, first_name: "Alice" },
+          text: "大家早上好",
+        },
+      },
+    });
+    const r2 = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-r15",
+      scopeKey,
+      frame: {
+        message: {
+          message_id: 102,
+          chat: { id: -100555, type: "supergroup", title: "技术问答群" },
+          from: { id: 1002, first_name: "Bob" },
+          text: "今天发布几点开始？",
+        },
+      },
+    });
+    expect(r1.outcome).toBe("observed");
+    expect(r2.outcome).toBe("observed");
+    expect(taskCalls).toHaveLength(0);
+
+    // Query ordered buffer from seq 0 and advance consumer cursor
+    const page1 = await controller.getScopeHistory(scopeKey, { sinceSeq: 0, limit: 20 });
+    expect(page1.messages).toHaveLength(2);
+    expect(page1.latestSeq).toBe(page1.messages[1]!.id);
+
+    const cur1 = worldState.upsertCursor({
+      consumer: "qa-watcher",
+      scopeKey,
+      cursorSeq: page1.latestSeq!,
+      metadata: { lastCheckedBy: "cron" },
+    });
+    expect(cur1.cursorSeq).toBe(page1.latestSeq);
+    expect(worldState.getCursor("qa-watcher", scopeKey)?.cursorSeq).toBe(page1.latestSeq);
+
+    // No new messages since cursor
+    const emptyDelta = await controller.getScopeHistory(scopeKey, {
+      sinceSeq: cur1.cursorSeq,
+      limit: 20,
+    });
+    expect(emptyDelta.messages).toHaveLength(0);
+
+    // Third message arrives (unanswered question)
+    await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-r15",
+      scopeKey,
+      frame: {
+        message: {
+          message_id: 103,
+          chat: { id: -100555, type: "supergroup", title: "技术问答群" },
+          from: { id: 1003, first_name: "Charlie" },
+          text: "请问 Redis 连接池超时怎么排查？",
+        },
+      },
+    });
+    expect(taskCalls).toHaveLength(0);
+
+    // Incremental poll since cursor sees only message 103
+    const delta = await controller.getScopeHistory(scopeKey, {
+      sinceSeq: cur1.cursorSeq,
+      limit: 20,
+    });
+    expect(delta.messages).toHaveLength(1);
+    expect(delta.messages[0]!.eventId).toBe("103");
+
+    // Backward pagination with beforeSeq sees messages before 103
+    const older = await controller.getScopeHistory(scopeKey, {
+      beforeSeq: delta.messages[0]!.id,
+      limit: 10,
+    });
+    expect(older.messages.map((m) => m.eventId)).toEqual(["101", "102"]);
+
+    // Explicitly reply in-place to eventId "103" even though binding has back="off" & default allowProactiveTool=false
+    const replyRes = await controller.sendProactiveMessage({
+      scopeKey,
+      text: "可以先检查 maxRetriesPerRequest 和连接池空闲超时配置。",
+      replyToMessageId: "103",
+    });
+    expect(replyRes.ok).toBe(true);
+    expect(replyRes.receipt?.replyToMessageId).toBe("103");
+    expect(replyRes.receipt?.text).toContain("连接池");
+
+    // Advance cursor past latestSeq
+    const afterReply = await controller.getScopeHistory(scopeKey, { sinceSeq: cur1.cursorSeq });
+    worldState.upsertCursor({
+      consumer: "qa-watcher",
+      scopeKey,
+      cursorSeq: afterReply.latestSeq!,
+    });
+    expect(worldState.getCursor("qa-watcher", scopeKey)?.cursorSeq).toBe(afterReply.latestSeq);
+  });
+
+  it("Round 15 Case 2 (rapid 4-sentence burst debouncing): createDebounceInboundFilter coalesces 4 rapid messages into 1 Session dispatch", async () => {
+    const { controller, worldState, taskCalls } = await createLiveHarness();
+    await controller.start();
+
+    const scopeKey = "feishu/fs-deb/group/oc_burst";
+    worldState.upsertBinding({
+      name: "fs-burst-bind",
+      scopeKey,
+      sessionId: "sess-main",
+      botId: "fs-deb",
+      platform: "feishu",
+      chatKind: "group",
+      chatLabel: "研发协作群",
+      on: "all",
+      back: "reply",
+      enabled: true,
+    });
+    controller.sync();
+
+    const unregister = controller.registerInboundFilter(
+      "debounce",
+      createDebounceInboundFilter({ windowMs: 30, maxWaitMs: 400 }),
+    );
+    expect(controller.listInboundFilters()).toEqual(["debounce"]);
+
+    const sentences = ["第一步打开终端", "第二步运行测试", "第三步看报错栈", "帮我一起修掉"];
+    for (let i = 0; i < sentences.length; i += 1) {
+      const res = await controller.ingestFrame({
+        platform: "feishu",
+        botId: "fs-deb",
+        scopeKey,
+        frame: {
+          header: { app_id: "fs-deb", tenant_key: "t1" },
+          event: {
+            sender: { sender_type: "user", sender_id: { open_id: "ou_dev1" }, name: "小王" },
+            message: {
+              message_id: `om_burst_${i + 1}`,
+              chat_id: "oc_burst",
+              chat_type: "group",
+              message_type: "text",
+              content: JSON.stringify({ text: sentences[i] }),
+            },
+          },
+        },
+      });
+      expect(res.outcome).toBe("ignored");
+      expect(res.pending).toBe(true);
+    }
+
+    // Immediately after rapid burst, zero dispatches have happened yet
+    expect(taskCalls).toHaveLength(0);
+
+    // After quiet window, exactly ONE combined dispatch runs and produces ONE outbox receipt
+    await waitForCondition(() => taskCalls.length === 1 && controller.getOutbox({ scopeKey }).length === 1, 2_000, 15);
+    expect(taskCalls).toHaveLength(1);
+    const rawEnvelope = JSON.parse(
+      (taskCalls[0]!.input[0]!.payload as { text: string }).text,
+    ) as { text: string };
+    expect(rawEnvelope.text).toBe("第一步打开终端\n第二步运行测试\n第三步看报错栈\n帮我一起修掉");
+
+    unregister();
+    expect(controller.listInboundFilters()).toEqual([]);
+  });
+
+  it("Round 15 Case 3 (observe all, silent on chatter, reply on alert): NO_REPLY suppresses external delivery on both inbound and desktop output-hook paths", async () => {
+    expect(isNoReplyText("NO_REPLY")).toBe(true);
+    expect(isNoReplyText("  [no_reply]  ")).toBe(true);
+    expect(isNoReplyText("`NO_REPLY`")).toBe(true);
+    expect(isNoReplyText("```[NO_REPLY]```")).toBe(true);
+    expect(isNoReplyText("NO_REPLY please")).toBe(false);
+    expect(isNoReplyText("")).toBe(false);
+
+    const { controller, worldState, channels, taskCalls } = await createLiveHarness({
+      autoReply: (call, hub) => {
+        const serialized = JSON.stringify(call.input);
+        if (serialized.includes("502")) {
+          hub.emitAssistantTurn(call.sessionId, ["收到告警：正在排查 502 上游超时。"]);
+        } else {
+          hub.emitAssistantTurn(call.sessionId, ["`[NO_REPLY]`"]);
+        }
+      },
+    });
+    await controller.start();
+
+    const groupScope = "discord/dc-silent/group/ch_ops";
+    worldState.upsertBinding({
+      name: "dc-ops-observe",
+      scopeKey: groupScope,
+      sessionId: "sess-main",
+      botId: "dc-silent",
+      platform: "discord",
+      chatKind: "group",
+      chatLabel: "#ops-alerts",
+      on: "all",
+      back: "reply",
+      enabled: true,
+    });
+    const broadcastScope = "discord/dc-silent/group/ch_broadcast";
+    worldState.upsertBinding({
+      name: "dc-broadcast-hook",
+      scopeKey: broadcastScope,
+      sessionId: "sess-main",
+      botId: "dc-silent",
+      platform: "discord",
+      chatKind: "group",
+      chatLabel: "#announcements",
+      on: "off",
+      back: "send",
+      syncDesktopOutput: true,
+      enabled: true,
+    });
+    controller.sync();
+
+    // 1. Casual chatter -> assistant outputs NO_REPLY -> 0 outbox receipts, skipped activity recorded
+    const chatterRes = await controller.ingestFrame({
+      platform: "discord",
+      botId: "dc-silent",
+      scopeKey: groupScope,
+      waitForReplyMs: 2_000,
+      frame: {
+        t: "MESSAGE_CREATE",
+        d: {
+          id: "dc_msg_chatter",
+          guild_id: "g_ops",
+          channel_id: "ch_ops",
+          author: { id: "u_bob", username: "bob" },
+          content: "大家中午吃什么呀？",
+        },
+      },
+    });
+    expect(chatterRes.outcome).toBe("dispatched");
+    expect(chatterRes.receipts).toEqual([]);
+    expect(controller.getOutbox({ scopeKey: groupScope })).toHaveLength(0);
+    expect(
+      controller
+        .getRecentActivity({ scopeKey: groupScope })
+        .some((a) => a.kind === "skipped" && a.summary === "助手输出 NO_REPLY，已静默抑制外发"),
+    ).toBe(true);
+
+    // 2. Real alert -> assistant outputs normal reply -> delivered cleanly
+    const alertRes = await controller.ingestFrame({
+      platform: "discord",
+      botId: "dc-silent",
+      scopeKey: groupScope,
+      waitForReplyMs: 2_000,
+      frame: {
+        t: "MESSAGE_CREATE",
+        d: {
+          id: "dc_msg_alert",
+          guild_id: "g_ops",
+          channel_id: "ch_ops",
+          author: { id: "u_ops", username: "oncall" },
+          content: "线上网关返回 502 错误！",
+        },
+      },
+    });
+    expect(alertRes.outcome).toBe("dispatched");
+    expect(alertRes.receipts).toHaveLength(1);
+    expect(alertRes.receipts?.[0]?.text).toContain("502");
+    expect(taskCalls).toHaveLength(2);
+
+    // 3. Desktop output-hook path also suppresses NO_REPLY cleanly and delivers real broadcasts
+    channels.emitAssistantTurn("sess-main", ["NO_REPLY"]);
+    await waitForCondition(
+      () =>
+        controller
+          .getRecentActivity({ scopeKey: broadcastScope })
+          .some((a) => a.kind === "skipped" && a.summary === "助手输出 NO_REPLY，已静默抑制外发"),
+      2_000,
+      15,
+    );
+    expect(controller.getOutbox({ scopeKey: broadcastScope })).toHaveLength(0);
+
+    channels.emitAssistantTurn("sess-main", ["今晚 22:00 进行例行数据库维护"]);
+    await waitForCondition(() => controller.getOutbox({ scopeKey: broadcastScope }).length === 1, 2_000, 15);
+    expect(controller.getOutbox({ scopeKey: broadcastScope })[0]?.text).toContain("22:00");
+  });
+
+  it("Round 15 Case 4 (VIP sends image -> dispatch, others -> drop): custom 10-line InboundFilter leaves Session untouched on drop", async () => {
+    const { controller, worldState, messagingHistory, taskCalls } = await createLiveHarness();
+    await controller.start();
+
+    const scopeKey = "telegram/tg-vip/group/-100777";
+    worldState.upsertBinding({
+      name: "tg-vip-group",
+      scopeKey,
+      sessionId: "sess-main",
+      botId: "tg-vip",
+      platform: "telegram",
+      chatKind: "group",
+      chatLabel: "设计评审群",
+      on: "all",
+      back: "reply",
+      retainHistory: true,
+      enabled: true,
+    });
+    messagingHistory.setPolicy(scopeKey, { retain: true });
+    controller.sync();
+
+    let observedRecentCount = -1;
+    controller.registerInboundFilter("vip-image-gate", (ctx) => {
+      observedRecentCount = ctx.recentMessages.length;
+      const isVip = ctx.senderId === "vip_boss_001";
+      const hasImage = Boolean(ctx.attachments?.some((a) => a.kind === "image"));
+      if (isVip && hasImage) {
+        return { action: "dispatch", reason: "vip_image_matched" };
+      }
+      return { action: "drop", reason: "non_vip_or_no_image" };
+    });
+
+    // Non-VIP text -> dropped, Session untouched
+    const d1 = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-vip",
+      scopeKey,
+      frame: {
+        message: {
+          message_id: 201,
+          chat: { id: -100777, type: "supergroup", title: "设计评审群" },
+          from: { id: 9999, first_name: "路人甲" },
+          text: "随便聊聊",
+        },
+      },
+    });
+    expect(d1.outcome).toBe("ignored");
+    expect(d1.reason).toBe("non_vip_or_no_image");
+    expect(taskCalls).toHaveLength(0);
+
+    // VIP text without image -> dropped, Session untouched
+    const d2 = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-vip",
+      scopeKey,
+      frame: {
+        message: {
+          message_id: 202,
+          chat: { id: -100777, type: "supergroup", title: "设计评审群" },
+          from: { id: "vip_boss_001", first_name: "Boss" },
+          text: "先发句纯文字",
+        },
+      },
+    });
+    expect(d2.outcome).toBe("ignored");
+    expect(taskCalls).toHaveLength(0);
+
+    // Non-VIP image -> dropped, Session untouched
+    const d3 = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-vip",
+      scopeKey,
+      frame: {
+        message: {
+          message_id: 203,
+          chat: { id: -100777, type: "supergroup", title: "设计评审群" },
+          from: { id: 8888, first_name: "路人乙" },
+          caption: "我发张图",
+          photo: [{ file_id: "ph_non_vip" }],
+        },
+      },
+    });
+    expect(d3.outcome).toBe("ignored");
+    expect(taskCalls).toHaveLength(0);
+
+    // VIP sends image -> dispatched! And recentMessages slice was readable by the filter
+    const okRes = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-vip",
+      scopeKey,
+      waitForReplyMs: 2_000,
+      frame: {
+        message: {
+          message_id: 204,
+          chat: { id: -100777, type: "supergroup", title: "设计评审群" },
+          from: { id: "vip_boss_001", first_name: "Boss" },
+          caption: "看看这版首页设计稿",
+          photo: [{ file_id: "ph_vip_1" }],
+        },
+      },
+    });
+    expect(okRes.outcome).toBe("dispatched");
+    expect(taskCalls).toHaveLength(1);
+    expect(okRes.receipts).toHaveLength(1);
+    expect(observedRecentCount).toBeGreaterThanOrEqual(4);
+  });
+
+  it("Round 15 Pass-Through: exact Scope binding strictly overrides per_account Router, handoverScope creates isolated Worker, and release falls back to Router", async () => {
+    const { controller, worldState, taskCalls, client } = await createLiveHarness();
+    await controller.start();
+
+    worldState.upsertAccount({
+      name: "gh-router-acc",
+      platform: "github",
+      botId: "6296498",
+      botLabel: "GitHub Router",
+      agentId: "agent-router",
+      autoSession: true,
+      defaultOn: "all",
+      defaultBack: "reply",
+      retainHistory: false,
+      enabled: true,
+      config: { sessionGranularity: "per_account" },
+    });
+    controller.sync();
+
+    const pr2Scope = "github/6296498/repo/SXP-Simon/world-sandbox-test/pr/2";
+    const pr3Scope = "github/6296498/repo/SXP-Simon/world-sandbox-test/pr/3";
+
+    // 1. First event on PR #2 routes to shared per_account Router session
+    const ev1 = await controller.ingestFrame({
+      platform: "github",
+      botId: "6296498",
+      waitForReplyMs: 2_000,
+      frame: {
+        eventId: "gh_pr2_ev1",
+        owner: "SXP-Simon",
+        repo: "world-sandbox-test",
+        resourceKind: "pr",
+        number: 2,
+        senderId: "alice",
+        text: "开了一个新 PR，Router 帮我分派 Worker",
+      },
+    });
+    expect(ev1.outcome).toBe("dispatched");
+    const routerSessionId = ev1.sessionId!;
+    expect(routerSessionId).toBeTruthy();
+    expect(worldState.findAccount("gh-router-acc")?.accountSessionId).toBe(routerSessionId);
+
+    // 2. Handover PR #2 to a fresh isolated Worker session (Pass-Through)
+    const handover = await controller.handoverScope({
+      scopeKey: pr2Scope,
+      action: "handover",
+      title: "Worker · PR #2",
+    });
+    expect(handover.ok).toBe(true);
+    expect(handover.action).toBe("handover");
+    expect(handover.isPassThrough).toBe(true);
+    expect(handover.previousSessionId).toBe(routerSessionId);
+    const workerSessionId = handover.sessionId!;
+    expect(workerSessionId).toBeTruthy();
+    expect(workerSessionId).not.toBe(routerSessionId);
+
+    // Overview marks isPassThrough: true on both binding and scope node
+    const ovBeforeRelease = (await (await client.get("/api/world/overview")).json()) as WorldOverviewResponse;
+    const pr2Binding = ovBeforeRelease.bindings.find((b) => b.scopeKey === pr2Scope);
+    const pr2Node = ovBeforeRelease.scopes.find((s) => s.scopeKey === pr2Scope);
+    expect(pr2Binding?.isPassThrough).toBe(true);
+    expect(pr2Node?.isPassThrough).toBe(true);
+
+    // 3. Even if a Router binding were also present on PR #2, exact Worker binding strictly wins (zero Router noise!)
+    worldState.upsertBinding({
+      name: "stale-router-pr2",
+      scopeKey: pr2Scope,
+      sessionId: routerSessionId,
+      botId: "6296498",
+      platform: "github",
+      chatKind: "group",
+      chatLabel: "SXP-Simon/world-sandbox-test",
+      topicLabel: "#2",
+      on: "all",
+      back: "reply",
+      enabled: true,
+    });
+
+    const ev2 = await controller.ingestFrame({
+      platform: "github",
+      botId: "6296498",
+      waitForReplyMs: 2_000,
+      frame: {
+        eventId: "gh_pr2_ev2",
+        owner: "SXP-Simon",
+        repo: "world-sandbox-test",
+        resourceKind: "pr",
+        number: 2,
+        senderId: "reviewer",
+        text: "第 42 行请补充边界检查",
+      },
+    });
+    expect(ev2.outcome).toBe("dispatched");
+    expect(ev2.sessionId).toBe(workerSessionId);
+    expect(taskCalls.filter((c) => c.sessionId === workerSessionId)).toHaveLength(1);
+    // Router was NOT disturbed by ev2!
+    expect(taskCalls.filter((c) => c.sessionId === routerSessionId)).toHaveLength(1);
+
+    // 4. Another PR (#3) still routes to the account-level Router session
+    const evPr3 = await controller.ingestFrame({
+      platform: "github",
+      botId: "6296498",
+      waitForReplyMs: 2_000,
+      frame: {
+        eventId: "gh_pr3_ev1",
+        owner: "SXP-Simon",
+        repo: "world-sandbox-test",
+        resourceKind: "pr",
+        number: 3,
+        senderId: "bob",
+        text: "PR #3 请求初审",
+      },
+    });
+    expect(evPr3.outcome).toBe("dispatched");
+    expect(evPr3.scopeKey).toBe(pr3Scope);
+    expect(evPr3.sessionId).toBe(routerSessionId);
+
+    // 5. Release handover on PR #2 -> future events seamlessly fall back to Router session
+    const released = await controller.handoverScope({
+      scopeKey: pr2Scope,
+      action: "release",
+    });
+    expect(released.ok).toBe(true);
+    expect(released.action).toBe("release");
+    expect(released.isPassThrough).toBe(false);
+    expect(released.fallbackSessionId).toBe(routerSessionId);
+    expect((released.removedBindings ?? []).length).toBeGreaterThanOrEqual(1);
+
+    const ev3 = await controller.ingestFrame({
+      platform: "github",
+      botId: "6296498",
+      waitForReplyMs: 2_000,
+      frame: {
+        eventId: "gh_pr2_ev3",
+        owner: "SXP-Simon",
+        repo: "world-sandbox-test",
+        resourceKind: "pr",
+        number: 2,
+        senderId: "alice",
+        text: "PR 已合并，归档收尾",
+      },
+    });
+    expect(ev3.outcome).toBe("dispatched");
+    expect(ev3.sessionId).toBe(routerSessionId);
+  });
+
+  it("Round 15 CLI-first world auth & first-message owner claim: zero secret leakage, private-first sorting, one-click claim + private chat binding", async () => {
+    const { controller, worldState } = await createLiveHarness();
+    await controller.start();
+
+    const secretToken = "987654321:SUPER_SECRET_TG_BOT_TOKEN_XYZ";
+    worldState.upsertAccount({
+      name: "tg-onboard",
+      platform: "telegram",
+      botId: "987654321",
+      botLabel: "我的私人助手",
+      agentId: "agent-personal",
+      autoSession: false,
+      defaultOn: "mention",
+      defaultBack: "reply",
+      retainHistory: false,
+      enabled: true,
+    });
+    controller.saveBotCredentials("telegram", "987654321", { botToken: secretToken });
+    controller.sync();
+
+    // 1. Auth status reports credential presence with ZERO secret leakage
+    const authStatus = controller.getAuthStatus();
+    expect(JSON.stringify(authStatus)).not.toContain("SUPER_SECRET_TG_BOT_TOKEN_XYZ");
+    const tgAcc = authStatus.accounts.find((a) => a.name === "tg-onboard");
+    expect(tgAcc?.hasCredentials).toBe(true);
+    expect(tgAcc?.controllerCount).toBe(0);
+    expect(authStatus.platforms).toHaveLength(6);
+
+    // 2. startAuthFlow covers qr_scan (qq/wechat), credential_input (telegram/discord/feishu), app_key (github)
+    const qqStart = controller.startAuthFlow("qq", { serverUrl: "http://127.0.0.1:4096" });
+    expect(qqStart.challenge.kind).toBe("qr_scan");
+    expect(qqStart.challenge.qrSupported).toBe(true);
+    expect(qqStart.challenge.qrEndpoint).toContain("/messaging/qq/scan");
+    expect(qqStart.challenge.securityNotice).toContain("严禁");
+
+    const wxStart = controller.startAuthFlow("wechat");
+    expect(wxStart.challenge.kind).toBe("qr_scan");
+    expect(wxStart.challenge.qrSupported).toBe(true);
+    expect(wxStart.challenge.qrEndpoint).toContain("/messaging/wechat/scan");
+
+    const tgStart = controller.startAuthFlow("telegram", { serverUrl: "http://127.0.0.1:4096" });
+    expect(tgStart.challenge.kind).toBe("credential_input");
+    expect(tgStart.challenge.qrSupported).toBe(false);
+    expect(tgStart.challenge.webUrl).toBe("http://127.0.0.1:4096/session-tools/messaging");
+    expect(tgStart.challenge.cliCommand).toContain("auth set telegram");
+    expect(tgStart.existingAccounts).toHaveLength(1);
+
+    const ghStart = controller.startAuthFlow("github");
+    expect(ghStart.challenge.kind).toBe("app_key");
+    expect(ghStart.challenge.cliCommand).toContain("--private-key-path");
+    expect(ghStart.challenge.securityNotice).toContain(".pem");
+
+    // 3. First messages arrive: group message first, then private chat message
+    await controller.ingestFrame({
+      platform: "telegram",
+      botId: "987654321",
+      frame: {
+        message: {
+          message_id: 501,
+          chat: { id: -100999, type: "supergroup", title: "测试群" },
+          from: { id: 777002, first_name: "路人群友" },
+          text: "群里你好",
+        },
+      },
+    });
+    await controller.ingestFrame({
+      platform: "telegram",
+      botId: "987654321",
+      frame: {
+        message: {
+          message_id: 502,
+          chat: { id: 777001, type: "private" },
+          from: { id: 777001, first_name: "Simon" },
+          text: "你好，我是主人",
+        },
+      },
+    });
+
+    // Pending owner claims prefer private chat first!
+    const pending = controller.listPendingOwnerClaims();
+    expect(pending.length).toBeGreaterThanOrEqual(2);
+    expect(pending[0]!.senderId).toBe("777001");
+    expect(pending[0]!.chatKind).toBe("private");
+    expect(pending[0]!.firstMessagePreview).toContain("你好");
+
+    // 4. One-click owner claim grants trusted_controller + auto-binds private chat session
+    const claimed = await controller.claimFirstOwner({
+      platform: "telegram",
+      botId: "987654321",
+      senderId: "777001",
+      label: "Simon",
+    });
+    expect(claimed.ok).toBe(true);
+    expect(claimed.accountName).toBe("tg-onboard");
+    expect(claimed.controller.senderId).toBe("777001");
+    expect(claimed.binding?.chatKind).toBe("private");
+    expect(claimed.binding?.scopeKey).toBe("telegram/987654321/private/777001");
+    expect(claimed.sessionId).toBeTruthy();
+
+    expect(controller.isTrustedController("telegram", "987654321", "777001")).toBe(true);
+    // Account now has a trusted controller -> no longer listed in pending owner claims
+    expect(controller.listPendingOwnerClaims().filter((c) => c.botId === "987654321")).toEqual([]);
   });
 });

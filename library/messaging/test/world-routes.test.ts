@@ -13,11 +13,14 @@ import { worldRoutes } from "../src/world-routes.js";
 import type {
   WorldAccountRecord,
   WorldApprovalRecord,
+  WorldAuthChallenge,
   WorldBindingRecord,
   WorldCompatibilityResult,
+  WorldCursorRecord,
   WorldDiagnosticResult,
   WorldExplainResponse,
   WorldOverviewResponse,
+  WorldPendingOwnerClaim,
   WorldResolveApprovalResponse,
   WorldScopeMessagesResponse,
 } from "../src/world-vocabulary.js";
@@ -1089,5 +1092,322 @@ describe("World Management HTTP API (/api/world/...)", () => {
       sourceScopeKey: "github/789012/repo/octocat/penguin/pr/56",
     });
     expect(genericPrApproval.status).toBe(201);
+  });
+
+  it("Round 15: supports cursor CRUD, sinceSeq/beforeSeq message pagination, auth/owner-claim routes, guide route, and overview cursors/pendingOwners/isPassThrough", async () => {
+    const { client, messagingHistory, worldState } = createWorldHarness();
+    const scopeKey = "github/6296498/repo/SXP-Simon/world-sandbox-test/pr/2";
+
+    // Seed per_account Router account with accountSessionId + exact Worker binding (Pass-Through)
+    worldState.upsertAccount({
+      name: "gh-r15-acc",
+      platform: "github",
+      botId: "6296498",
+      botLabel: "GitHub Router",
+      agentId: "agent-gh",
+      autoSession: true,
+      defaultOn: "all",
+      defaultBack: "reply",
+      retainHistory: true,
+      enabled: true,
+      config: {
+        sessionGranularity: "per_account",
+        accountSessionId: "sess-router-main",
+      },
+    });
+    worldState.upsertBinding({
+      name: "worker-pr-2",
+      scopeKey,
+      sessionId: "sess-worker-pr2",
+      botId: "6296498",
+      platform: "github",
+      chatKind: "group",
+      chatLabel: "SXP-Simon/world-sandbox-test",
+      topicLabel: "#2",
+      on: "all",
+      back: "reply",
+      retainHistory: true,
+      enabled: true,
+    });
+    messagingHistory.setPolicy(scopeKey, { retain: true });
+    const baseMs = Date.now() - 5_000;
+    messagingHistory.append({
+      scopeKey,
+      eventId: "ev-1",
+      platform: "github",
+      senderId: "alice",
+      body: "first comment",
+      createdAtMs: baseMs + 1_000,
+    });
+    messagingHistory.append({
+      scopeKey,
+      eventId: "ev-2",
+      platform: "github",
+      senderId: "bob",
+      body: "second comment",
+      createdAtMs: baseMs + 2_000,
+    });
+    messagingHistory.append({
+      scopeKey,
+      eventId: "ev-3",
+      platform: "github",
+      senderId: "carol",
+      body: "third comment",
+      createdAtMs: baseMs + 3_000,
+    });
+
+    // 1. Cursor pagination via both /messages?scopeKey=... and /scopes/:scopeKey/messages
+    const encoded = encodeURIComponent(scopeKey);
+    const allRes = await client.get(`/api/world/scopes/${encoded}/messages?sinceSeq=0&limit=10`);
+    expect(allRes.status).toBe(200);
+    const allBody = (await allRes.json()) as WorldScopeMessagesResponse;
+    expect(allBody.messages.map((m) => m.eventId)).toEqual(["ev-1", "ev-2", "ev-3"]);
+    expect(allBody.latestSeq).toBe(allBody.messages[2]!.id);
+
+    const sinceAliasRes = await client.get(
+      `/api/world/messages?scopeKey=${encoded}&sinceId=${allBody.messages[0]!.id}&limit=10`,
+    );
+    expect(sinceAliasRes.status).toBe(200);
+    const sinceAliasBody = (await sinceAliasRes.json()) as WorldScopeMessagesResponse;
+    expect(sinceAliasBody.messages.map((m) => m.eventId)).toEqual(["ev-2", "ev-3"]);
+
+    const beforeRes = await client.get(
+      `/api/world/scopes/${encoded}/messages?beforeId=${allBody.messages[2]!.id}&limit=10`,
+    );
+    expect(beforeRes.status).toBe(200);
+    const beforeBody = (await beforeRes.json()) as WorldScopeMessagesResponse;
+    expect(beforeBody.messages.map((m) => m.eventId)).toEqual(["ev-1", "ev-2"]);
+
+    // Invalid cursor params return 400
+    expect((await client.get(`/api/world/scopes/${encoded}/messages?sinceSeq=-1`)).status).toBe(400);
+    expect((await client.get(`/api/world/scopes/${encoded}/messages?beforeSeq=0`)).status).toBe(400);
+
+    // 2. Cursor CRUD (/api/world/cursors)
+    const putCur = await client.put("/api/world/cursors", {
+      consumer: "pr-poller",
+      scopeKey,
+      cursorSeq: allBody.messages[1]!.id,
+      metadata: { note: "checked" },
+    });
+    expect(putCur.status).toBe(200);
+    const putCurBody = (await putCur.json()) as { cursor: WorldCursorRecord };
+    expect(putCurBody.cursor.consumer).toBe("pr-poller");
+    expect(putCurBody.cursor.cursorSeq).toBe(allBody.messages[1]!.id);
+
+    const listCur = await client.get(`/api/world/cursors?consumer=pr-poller&scopeKey=${encoded}`);
+    expect(listCur.status).toBe(200);
+    const listCurBody = (await listCur.json()) as { cursors: WorldCursorRecord[] };
+    expect(listCurBody.cursors).toHaveLength(1);
+    expect(listCurBody.cursors[0]!.cursorSeq).toBe(allBody.messages[1]!.id);
+
+    // 3. Seed an observed speaker on an ownerless account -> pending owner claim appears in overview & auth routes
+    worldState.upsertRecentSpeaker({
+      platform: "github",
+      botId: "6296498",
+      senderId: "SXP-Simon",
+      senderLabel: "Simon",
+      scopeKey: "github/6296498/private/SXP-Simon",
+      chatLabel: "GitHub 私聊",
+    });
+
+    const ovRes = await client.get("/api/world/overview");
+    expect(ovRes.status).toBe(200);
+    const ov = (await ovRes.json()) as WorldOverviewResponse;
+    expect(ov.cursors).toHaveLength(1);
+    expect(ov.pendingOwners?.some((p) => p.senderId === "SXP-Simon")).toBe(true);
+    const pr2Binding = ov.bindings.find((b) => b.name === "worker-pr-2");
+    const pr2Node = ov.scopes.find((s) => s.scopeKey === scopeKey);
+    expect(pr2Binding?.isPassThrough).toBe(true);
+    expect(pr2Node?.isPassThrough).toBe(true);
+    expect(pr2Node?.cursors).toHaveLength(1);
+
+    // Delete cursor
+    const delCur = await client.delete(`/api/world/cursors?consumer=pr-poller&scopeKey=${encoded}`);
+    expect(delCur.status).toBe(200);
+    const delCurBody = (await delCur.json()) as { deleted: boolean; consumer: string; scopeKey: string };
+    expect(delCurBody.deleted).toBe(true);
+    expect(((await (await client.get("/api/world/cursors")).json()) as { cursors: WorldCursorRecord[] }).cursors).toHaveLength(0);
+
+    // 4. Auth status / start / pending-owners / claim-owner / guide
+    const authStatusRes = await client.get("/api/world/auth/status");
+    expect(authStatusRes.status).toBe(200);
+    const authStatus = (await authStatusRes.json()) as {
+      accounts: Array<{ name: string; controllerCount: number }>;
+      pendingOwners: WorldPendingOwnerClaim[];
+      platforms: Array<{ platform: string }>;
+    };
+    expect(authStatus.accounts.some((a) => a.name === "gh-r15-acc")).toBe(true);
+    expect(authStatus.pendingOwners.some((p) => p.senderId === "SXP-Simon")).toBe(true);
+    expect(authStatus.platforms).toHaveLength(6);
+
+    const startGhRes = await client.post("/api/world/auth/start", {
+      platform: "github",
+      serverUrl: "http://127.0.0.1:4096",
+    });
+    expect(startGhRes.status).toBe(200);
+    const startGh = (await startGhRes.json()) as { challenge: WorldAuthChallenge };
+    expect(startGh.challenge.kind).toBe("app_key");
+    expect(startGh.challenge.cliCommand).toContain("--private-key-path");
+
+    const startQqRes = await client.post("/api/world/auth/start", { platform: "qq" });
+    expect(startQqRes.status).toBe(200);
+    const startQq = (await startQqRes.json()) as { challenge: WorldAuthChallenge };
+    expect(startQq.challenge.kind).toBe("qr_scan");
+    expect(startQq.challenge.qrSupported).toBe(true);
+
+    const pendingRes = await client.get("/api/world/auth/pending-owners");
+    expect(pendingRes.status).toBe(200);
+    const pendingBody = (await pendingRes.json()) as { pendingOwners: WorldPendingOwnerClaim[]; count: number };
+    expect(pendingBody.count).toBe(1);
+
+    const claimRes = await client.post("/api/world/auth/claim-owner", {
+      platform: "github",
+      botId: "6296498",
+      senderId: "SXP-Simon",
+      label: "Simon",
+    });
+    expect(claimRes.status).toBe(200);
+    const claimBody = (await claimRes.json()) as {
+      ok: boolean;
+      accountName: string;
+      controller: { senderId: string };
+      binding?: WorldBindingRecord;
+      sessionId?: string;
+    };
+    expect(claimBody.ok).toBe(true);
+    expect(claimBody.controller.senderId).toBe("SXP-Simon");
+    expect(claimBody.binding?.chatKind).toBe("private");
+    expect(claimBody.sessionId).toBeTruthy();
+
+    // After claiming, pending-owners is empty
+    const pendingAfter = (await (await client.get("/api/world/auth/pending-owners")).json()) as { count: number };
+    expect(pendingAfter.count).toBe(0);
+
+    // Guide route delegates to getWorldGuideRecipes
+    const guideRes = await client.get("/api/world/guide?topic=group_timing");
+    expect(guideRes.status).toBe(200);
+    const guideBody = (await guideRes.json()) as { topic?: string; modelingDocPath: string; recipes: unknown[] };
+    expect(guideBody.topic).toBe("group_timing");
+    expect(guideBody.modelingDocPath).toBe("docs/world-product-modeling.md");
+    expect(Array.isArray(guideBody.recipes)).toBe(true);
+  });
+
+  it("Round 15 runtime HTTP routes: POST /api/world/runtime/send (replyToMessageId) & POST /api/world/runtime/handover (handover + release)", async () => {
+    const stores = makeStores();
+    closers.push(stores.close);
+    const messagingHistory = wire(MessagingHistoryRepo, { db: stores.db });
+    const worldState = wire(WorldStateRepo, { db: stores.db });
+    let seq = 1;
+    const controller = new WorldLiveController({
+      worldState,
+      messagingHistory,
+      runner: {
+        statusOf: () => "idle",
+        async startTask(sessionId) {
+          return { sessionId, queued: false };
+        },
+        keepLoaded: () => {},
+        preload: async () => {},
+      },
+      channels: {
+        get: () => ({ subscribe: () => () => {} }),
+      },
+      createSession: async (args) => ({
+        sessionId: `sess-worker-${seq++}`,
+        projectId: args.projectId,
+        agentId: args.agentId,
+        title: args.title ?? null,
+      }),
+    });
+    await controller.start();
+    closers.push(() => controller.stopAsync());
+
+    const identities = new TestIdentities();
+    const user = identities.add("owner-r15", true);
+    const app = new Hono<AppEnv>();
+    app.onError(handleError);
+    app.use("*", identities.middleware());
+    app.route(
+      "/api/world",
+      worldRoutes({
+        worldState,
+        messagingHistory,
+        messagingRepo: stores.messagingRepo,
+        messaging: stubBridge(),
+        controller,
+      }),
+    );
+    const client = testClient(app, user);
+
+    worldState.upsertAccount({
+      name: "dc-router",
+      platform: "discord",
+      botId: "dc-bot-1",
+      botLabel: "Discord Router",
+      agentId: "agent-main",
+      autoSession: true,
+      defaultOn: "all",
+      defaultBack: "reply",
+      retainHistory: false,
+      enabled: true,
+      config: {
+        sessionGranularity: "per_account",
+        accountSessionId: "sess-dc-router",
+      },
+    });
+    const threadScope = "discord/dc-bot-1/group/1001/thread/2002";
+
+    // 1. Handover thread to fresh isolated Worker via HTTP
+    const handoverRes = await client.post("/api/world/runtime/handover", {
+      scopeKey: threadScope,
+      action: "handover",
+      title: "Thread Worker",
+      on: "off",
+      back: "off",
+    });
+    expect(handoverRes.status).toBe(200);
+    const handoverBody = (await handoverRes.json()) as {
+      ok: boolean;
+      action: string;
+      sessionId: string;
+      isPassThrough: boolean;
+      binding: WorldBindingRecord;
+    };
+    expect(handoverBody.ok).toBe(true);
+    expect(handoverBody.action).toBe("handover");
+    expect(handoverBody.isPassThrough).toBe(true);
+    expect(handoverBody.sessionId).toBe("sess-worker-1");
+    expect(handoverBody.binding.back).toBe("off");
+
+    // 2. Explicit origin reply via POST /api/world/runtime/send with replyToMessageId (succeeds even with back: "off")
+    const sendRes = await client.post("/api/world/runtime/send", {
+      scopeKey: threadScope,
+      text: "原路精准回复这条消息",
+      replyToMessageId: "dc_orig_msg_99",
+    });
+    expect(sendRes.status).toBe(200);
+    const sendBody = (await sendRes.json()) as { ok: boolean; receipt?: { replyToMessageId?: string; text: string } };
+    expect(sendBody.ok).toBe(true);
+    expect(sendBody.receipt?.replyToMessageId).toBe("dc_orig_msg_99");
+    expect(sendBody.receipt?.text).toContain("原路精准回复");
+
+    // 3. Release handover via HTTP -> falls back to Router session
+    const releaseRes = await client.post("/api/world/runtime/handover", {
+      scopeKey: threadScope,
+      action: "release",
+    });
+    expect(releaseRes.status).toBe(200);
+    const releaseBody = (await releaseRes.json()) as {
+      ok: boolean;
+      action: string;
+      isPassThrough: boolean;
+      fallbackSessionId?: string;
+      removedBindings?: string[];
+    };
+    expect(releaseBody.ok).toBe(true);
+    expect(releaseBody.action).toBe("release");
+    expect(releaseBody.isPassThrough).toBe(false);
+    expect(releaseBody.fallbackSessionId).toBe("sess-dc-router");
+    expect(releaseBody.removedBindings?.length).toBe(1);
   });
 });

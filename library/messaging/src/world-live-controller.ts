@@ -67,17 +67,26 @@ import {
   type WorldApprovalDeliveryResult,
   type WorldApprovalEffect,
   type WorldApprovalRecord,
+  type WorldAuthAccountSummary,
+  type WorldAuthChallenge,
+  type WorldAuthChallengeKind,
   type WorldBackMode,
   type WorldBindingRecord,
   type WorldChatKind,
   type WorldCompatibilityResult,
+  type WorldCursorRecord,
   type WorldDeliveryRecord,
   type WorldDeliveryState,
   type WorldDiagnosticResult,
   type WorldDiagnosticStage,
   type WorldGitHubResourceKind,
+  type WorldHistoryMessage,
+  type WorldInboundFilterContext,
+  type WorldInboundFilterDecision,
+  type WorldInboundFilterFn,
   type WorldMemberToolPolicy,
   type WorldOutboundButton,
+  type WorldPendingOwnerClaim,
   type WorldQuotedMessage,
   type WorldRecentSpeakerRecord,
   type WorldSenderTrustTier,
@@ -407,6 +416,8 @@ export interface WorldProactiveSendArgs {
   text: string;
   sessionId?: string;
   markdown?: boolean;
+  /** Optional explicit origin message/event ID for in-place reply (`mode: "reply"`, even when `back: "off"`). */
+  replyToMessageId?: string;
   /** Allows desktop/CLI sends to an unbound scope when an enabled account or active live transport exists (default true). */
   allowUnbound?: boolean;
   /** Optional local image/file/voice attachments to send alongside or instead of text. */
@@ -415,6 +426,74 @@ export interface WorldProactiveSendArgs {
   simulateTargetDrift?: "account" | "scope";
   /** Deterministic pre-send check simulation: ambiguous transport timeout -> `uncertain` (no auto-retry). */
   simulateUncertainError?: boolean;
+}
+
+export interface WorldHandoverScopeArgs {
+  scopeKey: string;
+  action?: "handover" | "release";
+  release?: boolean;
+  sessionId?: string;
+  title?: string;
+  chatLabel?: string;
+  topicLabel?: string;
+  on?: WorldOnMode;
+  back?: WorldBackMode;
+  retainHistory?: boolean;
+  requestedBy?: string;
+}
+
+export interface WorldHandoverScopeResult {
+  ok: true;
+  action: "handover" | "release";
+  scopeKey: string;
+  sessionId?: string;
+  binding?: WorldBindingRecord;
+  previousSessionId?: string;
+  removedBindings?: string[];
+  removedBindingName?: string;
+  fallbackSessionId?: string;
+  isPassThrough: boolean;
+  summary: string;
+  [key: string]: unknown;
+}
+
+export interface WorldAuthPlatformSummary {
+  platform: WorldPlatform;
+  platformLabel: string;
+  kind: WorldAuthChallengeKind;
+  qrSupported: boolean;
+  accountCount: number;
+  connectedCount: number;
+}
+
+export interface WorldAuthStatusResponse {
+  accounts: WorldAuthAccountSummary[];
+  pendingOwners: WorldPendingOwnerClaim[];
+  platforms: WorldAuthPlatformSummary[];
+  [key: string]: unknown;
+}
+
+export interface WorldStartAuthFlowResult extends WorldAuthChallenge {
+  challenge: WorldAuthChallenge;
+  existingAccounts: WorldAuthAccountSummary[];
+}
+
+export interface WorldClaimFirstOwnerInput {
+  platform: WorldPlatform;
+  botId: string;
+  senderId: string;
+  label?: string;
+  bindPrivateChat?: boolean;
+}
+
+export interface WorldClaimFirstOwnerResult {
+  ok: true;
+  accountName: string;
+  controller: WorldTrustedControllerRecord;
+  binding?: WorldBindingRecord;
+  sessionId?: string;
+  summary: string;
+  [key: string]: unknown;
 }
 
 export interface WorldNativeApprovalCardResult {
@@ -721,6 +800,251 @@ export function isSensitiveOrControlText(text: string): boolean {
     return true;
   }
   return false;
+}
+
+/**
+ * Recognizes the explicit silent-exit sentinel (`NO_REPLY` / `[NO_REPLY]`, ignoring
+ * surrounding whitespace and inline/fenced backticks). When an assistant emits this sentinel,
+ * World suppresses all external delivery cleanly with zero outbox receipts.
+ */
+export function isNoReplyText(text: string): boolean {
+  if (!text) return false;
+  const stripped = text.trim().replace(/^`+|`+$/g, "").trim();
+  return /^\[?NO_REPLY\]?$/i.test(stripped);
+}
+
+/**
+ * Minimal, zero-business-assumption reference InboundFilter that coalesces rapid bursts
+ * of messages on the same `scopeKey` within `windowMs` (capped at `maxWaitMs`), then
+ * dispatches once with the combined newline-joined `textOverride`.
+ *
+ * Opt-in only: NOT enabled by default; callers register via `controller.registerInboundFilter`.
+ */
+export function createDebounceInboundFilter(opts?: {
+  windowMs?: number;
+  maxWaitMs?: number;
+}): WorldInboundFilterFn {
+  const windowMs = Math.max(0, Math.floor(opts?.windowMs ?? 1_500));
+  const maxWaitMs = Math.max(windowMs, Math.floor(opts?.maxWaitMs ?? Math.max(windowMs * 4, 8_000)));
+  const scopeWindows = new Map<string, { firstAt: number; lastAt: number; lastEventId: string }>();
+
+  return (ctx: WorldInboundFilterContext): WorldInboundFilterDecision => {
+    if (windowMs <= 0) {
+      return { action: "dispatch" };
+    }
+    const now = Date.now();
+    const state = scopeWindows.get(ctx.scopeKey);
+    const isTimerWakeup = Boolean(
+      ctx.deferredMessages &&
+        ctx.deferredMessages.some((m) => m.eventId === ctx.eventId) &&
+        state?.lastEventId === ctx.eventId,
+    );
+
+    if (isTimerWakeup) {
+      scopeWindows.delete(ctx.scopeKey);
+      const combined = (ctx.deferredMessages ?? [])
+        .map((m) => m.text.trim())
+        .filter((t) => t.length > 0)
+        .join("\n");
+      return {
+        action: "dispatch",
+        ...(combined ? { textOverride: combined } : {}),
+        reason: "debounce_flushed",
+      };
+    }
+
+    const firstAt = state ? state.firstAt : now;
+    const waited = now - firstAt;
+    if (state && waited >= maxWaitMs) {
+      scopeWindows.delete(ctx.scopeKey);
+      const seen = new Set<string>();
+      const parts: string[] = [];
+      for (const m of [...(ctx.deferredMessages ?? []), { eventId: ctx.eventId, text: ctx.text }]) {
+        if (seen.has(m.eventId)) continue;
+        seen.add(m.eventId);
+        const t = m.text.trim();
+        if (t) parts.push(t);
+      }
+      const combined = parts.join("\n");
+      return {
+        action: "dispatch",
+        ...(combined ? { textOverride: combined } : {}),
+        reason: "debounce_max_wait",
+      };
+    }
+
+    scopeWindows.set(ctx.scopeKey, { firstAt, lastAt: now, lastEventId: ctx.eventId });
+    const remaining = Math.max(1, Math.min(windowMs, maxWaitMs - waited));
+    return {
+      action: "defer",
+      delayMs: remaining,
+      reason: "debounce_wait",
+    };
+  };
+}
+
+const WORLD_AUTH_PLATFORMS: readonly WorldPlatform[] = [
+  "qq",
+  "wechat",
+  "telegram",
+  "discord",
+  "feishu",
+  "github",
+] as const;
+
+export function getWorldAuthChallengeKind(platform: WorldPlatform): WorldAuthChallengeKind {
+  if (platform === "qq" || platform === "wechat") return "qr_scan";
+  if (platform === "github") return "app_key";
+  return "credential_input";
+}
+
+/**
+ * Builds a CLI-first, three-surface-compatible auth challenge for `platform` (ZERO secrets).
+ * Guides Desktop WebUI, pure IM fallback, and local CLI without ever placing raw tokens in prompts.
+ */
+export function buildWorldAuthChallenge(
+  platform: WorldPlatform,
+  opts?: { serverUrl?: string },
+): WorldAuthChallenge {
+  const serverBase = (opts?.serverUrl?.trim() || "http://127.0.0.1:4096").replace(/\/+$/, "");
+  const webUrl = `${serverBase}/session-tools/messaging`;
+  const guide = PLATFORM_SETUP_GUIDES[platform];
+  const platformLabel = PLATFORM_LABELS[platform];
+  const fields = (guide?.fields ?? []).map((f) => ({
+    key: f.key,
+    label: f.label,
+    required: f.required,
+    ...(f.secret !== undefined ? { secret: f.secret } : {}),
+    ...(f.hint ? { hint: f.hint } : {}),
+  }));
+
+  if (platform === "qq") {
+    return {
+      platform,
+      platformLabel,
+      kind: "qr_scan",
+      title: "接入 QQ 机器人（支持扫码或开放平台凭证）",
+      summary: "桌面端/WebUI 支持扫码登录，也支持通过本机 CLI 提交 QQ 开放平台 App ID 与 App Secret。",
+      steps: [
+        `方式 A（扫码）：在桌面端或浏览器打开 ${webUrl}，启动 QQ 扫码绑定（接口 /api/sessions/:sessionId/messaging/qq/scan）。`,
+        "方式 B（正式开放平台 Bot）：在终端执行下方 CLI 命令安全提交 App ID 与 App Secret。",
+        "接入上线后，向机器人发一句「你好」，随后即可通过首消息一键认主，无需手抄 OpenID。",
+      ],
+      cliCommand: "penguin world --server auth set qq --bot-id <appId> --app-secret <secret>",
+      webUrl,
+      qrSupported: true,
+      qrEndpoint: "/api/sessions/:sessionId/messaging/qq/scan",
+      fields,
+      securityNotice:
+        "安全提示：严禁将 App Secret、Bot Token 或私钥直接粘贴进第三方聊天记录或大模型对话中；请始终通过本机终端 CLI 或本机 WebUI 保险库提交。",
+    };
+  }
+
+  if (platform === "wechat") {
+    return {
+      platform,
+      platformLabel,
+      kind: "qr_scan",
+      title: "接入微信机器人（支持扫码登录或本机凭证）",
+      summary: "支持通过本机扫码流程连接微信，或通过本机 CLI 提交 Bot Token，凭证仅存本机 0o600 保险库。",
+      steps: [
+        `方式 A（扫码）：在桌面端或浏览器打开 ${webUrl}，发起微信扫码登录（接口 /api/sessions/:sessionId/messaging/wechat/scan）。`,
+        "方式 B（CLI 提交）：在终端运行下方命令写入本机凭证保险库并自动探活。",
+        "连上后在手机端发一句「你好」，即可通过首消息自动捕捉并一键设为可信主人。",
+      ],
+      cliCommand: "penguin world --server auth set wechat --bot-id <botId> --token <token>",
+      webUrl,
+      qrSupported: true,
+      qrEndpoint: "/api/sessions/:sessionId/messaging/wechat/scan",
+      fields,
+      securityNotice:
+        "安全提示：严禁将微信 Token 或扫码凭证发到第三方群聊或大模型上下文中；请在终端或本机 WebUI 完成授权。",
+    };
+  }
+
+  if (platform === "github") {
+    return {
+      platform,
+      platformLabel,
+      kind: "app_key",
+      title: "接入 GitHub App（本地 .pem 私钥 RS256 签发）",
+      summary: "只需提供 GitHub App ID、Installation ID、本机 .pem 私钥路径与目标仓库，私钥绝不离开本机。",
+      steps: [
+        "在 GitHub Settings → Developer settings → GitHub Apps 创建或选择应用，记录 App ID、Installation ID 并下载 .pem 私钥文件到本地。",
+        "在终端执行下方 CLI 命令（传入本地 --private-key-path），系统会自动验签并探活目标仓库权限。",
+        "上线后可配置 per_account 作为轻量 Router，配合精确 PR Scope 绑定实现 Worker 直通。",
+      ],
+      cliCommand:
+        "penguin world --server auth set github --app-id <appId> --installation-id <installationId> --private-key-path <pemPath> --repos owner/repo",
+      webUrl,
+      qrSupported: false,
+      fields,
+      securityNotice:
+        "安全提示：严禁将 .pem 私钥明文粘贴进任何聊天窗口或大模型 Prompt 中；请仅传递本机文件路径 --private-key-path 或在本机 WebUI 提交。",
+    };
+  }
+
+  if (platform === "telegram") {
+    return {
+      platform,
+      platformLabel,
+      kind: "credential_input",
+      title: "接入 Telegram 机器人（BotFather Token）",
+      summary: "2 步完成接入：获取 BotFather Token 后通过本机 CLI 或本机 WebUI 安全提交，自动识别 Bot ID 与身份。",
+      steps: [
+        "在 Telegram 中找到 @BotFather，发送 /newbot 创建机器人并复制 Bot Token（如需群内全量旁听，再执行 /setprivacy → Disable）。",
+        `在本机终端运行下方 CLI 命令，或打开本机页面 ${webUrl} 提交 Token。`,
+        "上线后给机器人私聊发一句「你好」，即可通过首消息自动认主并绑定私聊。",
+      ],
+      cliCommand: "penguin world --server auth set telegram",
+      webUrl,
+      qrSupported: false,
+      fields,
+      securityNotice:
+        "安全提示：严禁将 Telegram Bot Token 粘贴进第三方聊天记录或大模型 Prompt 中；请仅在本机终端 CLI 或本机 WebUI 安全表单提交。",
+    };
+  }
+
+  if (platform === "discord") {
+    return {
+      platform,
+      platformLabel,
+      kind: "credential_input",
+      title: "接入 Discord 机器人（Bot Token）",
+      summary: "开启 Message Content Intent 后通过本机 CLI 或 WebUI 提交 Bot Token，自动解析 Bot ID 并检测权限。",
+      steps: [
+        "在 Discord Developer Portal 创建应用，打开 Bot → Privileged Gateway Intents → 启用 Message Content Intent，复制 Bot Token。",
+        `在本机终端运行下方 CLI 命令，或打开本机页面 ${webUrl} 安全保存 Token。`,
+        "邀请机器人进服务器并在频道或私聊发一句「你好」，随后可一键认主。",
+      ],
+      cliCommand: "penguin world --server auth set discord",
+      webUrl,
+      qrSupported: false,
+      fields,
+      securityNotice:
+        "安全提示：严禁将 Discord Bot Token 粘贴进第三方聊天记录或大模型 Prompt 中；请仅在本机终端 CLI 或本机 WebUI 提交。",
+    };
+  }
+
+  // feishu
+  return {
+    platform: "feishu",
+    platformLabel,
+    kind: "credential_input",
+    title: "接入飞书应用机器人（App ID + App Secret）",
+    summary: "开启飞书长连接订阅后，通过本机 CLI 或本机 WebUI 提交 App ID 与 App Secret，自动换令牌探活。",
+    steps: [
+      "在飞书开放平台创建企业自建应用，开启「机器人」能力与「长连接接收事件（im.message.receive_v1）」，发布版本并复制 App ID 与 App Secret。",
+      `在本机终端运行下方 CLI 命令，或打开本机页面 ${webUrl} 安全提交凭证。`,
+      "上线后给飞书机器人私聊发一句「你好」，即可通过首消息自动捕捉并一键设为可信主人。",
+    ],
+    cliCommand: "penguin world --server auth set feishu",
+    webUrl,
+    qrSupported: false,
+    fields,
+    securityNotice:
+      "安全提示：严禁将飞书 App Secret 粘贴进第三方聊天记录或大模型 Prompt 中；请仅在本机终端 CLI 或本机 WebUI 保险库提交。",
+  };
 }
 
 function normalizeAttachments(
@@ -1925,6 +2249,27 @@ function mergeStagedAttachments(
   };
 }
 
+interface DeferredScopeMessageItem {
+  eventId: string;
+  senderId: string;
+  senderName?: string;
+  text: string;
+  timestampMs: number;
+}
+
+interface DeferredScopeBuffer {
+  timer: ReturnType<typeof setTimeout> | null;
+  messages: DeferredScopeMessageItem[];
+  latest: {
+    req: WorldIngestRequest;
+    normalized: NormalizedFrame;
+    wakingBindings: WorldBindingRecord[];
+    lease: WorldReplyLease | null;
+    viaWorldRuntime: boolean;
+    autoCreatedSession: boolean;
+  };
+}
+
 export class WorldLiveController {
   private readonly now: () => number;
   private readonly log: (line: string) => void;
@@ -1966,6 +2311,8 @@ export class WorldLiveController {
   private readonly liveTransportSeenBots = new Set<string>();
   private readonly wechatContextTokens = new Map<string, string>();
   private readonly approvalCardMessages = new Map<string, TrackedApprovalCard[]>();
+  private readonly inboundFilters = new Map<string, WorldInboundFilterFn>();
+  private readonly deferredScopes = new Map<string, DeferredScopeBuffer>();
 
   constructor(private readonly deps: WorldLiveControllerDeps) {
     this.now = deps.now ?? (() => Date.now());
@@ -2104,9 +2451,20 @@ export class WorldLiveController {
     }
   }
 
+  private clearDeferredScopes(): void {
+    for (const buf of this.deferredScopes.values()) {
+      if (buf.timer) {
+        clearTimeout(buf.timer);
+        buf.timer = null;
+      }
+    }
+    this.deferredScopes.clear();
+  }
+
   /** Cleanly disposes all session channel watchers, persistent output hooks, live `world-im` receivers, and platform transports. */
   stop(): void {
     this.online = false;
+    this.clearDeferredScopes();
     for (const dispose of [...this.activeWatchers]) {
       try {
         dispose();
@@ -2139,6 +2497,7 @@ export class WorldLiveController {
   /** Async clean teardown awaiting all live platform transport sockets/pollers to close cleanly. */
   async stopAsync(): Promise<void> {
     this.online = false;
+    this.clearDeferredScopes();
     for (const dispose of [...this.activeWatchers]) {
       try {
         dispose();
@@ -2392,6 +2751,474 @@ export class WorldLiveController {
       account: updated,
       sessionGranularity: normalized,
       ...(updated.accountSessionId ? { accountSessionId: updated.accountSessionId } : {}),
+    };
+  }
+
+  // ---- Pluggable Pre-Dispatch Inbound Filter / Hook Extension Point ----
+
+  /**
+   * Registers a named pre-dispatch inbound filter (zero business assumptions in kernel).
+   * Returns a disposer function that removes this registration.
+   */
+  registerInboundFilter(name: string, fn: WorldInboundFilterFn): () => void {
+    const key = name.trim();
+    if (!key) {
+      throw new WorldControllerError(400, "invalid_filter_name", "前置过滤器名称不能为空。");
+    }
+    this.inboundFilters.set(key, fn);
+    return () => {
+      if (this.inboundFilters.get(key) === fn) {
+        this.inboundFilters.delete(key);
+      }
+    };
+  }
+
+  /** Unregisters a named pre-dispatch inbound filter. */
+  unregisterInboundFilter(name: string): boolean {
+    return this.inboundFilters.delete(name.trim());
+  }
+
+  /** Lists currently registered pre-dispatch inbound filter names in execution order. */
+  listInboundFilters(): string[] {
+    return [...this.inboundFilters.keys()];
+  }
+
+  // ---- Atomic Scope Handover / Release (Pass-Through over Account Router) ----
+
+  /**
+   * Thin atomic composition for Router -> Worker Pass-Through:
+   * - `handover`: resolves or creates an isolated Worker Session and upserts an enabled exact binding
+   *   for `scopeKey` (which strictly overrides any account-level `per_account` Router session).
+   * - `release`: removes exact binding(s) for `scopeKey` so future events seamlessly fall back
+   *   to the account-level Router session (or normal autoSession).
+   */
+  async handoverScope(args: WorldHandoverScopeArgs): Promise<WorldHandoverScopeResult> {
+    const scopeKey = args.scopeKey.trim();
+    if (!scopeKey) {
+      throw new WorldControllerError(400, "invalid_scope_key", "scopeKey 不能为空。");
+    }
+    const firstSeg = scopeKey.split("/")[0];
+    if (!isWorldPlatform(firstSeg)) {
+      throw new WorldControllerError(
+        400,
+        "invalid_scope_key",
+        `无效的 scopeKey 平台前缀：「${firstSeg ?? ""}」。`,
+      );
+    }
+    const parsed = parseScopeKey(scopeKey, firstSeg);
+    const action: "handover" | "release" =
+      args.action === "release" || args.release === true ? "release" : "handover";
+    const allBindings = this.deps.worldState.listBindings();
+    const scopeBindings = allBindings.filter((b) => b.scopeKey === scopeKey);
+    const account = this.deps.worldState
+      .listAccounts()
+      .find((a) => a.platform === parsed.platform && a.botId === parsed.botId);
+    const accountGranularity = account
+      ? normalizeWorldSessionGranularity(account.sessionGranularity ?? account.config.sessionGranularity)
+      : "per_channel";
+    const accountSessionId =
+      account?.accountSessionId ?? asNonEmptyString(account?.config.accountSessionId);
+
+    if (action === "release") {
+      const removedBindings: string[] = [];
+      for (const b of scopeBindings) {
+        const deleted = this.deps.worldState.deleteBinding(b.name);
+        if (deleted) removedBindings.push(deleted.name);
+      }
+      this.sync();
+      const summary =
+        removedBindings.length > 0
+          ? `已解除「${scopeKey}」的精确直通绑定（共移除 ${removedBindings.length} 条），后续事件将自动回落至账号默认会话。`
+          : `「${scopeKey}」当前无精确绑定，事件将按账号默认规则路由。`;
+      this.recordActivity({
+        kind: "isolation",
+        status: "ok",
+        platform: parsed.platform,
+        scopeKey,
+        ...(accountSessionId ? { sessionId: accountSessionId } : {}),
+        summary,
+      });
+      return {
+        ok: true,
+        action: "release",
+        scopeKey,
+        removedBindings,
+        ...(removedBindings[0] ? { removedBindingName: removedBindings[0] } : {}),
+        ...(accountSessionId ? { fallbackSessionId: accountSessionId } : {}),
+        isPassThrough: false,
+        summary,
+      };
+    }
+
+    const existingAnchor =
+      scopeBindings.find((b) => b.enabled && (!accountSessionId || b.sessionId !== accountSessionId)) ??
+      scopeBindings.find((b) => b.enabled) ??
+      scopeBindings[0];
+    const discovered = this.deps.worldState
+      .listDiscoveredScopes()
+      .find((d) => d.scopeKey === scopeKey);
+    const previousSessionId = existingAnchor?.sessionId ?? accountSessionId;
+
+    const chatLabel =
+      args.chatLabel?.trim() ||
+      existingAnchor?.chatLabel ||
+      discovered?.chatLabel ||
+      (parsed.platform === "github"
+        ? parsed.chatId
+        : `${PLATFORM_LABELS[parsed.platform]} ${parsed.chatKind === "private" ? "私聊" : "群聊"} ${parsed.chatId}`);
+    const topicLabel =
+      args.topicLabel?.trim() ||
+      existingAnchor?.topicLabel ||
+      discovered?.topicLabel ||
+      (parsed.threadId
+        ? parsed.platform === "github"
+          ? `#${parsed.threadId}`
+          : parsed.threadId
+        : undefined);
+
+    let targetSessionId = args.sessionId?.trim();
+    if (!targetSessionId) {
+      if (!this.deps.createSession) {
+        throw new WorldControllerError(
+          500,
+          "create_session_unavailable",
+          "当前运行时未提供 createSession 能力，请显式传入 sessionId。",
+        );
+      }
+      const defaults = await this.deps.resolveDefaultProjectAgent?.(account?.agentId);
+      const projectId = defaults?.projectId ?? "default_project";
+      const agentId = account?.agentId || defaults?.agentId || "default_agent";
+      const title =
+        args.title?.trim() ||
+        `${PLATFORM_LABELS[parsed.platform]} Worker · ${chatLabel}${topicLabel ? ` / ${topicLabel}` : ""}`;
+      const created = await this.deps.createSession({
+        projectId,
+        agentId,
+        ...(defaults?.provider && defaults?.modelId
+          ? { provider: defaults.provider, modelId: defaults.modelId }
+          : {}),
+        ...(defaults?.workspace ? { workspace: defaults.workspace } : {}),
+        title,
+      });
+      if (this.deps.sessions?.updateTitle) {
+        try {
+          this.deps.sessions.updateTitle(created.sessionId, title);
+        } catch {
+          // non-blocking
+        }
+      }
+      targetSessionId = created.sessionId;
+    }
+
+    // Remove any existing Router/auto bindings on this exact scope pointing to another session
+    // (such as accountSessionId) so subsequent events route strictly to the Worker with zero Router noise.
+    const existingReusableName = scopeBindings.find(
+      (b) => b.sessionId === targetSessionId || (!accountSessionId || b.sessionId !== accountSessionId),
+    )?.name;
+    for (const b of scopeBindings) {
+      if (b.name !== existingReusableName && accountSessionId && b.sessionId === accountSessionId && b.sessionId !== targetSessionId) {
+        this.deps.worldState.deleteBinding(b.name);
+      }
+    }
+
+    const bindingName =
+      existingReusableName ??
+      sanitizeSlug(`handover-${parsed.platform}-${sha256Hex(scopeKey).slice(0, 8)}-${targetSessionId.slice(-6)}`);
+    const retainHistory =
+      args.retainHistory ?? existingAnchor?.retainHistory ?? account?.retainHistory ?? false;
+    const binding = this.deps.worldState.upsertBinding({
+      name: bindingName,
+      scopeKey,
+      sessionId: targetSessionId,
+      botId: parsed.botId,
+      platform: parsed.platform,
+      chatKind: existingAnchor?.chatKind ?? discovered?.chatKind ?? parsed.chatKind,
+      chatLabel,
+      ...(topicLabel ? { topicLabel } : {}),
+      on: args.on ?? existingAnchor?.on ?? account?.defaultOn ?? "all",
+      observe: existingAnchor?.observe ?? false,
+      back: args.back ?? existingAnchor?.back ?? account?.defaultBack ?? "reply",
+      emit: existingAnchor?.emit ?? "final",
+      split: existingAnchor?.split ?? false,
+      markdown: existingAnchor?.markdown ?? true,
+      retainHistory,
+      allowProactiveTool: true,
+      enabled: true,
+    });
+
+    this.deps.worldState.deleteDiscoveredScope(scopeKey);
+    if (args.retainHistory !== undefined) {
+      this.deps.messagingHistory.setPolicy(scopeKey, { retain: retainHistory });
+    }
+    this.sync();
+
+    const isPassThrough = Boolean(
+      account &&
+        accountGranularity === "per_account" &&
+        accountSessionId &&
+        targetSessionId !== accountSessionId,
+    );
+    const enrichedBinding: WorldBindingRecord = isPassThrough
+      ? { ...binding, isPassThrough: true }
+      : binding;
+    const summary = isPassThrough
+      ? `已将「${chatLabel}${topicLabel ? ` / ${topicLabel}` : ""}」精确直通移交至隔离 Worker 会话（${targetSessionId}），后续事件将跳过账号级 Router 直接送达该会话。`
+      : `已将「${chatLabel}${topicLabel ? ` / ${topicLabel}` : ""}」绑定至目标会话（${targetSessionId}）。`;
+
+    this.recordActivity({
+      kind: "isolation",
+      status: "ok",
+      platform: parsed.platform,
+      scopeKey,
+      chatLabel,
+      sessionId: targetSessionId,
+      summary,
+    });
+
+    return {
+      ok: true,
+      action: "handover",
+      scopeKey,
+      sessionId: targetSessionId,
+      binding: enrichedBinding,
+      ...(previousSessionId ? { previousSessionId } : {}),
+      isPassThrough,
+      summary,
+    };
+  }
+
+  // ---- CLI-First Unified `world auth` & First-Message Owner Claim ----
+
+  /** Returns sanitized auth summaries for all configured accounts, pending owner claims, and platform matrix (ZERO secrets). */
+  getAuthStatus(): WorldAuthStatusResponse {
+    const accounts: WorldAuthAccountSummary[] = this.deps.worldState.listAccounts().map((acc) => {
+      const ts = this.getTransportStatus(acc.platform, acc.botId);
+      const controllers = this.listBotControllers(acc.platform, acc.botId);
+      const sessionGranularity =
+        acc.sessionGranularity ?? normalizeWorldSessionGranularity(acc.config.sessionGranularity);
+      return {
+        name: acc.name,
+        platform: acc.platform,
+        platformLabel: PLATFORM_LABELS[acc.platform],
+        botId: acc.botId,
+        botLabel: acc.botLabel,
+        enabled: acc.enabled,
+        hasCredentials: this.hasBotCredentials(acc.platform, acc.botId),
+        connected: ts.state === "connected",
+        transportState: ts.state,
+        ...(ts.identityLabel ? { identityLabel: ts.identityLabel } : {}),
+        controllerCount: controllers.length,
+        sessionGranularity,
+      };
+    });
+
+    const pendingOwners = this.listPendingOwnerClaims();
+    const platforms: WorldAuthPlatformSummary[] = WORLD_AUTH_PLATFORMS.map((platform) => {
+      const matching = accounts.filter((a) => a.platform === platform);
+      return {
+        platform,
+        platformLabel: PLATFORM_LABELS[platform],
+        kind: getWorldAuthChallengeKind(platform),
+        qrSupported: platform === "qq" || platform === "wechat",
+        accountCount: matching.length,
+        connectedCount: matching.filter((a) => a.connected).length,
+      };
+    });
+
+    return { accounts, pendingOwners, platforms };
+  }
+
+  /** Initiates a CLI-first auth guide / challenge for `platform` (ZERO secrets). */
+  startAuthFlow(
+    platform: WorldPlatform,
+    opts?: { serverUrl?: string },
+  ): WorldStartAuthFlowResult {
+    const challenge = buildWorldAuthChallenge(platform, opts);
+    const existingAccounts = this.getAuthStatus().accounts.filter((a) => a.platform === platform);
+    return {
+      ...challenge,
+      challenge,
+      existingAccounts,
+    };
+  }
+
+  /**
+   * Lists observed real speakers on accounts that currently have 0 trusted controllers,
+   * preferring private chats first so a newly connected bot offers one-click owner claim
+   * without manually copying OpenID/UserID.
+   */
+  listPendingOwnerClaims(): WorldPendingOwnerClaim[] {
+    const accounts = this.deps.worldState.listAccounts();
+    const discoveredByScope = new Map(
+      this.deps.worldState.listDiscoveredScopes().map((d) => [d.scopeKey, d]),
+    );
+    const out: WorldPendingOwnerClaim[] = [];
+    const seenKeys = new Set<string>();
+
+    for (const acc of accounts) {
+      if (normalizeWorldControllers(acc.config.controllers).length > 0) continue;
+      if (this.listBotControllers(acc.platform, acc.botId).length > 0) continue;
+
+      const speakers = this.deps.worldState.listRecentSpeakers({
+        platform: acc.platform,
+        botId: acc.botId,
+      });
+
+      for (const sp of speakers) {
+        const sid = sp.senderId.trim();
+        if (!sid || sid.startsWith("bot:") || sid === "system") continue;
+        const dedupeKey = `${acc.platform}:${acc.botId}:${sid}`;
+        if (seenKeys.has(dedupeKey)) continue;
+        seenKeys.add(dedupeKey);
+
+        const discovered = discoveredByScope.get(sp.scopeKey);
+        const parsed = parseScopeKey(sp.scopeKey, acc.platform, acc.botId);
+        const chatKind: WorldChatKind = discovered?.chatKind ?? parsed.chatKind;
+        out.push({
+          platform: acc.platform,
+          platformLabel: PLATFORM_LABELS[acc.platform],
+          botId: acc.botId,
+          accountName: acc.name,
+          botLabel: acc.botLabel,
+          senderId: sid,
+          ...(sp.senderLabel ? { senderLabel: sp.senderLabel } : {}),
+          scopeKey: sp.scopeKey,
+          chatKind,
+          chatLabel: sp.chatLabel || discovered?.chatLabel || (chatKind === "private" ? "私聊" : "群聊"),
+          ...(discovered?.firstMessagePreview
+            ? { firstMessagePreview: discovered.firstMessagePreview }
+            : {}),
+          messageCount: sp.messageCount,
+          lastSeenAt: sp.lastSeenAt,
+        });
+      }
+    }
+
+    return out.sort((a, b) => {
+      if (a.chatKind !== b.chatKind) {
+        return a.chatKind === "private" ? -1 : 1;
+      }
+      return b.lastSeenAt.localeCompare(a.lastSeenAt);
+    });
+  }
+
+  /**
+   * Claims first-message owner identity on an account:
+   * 1. Grants `senderId` as `trusted_controller` on the matching account;
+   * 2. Unless `bindPrivateChat === false`, finds or creates a private chat session + enabled
+   *    binding for that owner's private scope so they can immediately chat from IM.
+   */
+  async claimFirstOwner(input: WorldClaimFirstOwnerInput): Promise<WorldClaimFirstOwnerResult> {
+    const senderId = input.senderId.trim();
+    if (!senderId) {
+      throw new WorldControllerError(400, "invalid_sender_id", "senderId 不能为空。");
+    }
+    const matchingAccounts = this.deps.worldState
+      .listAccounts()
+      .filter((a) => a.platform === input.platform && a.botId === input.botId);
+    const account = matchingAccounts.find((a) => a.enabled) ?? matchingAccounts[0];
+    if (!account) {
+      throw new WorldControllerError(
+        404,
+        "world_account_not_found",
+        `未找到 ${PLATFORM_LABELS[input.platform]} 机器人账号（botId=${input.botId}）。`,
+      );
+    }
+
+    const recentSpeaker = this.deps.worldState
+      .listRecentSpeakers({ platform: account.platform, botId: account.botId })
+      .find((sp) => sp.senderId === senderId);
+    const label = input.label?.trim() || recentSpeaker?.senderLabel;
+    const sourceScopeKey = recentSpeaker?.scopeKey;
+    const sourceChatLabel = recentSpeaker?.chatLabel;
+
+    const granted = this.grantAccountController(account.name, {
+      senderId,
+      ...(label ? { label } : {}),
+      ...(sourceScopeKey ? { sourceScopeKey } : {}),
+      ...(sourceChatLabel ? { sourceChatLabel } : {}),
+    });
+    const controller =
+      granted.controllers.find((c) => c.senderId === senderId) ??
+      granted.controllers[granted.controllers.length - 1]!;
+
+    let binding: WorldBindingRecord | undefined;
+    let sessionId: string | undefined;
+
+    if (input.bindPrivateChat !== false) {
+      const parsedSource = sourceScopeKey
+        ? parseScopeKey(sourceScopeKey, account.platform, account.botId)
+        : null;
+      const privateScopeKey =
+        parsedSource && parsedSource.chatKind === "private"
+          ? sourceScopeKey!
+          : `${account.platform}/${account.botId}/private/${senderId}`;
+
+      const existingPrivate = this.deps.worldState
+        .listBindings()
+        .find((b) => b.enabled && b.scopeKey === privateScopeKey);
+
+      if (existingPrivate) {
+        binding = existingPrivate;
+        sessionId = existingPrivate.sessionId;
+      } else {
+        const chatLabel = label
+          ? `${label}（主人私聊）`
+          : `${PLATFORM_LABELS[account.platform]} 主人私聊`;
+        if (this.deps.createSession) {
+          const defaults = await this.deps.resolveDefaultProjectAgent?.(account.agentId);
+          const created = await this.deps.createSession({
+            projectId: defaults?.projectId ?? "default_project",
+            agentId: account.agentId || defaults?.agentId || "default_agent",
+            ...(defaults?.provider && defaults?.modelId
+              ? { provider: defaults.provider, modelId: defaults.modelId }
+              : {}),
+            ...(defaults?.workspace ? { workspace: defaults.workspace } : {}),
+            title: `${PLATFORM_LABELS[account.platform]} · ${chatLabel}`,
+          });
+          sessionId = created.sessionId;
+        } else {
+          sessionId = `sess_owner_${sanitizeSlug(`${account.platform}-${account.botId}`)}`;
+        }
+
+        const bindingName = sanitizeSlug(
+          `owner-${account.platform}-${account.botId.slice(-8)}-${sha256Hex(privateScopeKey).slice(0, 6)}`,
+        );
+        binding = this.deps.worldState.upsertBinding({
+          name: bindingName,
+          scopeKey: privateScopeKey,
+          sessionId,
+          botId: account.botId,
+          platform: account.platform,
+          chatKind: "private",
+          chatLabel,
+          on: "all",
+          observe: false,
+          back: "reply",
+          emit: "final",
+          split: false,
+          markdown: true,
+          retainHistory: account.retainHistory,
+          allowProactiveTool: true,
+          enabled: true,
+        });
+        this.deps.worldState.deleteDiscoveredScope(privateScopeKey);
+        this.sync();
+      }
+    }
+
+    const displayName = label ? `${label} (${senderId})` : senderId;
+    const summary = binding
+      ? `已将「${displayName}」设为「${account.botLabel}」的可信主人，并自动绑定私聊会话（${sessionId}），现在可直接从手机私聊指挥 Penguin。`
+      : `已将「${displayName}」设为「${account.botLabel}」的可信主人。`;
+
+    return {
+      ok: true,
+      accountName: account.name,
+      controller,
+      ...(binding ? { binding } : {}),
+      ...(sessionId ? { sessionId } : {}),
+      summary,
     };
   }
 
@@ -2989,6 +3816,8 @@ export class WorldLiveController {
    */
   async sendProactiveMessage(args: WorldProactiveSendArgs): Promise<WorldProactiveSendResult> {
     const scopeKey = args.scopeKey.trim();
+    const replyToMessageId = args.replyToMessageId?.trim() || undefined;
+    const isExplicitReply = Boolean(replyToMessageId);
     const enabledForScope = this.deps.worldState
       .listBindings()
       .filter((b) => b.enabled && b.scopeKey === scopeKey);
@@ -3046,7 +3875,7 @@ export class WorldLiveController {
                   : {}),
               on: "off",
               observe: false,
-              back: "send",
+              back: isExplicitReply ? "reply" : "send",
               emit: "final",
               split: false,
               markdown: args.markdown ?? true,
@@ -3070,7 +3899,7 @@ export class WorldLiveController {
       }
     }
 
-    if (!isUnboundDirect && effectiveTarget.allowProactiveTool === false) {
+    if (!isUnboundDirect && !isExplicitReply && effectiveTarget.allowProactiveTool === false) {
       return {
         ok: false,
         code: "proactive_tool_disabled",
@@ -3079,7 +3908,7 @@ export class WorldLiveController {
     }
 
     const platformPerms = this.scopePlatformPermissions.get(effectiveTarget.scopeKey);
-    if (platformPerms?.proactiveSend === false) {
+    if (!isExplicitReply && platformPerms?.proactiveSend === false) {
       return {
         ok: false,
         code: "platform_proactive_denied",
@@ -3087,7 +3916,7 @@ export class WorldLiveController {
       };
     }
 
-    if (!isUnboundDirect) {
+    if (!isUnboundDirect && !isExplicitReply) {
       const canSendProactive =
         effectiveTarget.back === "send" ||
         platformPerms?.proactiveSend === true ||
@@ -3180,11 +4009,12 @@ export class WorldLiveController {
       const freshCanSend =
         found != null &&
         found.enabled &&
-        found.allowProactiveTool !== false &&
-        freshPlatformPerms?.proactiveSend !== false &&
-        (found.back === "send" ||
-          freshPlatformPerms?.proactiveSend === true ||
-          (found.platform !== "qq" && found.platform !== "wechat"));
+        (isExplicitReply ||
+          (found.allowProactiveTool !== false &&
+            freshPlatformPerms?.proactiveSend !== false &&
+            (found.back === "send" ||
+              freshPlatformPerms?.proactiveSend === true ||
+              (found.platform !== "qq" && found.platform !== "wechat"))));
       if (!found || !freshCanSend) {
         const reason = "目标挂载规则已停用或主动发送权限已关闭，已拦截本次主动发送。";
         this.transitionDelivery(deliveryRecord, "blocked_target_changed", reason);
@@ -3245,14 +4075,17 @@ export class WorldLiveController {
           binding: fresh,
           chatId: parsed.chatId,
           threadId: parsed.threadId,
+          ...(replyToMessageId ? { replyToMessageId } : {}),
           text: piece,
           markdown,
           lease: null,
           ...(pieceAttachments ? { attachments: pieceAttachments } : {}),
           throwOnAmbiguousError: true,
-          activitySummary: isUnboundDirect
-            ? `已向 ${PLATFORM_LABELS[fresh.platform]}「${fresh.chatLabel}」直发消息（无需绑定对话）`
-            : `已向 ${PLATFORM_LABELS[fresh.platform]}「${fresh.chatLabel}」主动发送消息`,
+          activitySummary: replyToMessageId
+            ? `已向 ${PLATFORM_LABELS[fresh.platform]}「${fresh.chatLabel}」显式原路回复消息`
+            : isUnboundDirect
+              ? `已向 ${PLATFORM_LABELS[fresh.platform]}「${fresh.chatLabel}」直发消息（无需绑定对话）`
+              : `已向 ${PLATFORM_LABELS[fresh.platform]}「${fresh.chatLabel}」主动发送消息`,
         });
       } catch (err) {
         const reason =
@@ -3940,7 +4773,7 @@ export class WorldLiveController {
    */
   async getScopeHistory(
     scopeKey: string,
-    opts: { limit?: number; sinceMs?: number } = {},
+    opts: { limit?: number; sinceMs?: number; sinceSeq?: number; beforeSeq?: number } = {},
   ): Promise<WorldScopeMessagesResponse> {
     const trimmedKey = scopeKey.trim();
     const limit = Math.max(1, Math.min(500, Math.floor(opts.limit ?? 30)));
@@ -3962,7 +4795,11 @@ export class WorldLiveController {
     const botId = binding?.botId ?? discovered?.botId ?? parsed.botId;
     const chatKind = binding?.chatKind ?? discovered?.chatKind ?? parsed.chatKind;
 
+    const usesLocalCursorPagination =
+      opts.sinceSeq !== undefined || opts.beforeSeq !== undefined;
+
     if (
+      !usesLocalCursorPagination &&
       (platform === "feishu" || platform === "discord" || platform === "github") &&
       this.transportSupervisor.getTransport(platform, botId)
     ) {
@@ -3995,6 +4832,8 @@ export class WorldLiveController {
     const queried = this.deps.messagingHistory.query(trimmedKey, {
       limit,
       ...(opts.sinceMs !== undefined ? { sinceMs: opts.sinceMs } : {}),
+      ...(opts.sinceSeq !== undefined ? { sinceSeq: opts.sinceSeq } : {}),
+      ...(opts.beforeSeq !== undefined ? { beforeSeq: opts.beforeSeq } : {}),
     });
     return {
       ...queried,
@@ -5614,7 +6453,265 @@ export class WorldLiveController {
       };
     }
 
+    // 7.5 Pluggable Pre-Dispatch Inbound Filters (drop / defer / dispatch — zero business hardcoding).
+    let effectiveNormalized = normalized;
+    if (this.inboundFilters.size > 0) {
+      const existingBuf = this.deferredScopes.get(scopeKey);
+      const filterDecision = await this.evaluateInboundFilters({
+        scopeKey,
+        primary: activePrimary,
+        normalized,
+        ...(existingBuf ? { deferredMessages: [...existingBuf.messages] } : {}),
+      });
+
+      if (filterDecision.action === "drop") {
+        this.recordActivity({
+          kind: "skipped",
+          status: "info",
+          platform: normalized.platform,
+          scopeKey,
+          chatLabel: activePrimary.chatLabel,
+          sessionId: activePrimary.sessionId,
+          summary: `「${activePrimary.chatLabel}」消息已被前置过滤器丢弃，未唤醒 AI`,
+          ...(filterDecision.reason ? { detail: filterDecision.reason } : {}),
+        });
+        return {
+          outcome: "ignored",
+          reason: filterDecision.reason ?? "dropped_by_inbound_filter",
+          scopeKey,
+          eventId: normalized.eventId,
+          viaWorldRuntime,
+        };
+      }
+
+      if (filterDecision.action === "defer") {
+        this.scheduleDeferredScope(scopeKey, filterDecision.delayMs, {
+          req,
+          normalized,
+          wakingBindings,
+          lease,
+          viaWorldRuntime,
+          autoCreatedSession,
+        });
+        return {
+          outcome: "ignored",
+          reason: filterDecision.reason ?? "deferred_by_inbound_filter",
+          scopeKey,
+          eventId: normalized.eventId,
+          viaWorldRuntime,
+          pending: true,
+        };
+      }
+
+      // Dispatched cleanly — clear any existing defer buffer for this scope.
+      if (existingBuf) {
+        if (existingBuf.timer) clearTimeout(existingBuf.timer);
+        this.deferredScopes.delete(scopeKey);
+      }
+      if (filterDecision.textOverride !== undefined) {
+        effectiveNormalized = { ...normalized, text: filterDecision.textOverride };
+      }
+    }
+
     // 8. Build canonical native External IM Envelope (+ multimodal image_url / file parts) and dispatch real Penguin Task(s)!
+    return await this.dispatchInboundToBindings({
+      scopeKey,
+      normalized: effectiveNormalized,
+      wakingBindings,
+      lease,
+      viaWorldRuntime,
+      autoCreatedSession,
+      req,
+    });
+  }
+
+  private async evaluateInboundFilters(args: {
+    scopeKey: string;
+    primary: WorldBindingRecord;
+    normalized: NormalizedFrame;
+    deferredMessages?: DeferredScopeMessageItem[];
+  }): Promise<
+    | { action: "drop"; reason?: string }
+    | { action: "defer"; delayMs: number; reason?: string }
+    | { action: "dispatch"; textOverride?: string; reason?: string }
+  > {
+    const { scopeKey, primary, normalized, deferredMessages } = args;
+    const recentMessages: readonly WorldHistoryMessage[] = this.deps.messagingHistory.getPolicy(scopeKey)
+      .retain
+      ? this.deps.messagingHistory.query(scopeKey, { limit: 20 }).messages
+      : [];
+
+    let effectiveText = normalized.text;
+    let hasOverride = false;
+    let lastReason: string | undefined;
+
+    for (const [filterName, fn] of [...this.inboundFilters.entries()]) {
+      const ctx: WorldInboundFilterContext = {
+        platform: normalized.platform,
+        botId: primary.botId,
+        scopeKey,
+        chatKind: primary.chatKind,
+        chatLabel: primary.chatLabel,
+        ...(primary.topicLabel ? { topicLabel: primary.topicLabel } : {}),
+        eventId: normalized.eventId,
+        senderId: normalized.senderId,
+        ...(normalized.senderLabel ? { senderName: normalized.senderLabel } : {}),
+        text: effectiveText,
+        mentioned: normalized.mentioned,
+        timestampMs: normalized.timestampMs,
+        ...(normalized.historyAttachments.length > 0
+          ? { attachments: normalized.historyAttachments }
+          : {}),
+        ...(normalized.quotedMessage ? { quotedMessage: normalized.quotedMessage } : {}),
+        recentMessages,
+        ...(deferredMessages && deferredMessages.length > 0
+          ? { deferredMessages: [...deferredMessages] }
+          : {}),
+      };
+      const decision = await fn(ctx);
+      if (decision.action === "drop") {
+        return {
+          action: "drop",
+          reason: decision.reason ?? `dropped_by_inbound_filter:${filterName}`,
+        };
+      }
+      if (decision.action === "defer") {
+        const delayMs =
+          typeof decision.delayMs === "number" && Number.isFinite(decision.delayMs)
+            ? Math.max(1, Math.min(60_000, Math.floor(decision.delayMs)))
+            : 50;
+        return {
+          action: "defer",
+          delayMs,
+          reason: decision.reason ?? `deferred_by_inbound_filter:${filterName}`,
+        };
+      }
+      if (decision.textOverride !== undefined) {
+        effectiveText = decision.textOverride;
+        hasOverride = true;
+      }
+      if (decision.reason) {
+        lastReason = decision.reason;
+      }
+    }
+
+    return {
+      action: "dispatch",
+      ...(hasOverride ? { textOverride: effectiveText } : {}),
+      ...(lastReason ? { reason: lastReason } : {}),
+    };
+  }
+
+  private scheduleDeferredScope(
+    scopeKey: string,
+    delayMs: number,
+    entry: DeferredScopeBuffer["latest"],
+  ): void {
+    const existing = this.deferredScopes.get(scopeKey);
+    const msgItem: DeferredScopeMessageItem = {
+      eventId: entry.normalized.eventId,
+      senderId: entry.normalized.senderId,
+      ...(entry.normalized.senderLabel ? { senderName: entry.normalized.senderLabel } : {}),
+      text: entry.normalized.text,
+      timestampMs: entry.normalized.timestampMs,
+    };
+
+    const buffer: DeferredScopeBuffer = existing ?? {
+      timer: null,
+      messages: [],
+      latest: entry,
+    };
+    if (buffer.timer) {
+      clearTimeout(buffer.timer);
+      buffer.timer = null;
+    }
+    if (!buffer.messages.some((m) => m.eventId === msgItem.eventId)) {
+      buffer.messages.push(msgItem);
+    }
+    buffer.latest = entry;
+    buffer.timer = setTimeout(() => {
+      void this.flushDeferredScope(scopeKey);
+    }, delayMs);
+    this.deferredScopes.set(scopeKey, buffer);
+  }
+
+  private async flushDeferredScope(scopeKey: string): Promise<void> {
+    if (!this.online) return;
+    const buffer = this.deferredScopes.get(scopeKey);
+    if (!buffer) return;
+    buffer.timer = null;
+
+    const latest = buffer.latest;
+    const enabledCurrent = this.deps.worldState
+      .listBindings()
+      .filter((b) => b.enabled && b.scopeKey === scopeKey && b.on !== "off");
+    const effectiveBindings =
+      enabledCurrent.length > 0
+        ? this.prioritizeExactPassThroughBindings(enabledCurrent)
+        : latest.wakingBindings.filter((b) => this.deps.worldState.findBinding(b.name)?.enabled);
+    if (effectiveBindings.length === 0) {
+      this.deferredScopes.delete(scopeKey);
+      return;
+    }
+
+    const activePrimary = effectiveBindings[0]!;
+    let effectiveNormalized = latest.normalized;
+
+    if (this.inboundFilters.size > 0) {
+      const decision = await this.evaluateInboundFilters({
+        scopeKey,
+        primary: activePrimary,
+        normalized: latest.normalized,
+        deferredMessages: [...buffer.messages],
+      });
+      if (decision.action === "drop") {
+        this.deferredScopes.delete(scopeKey);
+        this.recordActivity({
+          kind: "skipped",
+          status: "info",
+          platform: latest.normalized.platform,
+          scopeKey,
+          chatLabel: activePrimary.chatLabel,
+          sessionId: activePrimary.sessionId,
+          summary: `「${activePrimary.chatLabel}」暂缓消息已被前置过滤器丢弃，未唤醒 AI`,
+          ...(decision.reason ? { detail: decision.reason } : {}),
+        });
+        return;
+      }
+      if (decision.action === "defer") {
+        buffer.timer = setTimeout(() => {
+          void this.flushDeferredScope(scopeKey);
+        }, decision.delayMs);
+        return;
+      }
+      if (decision.textOverride !== undefined) {
+        effectiveNormalized = { ...latest.normalized, text: decision.textOverride };
+      }
+    }
+
+    this.deferredScopes.delete(scopeKey);
+    await this.dispatchInboundToBindings({
+      scopeKey,
+      normalized: effectiveNormalized,
+      wakingBindings: effectiveBindings,
+      lease: latest.lease,
+      viaWorldRuntime: latest.viaWorldRuntime,
+      autoCreatedSession: latest.autoCreatedSession,
+      req: { ...latest.req, waitForReplyMs: 0 },
+    });
+  }
+
+  private async dispatchInboundToBindings(args: {
+    scopeKey: string;
+    normalized: NormalizedFrame;
+    wakingBindings: WorldBindingRecord[];
+    lease: WorldReplyLease | null;
+    viaWorldRuntime: boolean;
+    autoCreatedSession: boolean;
+    req: WorldIngestRequest;
+  }): Promise<WorldIngestResult> {
+    const { scopeKey, normalized, wakingBindings, lease, viaWorldRuntime, autoCreatedSession, req } = args;
+    const activePrimary = wakingBindings[0]!;
     const inputRecords = await this.buildExternalInboundRecords(activePrimary, normalized);
     if (!inputRecords || inputRecords.length === 0) {
       this.recordActivity({
@@ -6907,6 +8004,30 @@ export class WorldLiveController {
 
   // ---- Internal: Scope resolution, dedupe, history, autoSession ----
 
+  /**
+   * Exact Scope Pass-Through precedence: when a scope belongs to a `per_account` Router account
+   * and has BOTH an exact non-Router Worker binding (`sessionId !== accountSessionId`) AND a
+   * Router binding (`sessionId === accountSessionId`), the exact Worker binding STRICTLY takes
+   * precedence so the Router receives zero noise.
+   */
+  private prioritizeExactPassThroughBindings(bindings: WorldBindingRecord[]): WorldBindingRecord[] {
+    if (bindings.length <= 1) return bindings;
+    const accounts = this.deps.worldState.listAccounts();
+    const passThrough = bindings.filter((b) => {
+      const acc = accounts.find((a) => a.platform === b.platform && a.botId === b.botId);
+      if (!acc) return false;
+      const granularity = normalizeWorldSessionGranularity(
+        acc.sessionGranularity ?? acc.config.sessionGranularity,
+      );
+      const accSessionId = acc.accountSessionId ?? asNonEmptyString(acc.config.accountSessionId);
+      return granularity === "per_account" && Boolean(accSessionId) && b.sessionId !== accSessionId;
+    });
+    if (passThrough.length > 0 && passThrough.length < bindings.length) {
+      return passThrough;
+    }
+    return bindings;
+  }
+
   private resolveScopeAndBindings(
     explicitScopeKey: string | undefined,
     frame: NormalizedFrame,
@@ -6915,7 +8036,9 @@ export class WorldLiveController {
 
     if (explicitScopeKey && explicitScopeKey.trim() !== "") {
       const key = explicitScopeKey.trim();
-      const matched = allBindings.filter((b) => b.scopeKey === key);
+      const matched = this.prioritizeExactPassThroughBindings(
+        allBindings.filter((b) => b.scopeKey === key),
+      );
       return { scopeKey: key, matchedBindings: matched };
     }
 
@@ -6947,7 +8070,12 @@ export class WorldLiveController {
           : `${frame.platform}/${frame.botId}/${frame.chatKind}/${frame.chatId}`;
 
     const exact = allBindings.filter((b) => b.scopeKey === canonical);
-    if (exact.length > 0) return { scopeKey: canonical, matchedBindings: exact };
+    if (exact.length > 0) {
+      return {
+        scopeKey: canonical,
+        matchedBindings: this.prioritizeExactPassThroughBindings(exact),
+      };
+    }
 
     // Also match bindings whose scopeKey uses `/thread/` instead of `/topic/` or matches structural parts.
     const structural = allBindings.filter((b) => {
@@ -6961,7 +8089,10 @@ export class WorldLiveController {
       );
     });
     if (structural.length > 0) {
-      return { scopeKey: structural[0]!.scopeKey, matchedBindings: structural };
+      return {
+        scopeKey: structural[0]!.scopeKey,
+        matchedBindings: this.prioritizeExactPassThroughBindings(structural),
+      };
     }
 
     return { scopeKey: canonical, matchedBindings: [] };
@@ -7072,7 +8203,6 @@ export class WorldLiveController {
     scopeKey: string,
     frame: NormalizedFrame,
   ): Promise<WorldBindingRecord | null> {
-    if (!this.deps.createSession) return null;
     const accounts = this.deps.worldState.listAccounts();
     const account = accounts.find(
       (a) =>
@@ -7105,6 +8235,7 @@ export class WorldLiveController {
       if (existingValid) {
         targetSessionId = savedAccountSessionId;
       } else {
+        if (!this.deps.createSession) return null;
         const sharedTitle = `${PLATFORM_LABELS[frame.platform]} · ${account.botLabel}（整号共享对话）`;
         const created = await this.deps.createSession({
           projectId,
@@ -7142,6 +8273,7 @@ export class WorldLiveController {
         });
       }
     } else {
+      if (!this.deps.createSession) return null;
       const title = `${PLATFORM_LABELS[frame.platform]} · ${frame.chatLabel}${frame.topicLabel ? ` / ${frame.topicLabel}` : ""}`;
       const created = await this.deps.createSession({
         projectId,
@@ -7550,6 +8682,18 @@ export class WorldLiveController {
         if (disposed || !this.online) return;
         const fresh = this.deps.worldState.findBinding(bindingName);
         const fallbackParsed = parseScopeKey(snapshot.scopeKey, "qq");
+        if (isNoReplyText(body)) {
+          this.recordActivity({
+            kind: "skipped",
+            status: "info",
+            platform: fresh?.platform ?? fallbackParsed.platform,
+            scopeKey: snapshot.scopeKey,
+            chatLabel: fresh?.chatLabel ?? snapshot.chatLabel,
+            sessionId,
+            summary: "助手输出 NO_REPLY，已静默抑制外发",
+          });
+          return;
+        }
         const deliveryRecord = this.createProactiveDeliveryRecord(
           fresh ?? {
             name: bindingName,
@@ -7861,6 +9005,19 @@ export class WorldLiveController {
 
     const enqueueDelivery = (body: string) => {
       sendChain = sendChain.then(async () => {
+        if (isNoReplyText(body)) {
+          this.recordActivity({
+            kind: "skipped",
+            status: "info",
+            platform: binding.platform,
+            scopeKey: binding.scopeKey,
+            chatLabel: binding.chatLabel,
+            sessionId: runSessionId,
+            summary: "助手输出 NO_REPLY，已静默抑制外发",
+          });
+          return;
+        }
+
         if (
           typeof req.simulateDelayMs === "number" &&
           Number.isFinite(req.simulateDelayMs) &&
