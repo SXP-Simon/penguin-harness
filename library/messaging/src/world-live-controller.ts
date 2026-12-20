@@ -244,6 +244,8 @@ export interface WorldLiveControllerDeps {
   mediaStagingDir?: string;
   /** Optional provider hydrating credentials saved in legacy messaging_bindings rows. */
   legacyCredentialsProvider?: () => Map<string, WorldTransportCredentials>;
+  /** Optional maximum number of concurrent running background Workers (default 3). */
+  maxConcurrentWorkers?: number;
   log?: (line: string) => void;
   now?: () => number;
 }
@@ -469,6 +471,8 @@ export interface WorldHandoverScopeArgs {
   parentSessionId?: string;
   /** When `action === "release"`, best-effort removes the Worker's isolated Git Worktree if true. */
   cleanupWorktree?: boolean;
+  /** When true, bypasses the same-scopeKey running-worker reuse guard and spawns a new Worker. */
+  forceNew?: boolean;
 }
 
 export interface WorldWorkerRunView extends WorldWorkerRunRecord {
@@ -476,9 +480,14 @@ export interface WorldWorkerRunView extends WorldWorkerRunRecord {
 }
 
 export interface WorldHandoverScopeResult {
-  ok: true;
+  ok: boolean;
   action: "handover" | "release";
   scopeKey: string;
+  reusedExisting?: boolean;
+  code?: "worker_already_running" | "worker_concurrency_limit";
+  activeWorkerCount?: number;
+  maxConcurrentWorkers?: number;
+  activeWorkers?: WorldWorkerRunRecord[];
   sessionId?: string;
   binding?: WorldBindingRecord;
   previousSessionId?: string;
@@ -2442,6 +2451,12 @@ export class WorldLiveController {
   private readonly outputHookUnsubs = new Map<string, () => void>();
   private readonly activeInboundSessions = new Map<string, number>();
   private readonly activeTriggerBySession = new Map<string, WorldSessionTriggerOrigin>();
+  private readonly sessionDispatchChains = new Map<string, Promise<void>>();
+  private readonly inFlightAutoSessions = new Map<string, Promise<WorldBindingRecord | null>>();
+  private readonly inFlightAccountSessions = new Map<string, Promise<string | null>>();
+  private readonly dispatchedEventSessions = new Set<string>();
+  private queuedDispatchCount = 0;
+  private readonly maxConcurrentWorkers: number;
   private readonly botCredentialPresence = new Map<string, boolean>();
   private readonly botDiagnostics = new Map<string, WorldDiagnosticResult>();
   private readonly scopePlatformPermissions = new Map<
@@ -2464,10 +2479,29 @@ export class WorldLiveController {
     string,
     { platform: WorldPlatform; createdAtMs: number; expiresAtMs: number }
   >();
+  private observedServerOrigin?: string;
+
+  /**
+   * Records the latest HTTP request origin observed by the server routes so
+   * Agent-initiated onboarding tools (`world_onboard`) generate accurate
+   * `oneTimeUrl` and web setup links on non-default ports or reverse proxies.
+   */
+  observeServerOrigin(origin: string): void {
+    const trimmed = origin.trim().replace(/\/+$/, "");
+    if (/^https?:\/\//i.test(trimmed)) {
+      this.observedServerOrigin = trimmed;
+    }
+  }
 
   constructor(private readonly deps: WorldLiveControllerDeps) {
     this.now = deps.now ?? (() => Date.now());
     this.log = deps.log ?? (() => {});
+    this.maxConcurrentWorkers =
+      typeof deps.maxConcurrentWorkers === "number" &&
+      Number.isFinite(deps.maxConcurrentWorkers) &&
+      deps.maxConcurrentWorkers >= 1
+        ? Math.floor(deps.maxConcurrentWorkers)
+        : 3;
     this.transportSupervisor = new WorldTransportSupervisor({
       ...(deps.credentialStorePath ? { credentialStorePath: deps.credentialStorePath } : {}),
       ...(deps.mediaStagingDir ? { mediaStagingDir: deps.mediaStagingDir } : {}),
@@ -2634,6 +2668,9 @@ export class WorldLiveController {
     }
     this.outputHookUnsubs.clear();
     this.activeInboundSessions.clear();
+    this.activeTriggerBySession.clear();
+    this.inFlightAutoSessions.clear();
+    this.inFlightAccountSessions.clear();
     for (const entry of this.mounted.values()) {
       try {
         entry.receiver?.state("idle");
@@ -2667,6 +2704,9 @@ export class WorldLiveController {
     }
     this.outputHookUnsubs.clear();
     this.activeInboundSessions.clear();
+    this.activeTriggerBySession.clear();
+    this.inFlightAutoSessions.clear();
+    this.inFlightAccountSessions.clear();
     for (const entry of this.mounted.values()) {
       try {
         entry.receiver?.state("idle");
@@ -2712,6 +2752,9 @@ export class WorldLiveController {
       inboundCount: this.inboundCount,
       outboundCount: this.outboundCount,
       lastEventAt: this.lastEventAt,
+      queuedDispatchCount: this.queuedDispatchCount,
+      activeWorkerCount: this.listWorkerRuns({ status: "running" }).length,
+      maxConcurrentWorkers: this.maxConcurrentWorkers,
     };
   }
 
@@ -3555,16 +3598,29 @@ export class WorldLiveController {
 
     if (action === "release") {
       const removedBindings: string[] = [];
+      const removedSessionIds = new Set<string>();
       for (const b of scopeBindings) {
         const deleted = this.deps.worldState.deleteBinding(b.name);
-        if (deleted) removedBindings.push(deleted.name);
+        if (deleted) {
+          removedBindings.push(deleted.name);
+          if (deleted.sessionId) removedSessionIds.add(deleted.sessionId);
+        }
       }
 
-      const targetWorkers = args.sessionId?.trim()
-        ? [this.deps.worldState.findWorkerRun(args.sessionId.trim())].filter(
-            (w): w is WorldWorkerRunRecord => w !== null,
-          )
-        : this.deps.worldState.listWorkerRuns({ scopeKey });
+      const workerBySession = new Map<string, WorldWorkerRunRecord>();
+      if (args.sessionId?.trim()) {
+        const found = this.deps.worldState.findWorkerRun(args.sessionId.trim());
+        if (found) workerBySession.set(found.sessionId, found);
+      } else {
+        for (const w of this.deps.worldState.listWorkerRuns({ scopeKey })) {
+          workerBySession.set(w.sessionId, w);
+        }
+        for (const sid of removedSessionIds) {
+          const found = this.deps.worldState.findWorkerRun(sid);
+          if (found) workerBySession.set(found.sessionId, found);
+        }
+      }
+      const targetWorkers = [...workerBySession.values()];
 
       let cleanedWorktree = false;
       for (const worker of targetWorkers) {
@@ -3609,6 +3665,64 @@ export class WorldLiveController {
         ...(removedBindings[0] ? { removedBindingName: removedBindings[0] } : {}),
         ...(accountSessionId ? { fallbackSessionId: accountSessionId } : {}),
         ...(args.cleanupWorktree ? { cleanedWorktree } : {}),
+        isPassThrough: false,
+        summary,
+      };
+    }
+
+    const runningWorkers = this.listWorkerRuns({ status: "running" });
+    const existingScopeRunning = this.listWorkerRuns({ scopeKey, status: "running" })[0];
+    if (existingScopeRunning && !args.forceNew) {
+      const existingBinding = scopeBindings.find(
+        (b) => b.enabled && b.sessionId === existingScopeRunning.sessionId,
+      );
+      const summary = `「${scopeKey}」已有运行中的后台 Worker（${existingScopeRunning.sessionId}${existingScopeRunning.branch ? `，分支 ${existingScopeRunning.branch}` : ""}），已直接复用现有 Worker，未重复创建工作树。`;
+      this.recordActivity({
+        kind: "isolation",
+        status: "info",
+        platform: parsed.platform,
+        scopeKey,
+        sessionId: existingScopeRunning.sessionId,
+        summary,
+      });
+      return {
+        ok: true,
+        action: "handover",
+        reusedExisting: true,
+        code: "worker_already_running",
+        scopeKey,
+        sessionId: existingScopeRunning.sessionId,
+        ...(existingBinding ? { binding: existingBinding } : {}),
+        ...(existingScopeRunning.worktreePath ? { worktreePath: existingScopeRunning.worktreePath } : {}),
+        ...(existingScopeRunning.branch ? { branch: existingScopeRunning.branch } : {}),
+        worker: existingScopeRunning,
+        isPassThrough: true,
+        activeWorkerCount: runningWorkers.length,
+        maxConcurrentWorkers: this.maxConcurrentWorkers,
+        summary,
+      };
+    }
+
+    const trimmedPrompt = args.prompt?.trim();
+    const isSpawningNewWorker =
+      !args.sessionId?.trim() || Boolean(args.repoPath?.trim()) || Boolean(trimmedPrompt);
+    if (isSpawningNewWorker && runningWorkers.length >= this.maxConcurrentWorkers) {
+      const summary = `当前运行中的后台 Worker 已达并发上限（${runningWorkers.length}/${this.maxConcurrentWorkers}），请等待现有任务完成或释放后再派发。`;
+      this.recordActivity({
+        kind: "isolation",
+        status: "warning",
+        platform: parsed.platform,
+        scopeKey,
+        summary,
+      });
+      return {
+        ok: false,
+        action: "handover",
+        code: "worker_concurrency_limit",
+        scopeKey,
+        activeWorkerCount: runningWorkers.length,
+        maxConcurrentWorkers: this.maxConcurrentWorkers,
+        activeWorkers: runningWorkers,
         isPassThrough: false,
         summary,
       };
@@ -3727,7 +3841,6 @@ export class WorldLiveController {
     }
     this.sync();
 
-    const trimmedPrompt = args.prompt?.trim();
     const notifyScopeKey = args.notifyScopeKey?.trim() || undefined;
     const parentSessionId = args.parentSessionId?.trim() || previousSessionId || undefined;
     const workerRun = this.deps.worldState.upsertWorkerRun({
@@ -3790,6 +3903,8 @@ export class WorldLiveController {
       ...(branch ? { branch } : {}),
       dispatched,
       isPassThrough,
+      activeWorkerCount: this.listWorkerRuns({ status: "running" }).length,
+      maxConcurrentWorkers: this.maxConcurrentWorkers,
       summary,
     };
   }
@@ -3825,7 +3940,11 @@ export class WorldLiveController {
     const createdAtMs = this.now();
     const expiresAtMs = createdAtMs + ONETIME_AUTH_TTL_MS;
     this.oneTimeAuthTokens.set(code, { platform, createdAtMs, expiresAtMs });
-    const base = (opts?.serverUrl?.trim() || "http://127.0.0.1:4096").replace(/\/+$/, "");
+    const base = (
+      opts?.serverUrl?.trim() ||
+      this.observedServerOrigin ||
+      "http://127.0.0.1:4096"
+    ).replace(/\/+$/, "");
     return {
       code,
       platform,
@@ -3915,7 +4034,18 @@ export class WorldLiveController {
     platform: WorldPlatform,
     opts?: { serverUrl?: string },
   ): WorldStartAuthFlowResult {
-    const challenge = buildWorldAuthChallenge(platform, opts);
+    const effectiveOpts =
+      opts?.serverUrl?.trim()
+        ? opts
+        : this.observedServerOrigin
+          ? { ...opts, serverUrl: this.observedServerOrigin }
+          : opts;
+    const baseChallenge = buildWorldAuthChallenge(platform, effectiveOpts);
+    const oneTime = this.createOneTimeAuthSubmit(platform, effectiveOpts);
+    const challenge: WorldAuthChallenge = {
+      ...baseChallenge,
+      oneTimeUrl: oneTime.url,
+    };
     const existingAccounts = this.getAuthStatus().accounts.filter((a) => a.platform === platform);
     return {
       ...challenge,
@@ -7035,13 +7165,15 @@ export class WorldLiveController {
     const primary = bindings[0]!;
     this.recordInboundHistory(scopeKey, normalized, primary);
 
-    // 5. Enforce `on` (`off` / `mention` / `all`) and `observe`.
-    const wakingBindings = bindings.filter((b) => {
-      if (!b.enabled) return false;
-      if (b.on === "off") return false;
-      if (b.chatKind === "group" && b.on === "mention" && !normalized.mentioned) return false;
-      return true;
-    });
+    // 5. Enforce `on` (`off` / `mention` / `all`) and `observe`, deduplicating by (scopeKey, sessionId).
+    const wakingBindings = this.deduplicateBindingsByScopeSession(
+      bindings.filter((b) => {
+        if (!b.enabled) return false;
+        if (b.on === "off") return false;
+        if (b.chatKind === "group" && b.on === "mention" && !normalized.mentioned) return false;
+        return true;
+      }),
+    );
 
     if (wakingBindings.length === 0) {
       const anyObserve = bindings.some((b) => b.on === "off" || b.observe);
@@ -7530,10 +7662,11 @@ export class WorldLiveController {
     const enabledCurrent = this.deps.worldState
       .listBindings()
       .filter((b) => b.enabled && b.scopeKey === scopeKey && b.on !== "off");
-    const effectiveBindings =
+    const effectiveBindings = this.deduplicateBindingsByScopeSession(
       enabledCurrent.length > 0
         ? this.prioritizeExactPassThroughBindings(enabledCurrent)
-        : latest.wakingBindings.filter((b) => this.deps.worldState.findBinding(b.name)?.enabled);
+        : latest.wakingBindings.filter((b) => this.deps.worldState.findBinding(b.name)?.enabled),
+    );
     if (effectiveBindings.length === 0) {
       this.deferredScopes.delete(scopeKey);
       return;
@@ -7595,7 +7728,8 @@ export class WorldLiveController {
     autoCreatedSession: boolean;
     req: WorldIngestRequest;
   }): Promise<WorldIngestResult> {
-    const { scopeKey, normalized, wakingBindings, lease, viaWorldRuntime, autoCreatedSession, req } = args;
+    const { scopeKey, normalized, lease, viaWorldRuntime, autoCreatedSession, req } = args;
+    const wakingBindings = this.deduplicateBindingsByScopeSession(args.wakingBindings);
     const activePrimary = wakingBindings[0]!;
     const inputRecords = await this.buildExternalInboundRecords(activePrimary, normalized);
     if (!inputRecords || inputRecords.length === 0) {
@@ -7633,6 +7767,11 @@ export class WorldLiveController {
     const replyPromises: Array<Promise<WorldOutboxReceipt[]>> = [];
     const trackedDeliveries: WorldDeliveryRecord[] = [];
     for (const [idx, binding] of wakingBindings.entries()) {
+      const dispatchKey = `${binding.scopeKey}::${normalized.eventId}::${binding.sessionId}`;
+      if (this.dispatchedEventSessions.has(dispatchKey)) {
+        continue;
+      }
+      this.rememberDispatchedEventSession(dispatchKey);
       const bindingLease = idx === 0 ? lease : null;
       const deliveryRec = this.createDeliveryRecord(binding, normalized.eventId, req);
       trackedDeliveries.push(deliveryRec);
@@ -9148,10 +9287,43 @@ export class WorldLiveController {
     }
   }
 
+  private deduplicateBindingsByScopeSession(bindings: WorldBindingRecord[]): WorldBindingRecord[] {
+    const seen = new Set<string>();
+    const out: WorldBindingRecord[] = [];
+    for (const b of bindings) {
+      const key = `${b.scopeKey}::${b.sessionId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(b);
+    }
+    return out;
+  }
+
+  private rememberDispatchedEventSession(key: string): void {
+    this.dispatchedEventSessions.add(key);
+    while (this.dispatchedEventSessions.size > MAX_DEDUPE_ENTRIES) {
+      const oldest = this.dispatchedEventSessions.values().next();
+      if (oldest.done) break;
+      this.dispatchedEventSessions.delete(oldest.value);
+    }
+  }
+
   private async tryAutoSession(
     scopeKey: string,
     frame: NormalizedFrame,
   ): Promise<WorldBindingRecord | null> {
+    const existingInFlight = this.inFlightAutoSessions.get(scopeKey);
+    if (existingInFlight) {
+      return existingInFlight;
+    }
+
+    const alreadyBound = this.deps.worldState
+      .listBindings()
+      .filter((b) => b.enabled && b.scopeKey === scopeKey);
+    if (alreadyBound.length > 0) {
+      return this.prioritizeExactPassThroughBindings(alreadyBound)[0]!;
+    }
+
     const accounts = this.deps.worldState.listAccounts();
     const account = accounts.find(
       (a) =>
@@ -9176,6 +9348,98 @@ export class WorldLiveController {
       frame.chatKind === "private" || frame.mentioned || account.defaultOn === "all";
     if (!qualifies) return null;
 
+    const work = this.createAutoSessionBinding(scopeKey, frame, account);
+    this.inFlightAutoSessions.set(scopeKey, work);
+    try {
+      return await work;
+    } finally {
+      if (this.inFlightAutoSessions.get(scopeKey) === work) {
+        this.inFlightAutoSessions.delete(scopeKey);
+      }
+    }
+  }
+
+  private async resolveOrCreateSharedAccountSession(
+    account: WorldAccountRecord,
+    frame: NormalizedFrame,
+    defaults: WorldDefaultProjectAgent | null | undefined,
+    projectId: string,
+    agentId: string,
+  ): Promise<string | null> {
+    const accountKey = `${account.platform}:${account.botId}`;
+    const existingInFlight = this.inFlightAccountSessions.get(accountKey);
+    if (existingInFlight) {
+      return existingInFlight;
+    }
+
+    const freshAccount =
+      this.deps.worldState
+        .listAccounts()
+        .find((a) => a.name === account.name) ?? account;
+    const savedAccountSessionId =
+      freshAccount.accountSessionId ?? asNonEmptyString(freshAccount.config.accountSessionId);
+    const existingValid =
+      savedAccountSessionId &&
+      (!this.deps.sessions || this.deps.sessions.findById(savedAccountSessionId) !== null);
+    if (existingValid) {
+      return savedAccountSessionId;
+    }
+
+    if (!this.deps.createSession) return null;
+    const createSession = this.deps.createSession;
+    const work = (async (): Promise<string | null> => {
+      const sharedTitle = `${PLATFORM_LABELS[frame.platform]} · ${freshAccount.botLabel}（整号共享对话）`;
+      const created = await createSession({
+        projectId,
+        agentId,
+        ...(defaults?.provider && defaults?.modelId
+          ? { provider: defaults.provider, modelId: defaults.modelId }
+          : {}),
+        ...(defaults?.workspace ? { workspace: defaults.workspace } : {}),
+        title: sharedTitle,
+      });
+      if (this.deps.sessions?.updateTitle) {
+        try {
+          this.deps.sessions.updateTitle(created.sessionId, sharedTitle);
+        } catch {
+          // non-blocking
+        }
+      }
+      this.deps.worldState.upsertAccount({
+        name: freshAccount.name,
+        platform: freshAccount.platform,
+        botId: freshAccount.botId,
+        botLabel: freshAccount.botLabel,
+        agentId: freshAccount.agentId,
+        autoSession: freshAccount.autoSession,
+        defaultOn: freshAccount.defaultOn,
+        defaultBack: freshAccount.defaultBack,
+        retainHistory: freshAccount.retainHistory,
+        enabled: freshAccount.enabled,
+        config: {
+          ...freshAccount.config,
+          sessionGranularity: "per_account",
+          accountSessionId: created.sessionId,
+        },
+      });
+      return created.sessionId;
+    })();
+
+    this.inFlightAccountSessions.set(accountKey, work);
+    try {
+      return await work;
+    } finally {
+      if (this.inFlightAccountSessions.get(accountKey) === work) {
+        this.inFlightAccountSessions.delete(accountKey);
+      }
+    }
+  }
+
+  private async createAutoSessionBinding(
+    scopeKey: string,
+    frame: NormalizedFrame,
+    account: WorldAccountRecord,
+  ): Promise<WorldBindingRecord | null> {
     const defaults = await this.deps.resolveDefaultProjectAgent?.(account.agentId);
     const projectId = defaults?.projectId ?? "default_project";
     const agentId = account.agentId || defaults?.agentId || "default_agent";
@@ -9183,53 +9447,25 @@ export class WorldLiveController {
       account.sessionGranularity ?? account.config.sessionGranularity,
     );
 
+    // Double-check after async defaults resolution in case a binding was created concurrently.
+    const alreadyBound = this.deps.worldState
+      .listBindings()
+      .filter((b) => b.enabled && b.scopeKey === scopeKey);
+    if (alreadyBound.length > 0) {
+      return this.prioritizeExactPassThroughBindings(alreadyBound)[0]!;
+    }
+
     let targetSessionId: string;
     if (granularity === "per_account") {
-      const savedAccountSessionId =
-        account.accountSessionId ?? asNonEmptyString(account.config.accountSessionId);
-      const existingValid =
-        savedAccountSessionId &&
-        (!this.deps.sessions || this.deps.sessions.findById(savedAccountSessionId) !== null);
-      if (existingValid) {
-        targetSessionId = savedAccountSessionId;
-      } else {
-        if (!this.deps.createSession) return null;
-        const sharedTitle = `${PLATFORM_LABELS[frame.platform]} · ${account.botLabel}（整号共享对话）`;
-        const created = await this.deps.createSession({
-          projectId,
-          agentId,
-          ...(defaults?.provider && defaults?.modelId
-            ? { provider: defaults.provider, modelId: defaults.modelId }
-            : {}),
-          ...(defaults?.workspace ? { workspace: defaults.workspace } : {}),
-          title: sharedTitle,
-        });
-        if (this.deps.sessions?.updateTitle) {
-          try {
-            this.deps.sessions.updateTitle(created.sessionId, sharedTitle);
-          } catch {
-            // non-blocking
-          }
-        }
-        targetSessionId = created.sessionId;
-        this.deps.worldState.upsertAccount({
-          name: account.name,
-          platform: account.platform,
-          botId: account.botId,
-          botLabel: account.botLabel,
-          agentId: account.agentId,
-          autoSession: account.autoSession,
-          defaultOn: account.defaultOn,
-          defaultBack: account.defaultBack,
-          retainHistory: account.retainHistory,
-          enabled: account.enabled,
-          config: {
-            ...account.config,
-            sessionGranularity: "per_account",
-            accountSessionId: targetSessionId,
-          },
-        });
-      }
+      const sharedId = await this.resolveOrCreateSharedAccountSession(
+        account,
+        frame,
+        defaults,
+        projectId,
+        agentId,
+      );
+      if (!sharedId) return null;
+      targetSessionId = sharedId;
     } else {
       if (!this.deps.createSession) return null;
       const title = `${PLATFORM_LABELS[frame.platform]} · ${frame.chatLabel}${frame.topicLabel ? ` / ${frame.topicLabel}` : ""}`;
@@ -9500,6 +9736,19 @@ export class WorldLiveController {
       return null;
     }
 
+    const senderTrusted = this.isTrustedController(
+      binding.platform,
+      binding.botId,
+      frame.senderId,
+    );
+    const senderTrustTier: WorldSenderTrustTier = senderTrusted
+      ? "trusted_controller"
+      : "untrusted_member";
+    const senderTrustLabel =
+      senderTrustTier === "trusted_controller"
+        ? "授权主人/维护者"
+        : "普通群友/外部贡献者";
+
     const envelopePlatform = binding.platform === "wechat" ? "qq" : binding.platform;
     const envelope: Record<string, unknown> = {
       world: 1,
@@ -9515,6 +9764,8 @@ export class WorldLiveController {
       },
       sender: toSafeOpaqueId(frame.senderId),
       ...(frame.senderLabel ? { senderLabel: frame.senderLabel } : {}),
+      senderTrustTier,
+      senderTrustLabel,
       text,
       ...(frame.quotedMessage ? { quotedMessage: frame.quotedMessage } : {}),
       ...(frame.parts && frame.parts.length > 0 ? { parts: frame.parts } : {}),
@@ -9909,6 +10160,50 @@ export class WorldLiveController {
     req: WorldIngestRequest,
   ): Promise<WorldOutboxReceipt[]> {
     const runSessionId = binding.sessionId;
+    const prevChain = this.sessionDispatchChains.get(runSessionId);
+    let releaseSlot!: () => void;
+    const currentSlot = new Promise<void>((resolve) => {
+      releaseSlot = resolve;
+    });
+    this.sessionDispatchChains.set(runSessionId, currentSlot);
+
+    if (prevChain) {
+      this.queuedDispatchCount += 1;
+      try {
+        await prevChain;
+      } catch {
+        // Swallow prior turn errors so a failed turn NEVER jams subsequent queued turns.
+      } finally {
+        this.queuedDispatchCount = Math.max(0, this.queuedDispatchCount - 1);
+      }
+    }
+
+    try {
+      return await this.executeSerializedSessionTurn(
+        binding,
+        frame,
+        inputRecords,
+        lease,
+        deliveryRecord,
+        req,
+      );
+    } finally {
+      releaseSlot();
+      if (this.sessionDispatchChains.get(runSessionId) === currentSlot) {
+        this.sessionDispatchChains.delete(runSessionId);
+      }
+    }
+  }
+
+  private async executeSerializedSessionTurn(
+    binding: WorldBindingRecord,
+    frame: NormalizedFrame,
+    inputRecords: AmspRecord[],
+    lease: WorldReplyLease | null,
+    deliveryRecord: WorldDeliveryRecord,
+    req: WorldIngestRequest,
+  ): Promise<WorldOutboxReceipt[]> {
+    const runSessionId = binding.sessionId;
     const delivered: WorldOutboxReceipt[] = [];
 
     let resolveDone!: (receipts: WorldOutboxReceipt[]) => void;
@@ -9920,6 +10215,7 @@ export class WorldLiveController {
     let inboundTracked = false;
     let inCompaction = false;
     let sawRunning = false;
+    let finalDelivered = false;
     let heldReply: string | null = null;
     let sendChain: Promise<void> = Promise.resolve();
     let unsubscribe: (() => void) | null = null;
@@ -9998,6 +10294,7 @@ export class WorldLiveController {
           return;
         }
         if (fresh.back === "off") return;
+        if (fresh.emit === "final" && finalDelivered) return;
 
         // 1. Account Fingerprint verification (blocks bot switch / drift).
         const currentFingerprint = this.computeAccountFingerprint(fresh);
@@ -10044,6 +10341,9 @@ export class WorldLiveController {
         }
 
         // 4. Execute checked outbound send; ambiguous transport failure -> `uncertain` (NEVER auto-retry!).
+        if (fresh.emit === "final") {
+          finalDelivered = true;
+        }
         const pieces = fresh.split ? splitReplyLines(body) : [body];
         for (const piece of pieces) {
           try {

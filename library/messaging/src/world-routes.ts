@@ -1039,6 +1039,17 @@ function buildOverview(
 /** Mounted at `/api/world`. */
 export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
+  app.use("*", async (c, next) => {
+    try {
+      const origin = new URL(c.req.url).origin;
+      if (origin && origin !== "null") {
+        deps.controller?.observeServerOrigin(origin);
+      }
+    } catch {
+      // ignore malformed request URL
+    }
+    await next();
+  });
   const fallbackState: RouteFallbackState = {
     credentialPresence: new Map(),
     diagnostics: new Map(),
@@ -1066,6 +1077,9 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
       inboundCount: 0,
       outboundCount: 0,
       lastEventAt: null,
+      queuedDispatchCount: 0,
+      activeWorkerCount: deps.worldState.listWorkerRuns({ status: "running" }).length,
+      maxConcurrentWorkers: 3,
     };
     return c.json(fallback);
   });
@@ -1397,6 +1411,7 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
     const notifyScopeKey = optionalString(body, "notifyScopeKey", { maxLen: 240 })?.trim();
     const parentSessionId = optionalString(body, "parentSessionId", { maxLen: 200 })?.trim();
     const cleanupWorktree = optionalBoolean(body, "cleanupWorktree");
+    const forceNew = optionalBoolean(body, "forceNew");
     try {
       const result = await deps.controller.handoverScope({
         scopeKey,
@@ -1414,8 +1429,10 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
         ...(notifyScopeKey ? { notifyScopeKey } : {}),
         ...(parentSessionId ? { parentSessionId } : {}),
         ...(cleanupWorktree !== undefined ? { cleanupWorktree } : {}),
+        ...(forceNew !== undefined ? { forceNew } : {}),
       });
-      return c.json(result, 200);
+      const status = result.ok === false && result.code === "worker_concurrency_limit" ? 429 : 200;
+      return c.json(result, status);
     } catch (err) {
       rethrowControllerError(err);
     }
@@ -1651,6 +1668,13 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
     return c.json({ accounts, pendingOwners, platforms });
   });
 
+  const purgeFallbackOneTimeTokens = () => {
+    const now = Date.now();
+    for (const [k, v] of fallbackState.oneTimeAuthTokens.entries()) {
+      if (now >= v.expiresAtMs) fallbackState.oneTimeAuthTokens.delete(k);
+    }
+  };
+
   app.post("/auth/start", async (c) => {
     const body = await readJson(c);
     const rawPlatform = (body as { platform?: unknown }).platform;
@@ -1673,19 +1697,24 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
         existingAccounts: started.existingAccounts,
       });
     }
-    const challenge = buildWorldAuthChallenge(rawPlatform, { serverUrl });
+    const baseChallenge = buildWorldAuthChallenge(rawPlatform, { serverUrl });
+    purgeFallbackOneTimeTokens();
+    const now = Date.now();
+    const code = randomBytes(24).toString("base64url");
+    fallbackState.oneTimeAuthTokens.set(code, {
+      platform: rawPlatform,
+      createdAtMs: now,
+      expiresAtMs: now + FALLBACK_ONETIME_AUTH_TTL_MS,
+    });
+    const challenge = {
+      ...baseChallenge,
+      oneTimeUrl: `${serverUrl.replace(/\/+$/, "")}/api/world/auth/onetime/${code}`,
+    };
     const existingAccounts = buildFallbackAuthAccounts().filter((a) => a.platform === rawPlatform);
     return c.json({ challenge, existingAccounts });
   });
 
   // ---- One-Time Local Secure Auth Submit Links (5-minute TTL, single-use, ZERO secret echo) ----
-
-  const purgeFallbackOneTimeTokens = () => {
-    const now = Date.now();
-    for (const [k, v] of fallbackState.oneTimeAuthTokens.entries()) {
-      if (now >= v.expiresAtMs) fallbackState.oneTimeAuthTokens.delete(k);
-    }
-  };
 
   app.post("/auth/onetime", async (c) => {
     const body = await readJson(c);

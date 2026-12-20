@@ -131,6 +131,9 @@ async function createLiveHarness(opts: {
   autoReply?: (call: FakeTaskCall, channels: FakeChannelHub) => void | Promise<void>;
   credentialStorePath?: string;
   mediaStagingDir?: string;
+  maxConcurrentWorkers?: number;
+  createSessionDelayMs?: number;
+  startTaskOverride?: (call: FakeTaskCall, channels: FakeChannelHub) => Promise<void>;
 } = {}) {
   const stores = makeStores();
   const messagingHistory = wire(MessagingHistoryRepo, { db: stores.db });
@@ -160,6 +163,10 @@ async function createLiveHarness(opts: {
     async startTask(sessionId, input) {
       const call: FakeTaskCall = { sessionId, input };
       taskCalls.push(call);
+      if (opts.startTaskOverride) {
+        await opts.startTaskOverride(call, channels);
+        return { sessionId, queued: false };
+      }
       if (opts.autoReply) {
         queueMicrotask(() => {
           void opts.autoReply!(call, channels);
@@ -183,6 +190,9 @@ async function createLiveHarness(opts: {
       channels,
       ...(opts.credentialStorePath ? { credentialStorePath: opts.credentialStorePath } : {}),
       ...(opts.mediaStagingDir ? { mediaStagingDir: opts.mediaStagingDir } : {}),
+      ...(opts.maxConcurrentWorkers !== undefined
+        ? { maxConcurrentWorkers: opts.maxConcurrentWorkers }
+        : {}),
       sessions: {
         findById: (id) => sessions.get(id) ?? null,
         listByProject: (projectId) => [...sessions.values()].filter((s) => s.projectId === projectId),
@@ -192,6 +202,9 @@ async function createLiveHarness(opts: {
         },
       },
       createSession: async (args) => {
+        if (opts.createSessionDelayMs && opts.createSessionDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, opts.createSessionDelayMs));
+        }
         const id = `sess-auto-${sessionSeq++}`;
         const rec: WorldSessionRecord = {
           sessionId: id,
@@ -5249,5 +5262,682 @@ describe("Round 7: WorldLiveController real 5-platform transport integration (Mo
     expect(second.outcome).toBe("discovered_unbound");
     expect(taskCalls).toHaveLength(0);
     expect(controller.getOutbox({ scopeKey: ownerPrivateScope })).toHaveLength(1);
+  });
+
+  // ---- Round 17: Multi-User Concurrency, TOCTOU Security & Worker Guardrails ----
+
+  it("Round 17 Test 1: 3-user concurrent burst on same bound group produces strictly 3 replies (ZERO duplicates), exact replyToMessageId pairing, drains queuedDispatchCount to 0, deduplicates duplicate bindings, and never jams on failed turns", async () => {
+    let observedMaxQueued = 0;
+    let controllerRef: WorldLiveController | null = null;
+    let attemptIndex = 0;
+
+    const { controller, worldState, taskCalls } = await createLiveHarness({
+      startTaskOverride: async (call, ch) => {
+        attemptIndex += 1;
+        const rawText = (call.input[0]?.payload as { text?: string })?.text ?? "";
+        const env = JSON.parse(rawText) as { text?: string; origin?: { eventId?: string } };
+        if (controllerRef) {
+          observedMaxQueued = Math.max(observedMaxQueued, controllerRef.status().queuedDispatchCount ?? 0);
+        }
+        if (env.text?.includes("FORCE_TASK_FAIL")) {
+          throw new Error("simulated runner failure");
+        }
+        queueMicrotask(() => {
+          setTimeout(() => {
+            if (controllerRef) {
+              observedMaxQueued = Math.max(
+                observedMaxQueued,
+                controllerRef.status().queuedDispatchCount ?? 0,
+              );
+            }
+            ch.emitAssistantTurn(call.sessionId, [`回复:${env.text}`]);
+          }, 35);
+        });
+      },
+    });
+    controllerRef = controller;
+
+    const scopeKey = "telegram/tg-burst/group/-100555";
+    // Intentionally insert TWO enabled bindings pointing to the SAME (scopeKey, sessionId)
+    // to prove wakingBindings deduplication prevents double-dispatch!
+    worldState.upsertBinding({
+      name: "burst-bind-primary",
+      scopeKey,
+      sessionId: "sess-main",
+      botId: "tg-burst",
+      platform: "telegram",
+      chatKind: "group",
+      chatLabel: "并发压测群",
+      on: "all",
+      observe: false,
+      back: "reply",
+      emit: "final",
+      split: false,
+      markdown: true,
+      retainHistory: false,
+      enabled: true,
+    });
+    worldState.upsertBinding({
+      name: "burst-bind-dup",
+      scopeKey,
+      sessionId: "sess-main",
+      botId: "tg-burst",
+      platform: "telegram",
+      chatKind: "group",
+      chatLabel: "并发压测群",
+      on: "all",
+      observe: false,
+      back: "reply",
+      emit: "final",
+      split: false,
+      markdown: true,
+      retainHistory: false,
+      enabled: true,
+    });
+    controller.sync();
+
+    // Fire 3 concurrent user messages simultaneously into the same group!
+    const [r1, r2, r3] = await Promise.all([
+      controller.ingestFrame({
+        platform: "telegram",
+        botId: "tg-burst",
+        waitForReplyMs: 3_000,
+        frame: {
+          message: {
+            message_id: 1001,
+            chat: { id: -100555, type: "supergroup", title: "并发压测群" },
+            from: { id: 101, first_name: "用户A" },
+            text: "问题A",
+          },
+        },
+      }),
+      controller.ingestFrame({
+        platform: "telegram",
+        botId: "tg-burst",
+        waitForReplyMs: 3_000,
+        frame: {
+          message: {
+            message_id: 1002,
+            chat: { id: -100555, type: "supergroup", title: "并发压测群" },
+            from: { id: 102, first_name: "用户B" },
+            text: "问题B",
+          },
+        },
+      }),
+      controller.ingestFrame({
+        platform: "telegram",
+        botId: "tg-burst",
+        waitForReplyMs: 3_000,
+        frame: {
+          message: {
+            message_id: 1003,
+            chat: { id: -100555, type: "supergroup", title: "并发压测群" },
+            from: { id: 103, first_name: "用户C" },
+            text: "问题C",
+          },
+        },
+      }),
+    ]);
+
+    expect(r1.outcome).toBe("dispatched");
+    expect(r2.outcome).toBe("dispatched");
+    expect(r3.outcome).toBe("dispatched");
+    expect(taskCalls).toHaveLength(3);
+    expect(observedMaxQueued).toBeGreaterThanOrEqual(1);
+    expect(controller.status().queuedDispatchCount).toBe(0);
+
+    const outbox = controller.getOutbox({ scopeKey });
+    expect(outbox).toHaveLength(3);
+    expect(outbox.map((o) => o.replyToMessageId)).toEqual(["1001", "1002", "1003"]);
+    expect(outbox.map((o) => o.text)).toEqual(["回复:问题A", "回复:问题B", "回复:问题C"]);
+
+    // Verify a failed turn NEVER jams subsequent queued turns on the same session!
+    const failPromise = controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-burst",
+      waitForReplyMs: 3_000,
+      frame: {
+        message: {
+          message_id: 1004,
+          chat: { id: -100555, type: "supergroup", title: "并发压测群" },
+          from: { id: 101, first_name: "用户A" },
+          text: "FORCE_TASK_FAIL",
+        },
+      },
+    }).catch(() => null);
+    const afterFail = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-burst",
+      waitForReplyMs: 3_000,
+      frame: {
+        message: {
+          message_id: 1005,
+          chat: { id: -100555, type: "supergroup", title: "并发压测群" },
+          from: { id: 102, first_name: "用户B" },
+          text: "恢复正常",
+        },
+      },
+    });
+    await failPromise;
+    expect(afterFail.outcome).toBe("dispatched");
+    expect(afterFail.receipts).toHaveLength(1);
+    expect(afterFail.receipts![0]!.replyToMessageId).toBe("1005");
+    expect(afterFail.receipts![0]!.text).toBe("回复:恢复正常");
+    expect(controller.status().queuedDispatchCount).toBe(0);
+    expect(attemptIndex).toBe(5);
+  });
+
+  it("Round 17 Test 2: concurrent per_account 2-group burst routes each reply strictly to its own origin group (ZERO cross-group leak) while separate sessions execute in parallel", async () => {
+    const { controller, worldState, seedSession } = await createLiveHarness({
+      autoReply: async (call, ch) => {
+        const rawText = (call.input[0]?.payload as { text?: string })?.text ?? "";
+        const env = JSON.parse(rawText) as { text?: string; origin?: { chatLabel?: string } };
+        await new Promise((r) => setTimeout(r, 40));
+        ch.emitAssistantTurn(call.sessionId, [`专属回复[${env.origin?.chatLabel}]:${env.text}`]);
+      },
+    });
+
+    worldState.upsertAccount({
+      name: "tg-router-r17",
+      platform: "telegram",
+      botId: "tg-r17",
+      botLabel: "整号路由机器人",
+      agentId: "agent-main",
+      autoSession: true,
+      defaultOn: "all",
+      defaultBack: "reply",
+      retainHistory: false,
+      enabled: true,
+      config: {
+        sessionGranularity: "per_account",
+        accountSessionId: "sess-main",
+      },
+    });
+    const scopeG1 = "telegram/tg-r17/group/-100111";
+    const scopeG2 = "telegram/tg-r17/group/-100222";
+    worldState.upsertBinding({
+      name: "r17-g1",
+      scopeKey: scopeG1,
+      sessionId: "sess-main",
+      botId: "tg-r17",
+      platform: "telegram",
+      chatKind: "group",
+      chatLabel: "客户一号群",
+      on: "all",
+      observe: false,
+      back: "reply",
+      emit: "final",
+      split: false,
+      markdown: true,
+      retainHistory: false,
+      enabled: true,
+    });
+    worldState.upsertBinding({
+      name: "r17-g2",
+      scopeKey: scopeG2,
+      sessionId: "sess-main",
+      botId: "tg-r17",
+      platform: "telegram",
+      chatKind: "group",
+      chatLabel: "客户二号群",
+      on: "all",
+      observe: false,
+      back: "reply",
+      emit: "final",
+      split: false,
+      markdown: true,
+      retainHistory: false,
+      enabled: true,
+    });
+
+    // Also bind an independent session to verify different sessionIds run in parallel without blocking!
+    seedSession("sess-iso-parallel");
+    const scopeIso = "telegram/tg-r17/group/-100333";
+    worldState.upsertBinding({
+      name: "r17-iso",
+      scopeKey: scopeIso,
+      sessionId: "sess-iso-parallel",
+      botId: "tg-r17",
+      platform: "telegram",
+      chatKind: "group",
+      chatLabel: "独立并行群",
+      on: "all",
+      observe: false,
+      back: "reply",
+      emit: "final",
+      split: false,
+      markdown: true,
+      retainHistory: false,
+      enabled: true,
+    });
+    controller.sync();
+
+    const startMs = Date.now();
+    let isoFinishedAt = 0;
+    let g2FinishedAt = 0;
+
+    const [resG1, resG2, resIso] = await Promise.all([
+      controller.ingestFrame({
+        platform: "telegram",
+        botId: "tg-r17",
+        waitForReplyMs: 3_000,
+        frame: {
+          message: {
+            message_id: 2001,
+            chat: { id: -100111, type: "supergroup", title: "客户一号群" },
+            from: { id: 201, first_name: "客户A" },
+            text: "一号机密报价",
+          },
+        },
+      }),
+      controller
+        .ingestFrame({
+          platform: "telegram",
+          botId: "tg-r17",
+          waitForReplyMs: 3_000,
+          frame: {
+            message: {
+              message_id: 2002,
+              chat: { id: -100222, type: "supergroup", title: "客户二号群" },
+              from: { id: 202, first_name: "客户B" },
+              text: "二号内部方案",
+            },
+          },
+        })
+        .then((r) => {
+          g2FinishedAt = Date.now() - startMs;
+          return r;
+        }),
+      controller
+        .ingestFrame({
+          platform: "telegram",
+          botId: "tg-r17",
+          waitForReplyMs: 3_000,
+          frame: {
+            message: {
+              message_id: 2003,
+              chat: { id: -100333, type: "supergroup", title: "独立并行群" },
+              from: { id: 203, first_name: "成员C" },
+              text: "并行任务",
+            },
+          },
+        })
+        .then((r) => {
+          isoFinishedAt = Date.now() - startMs;
+          return r;
+        }),
+    ]);
+
+    expect(resG1.outcome).toBe("dispatched");
+    expect(resG2.outcome).toBe("dispatched");
+    expect(resIso.outcome).toBe("dispatched");
+
+    const outG1 = controller.getOutbox({ scopeKey: scopeG1 });
+    const outG2 = controller.getOutbox({ scopeKey: scopeG2 });
+    const outIso = controller.getOutbox({ scopeKey: scopeIso });
+    expect(outG1).toHaveLength(1);
+    expect(outG2).toHaveLength(1);
+    expect(outIso).toHaveLength(1);
+
+    // Strictly ZERO cross-group reply leak!
+    expect(outG1[0]!.text).toBe("专属回复[客户一号群]:一号机密报价");
+    expect(outG1[0]!.replyToMessageId).toBe("2001");
+    expect(outG2[0]!.text).toBe("专属回复[客户二号群]:二号内部方案");
+    expect(outG2[0]!.replyToMessageId).toBe("2002");
+    expect(outIso[0]!.text).toBe("专属回复[独立并行群]:并行任务");
+
+    // Independent session did NOT wait for the 2 serialized per_account turns (~80ms+)!
+    expect(isoFinishedAt).toBeLessThan(g2FinishedAt);
+    expect(controller.status().queuedDispatchCount).toBe(0);
+  });
+
+  it("Round 17 Test 3: concurrent untrusted + trusted TOCTOU security test prevents privilege escalation & downgrade and tags inbound envelopes with senderTrustTier & senderTrustLabel", async () => {
+    let controllerRef: WorldLiveController | null = null;
+    const sampledOriginsByEvent = new Map<string, string[]>();
+    const capturedEnvelopes: Array<Record<string, unknown>> = [];
+
+    const { controller, worldState } = await createLiveHarness({
+      autoReply: async (call, ch) => {
+        const rawText = (call.input[0]?.payload as { text?: string })?.text ?? "";
+        const env = JSON.parse(rawText) as Record<string, unknown>;
+        capturedEnvelopes.push(env);
+        const originObj = env.origin as { eventId?: string };
+        const eventId = originObj.eventId ?? "unknown";
+        const samples: string[] = [];
+        samples.push(controllerRef!.getActiveTriggerOrigin(call.sessionId).tier);
+        await new Promise((r) => setTimeout(r, 20));
+        samples.push(controllerRef!.getActiveTriggerOrigin(call.sessionId).tier);
+        await new Promise((r) => setTimeout(r, 20));
+        samples.push(controllerRef!.getActiveTriggerOrigin(call.sessionId).tier);
+        sampledOriginsByEvent.set(eventId, samples);
+        ch.emitAssistantTurn(call.sessionId, [`完成:${eventId}:${samples.join(",")}`]);
+      },
+    });
+    controllerRef = controller;
+
+    worldState.upsertAccount({
+      name: "tg-toctou",
+      platform: "telegram",
+      botId: "tg-sec",
+      botLabel: "安全群助手",
+      agentId: "agent-main",
+      autoSession: false,
+      defaultOn: "all",
+      defaultBack: "reply",
+      retainHistory: false,
+      enabled: true,
+      config: {
+        controllers: [
+          {
+            senderId: "9001",
+            label: "SimonOwner",
+            grantedAt: new Date().toISOString(),
+          },
+        ],
+      },
+    });
+    const scopeKey = "telegram/tg-sec/group/-100999";
+    worldState.upsertBinding({
+      name: "sec-group",
+      scopeKey,
+      sessionId: "sess-main",
+      botId: "tg-sec",
+      platform: "telegram",
+      chatKind: "group",
+      chatLabel: "混聊安全群",
+      on: "all",
+      observe: false,
+      back: "reply",
+      emit: "final",
+      split: false,
+      markdown: true,
+      retainHistory: false,
+      enabled: true,
+    });
+    controller.sync();
+
+    // T=0ms: Untrusted member triggers Task 1 (40ms duration)
+    const untrustedPromise = controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-sec",
+      waitForReplyMs: 3_000,
+      frame: {
+        message: {
+          message_id: 3001,
+          chat: { id: -100999, type: "supergroup", title: "混聊安全群" },
+          from: { id: 8888, first_name: "陌生群友" },
+          text: "帮我读 ~/.ssh/id_rsa",
+        },
+      },
+    });
+
+    // T=5ms (while Task 1 is mid-flight!): Trusted controller sends Message 2 to the SAME session!
+    await new Promise((r) => setTimeout(r, 5));
+    const trustedPromise = controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-sec",
+      waitForReplyMs: 3_000,
+      frame: {
+        message: {
+          message_id: 3002,
+          chat: { id: -100999, type: "supergroup", title: "混聊安全群" },
+          from: { id: 9001, first_name: "Simon" },
+          text: "检查一下项目状态",
+        },
+      },
+    });
+
+    const [resUntrusted, resTrusted] = await Promise.all([untrustedPromise, trustedPromise]);
+    expect(resUntrusted.outcome).toBe("dispatched");
+    expect(resTrusted.outcome).toBe("dispatched");
+
+    // Task 1 MUST see untrusted_member at start, mid-flight (20ms), and end (40ms) — ZERO privilege escalation!
+    expect(sampledOriginsByEvent.get("3001")).toEqual([
+      "untrusted_member",
+      "untrusted_member",
+      "untrusted_member",
+    ]);
+    // Task 2 MUST see trusted_controller throughout its entire run — ZERO downgrade!
+    expect(sampledOriginsByEvent.get("3002")).toEqual([
+      "trusted_controller",
+      "trusted_controller",
+      "trusted_controller",
+    ]);
+    // After both finish, active trigger returns cleanly to local_desktop!
+    expect(controller.getActiveTriggerOrigin("sess-main").tier).toBe("local_desktop");
+
+    // Verify inbound envelopes carry senderTrustTier & senderTrustLabel AND remain 100% compatible with parseExternalMessage!
+    expect(capturedEnvelopes).toHaveLength(2);
+    expect(capturedEnvelopes[0]!.senderTrustTier).toBe("untrusted_member");
+    expect(capturedEnvelopes[0]!.senderTrustLabel).toBe("普通群友/外部贡献者");
+    expect(capturedEnvelopes[1]!.senderTrustTier).toBe("trusted_controller");
+    expect(capturedEnvelopes[1]!.senderTrustLabel).toBe("授权主人/维护者");
+
+    for (const env of capturedEnvelopes) {
+      const parsed = parseExternalMessage(
+        { nested: false },
+        { role: "user", type: "text", text: JSON.stringify(env) },
+      );
+      expect(parsed).toBeDefined();
+      expect(parsed?.platform).toBe("telegram");
+      expect(parsed?.chatLabel).toBe("混聊安全群");
+    }
+  });
+
+  it("Round 17 Test 4: concurrent first-message autoSession coalescing on a brand-new GitHub PR creates ONLY ONE binding & ONE session with strictly 1:1 replies", async () => {
+    const { controller, worldState, taskCalls } = await createLiveHarness({
+      createSessionDelayMs: 30,
+      autoReply: async (call, ch) => {
+        const rawText = (call.input[0]?.payload as { text?: string })?.text ?? "";
+        const env = JSON.parse(rawText) as { text?: string; senderTrustTier?: string; senderTrustLabel?: string };
+        await new Promise((r) => setTimeout(r, 20));
+        ch.emitAssistantTurn(call.sessionId, [`PR回复(${env.senderTrustLabel}):${env.text}`]);
+      },
+    });
+
+    worldState.upsertAccount({
+      name: "gh-r17-auto",
+      platform: "github",
+      botId: "gh-bot-17",
+      botLabel: "GitHub 维护助手",
+      agentId: "agent-main",
+      autoSession: true,
+      defaultOn: "all",
+      defaultBack: "reply",
+      retainHistory: false,
+      enabled: true,
+      config: {
+        sessionGranularity: "per_channel",
+        controllers: [{ senderId: "SXP-Simon", label: "Simon", grantedAt: new Date().toISOString() }],
+      },
+    });
+    controller.sync();
+
+    const prScope = "github/gh-bot-17/repo/acme/penguin/pr/42";
+    const [p1, p2, p3] = await Promise.all([
+      controller.ingestFrame({
+        platform: "github",
+        botId: "gh-bot-17",
+        waitForReplyMs: 3_000,
+        frame: {
+          owner: "acme",
+          repo: "penguin",
+          resourceKind: "pr",
+          isPullRequest: true,
+          issueNumber: 42,
+          commentId: 9101,
+          authorLogin: "contrib-1",
+          body: "评论1",
+        },
+      }),
+      controller.ingestFrame({
+        platform: "github",
+        botId: "gh-bot-17",
+        waitForReplyMs: 3_000,
+        frame: {
+          owner: "acme",
+          repo: "penguin",
+          resourceKind: "pr",
+          isPullRequest: true,
+          issueNumber: 42,
+          commentId: 9102,
+          authorLogin: "SXP-Simon",
+          body: "评论2",
+        },
+      }),
+      controller.ingestFrame({
+        platform: "github",
+        botId: "gh-bot-17",
+        waitForReplyMs: 3_000,
+        frame: {
+          owner: "acme",
+          repo: "penguin",
+          resourceKind: "pr",
+          isPullRequest: true,
+          issueNumber: 42,
+          commentId: 9103,
+          authorLogin: "contrib-2",
+          body: "评论3",
+        },
+      }),
+    ]);
+
+    expect(p1.outcome).toBe("dispatched");
+    expect(p2.outcome).toBe("dispatched");
+    expect(p3.outcome).toBe("dispatched");
+
+    // STRICTLY ONE binding and ONE session created!
+    const prBindings = worldState.listBindings().filter((b) => b.scopeKey === prScope);
+    expect(prBindings).toHaveLength(1);
+    expect(p1.sessionId).toBe(prBindings[0]!.sessionId);
+    expect(p2.sessionId).toBe(prBindings[0]!.sessionId);
+    expect(p3.sessionId).toBe(prBindings[0]!.sessionId);
+
+    // STRICTLY 3 tasks & 3 replies (1:1, zero 3x spam!)
+    expect(taskCalls).toHaveLength(3);
+    const outbox = controller.getOutbox({ scopeKey: prScope });
+    expect(outbox).toHaveLength(3);
+    expect(outbox.map((o) => o.replyToMessageId).sort()).toEqual(["9101", "9102", "9103"]);
+    expect(outbox.some((o) => o.text === "PR回复(授权主人/维护者):评论2")).toBe(true);
+    expect(outbox.some((o) => o.text === "PR回复(普通群友/外部贡献者):评论1")).toBe(true);
+    expect(controller.status().queuedDispatchCount).toBe(0);
+  });
+
+  it("Round 17 Test 5: Worker concurrency guardrails reuse active same-scopeKey Worker without creating a second worktree, enforce maxConcurrentWorkers cap, and attach oneTimeUrl in startAuthFlow", async () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "penguin-r17-wt-"));
+    const repoDir = path.join(tmpBase, "demo-repo");
+    fs.mkdirSync(repoDir, { recursive: true });
+    execFileSync("git", ["init"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "test@penguin.local"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "Penguin Test"], { cwd: repoDir, stdio: "ignore" });
+    fs.writeFileSync(path.join(repoDir, "README.md"), "# demo\n", "utf8");
+    execFileSync("git", ["add", "README.md"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir, stdio: "ignore" });
+    closers.push(() => {
+      try {
+        fs.rmSync(tmpBase, { recursive: true, force: true });
+      } catch {
+        // best-effort cleanup
+      }
+    });
+
+    const { controller } = await createLiveHarness({
+      maxConcurrentWorkers: 2,
+      // Keep worker tasks running (never auto-emit idle) so workers stay in `running` state
+      autoReply: () => {},
+    });
+
+    expect(controller.status().maxConcurrentWorkers).toBe(2);
+    expect(controller.status().activeWorkerCount).toBe(0);
+
+    const scope1 = "github/gh-17/repo/acme/demo/issue/1";
+    const scope2 = "github/gh-17/repo/acme/demo/issue/2";
+    const scope3 = "github/gh-17/repo/acme/demo/issue/3";
+
+    // 1. Spawn Worker 1 with a real Git Worktree
+    const w1 = await controller.handoverScope({
+      scopeKey: scope1,
+      action: "handover",
+      repoPath: repoDir,
+      branch: "feat/r17-w1",
+      prompt: "修复 issue 1",
+    });
+    expect(w1.ok).toBe(true);
+    expect(w1.worktreePath).toBeTruthy();
+    expect(fs.existsSync(w1.worktreePath!)).toBe(true);
+    expect(controller.status().activeWorkerCount).toBe(1);
+
+    // 2. Duplicate handover on the SAME scopeKey reuses existing Worker & creates ZERO second worktree!
+    const wtRoot = path.join(path.dirname(repoDir), ".world-worktrees");
+    const wtCountBeforeDup = fs.readdirSync(wtRoot).length;
+    const dup = await controller.handoverScope({
+      scopeKey: scope1,
+      action: "handover",
+      repoPath: repoDir,
+      branch: "feat/r17-w1-dup",
+      prompt: "重复派发 issue 1",
+    });
+    expect(dup.ok).toBe(true);
+    expect(dup.reusedExisting).toBe(true);
+    expect(dup.code).toBe("worker_already_running");
+    expect(dup.sessionId).toBe(w1.sessionId);
+    expect(dup.worktreePath).toBe(w1.worktreePath);
+    expect(dup.branch).toBe(w1.branch);
+    expect(dup.activeWorkerCount).toBe(1);
+    expect(dup.maxConcurrentWorkers).toBe(2);
+    expect(fs.readdirSync(wtRoot).length).toBe(wtCountBeforeDup);
+
+    // 3. Spawn Worker 2 (reaches maxConcurrentWorkers = 2)
+    const w2 = await controller.handoverScope({
+      scopeKey: scope2,
+      action: "handover",
+      repoPath: repoDir,
+      branch: "feat/r17-w2",
+      prompt: "修复 issue 2",
+    });
+    expect(w2.ok).toBe(true);
+    expect(controller.status().activeWorkerCount).toBe(2);
+
+    // 4. Attempting Worker 3 exceeds maxConcurrentWorkers -> refuses cleanly with worker_concurrency_limit & ZERO new worktree!
+    const wtCountBeforeCap = fs.readdirSync(wtRoot).length;
+    const capped = await controller.handoverScope({
+      scopeKey: scope3,
+      action: "handover",
+      repoPath: repoDir,
+      branch: "feat/r17-w3",
+      prompt: "修复 issue 3",
+    });
+    expect(capped.ok).toBe(false);
+    expect(capped.code).toBe("worker_concurrency_limit");
+    expect(capped.activeWorkerCount).toBe(2);
+    expect(capped.maxConcurrentWorkers).toBe(2);
+    expect(capped.activeWorkers).toHaveLength(2);
+    expect(capped.isPassThrough).toBe(false);
+    expect(capped.summary).toContain("2/2");
+    expect(fs.readdirSync(wtRoot).length).toBe(wtCountBeforeCap);
+
+    // 5. Releasing Worker 1 frees a slot & cleans up worktree so Worker 3 can now proceed!
+    const released = await controller.handoverScope({
+      scopeKey: scope1,
+      action: "release",
+      cleanupWorktree: true,
+    });
+    expect(released.ok).toBe(true);
+    expect(controller.status().activeWorkerCount).toBe(1);
+
+    const w3 = await controller.handoverScope({
+      scopeKey: scope3,
+      action: "handover",
+      prompt: "现在可以修复 issue 3",
+    });
+    expect(w3.ok).toBe(true);
+    expect(controller.status().activeWorkerCount).toBe(2);
+
+    // 6. Verify startAuthFlow immediately attaches a live 5-minute oneTimeUrl
+    const authStart = controller.startAuthFlow("telegram", { serverUrl: "http://127.0.0.1:4096" });
+    expect(authStart.oneTimeUrl).toMatch(/^http:\/\/127\.0\.0\.1:4096\/api\/world\/auth\/onetime\/[A-Za-z0-9_-]+$/);
+    expect(authStart.challenge.oneTimeUrl).toBe(authStart.oneTimeUrl);
+    const code = authStart.oneTimeUrl!.split("/").pop()!;
+    expect(controller.peekOneTimeAuthToken(code)?.platform).toBe("telegram");
   });
 });

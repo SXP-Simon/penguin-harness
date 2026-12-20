@@ -1597,4 +1597,143 @@ describe("World Management HTTP API (/api/world/...)", () => {
     });
     expect(replayPost.status).toBe(410);
   });
+
+  it("Round 17 HTTP routes: POST /runtime/handover returns 429 on worker_concurrency_limit, /runtime/status exposes queue & worker counters, and /auth/start returns oneTimeUrl", async () => {
+    const stores = makeStores();
+    const worldState = wire(WorldStateRepo, { db: stores.db });
+    const messagingHistory = wire(MessagingHistoryRepo, { db: stores.db });
+    const channels = {
+      get: () => ({ subscribe: () => () => {} }),
+    };
+    const runner = {
+      statusOf: () => "idle" as const,
+      async startTask(sessionId: string) {
+        return { sessionId, queued: false };
+      },
+      keepLoaded: () => {},
+      preload: async () => {},
+    };
+    let seq = 1;
+    const controller = new WorldLiveController({
+      worldState,
+      messagingHistory,
+      runner,
+      channels,
+      maxConcurrentWorkers: 2,
+      createSession: async () => ({
+        sessionId: `sess-r17-worker-${seq++}`,
+        projectId: "proj-r17",
+        agentId: "agent-r17",
+      }),
+    });
+    await controller.start();
+
+    const identities = new TestIdentities();
+    const user = identities.add("owner-r17", true);
+    const app = new Hono<AppEnv>();
+    app.onError(handleError);
+    app.use("*", identities.middleware());
+    app.route(
+      "/api/world",
+      worldRoutes({
+        worldState,
+        messagingHistory,
+        messagingRepo: stores.messagingRepo,
+        messaging: stubBridge(),
+        controller,
+      }),
+    );
+    const client = testClient(app, user);
+
+    // 1. GET /api/world/runtime/status exposes queuedDispatchCount, activeWorkerCount, maxConcurrentWorkers
+    const status0Res = await client.get("/api/world/runtime/status");
+    expect(status0Res.status).toBe(200);
+    const status0 = (await status0Res.json()) as {
+      queuedDispatchCount: number;
+      activeWorkerCount: number;
+      maxConcurrentWorkers: number;
+    };
+    expect(status0.queuedDispatchCount).toBe(0);
+    expect(status0.activeWorkerCount).toBe(0);
+    expect(status0.maxConcurrentWorkers).toBe(2);
+
+    // 2. POST /api/world/auth/start immediately returns a usable 5-minute oneTimeUrl
+    const authStartRes = await client.post("/api/world/auth/start", {
+      platform: "discord",
+      serverUrl: "http://127.0.0.1:4096",
+    });
+    expect(authStartRes.status).toBe(200);
+    const authStartBody = (await authStartRes.json()) as { challenge: WorldAuthChallenge };
+    expect(authStartBody.challenge.oneTimeUrl).toMatch(
+      /^http:\/\/127\.0\.0\.1:4096\/api\/world\/auth\/onetime\/[A-Za-z0-9_-]+$/,
+    );
+
+    // 3. Fill maxConcurrentWorkers = 2 running workers via HTTP /runtime/handover
+    const ho1 = await client.post("/api/world/runtime/handover", {
+      scopeKey: "github/gh-r17/repo/acme/app/issue/101",
+      action: "handover",
+      prompt: "处理 Issue 101",
+    });
+    expect(ho1.status).toBe(200);
+    const ho1Body = (await ho1.json()) as { ok: boolean; sessionId: string };
+    expect(ho1Body.ok).toBe(true);
+
+    // Same-scopeKey duplicate handover returns 200 with reusedExisting=true & code=worker_already_running
+    const ho1Dup = await client.post("/api/world/runtime/handover", {
+      scopeKey: "github/gh-r17/repo/acme/app/issue/101",
+      action: "handover",
+      prompt: "重复处理 Issue 101",
+    });
+    expect(ho1Dup.status).toBe(200);
+    const ho1DupBody = (await ho1Dup.json()) as {
+      ok: boolean;
+      reusedExisting: boolean;
+      code: string;
+      sessionId: string;
+    };
+    expect(ho1DupBody.ok).toBe(true);
+    expect(ho1DupBody.reusedExisting).toBe(true);
+    expect(ho1DupBody.code).toBe("worker_already_running");
+    expect(ho1DupBody.sessionId).toBe(ho1Body.sessionId);
+
+    const ho2 = await client.post("/api/world/runtime/handover", {
+      scopeKey: "github/gh-r17/repo/acme/app/issue/102",
+      action: "handover",
+      prompt: "处理 Issue 102",
+    });
+    expect(ho2.status).toBe(200);
+
+    // Verify /runtime/status now reports activeWorkerCount = 2
+    const status2 = (await (await client.get("/api/world/runtime/status")).json()) as {
+      activeWorkerCount: number;
+      maxConcurrentWorkers: number;
+    };
+    expect(status2.activeWorkerCount).toBe(2);
+    expect(status2.maxConcurrentWorkers).toBe(2);
+
+    // 4. 3rd concurrent handover hits global cap and returns HTTP 429 with structured payload!
+    const ho3 = await client.post("/api/world/runtime/handover", {
+      scopeKey: "github/gh-r17/repo/acme/app/issue/103",
+      action: "handover",
+      prompt: "处理 Issue 103",
+    });
+    expect(ho3.status).toBe(429);
+    const ho3Body = (await ho3.json()) as {
+      ok: boolean;
+      code: string;
+      activeWorkerCount: number;
+      maxConcurrentWorkers: number;
+      activeWorkers: WorldWorkerRunRecord[];
+      summary: string;
+    };
+    expect(ho3Body.ok).toBe(false);
+    expect(ho3Body.code).toBe("worker_concurrency_limit");
+    expect(ho3Body.activeWorkerCount).toBe(2);
+    expect(ho3Body.maxConcurrentWorkers).toBe(2);
+    expect(ho3Body.activeWorkers).toHaveLength(2);
+    expect(ho3Body.summary).toContain("2/2");
+
+    await controller.stopAsync();
+    stores.close();
+  });
 });
