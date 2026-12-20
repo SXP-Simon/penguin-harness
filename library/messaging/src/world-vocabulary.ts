@@ -251,6 +251,8 @@ export interface WorldAccountCredentialsInput {
   privateKeyPem?: string;
   /** Target GitHub repositories (`owner/repo`) watched by the GitHub App transport. */
   repos?: string[];
+  /** GitHub Webhook HMAC-SHA256 signing secret (persisted ONLY in 0o600 vault, NEVER in SQLite or logs). */
+  webhookSecret?: string;
 }
 
 export type WorldResourceKind = "private" | "group" | "resource" | "video" | "post" | "board";
@@ -1063,6 +1065,12 @@ export interface WorldApprovalEffect {
   receiptId?: string;
   /** Honest per-group notification outcome (e.g. when one group lacks QQ proactive-message permission). */
   deliveryResults?: WorldApprovalDeliveryResult[];
+  /** True when a GitHub PR merge failed due to HTTP 405/409 merge conflict / dirty state. */
+  conflict?: boolean;
+  /** Structured recovery action hint (e.g. `"reopen_worker_rebase"`). */
+  suggestedAction?: string;
+  /** Associated Worker Session ID that received or should receive rebase-fix dispatch on merge conflict. */
+  reopenedWorkerSessionId?: string;
 }
 
 export interface WorldResolveApprovalResponse {

@@ -132,8 +132,113 @@ export function redactCredentialRecord(
     ...(creds.installationId ? { installationId: creds.installationId } : {}),
     ...(creds.privateKeyPath ? { privateKeyPath: "[configured]" } : {}),
     ...(creds.privateKeyPem ? { privateKeyPem: "[REDACTED_PEM]" } : {}),
+    ...(creds.webhookSecret ? { webhookSecret: maskSecretValue(creds.webhookSecret) } : {}),
     ...(Array.isArray(creds.repos) && creds.repos.length > 0 ? { repos: [...creds.repos] } : {}),
   };
+}
+
+// ---- Isolated Webhook Secret Vault (0o600 file + per-WorldState WeakMap, NEVER SQLite) ----
+
+const webhookSecretsByState = new WeakMap<WorldState, Map<string, string>>();
+
+export function resolveWebhookSecretVaultPath(credentialStorePath?: string): string | undefined {
+  const trimmed = credentialStorePath?.trim();
+  if (!trimmed) return undefined;
+  const resolved = path.resolve(trimmed);
+  return path.join(path.dirname(resolved), "world-webhook-secrets.json");
+}
+
+function getStateWebhookMap(worldState: WorldState): Map<string, string> {
+  let map = webhookSecretsByState.get(worldState);
+  if (!map) {
+    map = new Map<string, string>();
+    webhookSecretsByState.set(worldState, map);
+  }
+  return map;
+}
+
+/**
+ * Persists a GitHub/platform webhook signing secret into the in-memory vault and
+ * (when `credentialStorePath` is configured) atomically into the `0o600` sibling vault file.
+ * NEVER writes to SQLite and NEVER logs plaintext.
+ */
+export function saveWebhookSecret(
+  worldState: WorldState,
+  input: {
+    platform: WorldPlatform;
+    botId: string;
+    accountName?: string;
+    webhookSecret: string;
+    credentialStorePath?: string;
+  },
+): void {
+  const secret = input.webhookSecret.trim();
+  if (!secret) return;
+  const botKey = `${input.platform}:${input.botId}`;
+  const stateMap = getStateWebhookMap(worldState);
+  stateMap.set(botKey, secret);
+  if (input.accountName?.trim()) {
+    stateMap.set(`account:${input.accountName.trim()}`, secret);
+  }
+
+  const vaultPath = resolveWebhookSecretVaultPath(input.credentialStorePath);
+  if (vaultPath) {
+    const diskMap = loadCredentialVaultFile(vaultPath);
+    diskMap.set(botKey, { ...(diskMap.get(botKey) ?? {}), webhookSecret: secret });
+    if (input.accountName?.trim()) {
+      const accKey = `account:${input.accountName.trim()}`;
+      diskMap.set(accKey, { ...(diskMap.get(accKey) ?? {}), webhookSecret: secret });
+    }
+    saveCredentialVaultFile(vaultPath, diskMap);
+  }
+}
+
+/**
+ * Reads a webhook signing secret from the in-memory vault or `0o600` vault file.
+ * Returns `undefined` when unconfigured; NEVER logs or returns masked placeholder.
+ */
+export function getWebhookSecret(
+  worldState: WorldState,
+  input: {
+    platform: WorldPlatform;
+    botId: string;
+    accountName?: string;
+    credentialStorePath?: string;
+  },
+): string | undefined {
+  const botKey = `${input.platform}:${input.botId}`;
+  const accKey = input.accountName?.trim() ? `account:${input.accountName.trim()}` : undefined;
+  const stateMap = webhookSecretsByState.get(worldState);
+  const memSecret = (accKey ? stateMap?.get(accKey) : undefined) ?? stateMap?.get(botKey);
+  if (memSecret) return memSecret;
+
+  const vaultPath = resolveWebhookSecretVaultPath(input.credentialStorePath);
+  if (vaultPath) {
+    const diskMap = loadCredentialVaultFile(vaultPath);
+    const diskSecret =
+      (accKey ? diskMap.get(accKey)?.webhookSecret : undefined) ??
+      diskMap.get(botKey)?.webhookSecret;
+    if (typeof diskSecret === "string" && diskSecret.trim() !== "") {
+      const trimmed = diskSecret.trim();
+      const targetMap = getStateWebhookMap(worldState);
+      targetMap.set(botKey, trimmed);
+      if (accKey) targetMap.set(accKey, trimmed);
+      return trimmed;
+    }
+  }
+  return undefined;
+}
+
+export function hasWebhookSecret(
+  worldState: WorldState,
+  input: {
+    platform: WorldPlatform;
+    botId: string;
+    accountName?: string;
+    credentialStorePath?: string;
+  },
+): boolean {
+  return Boolean(getWebhookSecret(worldState, input));
 }
 
 export function loadCredentialVaultFile(
@@ -717,6 +822,7 @@ export function testAccountConnectionWithHost(
   const knownSecrets = [
     ...extractKnownSecrets(req.credentials),
     ...(req.credentials?.privateKeyPem ? [req.credentials.privateKeyPem] : []),
+    ...(req.credentials?.webhookSecret ? [req.credentials.webhookSecret] : []),
   ];
 
   const worldMod = host.getWorldMod();
@@ -812,6 +918,7 @@ export async function testAccountConnectionLiveWithHost(
   const knownSecrets = [
     ...extractKnownSecrets(req.credentials),
     ...(req.credentials?.privateKeyPem ? [req.credentials.privateKeyPem] : []),
+    ...(req.credentials?.webhookSecret ? [req.credentials.webhookSecret] : []),
   ];
   const nowMs = host.now();
   const checkedAt = new Date(nowMs).toISOString();

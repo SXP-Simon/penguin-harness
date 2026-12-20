@@ -7198,4 +7198,206 @@ describe("Round 7: WorldLiveController real 5-platform transport integration (Mo
       "重启后节点 [REDACTED_IP] 正常 [checked:inbound_reply]",
     );
   });
+
+  it("Round 20: live_edit placeholder is deleted on OutboundFilter drop & NO_REPLY (never edited to ✅ 已完成), and falls back cleanly on delete failure", async () => {
+    let failDelete = false;
+    let nextMessageId = 5000;
+    const tgCalls: Array<{ method: string; body: Record<string, unknown> }> = [];
+
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const raw = Buffer.concat(chunks).toString("utf8");
+        let body: Record<string, unknown> = {};
+        try {
+          body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+        } catch {
+          body = {};
+        }
+        const apiMethod = (req.url ?? "").split("/").pop()?.split("?")[0] ?? "";
+        if (apiMethod !== "getUpdates" && apiMethod !== "getMe") {
+          tgCalls.push({ method: apiMethod, body });
+        }
+        const reply = (status: number, payload: Record<string, unknown>) => {
+          res.writeHead(status, { "content-type": "application/json" });
+          res.end(JSON.stringify(payload));
+        };
+        if (apiMethod === "getMe") {
+          reply(200, { ok: true, result: { id: 20001, is_bot: true, username: "r20_bot", first_name: "R20" } });
+          return;
+        }
+        if (apiMethod === "getUpdates") {
+          reply(200, { ok: true, result: [] });
+          return;
+        }
+        if (apiMethod === "sendChatAction") {
+          reply(200, { ok: true, result: true });
+          return;
+        }
+        if (apiMethod === "sendMessage") {
+          const mid = ++nextMessageId;
+          reply(200, { ok: true, result: { message_id: mid, chat: { id: body.chat_id ?? 80001 }, text: body.text ?? "" } });
+          return;
+        }
+        if (apiMethod === "deleteMessage") {
+          if (failDelete) {
+            reply(400, { ok: false, error_code: 400, description: "Bad Request: message can't be deleted" });
+          } else {
+            reply(200, { ok: true, result: true });
+          }
+          return;
+        }
+        if (apiMethod === "editMessageText") {
+          reply(200, { ok: true, result: { message_id: body.message_id, text: body.text ?? "" } });
+          return;
+        }
+        reply(200, { ok: true, result: true });
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address() as AddressInfo;
+    const apiBaseUrl = `http://127.0.0.1:${addr.port}`;
+    closers.push(
+      () =>
+        new Promise<void>((resolve) => {
+          server.close(() => resolve());
+        }),
+    );
+
+    let nextReply = "[DROP_ME] 敏感草稿";
+    const { controller, worldState, client } = await createLiveHarness({
+      autoReply: async (call, ch) => {
+        ch.emit(call.sessionId, "server_event", { type: "task_state", state: "running" });
+        ch.emit(call.sessionId, "amsp", {
+          type: "model_msg",
+          payload: { role: "assistant", type: "text", text: nextReply },
+        });
+        ch.emit(call.sessionId, "server_event", { type: "task_state", state: "idle" });
+      },
+    });
+
+    const accRes = await client.post("/api/world/accounts", {
+      name: "tg-r20-live",
+      platform: "telegram",
+      botId: "tg-r20",
+      botLabel: "R20 TG Bot",
+      agentId: "default_agent",
+      liveTransport: true,
+      apiBaseUrl,
+      credentials: DEFAULT_MOCK_CREDENTIALS.telegram,
+    });
+    expect(accRes.status).toBe(201);
+
+    const secPatch = await client.patch("/api/world/accounts/tg-r20-live/security", {
+      turnProgressMode: "live_edit",
+    });
+    expect(secPatch.status).toBe(200);
+
+    const tgScope = "telegram/tg-r20/private/80001";
+    worldState.upsertBinding({
+      name: "tg-r20-dm",
+      scopeKey: tgScope,
+      sessionId: "sess-main",
+      botId: "tg-r20",
+      platform: "telegram",
+      chatKind: "private",
+      chatLabel: "R20 私聊",
+      on: "all",
+      back: "reply",
+      emit: "final",
+      enabled: true,
+    });
+    await controller.syncAsync();
+
+    controller.registerOutboundFilter("r20-drop-secret", (ctx) => {
+      if (ctx.text.includes("[DROP_ME]")) {
+        return { action: "drop", reason: "r20_secret_drop" };
+      }
+      return { action: "send" };
+    });
+
+    const sendTgFrame = (msgId: number, text: string) =>
+      controller.ingestFrame({
+        platform: "telegram",
+        botId: "tg-r20",
+        scopeKey: tgScope,
+        waitForReplyMs: 3_000,
+        frame: {
+          update_id: 20000 + msgId,
+          message: {
+            message_id: msgId,
+            date: Math.floor(Date.now() / 1000),
+            chat: { id: 80001, type: "private", first_name: "Owner" },
+            from: { id: 80001, first_name: "Owner" },
+            text,
+          },
+        },
+      });
+
+    // 1. OutboundFilter drop + deleteMessage succeeds -> placeholder DELETED, NEVER edited to ✅ 已完成!
+    failDelete = false;
+    nextReply = "[DROP_ME] 敏感草稿";
+    const start1 = tgCalls.length;
+    const r1 = await sendTgFrame(1, "触发出站拦截删除");
+    expect(r1.outcome).toBe("dispatched");
+    expect(r1.receipts ?? []).toHaveLength(0);
+    const calls1 = tgCalls.slice(start1);
+    const send1 = calls1.find((c) => c.method === "sendMessage");
+    expect(send1).toBeDefined();
+    expect(String(send1!.body.text)).toContain("⏳ 正在处理中…");
+    const del1 = calls1.find((c) => c.method === "deleteMessage");
+    expect(del1).toBeDefined();
+    expect(del1!.body.message_id).toBe(5001);
+    const edits1 = calls1.filter((c) => c.method === "editMessageText");
+    expect(edits1).toHaveLength(0);
+
+    // 2. OutboundFilter drop + deleteMessage FAILS -> falls back to editing placeholder to "🔇 已由出站规则静默拦截" with clearButtons: true!
+    failDelete = true;
+    nextReply = "[DROP_ME] 敏感草稿二号";
+    const start2 = tgCalls.length;
+    const r2 = await sendTgFrame(2, "触发出站拦截删除失败回退");
+    expect(r2.outcome).toBe("dispatched");
+    expect(r2.receipts ?? []).toHaveLength(0);
+    const calls2 = tgCalls.slice(start2);
+    const del2 = calls2.find((c) => c.method === "deleteMessage");
+    expect(del2).toBeDefined();
+    expect(del2!.body.message_id).toBe(5002);
+    const edits2 = calls2.filter((c) => c.method === "editMessageText");
+    expect(edits2).toHaveLength(1);
+    expect(String(edits2[0]!.body.text)).toBe("🔇 已由出站规则静默拦截");
+    expect(String(edits2[0]!.body.text)).not.toContain("✅ 已完成");
+    expect(JSON.stringify(edits2[0]!.body.reply_markup)).toContain('"inline_keyboard":[]');
+
+    // 3a. NO_REPLY + deleteMessage succeeds -> placeholder DELETED cleanly, NEVER edited to ✅ 已完成!
+    failDelete = false;
+    nextReply = "NO_REPLY";
+    const start3a = tgCalls.length;
+    const r3a = await sendTgFrame(3, "触发 NO_REPLY 删除");
+    expect(r3a.outcome).toBe("dispatched");
+    expect(r3a.receipts ?? []).toHaveLength(0);
+    const calls3a = tgCalls.slice(start3a);
+    const del3a = calls3a.find((c) => c.method === "deleteMessage");
+    expect(del3a).toBeDefined();
+    expect(del3a!.body.message_id).toBe(5003);
+    expect(calls3a.filter((c) => c.method === "editMessageText")).toHaveLength(0);
+
+    // 3b. NO_REPLY + deleteMessage FAILS -> falls back to editing placeholder to "🔇 本轮无需回复" with clearButtons: true!
+    failDelete = true;
+    nextReply = "NO_REPLY";
+    const start3b = tgCalls.length;
+    const r3b = await sendTgFrame(4, "触发 NO_REPLY 删除失败回退");
+    expect(r3b.outcome).toBe("dispatched");
+    expect(r3b.receipts ?? []).toHaveLength(0);
+    const calls3b = tgCalls.slice(start3b);
+    const del3b = calls3b.find((c) => c.method === "deleteMessage");
+    expect(del3b).toBeDefined();
+    expect(del3b!.body.message_id).toBe(5004);
+    const edits3b = calls3b.filter((c) => c.method === "editMessageText");
+    expect(edits3b).toHaveLength(1);
+    expect(String(edits3b[0]!.body.text)).toBe("🔇 本轮无需回复");
+    expect(String(edits3b[0]!.body.text)).not.toContain("✅ 已完成");
+    expect(JSON.stringify(edits3b[0]!.body.reply_markup)).toContain('"inline_keyboard":[]');
+  });
 });
