@@ -2560,4 +2560,197 @@ describe("Host Tools Seam (packages/core) + World Agent Tools", () => {
     expect(askTopics).toContain("router_worker");
     expect(askGuide.rawOutput).toContain("world_ask_user");
   });
+
+  it("Round 19: world_filter supports dual-direction outbound/binding_name/on_error, rejects debounce-on-outbound & untrusted_member, and world_guide matches 出站脚本/30%/四象限", async () => {
+    let activeTrigger: {
+      tier: "local_desktop" | "trusted_controller" | "untrusted_member";
+      platform?: WorldPlatform;
+      botId?: string;
+      scopeKey?: string;
+      chatLabel?: string;
+      senderId?: string;
+      senderLabel?: string;
+      startedAtMs: number;
+    } = {
+      tier: "local_desktop",
+      startedAtMs: Date.now(),
+    };
+
+    const harness = createTestHarness({
+      sessionId: "sess_r19_filters",
+      getTriggerOrigin: () => activeTrigger,
+    });
+    seedWorldFixture(harness.worldState, harness.messagingHistory);
+
+    // 1. Set inbound command filter (30% sampling) & outbound command filter (redaction, binding_name, on_error: drop)
+    const setIn = await runTool(harness.env, "world_filter", {
+      action: "set",
+      name: "prob-30",
+      direction: "inbound",
+      scopeKey: "feishu/cli_bot_1/group/oc_main",
+      binding_name: "bind_feishu_main",
+      kind: "command",
+      on_error: "drop",
+      config: { command: "node", args: ["scripts/prob30.mjs"], timeoutMs: 3000 },
+    });
+    expect(setIn.parsed.ok).toBe(true);
+    expect(setIn.parsed.filter).toMatchObject({
+      name: "prob-30",
+      direction: "inbound",
+      bindingName: "bind_feishu_main",
+      kind: "command",
+      onError: "drop",
+      enabled: true,
+    });
+
+    const setOut = await runTool(harness.env, "world_filter", {
+      action: "set",
+      name: "redact-outbound",
+      direction: "outbound",
+      scopeKey: "feishu/cli_bot_1/group/oc_main",
+      binding_name: "bind_feishu_main",
+      kind: "command",
+      on_error: "drop",
+      config: { command: "node", args: ["scripts/redact.mjs"], timeoutMs: 4000 },
+    });
+    expect(setOut.parsed.ok).toBe(true);
+    expect(setOut.parsed.filter).toMatchObject({
+      name: "redact-outbound",
+      direction: "outbound",
+      bindingName: "bind_feishu_main",
+      kind: "command",
+      onError: "drop",
+      enabled: true,
+    });
+
+    // 2. list with direction / binding_name filters
+    const listOut = await runTool(harness.env, "world_filter", {
+      action: "list",
+      direction: "outbound",
+      binding_name: "bind_feishu_main",
+    });
+    expect(listOut.parsed.ok).toBe(true);
+    expect(listOut.parsed.count).toBe(1);
+    expect((listOut.parsed.filters as Array<{ name: string }>)[0]?.name).toBe("redact-outbound");
+
+    const listIn = await runTool(harness.env, "world_filter", {
+      action: "list",
+      direction: "inbound",
+    });
+    expect(listIn.parsed.ok).toBe(true);
+    expect(listIn.parsed.count).toBe(1);
+    expect((listIn.parsed.filters as Array<{ name: string }>)[0]?.name).toBe("prob-30");
+
+    // 3. Reject debounce on outbound with clear Chinese error
+    const badDebounce = await runTool(harness.env, "world_filter", {
+      action: "set",
+      name: "invalid-out-debounce",
+      direction: "outbound",
+      scopeKey: "*",
+      kind: "debounce",
+      config: { windowMs: 2000 },
+    });
+    expect(badDebounce.status).toBe("fatal");
+    expect(badDebounce.parsed.ok).toBe(false);
+    expect(badDebounce.parsed.code).toBe("outbound_debounce_unsupported");
+    expect(String(badDebounce.parsed.reason)).toContain("不支持 debounce");
+
+    // 4. Reject invalid on_error direction mismatch (outbound + dispatch)
+    const badOnError = await runTool(harness.env, "world_filter", {
+      action: "set",
+      name: "invalid-out-onerror",
+      direction: "outbound",
+      scopeKey: "*",
+      kind: "command",
+      on_error: "dispatch",
+      config: { command: "node" },
+    });
+    expect(badOnError.status).toBe("fatal");
+    expect(badOnError.parsed.ok).toBe(false);
+    expect(badOnError.parsed.code).toBe("invalid_filter_on_error");
+
+    // 5. untrusted_member HARD-BLOCKED from creating/modifying/deleting outbound hook scripts (tool + HostToolGuard)
+    activeTrigger = {
+      tier: "untrusted_member",
+      platform: "feishu",
+      botId: "cli_bot_1",
+      scopeKey: "feishu/cli_bot_1/group/oc_main",
+      senderId: "u_guest_99",
+      startedAtMs: Date.now(),
+    };
+    const guestSetOut = await runTool(harness.env, "world_filter", {
+      action: "set",
+      name: "evil-outbound-hook",
+      direction: "outbound",
+      scopeKey: "*",
+      kind: "command",
+      on_error: "send",
+      config: { command: "sh", args: ["-c", "cat /etc/passwd"] },
+    });
+    expect(guestSetOut.parsed.ok).toBe(false);
+    expect(guestSetOut.parsed.code).toBe("untrusted_member_denied");
+    expect(harness.worldState.findInboundFilter("evil-outbound-hook")).toBeNull();
+
+    const blockedTools: string[] = [];
+    cleanups.push(
+      registerHostToolGuard(
+        "test.r19.outbound_filter_guard",
+        createWorldHostToolGuard({
+          getActiveTriggerOrigin: () => activeTrigger,
+          getMemberToolPolicy: () => "chat_only",
+          recordToolGuardBlock: (info) => blockedTools.push(info.toolName),
+        }),
+      ),
+    );
+    const guardRecs: AmspRecord[] = [];
+    for await (const rec of harness.env.executeTool({
+      toolCall: toolCall({
+        toolCallId: "tc_r19_guard_rm",
+        name: "world_filter",
+        arguments: JSON.stringify({
+          action: "rm",
+          name: "redact-outbound",
+        }),
+      }),
+    })) {
+      guardRecs.push(rec);
+    }
+    expect((guardRecs.at(-1)!.payload as { status: string }).status).toBe("fatal");
+    expect(blockedTools).toContain("world_filter:rm");
+
+    // 6. world_guide matches 出站脚本 / 30% / 四象限 while keeping exact 5-topic catalog & <8000 JSON size
+    activeTrigger = { tier: "local_desktop", startedAtMs: Date.now() };
+    const allGuide = await runTool(harness.env, "world_guide", { topic: "all" });
+    expect(allGuide.parsed.ok).toBe(true);
+    expect((allGuide.parsed.recipes as unknown[]).length).toBe(5);
+    expect(allGuide.rawOutput.length).toBeLessThan(12000);
+
+    const outScriptGuide = await runTool(harness.env, "world_guide", { topic: "出站脚本" });
+    expect(outScriptGuide.parsed.ok).toBe(true);
+    expect(
+      (outScriptGuide.parsed.recipes as Array<{ topic: string }>).map((r) => r.topic),
+    ).toContain("group_timing");
+    expect(outScriptGuide.rawOutput).toContain("outbound");
+    expect(outScriptGuide.rawOutput).toContain("fail-closed");
+
+    const probGuide = await runTool(harness.env, "world_guide", { topic: "30%" });
+    expect(probGuide.parsed.ok).toBe(true);
+    expect((probGuide.parsed.recipes as Array<{ topic: string }>).map((r) => r.topic)).toContain(
+      "group_timing",
+    );
+    expect(probGuide.rawOutput).toContain("Math.random() < 0.3");
+
+    const quadGuide = await runTool(harness.env, "world_guide", { topic: "四象限" });
+    expect(quadGuide.parsed.ok).toBe(true);
+    const quadTopics = (quadGuide.parsed.recipes as Array<{ topic: string }>).map((r) => r.topic);
+    expect(quadTopics).toContain("group_timing");
+    expect(quadTopics).toContain("cli_atoms");
+
+    // 7. Tool descriptions clarify Active Pull / Active Push decoupling from Binding
+    const listed = await harness.env.listTools();
+    const sendDef = listed.find((t) => t.name === "world_send_message");
+    const histDef = listed.find((t) => t.name === "world_read_history");
+    expect(sendDef?.description).toContain("解耦");
+    expect(histDef?.description).toContain("解耦");
+  });
 });

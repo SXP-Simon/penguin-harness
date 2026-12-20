@@ -91,6 +91,8 @@ interface MockBinding {
   retainHistory: boolean;
   allowProactiveTool?: boolean;
   syncDesktopOutput?: boolean;
+  inboundFilter?: string;
+  outboundFilter?: string;
   isPassThrough?: boolean;
   enabled: boolean;
   createdAt: string;
@@ -260,8 +262,11 @@ describe("penguin world — live Penguin Server sync mode", () => {
   let filters: Array<{
     name: string;
     scopeKey: string;
+    direction?: "inbound" | "outbound";
+    bindingName?: string;
     kind: "debounce" | "command";
     config: Record<string, unknown>;
+    onError?: "drop" | "dispatch" | "send";
     enabled: boolean;
     createdAt: string;
     updatedAt: string;
@@ -610,6 +615,8 @@ describe("penguin world — live Penguin Server sync mode", () => {
           split: Boolean(body.split ?? false),
           markdown: body.markdown === undefined ? true : Boolean(body.markdown),
           retainHistory: Boolean(body.retainHistory ?? false),
+          ...(typeof body.inboundFilter === "string" ? { inboundFilter: body.inboundFilter } : {}),
+          ...(typeof body.outboundFilter === "string" ? { outboundFilter: body.outboundFilter } : {}),
           enabled: true,
           createdAt: "2026-01-01T00:00:00.000Z",
           updatedAt: "2026-01-01T00:00:00.000Z",
@@ -1174,25 +1181,44 @@ describe("penguin world — live Penguin Server sync mode", () => {
         return;
       }
 
-      // ---- Round 16 endpoints: filters & runtime workers ----
+      // ---- Round 16 / Round 19 endpoints: dual-direction filters & runtime workers ----
       if (pathname === "/api/world/filters") {
         if (method === "GET") {
-          sendJson(200, { filters, count: filters.length });
+          const dirFilter = urlObj.searchParams.get("direction");
+          const bindFilter = urlObj.searchParams.get("bindingName");
+          const scopeFilter = urlObj.searchParams.get("scopeKey");
+          const matched = filters.filter(
+            (f) =>
+              (!dirFilter || (f.direction ?? "inbound") === dirFilter) &&
+              (!bindFilter || f.bindingName === bindFilter) &&
+              (!scopeFilter || f.scopeKey === scopeFilter),
+          );
+          sendJson(200, { filters: matched, count: matched.length });
           return;
         }
         if (method === "POST") {
           const body = (parsedBody ?? {}) as {
             name: string;
             scopeKey?: string;
+            direction?: "inbound" | "outbound";
+            bindingName?: string;
             kind?: "debounce" | "command";
             config?: Record<string, unknown>;
+            onError?: "drop" | "dispatch" | "send";
             enabled?: boolean;
           };
           const rec = {
             name: body.name,
             scopeKey: body.scopeKey ?? "*",
+            direction: (body.direction === "outbound" ? "outbound" : "inbound") as
+              | "inbound"
+              | "outbound",
+            ...(typeof body.bindingName === "string" && body.bindingName.trim()
+              ? { bindingName: body.bindingName.trim() }
+              : {}),
             kind: (body.kind === "command" ? "command" : "debounce") as "debounce" | "command",
             config: body.config ?? {},
+            ...(body.onError ? { onError: body.onError } : {}),
             enabled: body.enabled !== false,
             createdAt: "2026-12-19T12:00:00Z",
             updatedAt: "2026-12-19T12:00:00Z",
@@ -2922,5 +2948,218 @@ describe("penguin world — live Penguin Server sync mode", () => {
     expect(sessionsParsed.activeWorkerCount).toBe(1);
     expect(sessionsParsed.maxConcurrentWorkers).toBe(3);
     expect(sessionsParsed.queuedDispatchCount).toBe(2);
+  });
+
+  it("supports Round 19 CLI dual-direction filters, binding --inbound-script/--outbound-script auto-upsert, and 4-quadrant --help", async () => {
+    // 1. --help clearly distinguishes Active Pull/Push vs Passive Binding & Dual-Direction Filters
+    const helpRes = await runBuffered(["--server", baseUrl, "--help"]);
+    expect(helpRes.code).toBe(0);
+    expect(helpRes.out).toContain("主动通道");
+    expect(helpRes.out).toContain("被动绑定与双端过滤脚本");
+    expect(helpRes.out).toContain("--direction inbound|outbound");
+    expect(helpRes.out).toContain("--inbound-script <cmd>");
+    expect(helpRes.out).toContain("--outbound-script <cmd>");
+    expect(helpRes.out).toContain("--on-error drop|dispatch|send");
+
+    // 2. filter set with --direction outbound --binding --kind command --on-error drop
+    const setOutRes = await runBuffered([
+      "--server",
+      baseUrl,
+      "filter",
+      "set",
+      "redact-out",
+      "--scope",
+      "qq/bot-qq/group/10001",
+      "--direction",
+      "outbound",
+      "--binding",
+      "qq-dev-group",
+      "--kind",
+      "command",
+      "--on-error",
+      "drop",
+      "--command",
+      "node",
+      "--args",
+      '["scripts/redact.mjs"]',
+      "--timeout-ms",
+      "4000",
+    ]);
+    expect(setOutRes.code).toBe(0);
+    expect(setOutRes.out).toContain("redact-out");
+    expect(setOutRes.out).toContain("outbound");
+    expect(setOutRes.out).toContain("binding=qq-dev-group");
+    expect(setOutRes.out).toContain("onError=drop");
+    expect(requests.at(-1)?.method).toBe("POST");
+    expect(requests.at(-1)?.url).toBe("/api/world/filters");
+    expect(requests.at(-1)?.body).toMatchObject({
+      name: "redact-out",
+      scopeKey: "qq/bot-qq/group/10001",
+      direction: "outbound",
+      bindingName: "qq-dev-group",
+      kind: "command",
+      onError: "drop",
+      config: { command: "node", args: ["scripts/redact.mjs"], timeoutMs: 4000 },
+      enabled: true,
+    });
+
+    // 3. Reject debounce on outbound locally with exit code 1 & clear Chinese error
+    const badDebounceRes = await runBuffered([
+      "--server",
+      baseUrl,
+      "filter",
+      "set",
+      "bad-out-debounce",
+      "--scope",
+      "*",
+      "--direction",
+      "outbound",
+      "--kind",
+      "debounce",
+    ]);
+    expect(badDebounceRes.code).toBe(1);
+    expect(badDebounceRes.err).toContain("不支持 debounce");
+
+    // 4. Add an inbound filter too, then verify filter ls --direction outbound --binding ...
+    const setInRes = await runBuffered([
+      "--server",
+      baseUrl,
+      "filter",
+      "set",
+      "prob30-in",
+      "--scope",
+      "qq/bot-qq/group/10001",
+      "--direction",
+      "inbound",
+      "--binding",
+      "qq-dev-group",
+      "--kind",
+      "command",
+      "--on-error",
+      "drop",
+      "--command",
+      "node",
+      "--args",
+      '["scripts/prob30.mjs"]',
+    ]);
+    expect(setInRes.code).toBe(0);
+
+    const lsOutRes = await runBuffered([
+      "--server",
+      baseUrl,
+      "filter",
+      "ls",
+      "--direction",
+      "outbound",
+      "--binding",
+      "qq-dev-group",
+      "--json",
+    ]);
+    expect(lsOutRes.code).toBe(0);
+    expect(requests.at(-1)?.url).toBe("/api/world/filters?direction=outbound&bindingName=qq-dev-group");
+    const lsOutJson = JSON.parse(lsOutRes.out) as {
+      count: number;
+      filters: Array<{ name: string; direction: string; bindingName: string }>;
+    };
+    expect(lsOutJson.count).toBe(1);
+    expect(lsOutJson.filters[0]).toMatchObject({
+      name: "redact-out",
+      direction: "outbound",
+      bindingName: "qq-dev-group",
+    });
+
+    // 5. binding set with --inbound-script & --outbound-script auto-upserts <name>:inbound & <name>:outbound (onError: drop) and links onto binding!
+    const reqCountBefore = requests.length;
+    const bindScriptRes = await runBuffered([
+      "--server",
+      baseUrl,
+      "binding",
+      "set",
+      "--name",
+      "bind-scripted",
+      "--scope",
+      "qq/bot-qq/group/20002",
+      "--session",
+      "sess_scripted",
+      "--on",
+      "all",
+      "--inbound-script",
+      "node scripts/prob30.mjs --rate 0.3",
+      "--outbound-script",
+      "node scripts/redact.mjs",
+    ]);
+    expect(bindScriptRes.code).toBe(0);
+    expect(bindScriptRes.err).toBe("");
+    expect(bindScriptRes.out).toContain("bind-scripted:inbound");
+    expect(bindScriptRes.out).toContain("bind-scripted:outbound");
+
+    const newReqs = requests.slice(reqCountBefore);
+    const inFilterReq = newReqs.find(
+      (r) =>
+        r.method === "POST" &&
+        r.url === "/api/world/filters" &&
+        (r.body as { name?: string })?.name === "bind-scripted:inbound",
+    );
+    const outFilterReq = newReqs.find(
+      (r) =>
+        r.method === "POST" &&
+        r.url === "/api/world/filters" &&
+        (r.body as { name?: string })?.name === "bind-scripted:outbound",
+    );
+    const bindingPostReq = newReqs.find(
+      (r) => r.method === "POST" && r.url === "/api/world/bindings",
+    );
+
+    expect(inFilterReq?.body).toEqual({
+      name: "bind-scripted:inbound",
+      scopeKey: "qq/bot-qq/group/20002",
+      direction: "inbound",
+      bindingName: "bind-scripted",
+      kind: "command",
+      config: { command: "node", args: ["scripts/prob30.mjs", "--rate", "0.3"] },
+      onError: "drop",
+      enabled: true,
+    });
+    expect(outFilterReq?.body).toEqual({
+      name: "bind-scripted:outbound",
+      scopeKey: "qq/bot-qq/group/20002",
+      direction: "outbound",
+      bindingName: "bind-scripted",
+      kind: "command",
+      config: { command: "node", args: ["scripts/redact.mjs"] },
+      onError: "drop",
+      enabled: true,
+    });
+    expect(bindingPostReq?.body).toMatchObject({
+      name: "bind-scripted",
+      scopeKey: "qq/bot-qq/group/20002",
+      sessionId: "sess_scripted",
+      inboundFilter: "bind-scripted:inbound",
+      outboundFilter: "bind-scripted:outbound",
+    });
+
+    // 6. binding set with explicit --inbound-filter & --outbound-filter
+    const bindExplicitRes = await runBuffered([
+      "--server",
+      baseUrl,
+      "binding",
+      "set",
+      "--name",
+      "bind-explicit-filters",
+      "--scope",
+      "qq/bot-qq/group/30003",
+      "--session",
+      "sess_explicit",
+      "--inbound-filter",
+      "prob30-in",
+      "--outbound-filter",
+      "redact-out",
+    ]);
+    expect(bindExplicitRes.code).toBe(0);
+    expect(requests.at(-1)?.body).toMatchObject({
+      name: "bind-explicit-filters",
+      inboundFilter: "prob30-in",
+      outboundFilter: "redact-out",
+    });
   });
 });
