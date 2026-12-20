@@ -77,6 +77,9 @@ interface WorldRuntimeStatus {
   inboundCount: number;
   outboundCount: number;
   lastEventAt: string | null;
+  queuedDispatchCount?: number;
+  activeWorkerCount?: number;
+  maxConcurrentWorkers?: number;
 }
 
 type WorldMemberToolPolicy = "chat_only" | "workspace_readonly" | "inherit";
@@ -303,6 +306,7 @@ interface WorldAuthChallenge {
   steps: string[];
   cliCommand: string;
   webUrl?: string;
+  oneTimeUrl?: string;
   qrSupported?: boolean;
   qrEndpoint?: string;
   fields?: Array<{
@@ -744,6 +748,8 @@ interface HttpCallOk<T> {
 
 interface HttpCallErr {
   ok: false;
+  status?: number;
+  data?: unknown;
   message: string;
 }
 
@@ -830,23 +836,31 @@ async function requestWorldApi<T>(
     if (response.status === 401 || response.status === 403) {
       return {
         ok: false,
+        status: response.status,
+        data: parsed,
         message: `鉴权失败（HTTP ${response.status}）：${detail}（请检查 --token、--cookie 或 PENGUIN_AUTH_TOKEN）`,
       };
     }
     if (response.status === 404) {
       return {
         ok: false,
+        status: response.status,
+        data: parsed,
         message: `资源不存在（HTTP 404）：${detail}`,
       };
     }
     if (response.status === 422) {
       return {
         ok: false,
+        status: response.status,
+        data: parsed,
         message: `规则不兼容或校验未通过（HTTP 422）：${detail}`,
       };
     }
     return {
       ok: false,
+      status: response.status,
+      data: parsed,
       message: `服务端返回错误（HTTP ${response.status}）：${detail}`,
     };
   }
@@ -1088,7 +1102,7 @@ function formatServerHelp(): string {
     "  filter rm <name> [--json]                        删除指定入站前置过滤器",
     "  guide [topic] [--json]                           查阅内置协作配方（onboarding/multi_group/group_timing/router_worker/cli_atoms）",
     "  handover <scopeKey> [--session <id>] [--title <t>] [--prompt <task>] [--repo <path>] [--branch <name>]  精确 Scope 直通接管 / 派发隔离 Worker 或 --release 摘绑回落 Router",
-    "           [--notify <scopeKey>] [--cleanup-worktree] [--release] [--json]",
+    "           [--notify <scopeKey>] [--force-new] [--cleanup-worktree] [--release] [--json]",
     "  workers ls [--scope <scopeKey>] [--status running|completed|failed|awaiting_human] [--json]  列出已派发 Worker 运行状态",
     "  workers status <sessionId> [--json]              查看单个 Worker 详情（worktree / 分支 / 摘要 / PR 链接）",
     "  binding ls [--json]                              列出空间挂载规则（含 [直通 Pass-Through] 标注，兼容别名：hook ls）",
@@ -1144,6 +1158,21 @@ function formatRuntimeStatus(status: WorldRuntimeStatus): string {
   lines.push(
     `统计：挂载规则 ${status.bindingCount} 条 | 机器人账号 ${status.accountCount} 个 | 入站 ${status.inboundCount} | 出站 ${status.outboundCount}`,
   );
+  const concurrencyParts: string[] = [];
+  if (
+    typeof status.activeWorkerCount === "number" ||
+    typeof status.maxConcurrentWorkers === "number"
+  ) {
+    const active = typeof status.activeWorkerCount === "number" ? status.activeWorkerCount : 0;
+    const max = typeof status.maxConcurrentWorkers === "number" ? status.maxConcurrentWorkers : 3;
+    concurrencyParts.push(`活跃 Worker：${active} / ${max}`);
+  }
+  if (typeof status.queuedDispatchCount === "number") {
+    concurrencyParts.push(`排队任务：${status.queuedDispatchCount}`);
+  }
+  if (concurrencyParts.length > 0) {
+    lines.push(`并发调度：${concurrencyParts.join(" | ")}`);
+  }
   lines.push(`最近事件：${status.lastEventAt ?? "无"}`);
 
   const receivers = status.activeReceivers ?? [];
@@ -3024,7 +3053,9 @@ async function runAuthSubcommand(
       io.stderr.write("auth start 缺少有效平台参数：请指定 qq、feishu、telegram、discord、wechat 或 github。\n");
       return 1;
     }
-    const res = await requestWorldApi<WorldAuthChallenge | { challenge: WorldAuthChallenge }>(
+    const res = await requestWorldApi<
+      WorldAuthChallenge | { challenge: WorldAuthChallenge; oneTimeUrl?: string }
+    >(
       config,
       "POST",
       "/api/world/auth/start",
@@ -3034,7 +3065,15 @@ async function runAuthSubcommand(
       io.stderr.write(`${res.message}\n`);
       return 1;
     }
-    const challenge = "challenge" in res.data && res.data.challenge ? res.data.challenge : (res.data as WorldAuthChallenge);
+    const challenge =
+      "challenge" in res.data && res.data.challenge
+        ? res.data.challenge
+        : (res.data as WorldAuthChallenge);
+    const oneTimeUrl =
+      challenge.oneTimeUrl ??
+      ("oneTimeUrl" in res.data && typeof res.data.oneTimeUrl === "string"
+        ? res.data.oneTimeUrl
+        : undefined);
     if (parsed.booleans.json) {
       io.stdout.write(`${JSON.stringify(res.data, null, 2)}\n`);
     } else {
@@ -3047,6 +3086,9 @@ async function runAuthSubcommand(
         challenge.steps.forEach((step, idx) => {
           lines.push(`  ${idx + 1}. ${step}`);
         });
+      }
+      if (oneTimeUrl) {
+        lines.push(`一次性安全录入链接：${oneTimeUrl}（5 分钟有效，密钥直写保险库不进聊天记录）`);
       }
       if (challenge.cliCommand) {
         lines.push(`终端命令：${challenge.cliCommand}`);
@@ -3965,6 +4007,91 @@ async function runGuideSubcommand(
   return 0;
 }
 
+interface HandoverLimitInfo {
+  code?: string;
+  reason?: string;
+  summary?: string;
+  activeWorkerCount?: number;
+  maxConcurrentWorkers?: number;
+  activeWorkers?: WorldWorkerRunRecord[];
+}
+
+function extractHandoverLimitInfo(data: unknown): HandoverLimitInfo | null {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  const obj = data as Record<string, unknown>;
+  const errObj =
+    obj.error && typeof obj.error === "object" && !Array.isArray(obj.error)
+      ? (obj.error as Record<string, unknown>)
+      : undefined;
+  const code =
+    typeof obj.code === "string"
+      ? obj.code
+      : typeof errObj?.code === "string"
+        ? errObj.code
+        : undefined;
+  const reason =
+    typeof obj.reason === "string"
+      ? obj.reason
+      : typeof errObj?.message === "string"
+        ? errObj.message
+        : typeof obj.message === "string"
+          ? obj.message
+          : undefined;
+  const summary = typeof obj.summary === "string" ? obj.summary : undefined;
+  const activeWorkerCount =
+    typeof obj.activeWorkerCount === "number" ? obj.activeWorkerCount : undefined;
+  const maxConcurrentWorkers =
+    typeof obj.maxConcurrentWorkers === "number" ? obj.maxConcurrentWorkers : undefined;
+  const activeWorkers = Array.isArray(obj.activeWorkers)
+    ? (obj.activeWorkers as WorldWorkerRunRecord[])
+    : undefined;
+  if (
+    code !== "worker_concurrency_limit" &&
+    activeWorkerCount === undefined &&
+    maxConcurrentWorkers === undefined &&
+    activeWorkers === undefined
+  ) {
+    return null;
+  }
+  return {
+    ...(code ? { code } : {}),
+    ...(reason ? { reason } : {}),
+    ...(summary ? { summary } : {}),
+    ...(activeWorkerCount !== undefined ? { activeWorkerCount } : {}),
+    ...(maxConcurrentWorkers !== undefined ? { maxConcurrentWorkers } : {}),
+    ...(activeWorkers ? { activeWorkers } : {}),
+  };
+}
+
+function formatWorkerConcurrencyLimit(info: HandoverLimitInfo): string {
+  const active =
+    info.activeWorkerCount ??
+    (Array.isArray(info.activeWorkers) ? info.activeWorkers.length : undefined);
+  const max = info.maxConcurrentWorkers;
+  const capText =
+    active !== undefined && max !== undefined
+      ? `（活跃 Worker：${active} / ${max}）`
+      : max !== undefined
+        ? `（上限：${max}）`
+        : "";
+  const lines = [`⚠️ 已达到全局并发 Worker 上限（worker_concurrency_limit）${capText}`];
+  const detail = info.summary || info.reason;
+  if (detail) {
+    lines.push(`  原因：${detail}`);
+  }
+  const list = info.activeWorkers ?? [];
+  if (list.length > 0) {
+    lines.push(`  当前活跃 Worker（${list.length}）：`);
+    for (const w of list) {
+      const branchPart = w.branch ? ` | 分支: ${w.branch}` : "";
+      const wtPart = w.worktreePath ? ` | worktree: ${w.worktreePath}` : "";
+      lines.push(`    - [${w.status}] ${w.sessionId} -> ${w.scopeKey}${branchPart}${wtPart}`);
+    }
+  }
+  lines.push("  建议：等待现有 Worker 完成，或执行 `handover <scopeKey> --release` 释放名额后再派工。");
+  return `${lines.join("\n")}\n`;
+}
+
 async function runHandoverSubcommand(
   rest: readonly string[],
   config: WorldServerRequestConfig,
@@ -3972,7 +4099,7 @@ async function runHandoverSubcommand(
 ): Promise<number> {
   const parsed = parseSubcommandArgs(rest, {
     stringFlags: ["scope", "session", "title", "prompt", "repo", "branch", "notify", "on", "back"],
-    booleanFlags: ["release", "retain-history", "cleanup-worktree", "json"],
+    booleanFlags: ["release", "retain-history", "cleanup-worktree", "force-new", "json"],
     negatableBooleans: ["retain-history", "cleanup-worktree"],
   });
   if (parsed.booleans.help) {
@@ -3982,7 +4109,7 @@ async function runHandoverSubcommand(
         "  penguin world --server <url> handover <scopeKey> [--session <id>] [--title <t>]",
         "                                        [--prompt <task>] [--repo <path>] [--branch <name>]",
         "                                        [--notify <scopeKey>] [--on off|mention|all] [--back off|reply|send]",
-        "                                        [--retain-history] [--cleanup-worktree] [--release] [--json]",
+        "                                        [--retain-history] [--force-new] [--cleanup-worktree] [--release] [--json]",
         "",
       ].join("\n"),
     );
@@ -4022,6 +4149,7 @@ async function runHandoverSubcommand(
     ...(parsed.booleans["cleanup-worktree"] !== undefined
       ? { cleanupWorktree: parsed.booleans["cleanup-worktree"] }
       : {}),
+    ...(parsed.booleans["force-new"] ? { forceNew: true } : {}),
     ...(rawOn ? { on: rawOn } : {}),
     ...(rawBack ? { back: rawBack } : {}),
     ...(parsed.booleans["retain-history"] !== undefined
@@ -4034,6 +4162,10 @@ async function runHandoverSubcommand(
     action?: "handover" | "release";
     scopeKey?: string;
     isPassThrough?: boolean;
+    reusedExisting?: boolean;
+    activeWorkerCount?: number;
+    maxConcurrentWorkers?: number;
+    activeWorkers?: WorldWorkerRunRecord[];
     binding?: WorldBindingRecord | null;
     workerRun?: WorldWorkerRunRecord | null;
     removedBindingName?: string;
@@ -4043,6 +4175,29 @@ async function runHandoverSubcommand(
     reason?: string;
   }>(config, "POST", "/api/world/runtime/handover", payload);
   if (!res.ok) {
+    const limitInfo = extractHandoverLimitInfo(res.data);
+    if (res.status === 429 || limitInfo?.code === "worker_concurrency_limit") {
+      if (parsed.booleans.json) {
+        io.stdout.write(
+          `${JSON.stringify(
+            res.data ?? {
+              ok: false,
+              code: "worker_concurrency_limit",
+              reason: res.message,
+            },
+            null,
+            2,
+          )}\n`,
+        );
+      } else {
+        io.stderr.write(
+          formatWorkerConcurrencyLimit(
+            limitInfo ?? { code: "worker_concurrency_limit", reason: res.message },
+          ),
+        );
+      }
+      return 1;
+    }
     io.stderr.write(`${res.message}\n`);
     return 1;
   }
@@ -4057,19 +4212,57 @@ async function runHandoverSubcommand(
         ...(res.data.summary ? [`  说明：${res.data.summary}`] : []),
       ];
       io.stdout.write(`${lines.join("\n")}\n`);
+    } else if (res.data.reusedExisting || res.data.code === "worker_already_running") {
+      const b = res.data.binding;
+      const w = res.data.workerRun;
+      const capLine =
+        typeof res.data.activeWorkerCount === "number" &&
+        typeof res.data.maxConcurrentWorkers === "number"
+          ? `  活跃 Worker：${res.data.activeWorkerCount} / ${res.data.maxConcurrentWorkers}`
+          : undefined;
+      const lines = [
+        `♻️ 目标空间已有运行中的 Worker，已复用现有任务（worker_already_running）：${res.data.scopeKey ?? scopeKey}`,
+        ...(w
+          ? [`  现有 Worker 会话：${w.sessionId} [${w.status}]`]
+          : b
+            ? [`  现有挂载规则：${b.name} -> Worker 会话 ${b.sessionId}`]
+            : []),
+        ...(w?.branch ? [`  工作分支：${w.branch}${w.worktreePath ? ` (${w.worktreePath})` : ""}`] : []),
+        ...(capLine ? [capLine] : []),
+        ...(res.data.summary ? [`  说明：${res.data.summary}`] : []),
+        "  提示：如需强制新开 Worker，请附加 `--force-new`。",
+      ];
+      io.stdout.write(`${lines.join("\n")}\n`);
     } else {
       const b = res.data.binding;
       const w = res.data.workerRun;
+      const capLine =
+        typeof res.data.activeWorkerCount === "number" &&
+        typeof res.data.maxConcurrentWorkers === "number"
+          ? `  活跃 Worker：${res.data.activeWorkerCount} / ${res.data.maxConcurrentWorkers}`
+          : undefined;
       const lines = [
         `✅ 已建立精确直通接管（Pass-Through）：${res.data.scopeKey ?? scopeKey}`,
         ...(b ? [`  挂载规则：${b.name} -> Worker 会话 ${b.sessionId}`] : []),
         ...(w?.branch ? [`  工作分支：${w.branch}${w.worktreePath ? ` (${w.worktreePath})` : ""}`] : []),
         ...(w?.notifyScopeKey ? [`  完成通知：${w.notifyScopeKey}`] : []),
         ...(w?.status ? [`  Worker 状态：${w.status}`] : []),
+        ...(capLine ? [capLine] : []),
         ...(res.data.summary ? [`  说明：${res.data.summary}`] : []),
       ];
       io.stdout.write(`${lines.join("\n")}\n`);
     }
+  } else if (res.data.code === "worker_concurrency_limit") {
+    io.stderr.write(
+      formatWorkerConcurrencyLimit({
+        code: res.data.code,
+        reason: res.data.reason,
+        summary: res.data.summary,
+        activeWorkerCount: res.data.activeWorkerCount,
+        maxConcurrentWorkers: res.data.maxConcurrentWorkers,
+        activeWorkers: res.data.activeWorkers,
+      }),
+    );
   } else {
     io.stderr.write(
       `handover 操作未成功（${res.data.code ?? "failed"}）：${res.data.reason ?? "未知错误"}\n`,
@@ -4121,19 +4314,52 @@ async function runWorkersSubcommand(
     if (status) query.set("status", status);
     const qs = query.toString() ? `?${query.toString()}` : "";
     const res = await requestWorldApi<
-      { workers?: WorldWorkerRunRecord[]; count?: number } | WorldWorkerRunRecord[]
+      | {
+          workers?: WorldWorkerRunRecord[];
+          count?: number;
+          activeWorkerCount?: number;
+          maxConcurrentWorkers?: number;
+        }
+      | WorldWorkerRunRecord[]
     >(config, "GET", `/api/world/runtime/workers${qs}`);
     if (!res.ok) {
       io.stderr.write(`${res.message}\n`);
       return 1;
     }
     const workers = Array.isArray(res.data) ? res.data : (res.data.workers ?? []);
+    const activeWorkerCount =
+      !Array.isArray(res.data) && typeof res.data.activeWorkerCount === "number"
+        ? res.data.activeWorkerCount
+        : workers.filter((w) => w.status === "running").length;
+    const maxConcurrentWorkers =
+      !Array.isArray(res.data) && typeof res.data.maxConcurrentWorkers === "number"
+        ? res.data.maxConcurrentWorkers
+        : undefined;
     if (parsed.booleans.json) {
-      io.stdout.write(`${JSON.stringify({ workers, count: workers.length }, null, 2)}\n`);
+      io.stdout.write(
+        `${JSON.stringify(
+          {
+            workers,
+            count: workers.length,
+            ...(activeWorkerCount !== undefined ? { activeWorkerCount } : {}),
+            ...(maxConcurrentWorkers !== undefined ? { maxConcurrentWorkers } : {}),
+          },
+          null,
+          2,
+        )}\n`,
+      );
     } else if (workers.length === 0) {
-      io.stdout.write("暂无已派发的 Worker 任务记录。\n");
+      const capSuffix =
+        maxConcurrentWorkers !== undefined
+          ? `（活跃 Worker：${activeWorkerCount} / ${maxConcurrentWorkers}）`
+          : "";
+      io.stdout.write(`暂无已派发的 Worker 任务记录${capSuffix}。\n`);
     } else {
-      const lines = [`Worker 任务列表（${workers.length}）：`];
+      const capPart =
+        maxConcurrentWorkers !== undefined
+          ? ` | 活跃 Worker：${activeWorkerCount} / ${maxConcurrentWorkers}`
+          : ` | 活跃 Worker：${activeWorkerCount}`;
+      const lines = [`Worker 任务列表（${workers.length}${capPart}）：`];
       for (const w of workers) {
         const branchPart = w.branch ? ` | 分支: ${w.branch}` : "";
         const wtPart = w.worktreePath ? ` | worktree: ${w.worktreePath}` : "";

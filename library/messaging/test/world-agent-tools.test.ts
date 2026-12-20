@@ -89,6 +89,8 @@ function createTestHarness(opts: {
     senderId?: string;
     startedAtMs: number;
   };
+  handoverScopeOverride?: WorldAgentToolsController["handoverScope"];
+  startAuthFlowOverride?: WorldAgentToolsController["startAuthFlow"];
 } = {}) {
   const stores = makeStores();
   const worldState = wire(WorldStateRepo, { db: stores.db });
@@ -470,6 +472,9 @@ function createTestHarness(opts: {
     },
     handoverScope(args) {
       handoverCalls.push(args as unknown as Record<string, unknown>);
+      if (opts.handoverScopeOverride) {
+        return opts.handoverScopeOverride(args);
+      }
       if (args.action === "release" || args.release) {
         const existing = worldState.listBindings().find((b) => b.scopeKey === args.scopeKey);
         if (existing) worldState.deleteBinding(existing.name);
@@ -528,6 +533,9 @@ function createTestHarness(opts: {
 
     startAuthFlow(platform) {
       onboardCalls.push({ action: "start", platform });
+      if (opts.startAuthFlowOverride) {
+        return opts.startAuthFlowOverride(platform);
+      }
       return {
         platform,
         platformLabel: platform,
@@ -2074,5 +2082,162 @@ describe("Host Tools Seam (packages/core) + World Agent Tools", () => {
     });
     expect(guestOnetime.parsed.ok).toBe(false);
     expect(guestOnetime.parsed.code).toBe("untrusted_member_denied");
+  });
+
+  it("Round 17: world_onboard(start) emits worldOnboardCard + auto-populates oneTimeUrl; world_guide matches 多人并发/concurrency/queue; world_handover_scope handles forceNew, worker_already_running, and worker_concurrency_limit", async () => {
+    const runningWorkers = [
+      {
+        sessionId: "sess_w_1",
+        scopeKey: "github/12345/repo/octocat/penguin/pr/11",
+        branch: "fix/pr-11",
+        status: "running" as const,
+        startedAt: "2026-12-20T01:00:00Z",
+        updatedAt: "2026-12-20T01:01:00Z",
+      },
+      {
+        sessionId: "sess_w_2",
+        scopeKey: "github/12345/repo/octocat/penguin/pr/12",
+        branch: "fix/pr-12",
+        status: "running" as const,
+        startedAt: "2026-12-20T01:02:00Z",
+        updatedAt: "2026-12-20T01:03:00Z",
+      },
+      {
+        sessionId: "sess_w_3",
+        scopeKey: "github/12345/repo/octocat/penguin/pr/13",
+        branch: "fix/pr-13",
+        status: "running" as const,
+        startedAt: "2026-12-20T01:04:00Z",
+        updatedAt: "2026-12-20T01:05:00Z",
+      },
+    ];
+
+    const harness = createTestHarness({
+      sessionId: "sess_router_r17",
+      handoverScopeOverride(args) {
+        if (args.scopeKey.endsWith("/pr/11") && !args.forceNew) {
+          return {
+            ok: true,
+            action: "handover",
+            scopeKey: args.scopeKey,
+            isPassThrough: true,
+            reusedExisting: true,
+            code: "worker_already_running",
+            workerRun: runningWorkers[0],
+            activeWorkerCount: 3,
+            maxConcurrentWorkers: 3,
+            activeWorkers: runningWorkers,
+            summary: "目标空间已有运行中的 Worker sess_w_1，已直接复用避免重复派工。",
+          };
+        }
+        if (args.scopeKey.endsWith("/pr/14")) {
+          return {
+            ok: false,
+            action: "handover",
+            scopeKey: args.scopeKey,
+            code: "worker_concurrency_limit",
+            reason: "已达到最大并发 Worker 上限（3 / 3），请稍候再派工。",
+            activeWorkerCount: 3,
+            maxConcurrentWorkers: 3,
+            activeWorkers: runningWorkers,
+          };
+        }
+        return {
+          ok: true,
+          action: "handover",
+          scopeKey: args.scopeKey,
+          isPassThrough: true,
+          reusedExisting: false,
+          activeWorkerCount: 2,
+          maxConcurrentWorkers: 3,
+          summary: `已强制新开 Worker（forceNew=${String(args.forceNew)}）`,
+        };
+      },
+    });
+    seedWorldFixture(harness.worldState, harness.messagingHistory);
+
+    // 0. Day 0 Auto-Discovery descriptions on world_guide & world_onboard
+    const toolDefs = await harness.env.listTools();
+    const guideDef = toolDefs.find((t) => t.name === "world_guide");
+    const onboardDef = toolDefs.find((t) => t.name === "world_onboard");
+    expect(guideDef?.description).toContain("手机上聊天");
+    expect(guideDef?.description).toContain("Router-Worker");
+    expect(onboardDef?.description).toContain("QQ/微信/Telegram/Discord/飞书/GitHub");
+    expect(onboardDef?.description).toContain("worldOnboardCard");
+
+    // 1. world_onboard(action='start') auto-populates challenge.oneTimeUrl via createOneTimeAuthSubmit & returns worldOnboardCard: true
+    const startRes = await runTool(harness.env, "world_onboard", {
+      action: "start",
+      platform: "telegram",
+    });
+    expect(startRes.status).toBe("completed");
+    expect(startRes.parsed.ok).toBe(true);
+    expect(startRes.parsed.worldOnboardCard).toBe(true);
+    expect(startRes.parsed.oneTimeUrl).toBe(
+      "http://127.0.0.1:7369/world/auth/onetime/otc_telegram_123",
+    );
+    expect((startRes.parsed.challenge as { oneTimeUrl?: string }).oneTimeUrl).toBe(
+      "http://127.0.0.1:7369/world/auth/onetime/otc_telegram_123",
+    );
+    expect(startRes.parsed.cliCommand).toContain("auth set telegram");
+    expect(startRes.parsed.qrSupported).toBe(false);
+    expect(String(startRes.parsed.securityNotice)).toContain("严禁");
+    expect(startRes.rawOutput).not.toContain("AAH_TOP_SECRET_BOT_TOKEN_DO_NOT_LEAK");
+
+    // 2. world_handover_scope handles worker_already_running (reusedExisting) & forceNew override
+    const reusedRes = await runTool(harness.env, "world_handover_scope", {
+      action: "handover",
+      scopeKey: "github/12345/repo/octocat/penguin/pr/11",
+      prompt: "Address review feedback",
+    });
+    expect(reusedRes.parsed.ok).toBe(true);
+    expect(reusedRes.parsed.reusedExisting).toBe(true);
+    expect(reusedRes.parsed.code).toBe("worker_already_running");
+    expect(reusedRes.parsed.activeWorkerCount).toBe(3);
+    expect(reusedRes.parsed.maxConcurrentWorkers).toBe(3);
+    expect(reusedRes.parsed.activeWorkers).toHaveLength(3);
+    expect(String(reusedRes.parsed.summary)).toContain("sess_w_1");
+
+    const forcedRes = await runTool(harness.env, "world_handover_scope", {
+      action: "handover",
+      scopeKey: "github/12345/repo/octocat/penguin/pr/11",
+      prompt: "Restart fresh worker",
+      forceNew: true,
+    });
+    expect(forcedRes.parsed.ok).toBe(true);
+    expect(forcedRes.parsed.reusedExisting).toBe(false);
+    expect(harness.handoverCalls.at(-1)?.forceNew).toBe(true);
+
+    // 3. world_handover_scope handles worker_concurrency_limit cleanly
+    const limitedRes = await runTool(harness.env, "world_handover_scope", {
+      action: "handover",
+      scopeKey: "github/12345/repo/octocat/penguin/pr/14",
+      prompt: "Fix PR 14",
+    });
+    expect(limitedRes.parsed.ok).toBe(false);
+    expect(limitedRes.parsed.code).toBe("worker_concurrency_limit");
+    expect(limitedRes.parsed.activeWorkerCount).toBe(3);
+    expect(limitedRes.parsed.maxConcurrentWorkers).toBe(3);
+    expect(limitedRes.parsed.activeWorkers).toHaveLength(3);
+    expect(String(limitedRes.parsed.summary)).toContain("上限");
+
+    // 4. world_guide matches "多人并发", "concurrency", and "queue"
+    const multiUserGuide = await runTool(harness.env, "world_guide", { topic: "多人并发" });
+    expect(multiUserGuide.parsed.ok).toBe(true);
+    const matchedTopics = (multiUserGuide.parsed.recipes as Array<{ topic: string }>).map(
+      (r) => r.topic,
+    );
+    expect(matchedTopics).toContain("multi_group");
+    expect(matchedTopics).toContain("router_worker");
+    expect(multiUserGuide.rawOutput).toContain("FIFO");
+    expect(multiUserGuide.rawOutput).toContain("授权主人/维护者");
+    expect(multiUserGuide.rawOutput).toContain("普通群友/外部贡献者");
+    expect(multiUserGuide.rawOutput).toContain("worker_already_running");
+    expect(multiUserGuide.rawOutput).toContain("worker_concurrency_limit");
+
+    const queueGuide = await runTool(harness.env, "world_guide", { topic: "queue" });
+    expect(
+      (queueGuide.parsed.recipes as Array<{ topic: string }>).map((r) => r.topic),
+    ).toContain("multi_group");
   });
 });

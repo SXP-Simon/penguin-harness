@@ -133,6 +133,7 @@ export interface WorldAgentHandoverScopeArgs {
   branch?: string;
   notifyScopeKey?: string;
   cleanupWorktree?: boolean;
+  forceNew?: boolean;
   on?: WorldOnMode;
   back?: WorldBackMode;
   retainHistory?: boolean;
@@ -146,10 +147,14 @@ export interface WorldAgentHandoverScopeResult {
   binding?: WorldBindingRecord | null;
   workerRun?: WorldWorkerRunRecord | null;
   isPassThrough?: boolean;
+  reusedExisting?: boolean;
+  activeWorkerCount?: number;
+  maxConcurrentWorkers?: number;
+  activeWorkers?: WorldWorkerRunRecord[];
   removedBindingName?: string;
   fallbackSessionId?: string;
   summary?: string;
-  code?: string;
+  code?: "worker_already_running" | "worker_concurrency_limit" | (string & {});
   reason?: string;
   [key: string]: unknown;
 }
@@ -2093,8 +2098,8 @@ export function createWorldAgentTools(
       name: "world_guide",
       permission: "r",
       description:
-        "查阅 Penguin × World 内置标准协作配方与原子 CLI 指南（基于 docs/world-product-modeling.md）：覆盖 Day 0 零 WebUI 接入与首消息认主（onboarding）、4 类高频多群协同（multi_group）、群聊自定义有状态回复时机 4 大参考用例（group_timing）、DSH Super-Agent / Magpie 范式 Router-Worker 直通闭环（router_worker）、长尾原子 CLI 自由拼装（cli_atoms）。只读安全，支持中英文模糊主题查询。\n" +
-        "Read canonical Penguin × World collaboration recipes and atomic CLI patterns (onboarding, multi_group, group_timing, router_worker, cli_atoms, or Chinese keywords). Strictly read-only and safe for all tiers.",
+        "【Day 0 接入与多群/并发协作首选指南】当用户问「我想接一个 QQ/微信/Telegram/Discord/飞书/GitHub 机器人」「怎么把你接到手机上聊天」「怎么配置多群协同或 Router-Worker」「多人并发聊天会不会串群或越权」「怎么实现群聊沉默或条件回复」时，请第一时间调用本工具（并配合 world_onboard）查阅官方标准配方，切勿凭空猜测步骤！覆盖主题：Day 0 零 WebUI 接入与首消息认主（onboarding）、4 类高频多群协同与多人并发安全（multi_group）、群聊自定义有状态回复时机（group_timing）、DSH Super-Agent / Magpie 范式 Router-Worker 并发研发与上限护栏（router_worker）、长尾原子 CLI（cli_atoms）。只读安全，支持中英文模糊主题查询（如「多群」「多人并发」「concurrency」「queue」「认主」「沉默」「router」）。\n" +
+        "FIRST-CALL Day 0 & World collaboration guide: whenever the user asks how to connect a QQ/WeChat/Telegram/Discord/Feishu/GitHub bot, chat with Penguin on their phone, configure multi-group workflows, multi-user concurrency/FIFO queue guarantees, stateful group timing, or Router-Worker automation, ALWAYS call this tool (and/or `world_onboard`) first instead of guessing. Strictly read-only and safe for all tiers.",
       parameters: {
         type: "object",
         properties: {
@@ -2297,8 +2302,8 @@ export function createWorldAgentTools(
       name: "world_onboard",
       permission: "rw",
       description:
-        "查看各外部平台机器人接入状态（status）、发起标准接入引导流（start，如扫码指引、安全输入卡/本机 CLI 录入命令），或生成 5 分钟单次有效本机安全提交短链（onetime，供纯 IM 场景安全降级使用）。仅允许本机电脑端或可信主人调用。严禁要求用户在聊天框或第三方 IM 中发送任何明文 Token、AppSecret 或 PEM 私钥。\n" +
-        "Inspect World platform onboarding status, start a standard platform auth flow (QR / secure input card / CLI command), or mint a 5-minute single-use local credential submit link (onetime) for safe pure-IM fallback. Allowed ONLY for local_desktop and trusted_controller. NEVER asks users to paste raw secrets into chat.",
+        "【Day 0 机器人接入首选工具】当用户说「我想接一个 QQ/微信/Telegram/Discord/飞书/GitHub 机器人」「怎么把你接到手机上聊天」「帮我连上微信/QQ/飞书/TG/Discord」「看看机器人接入/在线状态」时，请立即调用本工具（先用 action='status' 查现状，或直接用 action='start' 生成聊天流内零跳转交互接入卡与 5 分钟一次性安全录入链接），切勿凭空猜测配置流程！支持：查看接入与在线状态（status）、发起标准接入引导流（start，返回 worldOnboardCard 结构化卡片、oneTimeUrl、扫码端点与 CLI 兜底命令）、单独签发 5 分钟单次有效本机安全提交短链（onetime）。仅允许本机电脑端或可信主人调用。严禁要求用户在聊天框或第三方 IM 中发送任何明文 Token、AppSecret 或 PEM 私钥。\n" +
+        "FIRST-CALL Day 0 onboarding tool: whenever the user wants to connect a QQ/WeChat/Telegram/Discord/Feishu/GitHub bot or chat with Penguin on their phone, IMMEDIATELY call `world_onboard` (`status` or `start`) instead of guessing. `action='start'` returns a structured `worldOnboardCard: true` payload (with `challenge`, `oneTimeUrl`, `cliCommand`, `qrSupported`, `qrEndpoint`, `securityNotice`) for zero-redirect in-chat onboarding. Allowed ONLY for local_desktop and trusted_controller. NEVER asks users to paste raw secrets into chat.",
       parameters: {
         type: "object",
         required: ["action"],
@@ -2468,20 +2473,44 @@ export function createWorldAgentTools(
 
       try {
         if (controller.startAuthFlow) {
-          const challenge = await controller.startAuthFlow(rawPlatform);
+          const rawChallenge = await controller.startAuthFlow(rawPlatform);
+          let oneTimeUrl = rawChallenge.oneTimeUrl;
+          if (!oneTimeUrl && controller.createOneTimeAuthSubmit) {
+            try {
+              const submit = await controller.createOneTimeAuthSubmit(rawPlatform);
+              if (submit?.url) {
+                oneTimeUrl = submit.url;
+              }
+            } catch {
+              // Non-fatal: continue returning challenge without oneTimeUrl
+            }
+          }
+          const securityNotice = rawChallenge.securityNotice || ONBOARD_SECURITY_NOTICE;
+          const challenge: WorldAuthChallenge = {
+            ...rawChallenge,
+            ...(oneTimeUrl ? { oneTimeUrl } : {}),
+            securityNotice,
+          };
           return yield* emitJsonResult(execCtx, {
             ok: true,
             action: "start",
-            challenge: {
-              ...challenge,
-              securityNotice: challenge.securityNotice || ONBOARD_SECURITY_NOTICE,
-            },
-            securityNotice: ONBOARD_SECURITY_NOTICE,
+            worldOnboardCard: true,
+            platform: challenge.platform,
+            platformLabel: challenge.platformLabel,
+            challenge,
+            ...(challenge.oneTimeUrl ? { oneTimeUrl: challenge.oneTimeUrl } : {}),
+            cliCommand: challenge.cliCommand,
+            qrSupported: challenge.qrSupported,
+            ...(challenge.qrEndpoint ? { qrEndpoint: challenge.qrEndpoint } : {}),
+            securityNotice,
           });
         }
 
         const guide = controller.getSetupGuides()[rawPlatform];
         const qrSupported = rawPlatform === "wechat" || rawPlatform === "qq";
+        const qrEndpoint = qrSupported
+          ? `/api/sessions/:sessionId/messaging/${rawPlatform}/scan`
+          : undefined;
         const kind: WorldAuthChallenge["kind"] =
           qrSupported ? "qr_scan" : rawPlatform === "github" ? "app_key" : "credential_input";
         const cliCommand =
@@ -2490,6 +2519,17 @@ export function createWorldAgentTools(
             : rawPlatform === "telegram" || rawPlatform === "discord"
               ? `penguin world --server http://127.0.0.1:7369 auth set ${rawPlatform} --token <BOT_TOKEN>`
               : `penguin world --server http://127.0.0.1:7369 auth set ${rawPlatform} --app-id <APP_ID> --app-secret <APP_SECRET>`;
+        let oneTimeUrl: string | undefined;
+        if (controller.createOneTimeAuthSubmit) {
+          try {
+            const submit = await controller.createOneTimeAuthSubmit(rawPlatform);
+            if (submit?.url) {
+              oneTimeUrl = submit.url;
+            }
+          } catch {
+            // Non-fatal fallback
+          }
+        }
         const challenge: WorldAuthChallenge = {
           platform: rawPlatform,
           platformLabel: PLATFORM_LABELS[rawPlatform],
@@ -2501,7 +2541,9 @@ export function createWorldAgentTools(
             "探活上线后发送第一条私聊消息，随后在电脑端执行首消息认主。",
           ],
           cliCommand,
+          ...(oneTimeUrl ? { oneTimeUrl } : {}),
           qrSupported,
+          ...(qrEndpoint ? { qrEndpoint } : {}),
           fields: (guide?.fields ?? []).map((f) => ({
             key: f.key,
             label: f.label,
@@ -2514,7 +2556,14 @@ export function createWorldAgentTools(
         return yield* emitJsonResult(execCtx, {
           ok: true,
           action: "start",
+          worldOnboardCard: true,
+          platform: challenge.platform,
+          platformLabel: challenge.platformLabel,
           challenge,
+          ...(challenge.oneTimeUrl ? { oneTimeUrl: challenge.oneTimeUrl } : {}),
+          cliCommand: challenge.cliCommand,
+          qrSupported: challenge.qrSupported,
+          ...(challenge.qrEndpoint ? { qrEndpoint: challenge.qrEndpoint } : {}),
           securityNotice: ONBOARD_SECURITY_NOTICE,
         });
       } catch (err) {
@@ -2770,8 +2819,8 @@ export function createWorldAgentTools(
       name: "world_handover_scope",
       permission: "rw",
       description:
-        "在 Router-Worker 并发协作中将某个精确空间（如 GitHub PR / 话题 / 群聊）直通接管给指定 Worker Session（handover，精确绑定严格优先于 per_account Router），或摘除直通让该空间自动回落给 Router（release）。仅允许本机电脑端或可信主人调用，严禁未授权群友或公开评论者调用。\n" +
-        "Hand over an exact scope (e.g. a GitHub PR or topic) to a dedicated Worker session (Pass-Through overriding per_account Router) or release it back to the Router. Allowed ONLY for local_desktop and trusted_controller.",
+        "在 Router-Worker 并发协作中将某个精确空间（如 GitHub PR / 话题 / 群聊）直通接管给指定 Worker Session（handover，精确绑定严格优先于 per_account Router），或摘除直通让该空间自动回落给 Router（release）。内置同 scopeKey 防重复派工互斥（默认复用运行中 Worker 并返回 reusedExisting: true / code: 'worker_already_running'，除非传 forceNew: true）与全局并发上限护栏（达到 maxConcurrentWorkers 时返回 code: 'worker_concurrency_limit' 与 activeWorkers 列表）。仅允许本机电脑端或可信主人调用，严禁未授权群友或公开评论者调用。\n" +
+        "Hand over an exact scope (e.g. a GitHub PR or topic) to a dedicated Worker session (Pass-Through overriding per_account Router) or release it back to the Router. Built-in same-scopeKey deduplication (`worker_already_running`, override with `forceNew: true`) and global concurrency cap (`worker_concurrency_limit` with `activeWorkers`). Allowed ONLY for local_desktop and trusted_controller.",
       parameters: {
         type: "object",
         required: ["action", "scopeKey"],
@@ -2812,6 +2861,11 @@ export function createWorldAgentTools(
           cleanupWorktree: {
             type: "boolean",
             description: "Optional flag on release to clean up the Worker's git worktree / release 时是否清理 Worker 的隔离 worktree",
+          },
+          forceNew: {
+            type: "boolean",
+            description:
+              "Optional flag on handover to force spawning a brand-new Worker even if this scopeKey already has a running Worker (default false — reuses existing Worker with code 'worker_already_running') / 可选：强制新开 Worker（默认 false，已有运行中 Worker 时自动复用）",
           },
           on: {
             type: "string",
@@ -2878,6 +2932,8 @@ export function createWorldAgentTools(
       const notifyScopeKey = asNonEmptyString(args["notifyScopeKey"]);
       const cleanupWorktree =
         typeof args["cleanupWorktree"] === "boolean" ? args["cleanupWorktree"] : undefined;
+      const forceNew =
+        typeof args["forceNew"] === "boolean" ? args["forceNew"] : undefined;
       const isSpawningWorker = Boolean(prompt || repoPath || branch);
       const effectiveSessionId =
         explicitSessionId ?? (action === "handover" && !isSpawningWorker ? ctx.sessionId : undefined);
@@ -2909,16 +2965,36 @@ export function createWorldAgentTools(
             ...(branch ? { branch } : {}),
             ...(notifyScopeKey ? { notifyScopeKey } : {}),
             ...(cleanupWorktree !== undefined ? { cleanupWorktree } : {}),
+            ...(forceNew !== undefined ? { forceNew } : {}),
             ...(on !== undefined ? { on } : {}),
             ...(back !== undefined ? { back } : {}),
             ...(retainHistory !== undefined ? { retainHistory } : {}),
             requestedBy,
           });
+          const summary =
+            res.summary ??
+            (res.code === "worker_concurrency_limit"
+              ? res.reason ??
+                `已达到全局并发 Worker 上限（${res.activeWorkerCount ?? "?"} / ${res.maxConcurrentWorkers ?? "?"}），请等待现有 Worker 完成或释放后再派工。`
+              : res.reusedExisting || res.code === "worker_already_running"
+                ? `目标空间已有运行中的 Worker（${res.workerRun?.sessionId ?? res.binding?.sessionId ?? scopeKey}），已自动复用避免重复派工。`
+                : undefined);
           return yield* emitJsonResult(execCtx, {
             ...res,
             ok: res.ok,
             action: res.action ?? action,
             scopeKey: res.scopeKey ?? scopeKey,
+            ...(res.reusedExisting !== undefined ? { reusedExisting: res.reusedExisting } : {}),
+            ...(res.code ? { code: res.code } : {}),
+            ...(res.activeWorkerCount !== undefined
+              ? { activeWorkerCount: res.activeWorkerCount }
+              : {}),
+            ...(res.maxConcurrentWorkers !== undefined
+              ? { maxConcurrentWorkers: res.maxConcurrentWorkers }
+              : {}),
+            ...(res.activeWorkers !== undefined ? { activeWorkers: res.activeWorkers } : {}),
+            ...(summary ? { summary } : {}),
+            ...(res.reason ? { reason: res.reason } : {}),
           });
         }
 
@@ -2972,12 +3048,25 @@ export function createWorldAgentTools(
         });
       } catch (err) {
         const info = extractErrorInfo(err);
+        const rec = err && typeof err === "object" ? (err as Record<string, unknown>) : undefined;
         return yield* emitJsonResult(execCtx, {
           ok: false,
           action,
           scopeKey,
           code: info.code,
           reason: info.reason,
+          ...(typeof rec?.summary === "string"
+            ? { summary: rec.summary }
+            : info.code === "worker_concurrency_limit"
+              ? { summary: info.reason }
+              : {}),
+          ...(typeof rec?.activeWorkerCount === "number"
+            ? { activeWorkerCount: rec.activeWorkerCount }
+            : {}),
+          ...(typeof rec?.maxConcurrentWorkers === "number"
+            ? { maxConcurrentWorkers: rec.maxConcurrentWorkers }
+            : {}),
+          ...(Array.isArray(rec?.activeWorkers) ? { activeWorkers: rec.activeWorkers } : {}),
         });
       }
     },

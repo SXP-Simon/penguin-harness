@@ -362,6 +362,9 @@ describe("penguin world — live Penguin Server sync mode", () => {
           accountCount: 1,
           inboundCount: 12,
           outboundCount: 8,
+          queuedDispatchCount: 2,
+          activeWorkerCount: workers.filter((w) => w.status === "running").length,
+          maxConcurrentWorkers: 3,
           lastEventAt: "2026-01-01T00:01:00.000Z",
         });
         return;
@@ -1003,6 +1006,7 @@ describe("penguin world — live Penguin Server sync mode", () => {
           summary: "通过本机终端安全录入凭据，密钥不入聊天。",
           steps: ["获取凭据", "在本机终端执行 auth set"],
           cliCommand: `penguin world --server ${baseUrl} auth set ${platform} --prompt`,
+          oneTimeUrl: `${baseUrl}/world/auth/onetime/ot_start_${platform}`,
           qrSupported,
           ...(qrSupported ? { qrEndpoint: `/api/sessions/:sessionId/messaging/${platform}/scan` } : {}),
           securityNotice: "严禁在聊天框或第三方 IM 中发送明文 Token。",
@@ -1216,7 +1220,12 @@ describe("penguin world — live Penguin Server sync mode", () => {
             (!scopeFilter || w.scopeKey === scopeFilter) &&
             (!statusFilter || w.status === statusFilter),
         );
-        sendJson(200, { workers: filtered, count: filtered.length });
+        sendJson(200, {
+          workers: filtered,
+          count: filtered.length,
+          activeWorkerCount: workers.filter((w) => w.status === "running").length,
+          maxConcurrentWorkers: 3,
+        });
         return;
       }
 
@@ -1244,10 +1253,16 @@ describe("penguin world — live Penguin Server sync mode", () => {
           branch?: string;
           notifyScopeKey?: string;
           cleanupWorktree?: boolean;
+          forceNew?: boolean;
         };
         if (body.release || body.action === "release") {
           const existing = bindings.find((b) => b.scopeKey === body.scopeKey);
           bindings = bindings.filter((b) => b.scopeKey !== body.scopeKey);
+          workers = workers.map((w) =>
+            w.scopeKey === body.scopeKey && w.status === "running"
+              ? { ...w, status: "completed" as const }
+              : w,
+          );
           sendJson(200, {
             ok: true,
             action: "release",
@@ -1260,7 +1275,69 @@ describe("penguin world — live Penguin Server sync mode", () => {
           });
           return;
         }
-        const workerSessionId = body.sessionId ?? "sess_worker_43";
+        const activeWorkers = workers.filter((w) => w.status === "running");
+        const existingRunning = activeWorkers.find((w) => w.scopeKey === body.scopeKey);
+        if (existingRunning && !body.forceNew) {
+          sendJson(200, {
+            ok: true,
+            action: "handover",
+            scopeKey: body.scopeKey,
+            isPassThrough: true,
+            reusedExisting: true,
+            code: "worker_already_running",
+            binding: bindings.find((b) => b.scopeKey === body.scopeKey) ?? null,
+            workerRun: existingRunning,
+            activeWorkerCount: activeWorkers.length,
+            maxConcurrentWorkers: 3,
+            activeWorkers,
+            summary: `目标空间已有运行中 Worker（${existingRunning.sessionId}），已复用现有任务。`,
+          });
+          return;
+        }
+        if (body.scopeKey.endsWith("/pr/429") || activeWorkers.length >= 3) {
+          const mockActive =
+            activeWorkers.length > 0
+              ? activeWorkers
+              : [
+                  {
+                    sessionId: "sess_worker_cap_1",
+                    scopeKey: "github/12345/repo/octocat/penguin/pr/101",
+                    branch: "fix/pr-101",
+                    status: "running" as const,
+                    startedAt: "2026-12-20T00:00:00Z",
+                    updatedAt: "2026-12-20T00:01:00Z",
+                  },
+                  {
+                    sessionId: "sess_worker_cap_2",
+                    scopeKey: "github/12345/repo/octocat/penguin/pr/102",
+                    branch: "fix/pr-102",
+                    status: "running" as const,
+                    startedAt: "2026-12-20T00:02:00Z",
+                    updatedAt: "2026-12-20T00:03:00Z",
+                  },
+                  {
+                    sessionId: "sess_worker_cap_3",
+                    scopeKey: "github/12345/repo/octocat/penguin/pr/103",
+                    branch: "fix/pr-103",
+                    status: "running" as const,
+                    startedAt: "2026-12-20T00:04:00Z",
+                    updatedAt: "2026-12-20T00:05:00Z",
+                  },
+                ];
+          sendJson(429, {
+            ok: false,
+            action: "handover",
+            scopeKey: body.scopeKey,
+            code: "worker_concurrency_limit",
+            reason: "并发 Worker 数量已达上限（3 / 3），请等待现有任务完成或释放。",
+            activeWorkerCount: mockActive.length,
+            maxConcurrentWorkers: 3,
+            activeWorkers: mockActive,
+          });
+          return;
+        }
+        const workerSessionId =
+          body.sessionId ?? (body.forceNew ? "sess_worker_43_new" : "sess_worker_43");
         const ptBinding: MockBinding = {
           name: "pt-pr-43",
           scopeKey: body.scopeKey,
@@ -2441,5 +2518,108 @@ describe("penguin world — live Penguin Server sync mode", () => {
     expect(watchSummary.cursorAdvanced).toBe(true);
     expect(watchSummary.idleReply?.ok).toBe(true);
     expect(watchSummary.idleReply?.targetEventId).toBe("ev_3");
+  });
+
+  it("supports Round 17 CLI concurrency visibility, oneTimeUrl in auth start, handover --force-new / worker_already_running / HTTP 429 worker_concurrency_limit, and workers ls concurrency header", async () => {
+    // 1. status shows 活跃 Worker：X / Y and 排队任务：N
+    const statusRes = await runBuffered(["--server", baseUrl, "status"]);
+    expect(statusRes.code).toBe(0);
+    expect(statusRes.out).toContain("活跃 Worker：0 / 3");
+    expect(statusRes.out).toContain("排队任务：2");
+
+    // 2. auth start prints 一次性安全录入链接：<oneTimeUrl>（5 分钟有效，密钥直写保险库不进聊天记录）
+    const authStartRes = await runBuffered(["--server", baseUrl, "auth", "start", "telegram"]);
+    expect(authStartRes.code).toBe(0);
+    expect(authStartRes.out).toContain(
+      `一次性安全录入链接：${baseUrl}/world/auth/onetime/ot_start_telegram（5 分钟有效，密钥直写保险库不进聊天记录）`,
+    );
+
+    // 3. First handover spawns Worker, workers ls shows active / max header, status updates activeWorkerCount
+    const hoFirst = await runBuffered([
+      "--server",
+      baseUrl,
+      "handover",
+      "github/12345/repo/octocat/penguin/pr/43",
+      "--prompt",
+      "Fix PR 43",
+      "--branch",
+      "fix/pr-43",
+    ]);
+    expect(hoFirst.code).toBe(0);
+    expect(hoFirst.out).toContain("已建立精确直通接管");
+
+    const workersLs = await runBuffered(["--server", baseUrl, "workers", "ls"]);
+    expect(workersLs.code).toBe(0);
+    expect(workersLs.out).toContain("活跃 Worker：1 / 3");
+
+    const statusWithWorker = await runBuffered(["--server", baseUrl, "status"]);
+    expect(statusWithWorker.code).toBe(0);
+    expect(statusWithWorker.out).toContain("活跃 Worker：1 / 3");
+    expect(statusWithWorker.out).toContain("排队任务：2");
+
+    // 4. Duplicate handover on same scopeKey cleanly formats reusedExisting (worker_already_running)
+    const hoReused = await runBuffered([
+      "--server",
+      baseUrl,
+      "handover",
+      "github/12345/repo/octocat/penguin/pr/43",
+      "--prompt",
+      "Duplicate trigger",
+    ]);
+    expect(hoReused.code).toBe(0);
+    expect(hoReused.out).toContain("worker_already_running");
+    expect(hoReused.out).toContain("sess_worker_43");
+    expect(hoReused.out).toContain("--force-new");
+
+    // 5. handover --force-new sends forceNew: true to bypass deduplication
+    const hoForced = await runBuffered([
+      "--server",
+      baseUrl,
+      "handover",
+      "github/12345/repo/octocat/penguin/pr/43",
+      "--prompt",
+      "Restart fresh worker",
+      "--force-new",
+    ]);
+    expect(hoForced.code).toBe(0);
+    expect(hoForced.out).toContain("sess_worker_43_new");
+    expect((requests.at(-1)?.body as { forceNew?: boolean }).forceNew).toBe(true);
+
+    // 6. HTTP 429 worker_concurrency_limit prints active workers cleanly instead of raw HTTP error
+    const ho429 = await runBuffered([
+      "--server",
+      baseUrl,
+      "handover",
+      "github/12345/repo/octocat/penguin/pr/429",
+      "--prompt",
+      "Should hit concurrency cap",
+    ]);
+    expect(ho429.code).toBe(1);
+    expect(ho429.err).toContain("worker_concurrency_limit");
+    expect(ho429.err).toContain("当前活跃 Worker");
+    expect(ho429.err).toContain("sess_worker_43");
+    expect(ho429.err).not.toContain("服务端返回错误（HTTP 429）");
+
+    // HTTP 429 with --json emits structured JSON cleanly
+    const ho429Json = await runBuffered([
+      "--server",
+      baseUrl,
+      "handover",
+      "github/12345/repo/octocat/penguin/pr/429",
+      "--prompt",
+      "Should hit concurrency cap json",
+      "--json",
+    ]);
+    expect(ho429Json.code).toBe(1);
+    const parsed429 = JSON.parse(ho429Json.out) as {
+      ok: boolean;
+      code: string;
+      maxConcurrentWorkers: number;
+      activeWorkers: unknown[];
+    };
+    expect(parsed429.ok).toBe(false);
+    expect(parsed429.code).toBe("worker_concurrency_limit");
+    expect(parsed429.maxConcurrentWorkers).toBe(3);
+    expect(parsed429.activeWorkers.length).toBeGreaterThanOrEqual(1);
   });
 });
