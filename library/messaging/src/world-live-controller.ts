@@ -36,6 +36,7 @@ import type {
 import {
   buildScopeCapabilityMatrix,
   checkBindingCompatibility,
+  computeScopeIsolation,
   DELIVERY_STATE_LABELS,
   DIAGNOSTIC_STAGE_LABELS,
   diagnoseBotSetupFallback,
@@ -64,6 +65,7 @@ import {
   normalizeWorldGroupJoinPolicy,
   normalizeWorldMemberToolPolicy,
   normalizeWorldSessionGranularity,
+  normalizeWorldTurnProgressMode,
   parseGitHubScopePath,
   type WorldAccountRecord,
   type WorldAccountTestRequest,
@@ -96,12 +98,18 @@ import {
   type WorldOneTimeAuthSubmit,
   type WorldOutboundButton,
   type WorldPendingOwnerClaim,
+  type WorldQuestionOption,
+  type WorldQuestionRecord,
+  type WorldQuestionStatus,
   type WorldQuotedMessage,
   type WorldRecentSpeakerRecord,
+  type WorldRelaySessionResult,
   type WorldSenderTrustTier,
   type WorldSessionGranularity,
   type WorldSessionTriggerOrigin,
+  type WorldStopTurnResult,
   type WorldTrustedControllerRecord,
+  type WorldTurnProgressMode,
   type WorldWorkerRunRecord,
   type WorldWorkerRunStatus,
   WorldDiagnosticStep,
@@ -559,6 +567,94 @@ export interface WorldProactiveSendResult {
   reason: string;
   receipt?: WorldOutboxReceipt;
   delivery?: WorldDeliveryRecord;
+}
+
+export interface WorldActiveSessionSummaryItem {
+  bindingName: string;
+  scopeKey: string;
+  sessionId: string;
+  platform: WorldPlatform;
+  platformLabel: string;
+  botId: string;
+  chatKind: WorldChatKind;
+  chatLabel: string;
+  topicLabel?: string;
+  on: WorldOnMode;
+  back: WorldBackMode;
+  isPassThrough: boolean;
+  activeTurn: boolean;
+  activeTurnElapsedMs?: number;
+  activeTurnStepCount?: number;
+  activeTurnLastTool?: string;
+  workerStatus?: WorldWorkerRunStatus;
+  workerBranch?: string;
+  prUrl?: string;
+}
+
+export interface WorldActiveSessionsSummary {
+  sessions: WorldActiveSessionSummaryItem[];
+  activeWorkerCount: number;
+  maxConcurrentWorkers: number;
+  queuedDispatchCount: number;
+}
+
+export interface WorldAskUserArgs {
+  scopeKey: string;
+  sessionId?: string;
+  question: string;
+  options: WorldQuestionOption[];
+  allowedSenderIds?: string[];
+  timeoutSec?: number;
+}
+
+export interface WorldAskUserResult {
+  question: WorldQuestionRecord;
+  delivery: {
+    delivered: boolean;
+    ok: boolean;
+    renderMode: "buttons" | "text";
+    messageId?: string;
+    receipt?: WorldOutboxReceipt;
+    reason?: string;
+  };
+}
+
+export interface WorldAnswerQuestionArgs {
+  optionId?: string;
+  text?: string;
+  answeredBy: string;
+  senderId?: string;
+  interactionId?: string;
+}
+
+export interface WorldAnswerQuestionResult {
+  ok: boolean;
+  duplicate?: boolean;
+  status: "answered" | "duplicate" | "not_found" | "expired" | "cancelled" | "unauthorized" | "invalid_option";
+  question?: WorldQuestionRecord;
+  continuedSession?: boolean;
+  summary: string;
+  reason?: string;
+}
+
+interface ActiveSessionTurn {
+  scopeKey: string;
+  sessionId: string;
+  senderId?: string;
+  senderLabel?: string;
+  eventId?: string;
+  aborted: boolean;
+  forceFinish: () => void;
+  startedAtMs: number;
+  stepCount: number;
+  lastTool?: string;
+}
+
+interface ObservedNativeUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+  observedAt: string;
 }
 
 export class WorldControllerError extends Error {
@@ -1527,6 +1623,322 @@ function extractApprovalInteraction(req: WorldIngestRequest): ParsedApprovalInte
   return null;
 }
 
+interface ParsedStopCallback {
+  interactionId: string;
+  rawSessionToken: string;
+  senderId?: string;
+  senderLabel?: string;
+  botId: string;
+  chatKind?: WorldChatKind;
+  chatId?: string;
+  threadId?: string;
+  scopeKey?: string;
+  callbackQueryId?: string;
+  messageId?: string;
+}
+
+function extractStopCallback(req: WorldIngestRequest): ParsedStopCallback | null {
+  const { platform, frame } = req;
+
+  // 1. Canonical / direct frame `wstop:<sessionId>`
+  const directData =
+    asNonEmptyString(frame.callbackData) ??
+    asNonEmptyString(frame.custom_id) ??
+    asNonEmptyString(frame.data);
+  if (directData && directData.startsWith("wstop:")) {
+    const rawSessionToken = directData.slice("wstop:".length).trim();
+    if (!rawSessionToken) return null;
+    const botId =
+      req.botId?.trim() || (req.scopeKey ? req.scopeKey.split("/")[1] : undefined) || "default";
+    const senderId = asNonEmptyString(frame.senderId);
+    const senderLabel = asNonEmptyString(frame.senderLabel ?? frame.resolvedBy);
+    const chatKind: WorldChatKind | undefined =
+      frame.chatKind === "private" || frame.chatKind === "group" ? frame.chatKind : undefined;
+    return {
+      interactionId:
+        asNonEmptyString(req.interactionId) ??
+        asNonEmptyString(frame.interactionId) ??
+        `stop_cb_${randomUUID().slice(0, 10)}`,
+      rawSessionToken,
+      ...(senderId ? { senderId } : {}),
+      ...(senderLabel ? { senderLabel } : {}),
+      botId,
+      ...(chatKind ? { chatKind } : {}),
+      ...(req.scopeKey ? { scopeKey: req.scopeKey } : {}),
+    };
+  }
+
+  // 2. Telegram `callback_query` with `wstop:<sessionId>`
+  if (platform === "telegram" && isRecord(frame.callback_query)) {
+    const cq = frame.callback_query;
+    const dataStr = asNonEmptyString(cq.data) ?? "";
+    if (!dataStr.startsWith("wstop:")) return null;
+    const rawSessionToken = dataStr.slice("wstop:".length).trim();
+    if (!rawSessionToken) return null;
+    const from = isRecord(cq.from) ? cq.from : {};
+    const senderId = from.id !== undefined && from.id !== null ? String(from.id) : undefined;
+    const senderLabel =
+      asNonEmptyString(from.first_name) ?? asNonEmptyString(from.username) ?? senderId;
+    const msg = isRecord(cq.message) ? cq.message : {};
+    const chat = isRecord(msg.chat) ? msg.chat : {};
+    const chatKind: WorldChatKind = chat.type === "private" ? "private" : "group";
+    const chatId = chat.id !== undefined && chat.id !== null ? String(chat.id) : undefined;
+    const threadRaw = msg.message_thread_id;
+    const threadId = threadRaw !== undefined && threadRaw !== null ? String(threadRaw) : undefined;
+    const messageId =
+      msg.message_id !== undefined && msg.message_id !== null ? String(msg.message_id) : undefined;
+    const callbackQueryId = cq.id !== undefined && cq.id !== null ? String(cq.id) : undefined;
+    const botId =
+      req.botId?.trim() || (req.scopeKey ? req.scopeKey.split("/")[1] : undefined) || "default";
+    const scopeKey =
+      req.scopeKey ??
+      (chatId
+        ? threadId
+          ? `telegram/${botId}/${chatKind}/${chatId}/topic/${threadId}`
+          : `telegram/${botId}/${chatKind}/${chatId}`
+        : undefined);
+    return {
+      interactionId:
+        callbackQueryId ?? asNonEmptyString(req.interactionId) ?? `tg_stop_${randomUUID().slice(0, 10)}`,
+      rawSessionToken,
+      ...(senderId ? { senderId } : {}),
+      ...(senderLabel ? { senderLabel } : {}),
+      botId,
+      chatKind,
+      ...(chatId ? { chatId } : {}),
+      ...(threadId ? { threadId } : {}),
+      ...(scopeKey ? { scopeKey } : {}),
+      ...(callbackQueryId ? { callbackQueryId } : {}),
+      ...(messageId ? { messageId } : {}),
+    };
+  }
+
+  // 3. Discord `INTERACTION_CREATE` with `wstop:<sessionId>`
+  if (platform === "discord" && asNonEmptyString(frame.t) === "INTERACTION_CREATE") {
+    const d = isRecord(frame.d) ? frame.d : frame;
+    const data = isRecord(d.data) ? d.data : {};
+    const customId = asNonEmptyString(data.custom_id) ?? "";
+    if (!customId.startsWith("wstop:")) return null;
+    const rawSessionToken = customId.slice("wstop:".length).trim();
+    if (!rawSessionToken) return null;
+    const actor =
+      isRecord(d.member) && isRecord(d.member.user)
+        ? d.member.user
+        : isRecord(d.user)
+          ? d.user
+          : {};
+    const senderId = actor.id !== undefined && actor.id !== null ? String(actor.id) : undefined;
+    const senderLabel = asNonEmptyString(actor.global_name ?? actor.username) ?? senderId;
+    const isGroup = d.guild_id !== undefined && d.guild_id !== null;
+    const chatKind: WorldChatKind = isGroup ? "group" : "private";
+    const chatId =
+      d.channel_id !== undefined && d.channel_id !== null ? String(d.channel_id) : undefined;
+    const threadId =
+      d.thread_id !== undefined && d.thread_id !== null ? String(d.thread_id) : undefined;
+    const msg = isRecord(d.message) ? d.message : null;
+    const messageId = msg && msg.id !== undefined && msg.id !== null ? String(msg.id) : undefined;
+    const botId =
+      req.botId?.trim() || (req.scopeKey ? req.scopeKey.split("/")[1] : undefined) || "default";
+    const scopeKey =
+      req.scopeKey ??
+      (chatId
+        ? threadId
+          ? `discord/${botId}/${chatKind}/${chatId}/thread/${threadId}`
+          : `discord/${botId}/${chatKind}/${chatId}`
+        : undefined);
+    return {
+      interactionId:
+        asNonEmptyString(d.id) ?? asNonEmptyString(req.interactionId) ?? `dc_stop_${randomUUID().slice(0, 10)}`,
+      rawSessionToken,
+      ...(senderId ? { senderId } : {}),
+      ...(senderLabel ? { senderLabel } : {}),
+      botId,
+      chatKind,
+      ...(chatId ? { chatId } : {}),
+      ...(threadId ? { threadId } : {}),
+      ...(scopeKey ? { scopeKey } : {}),
+      ...(messageId ? { messageId } : {}),
+    };
+  }
+
+  return null;
+}
+
+interface ParsedQuestionCallback {
+  interactionId: string;
+  questionId: string;
+  optionId: string;
+  senderId?: string;
+  senderLabel?: string;
+  botId: string;
+  chatKind?: WorldChatKind;
+  chatId?: string;
+  threadId?: string;
+  scopeKey?: string;
+  callbackQueryId?: string;
+  messageId?: string;
+}
+
+function extractQuestionCallback(req: WorldIngestRequest): ParsedQuestionCallback | null {
+  const { platform, frame } = req;
+
+  // 1. Canonical / direct frame `wask:<qid>:<optId>`
+  const directData =
+    asNonEmptyString(frame.callbackData) ??
+    asNonEmptyString(frame.custom_id) ??
+    asNonEmptyString(frame.data);
+  if (directData) {
+    const m = /^wask:([A-Za-z0-9_-]+):([A-Za-z0-9_-]+)$/.exec(directData.trim());
+    if (m) {
+      const botId =
+        req.botId?.trim() || (req.scopeKey ? req.scopeKey.split("/")[1] : undefined) || "default";
+      const senderId = asNonEmptyString(frame.senderId);
+      const senderLabel = asNonEmptyString(frame.senderLabel ?? frame.answeredBy);
+      const chatKind: WorldChatKind | undefined =
+        frame.chatKind === "private" || frame.chatKind === "group" ? frame.chatKind : undefined;
+      return {
+        interactionId:
+          asNonEmptyString(req.interactionId) ??
+          asNonEmptyString(frame.interactionId) ??
+          `ask_cb_${randomUUID().slice(0, 10)}`,
+        questionId: m[1]!,
+        optionId: m[2]!,
+        ...(senderId ? { senderId } : {}),
+        ...(senderLabel ? { senderLabel } : {}),
+        botId,
+        ...(chatKind ? { chatKind } : {}),
+        ...(req.scopeKey ? { scopeKey: req.scopeKey } : {}),
+      };
+    }
+  }
+
+  // 2. Telegram `callback_query` with `wask:<qid>:<optId>`
+  if (platform === "telegram" && isRecord(frame.callback_query)) {
+    const cq = frame.callback_query;
+    const dataStr = asNonEmptyString(cq.data) ?? "";
+    const m = /^wask:([A-Za-z0-9_-]+):([A-Za-z0-9_-]+)$/.exec(dataStr);
+    if (!m) return null;
+    const from = isRecord(cq.from) ? cq.from : {};
+    const senderId = from.id !== undefined && from.id !== null ? String(from.id) : undefined;
+    const senderLabel =
+      asNonEmptyString(from.first_name) ?? asNonEmptyString(from.username) ?? senderId;
+    const msg = isRecord(cq.message) ? cq.message : {};
+    const chat = isRecord(msg.chat) ? msg.chat : {};
+    const chatKind: WorldChatKind = chat.type === "private" ? "private" : "group";
+    const chatId = chat.id !== undefined && chat.id !== null ? String(chat.id) : undefined;
+    const threadRaw = msg.message_thread_id;
+    const threadId = threadRaw !== undefined && threadRaw !== null ? String(threadRaw) : undefined;
+    const messageId =
+      msg.message_id !== undefined && msg.message_id !== null ? String(msg.message_id) : undefined;
+    const callbackQueryId = cq.id !== undefined && cq.id !== null ? String(cq.id) : undefined;
+    const botId =
+      req.botId?.trim() || (req.scopeKey ? req.scopeKey.split("/")[1] : undefined) || "default";
+    const scopeKey =
+      req.scopeKey ??
+      (chatId
+        ? threadId
+          ? `telegram/${botId}/${chatKind}/${chatId}/topic/${threadId}`
+          : `telegram/${botId}/${chatKind}/${chatId}`
+        : undefined);
+    return {
+      interactionId:
+        callbackQueryId ?? asNonEmptyString(req.interactionId) ?? `tg_ask_${randomUUID().slice(0, 10)}`,
+      questionId: m[1]!,
+      optionId: m[2]!,
+      ...(senderId ? { senderId } : {}),
+      ...(senderLabel ? { senderLabel } : {}),
+      botId,
+      chatKind,
+      ...(chatId ? { chatId } : {}),
+      ...(threadId ? { threadId } : {}),
+      ...(scopeKey ? { scopeKey } : {}),
+      ...(callbackQueryId ? { callbackQueryId } : {}),
+      ...(messageId ? { messageId } : {}),
+    };
+  }
+
+  // 3. Discord `INTERACTION_CREATE` with `wask:<qid>:<optId>`
+  if (platform === "discord" && asNonEmptyString(frame.t) === "INTERACTION_CREATE") {
+    const d = isRecord(frame.d) ? frame.d : frame;
+    const data = isRecord(d.data) ? d.data : {};
+    const customId = asNonEmptyString(data.custom_id) ?? "";
+    const m = /^wask:([A-Za-z0-9_-]+):([A-Za-z0-9_-]+)$/.exec(customId);
+    if (!m) return null;
+    const actor =
+      isRecord(d.member) && isRecord(d.member.user)
+        ? d.member.user
+        : isRecord(d.user)
+          ? d.user
+          : {};
+    const senderId = actor.id !== undefined && actor.id !== null ? String(actor.id) : undefined;
+    const senderLabel = asNonEmptyString(actor.global_name ?? actor.username) ?? senderId;
+    const isGroup = d.guild_id !== undefined && d.guild_id !== null;
+    const chatKind: WorldChatKind = isGroup ? "group" : "private";
+    const chatId =
+      d.channel_id !== undefined && d.channel_id !== null ? String(d.channel_id) : undefined;
+    const threadId =
+      d.thread_id !== undefined && d.thread_id !== null ? String(d.thread_id) : undefined;
+    const msg = isRecord(d.message) ? d.message : null;
+    const messageId = msg && msg.id !== undefined && msg.id !== null ? String(msg.id) : undefined;
+    const botId =
+      req.botId?.trim() || (req.scopeKey ? req.scopeKey.split("/")[1] : undefined) || "default";
+    const scopeKey =
+      req.scopeKey ??
+      (chatId
+        ? threadId
+          ? `discord/${botId}/${chatKind}/${chatId}/thread/${threadId}`
+          : `discord/${botId}/${chatKind}/${chatId}`
+        : undefined);
+    return {
+      interactionId:
+        asNonEmptyString(d.id) ?? asNonEmptyString(req.interactionId) ?? `dc_ask_${randomUUID().slice(0, 10)}`,
+      questionId: m[1]!,
+      optionId: m[2]!,
+      ...(senderId ? { senderId } : {}),
+      ...(senderLabel ? { senderLabel } : {}),
+      botId,
+      chatKind,
+      ...(chatId ? { chatId } : {}),
+      ...(threadId ? { threadId } : {}),
+      ...(scopeKey ? { scopeKey } : {}),
+      ...(messageId ? { messageId } : {}),
+    };
+  }
+
+  return null;
+}
+
+function matchQuestionOption(
+  options: readonly WorldQuestionOption[],
+  input: { optionId?: string; text?: string },
+): WorldQuestionOption | null {
+  const optId = input.optionId?.trim();
+  if (optId) {
+    const exact = options.find((o) => o.id === optId) ?? options.find((o) => o.id.toLowerCase() === optId.toLowerCase());
+    if (exact) return exact;
+  }
+  const rawText = input.text?.trim();
+  if (!rawText) return null;
+  // 1-based number matching ("1", "2", "1.", "2)", etc.)
+  const numMatch = /^(\d{1,2})(?:[.)、．])?$/.exec(rawText);
+  if (numMatch) {
+    const idx = Number(numMatch[1]) - 1;
+    if (idx >= 0 && idx < options.length) {
+      return options[idx]!;
+    }
+  }
+  const lower = rawText.toLowerCase();
+  return (
+    options.find((o) => o.id.toLowerCase() === lower) ??
+    options.find((o) => o.label.trim().toLowerCase() === lower) ??
+    null
+  );
+}
+
+function isUnifiedControlCommand(trimmedText: string): boolean {
+  return /^\/(stop|sessions|status|relay)(?:@[A-Za-z0-9_]+)?(?:\s|$)/i.test(trimmedText);
+}
+
 interface ParsedDiscordSlashCommand {
   interactionId: string;
   interactionToken?: string;
@@ -2451,6 +2863,9 @@ export class WorldLiveController {
   private readonly outputHookUnsubs = new Map<string, () => void>();
   private readonly activeInboundSessions = new Map<string, number>();
   private readonly activeTriggerBySession = new Map<string, WorldSessionTriggerOrigin>();
+  private readonly activeTurnsBySession = new Map<string, ActiveSessionTurn>();
+  private readonly stopCallbackSessionAliases = new Map<string, string>();
+  private readonly lastObservedUsageBySession = new Map<string, ObservedNativeUsage>();
   private readonly sessionDispatchChains = new Map<string, Promise<void>>();
   private readonly inFlightAutoSessions = new Map<string, Promise<WorldBindingRecord | null>>();
   private readonly inFlightAccountSessions = new Map<string, Promise<string | null>>();
@@ -2669,6 +3084,7 @@ export class WorldLiveController {
     this.outputHookUnsubs.clear();
     this.activeInboundSessions.clear();
     this.activeTriggerBySession.clear();
+    this.activeTurnsBySession.clear();
     this.inFlightAutoSessions.clear();
     this.inFlightAccountSessions.clear();
     for (const entry of this.mounted.values()) {
@@ -2705,6 +3121,7 @@ export class WorldLiveController {
     this.outputHookUnsubs.clear();
     this.activeInboundSessions.clear();
     this.activeTriggerBySession.clear();
+    this.activeTurnsBySession.clear();
     this.inFlightAutoSessions.clear();
     this.inFlightAccountSessions.clear();
     for (const entry of this.mounted.values()) {
@@ -2898,6 +3315,112 @@ export class WorldLiveController {
       summary: `已更新普通群友电脑权限档位：「${labelMap[normalized]}」（${account.botLabel}）`,
     });
     return { account: updated, memberToolPolicy: normalized };
+  }
+
+  /** Returns the persisted turn progress feedback mode for a bot account (defaults to `"reaction"`). */
+  getAccountTurnProgressMode(platform?: WorldPlatform, botId?: string): WorldTurnProgressMode {
+    if (!platform || !botId) return "reaction";
+    const matching = this.deps.worldState
+      .listAccounts()
+      .filter((a) => a.platform === platform && a.botId === botId);
+    const acc = matching.find((a) => a.enabled) ?? matching[0];
+    return normalizeWorldTurnProgressMode(acc?.turnProgressMode ?? acc?.config?.turnProgressMode);
+  }
+
+  /** Updates the persisted turn progress feedback mode (`off` | `reaction` | `live_edit`) on an account. */
+  setAccountTurnProgressMode(
+    accountName: string,
+    mode: WorldTurnProgressMode,
+  ): { account: WorldAccountRecord; turnProgressMode: WorldTurnProgressMode } {
+    const account = this.deps.worldState.findAccount(accountName);
+    if (!account) {
+      throw new WorldControllerError(404, "world_account_not_found", `未找到机器人账号「${accountName}」。`);
+    }
+    const normalized = normalizeWorldTurnProgressMode(mode);
+    const updated = this.deps.worldState.upsertAccount({
+      name: account.name,
+      platform: account.platform,
+      botId: account.botId,
+      botLabel: account.botLabel,
+      agentId: account.agentId,
+      autoSession: account.autoSession,
+      defaultOn: account.defaultOn,
+      defaultBack: account.defaultBack,
+      retainHistory: account.retainHistory,
+      enabled: account.enabled,
+      config: {
+        ...account.config,
+        turnProgressMode: normalized,
+      },
+    });
+    const labelMap: Record<WorldTurnProgressMode, string> = {
+      off: "关闭进度提示",
+      reaction: "表情进度提示（👀 → ✅）",
+      live_edit: "实时进度消息 + 停止按钮（Telegram/Discord）",
+    };
+    this.recordActivity({
+      kind: "action",
+      status: "ok",
+      platform: account.platform,
+      chatLabel: account.botLabel,
+      summary: `已更新机器人进度反馈模式：「${labelMap[normalized]}」（${account.botLabel}）`,
+    });
+    return { account: updated, turnProgressMode: normalized };
+  }
+
+  /** Atomically updates optional `memberToolPolicy` and/or `turnProgressMode` on an account. */
+  setAccountSecuritySettings(
+    accountName: string,
+    patch: {
+      memberToolPolicy?: WorldMemberToolPolicy;
+      turnProgressMode?: WorldTurnProgressMode;
+    },
+  ): {
+    account: WorldAccountRecord;
+    memberToolPolicy: WorldMemberToolPolicy;
+    turnProgressMode: WorldTurnProgressMode;
+  } {
+    const account = this.deps.worldState.findAccount(accountName);
+    if (!account) {
+      throw new WorldControllerError(404, "world_account_not_found", `未找到机器人账号「${accountName}」。`);
+    }
+    const nextPolicy =
+      patch.memberToolPolicy !== undefined
+        ? normalizeWorldMemberToolPolicy(patch.memberToolPolicy)
+        : normalizeWorldMemberToolPolicy(account.config.memberToolPolicy);
+    const nextProgress =
+      patch.turnProgressMode !== undefined
+        ? normalizeWorldTurnProgressMode(patch.turnProgressMode)
+        : normalizeWorldTurnProgressMode(account.turnProgressMode ?? account.config.turnProgressMode);
+    const updated = this.deps.worldState.upsertAccount({
+      name: account.name,
+      platform: account.platform,
+      botId: account.botId,
+      botLabel: account.botLabel,
+      agentId: account.agentId,
+      autoSession: account.autoSession,
+      defaultOn: account.defaultOn,
+      defaultBack: account.defaultBack,
+      retainHistory: account.retainHistory,
+      enabled: account.enabled,
+      config: {
+        ...account.config,
+        memberToolPolicy: nextPolicy,
+        turnProgressMode: nextProgress,
+      },
+    });
+    this.recordActivity({
+      kind: "approval",
+      status: nextPolicy === "inherit" ? "warning" : "ok",
+      platform: account.platform,
+      chatLabel: account.botLabel,
+      summary: `已更新账号安全与反馈设置（权限=${nextPolicy}，进度反馈=${nextProgress}，${account.botLabel}）`,
+    });
+    return {
+      account: updated,
+      memberToolPolicy: nextPolicy,
+      turnProgressMode: nextProgress,
+    };
   }
 
   /** Updates the persisted session granularity (`per_channel` | `per_account`) on an account. */
@@ -6843,6 +7366,985 @@ export class WorldLiveController {
     };
   }
 
+  // ---- Mid-Turn Abort (`/stop`), Session Relay (`relaySession`), Active Sessions Summary & Interactive Questions ----
+
+  /**
+   * Aborts the currently running task for `scopeKey` (or explicit `opts.sessionId`) without destroying
+   * the underlying Session or losing its conversation context, releasing the per-session FIFO lock promptly.
+   */
+  async abortScopeTurn(
+    scopeKey: string,
+    opts?: { sessionId?: string; actor?: string; reason?: string },
+  ): Promise<WorldStopTurnResult> {
+    const trimmedScope = scopeKey.trim();
+    const allBindings = this.deps.worldState.listBindings();
+    const enabledForScope = this.prioritizeExactPassThroughBindings(
+      allBindings.filter((b) => b.enabled && b.scopeKey === trimmedScope),
+    );
+
+    let targetSessionId = opts?.sessionId?.trim() || enabledForScope[0]?.sessionId;
+    if (!targetSessionId && trimmedScope) {
+      for (const turn of this.activeTurnsBySession.values()) {
+        if (turn.scopeKey === trimmedScope) {
+          targetSessionId = turn.sessionId;
+          break;
+        }
+      }
+    }
+    if (!targetSessionId && trimmedScope) {
+      const firstSeg = trimmedScope.split("/")[0];
+      if (isWorldPlatform(firstSeg)) {
+        const parsed = parseScopeKey(trimmedScope, firstSeg);
+        const acc = this.deps.worldState
+          .listAccounts()
+          .find((a) => a.enabled && a.platform === parsed.platform && a.botId === parsed.botId);
+        const accSessionId = acc?.accountSessionId ?? asNonEmptyString(acc?.config?.accountSessionId);
+        if (accSessionId) targetSessionId = accSessionId;
+      }
+    }
+    if (!targetSessionId && trimmedScope) {
+      targetSessionId = allBindings.find((b) => b.scopeKey === trimmedScope)?.sessionId;
+    }
+
+    if (!targetSessionId) {
+      return {
+        ok: true,
+        scopeKey: trimmedScope,
+        aborted: false,
+        summary: "当前空间尚未绑定活跃会话，暂无可中止的任务。",
+      };
+    }
+
+    const activeTurn = this.activeTurnsBySession.get(targetSessionId);
+    let runnerAborted = false;
+    try {
+      runnerAborted = Boolean(this.deps.runner.abortTask?.(targetSessionId));
+    } catch (err) {
+      this.log(
+        `[world] runner.abortTask failed for session=${targetSessionId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    const hadActiveTurn = Boolean(activeTurn && !activeTurn.aborted);
+    if (activeTurn) {
+      activeTurn.aborted = true;
+      try {
+        activeTurn.forceFinish();
+      } catch {
+        // ignore cleanup error
+      }
+    }
+
+    const aborted = runnerAborted || hadActiveTurn;
+    const effectiveScope = trimmedScope || activeTurn?.scopeKey || "";
+    const firstSeg = effectiveScope.split("/")[0];
+    const platform = isWorldPlatform(firstSeg) ? firstSeg : undefined;
+    const summary = aborted
+      ? `⏹ 已中止当前正在执行的任务（会话 ${targetSessionId}），会话上下文已完整保留，您可以直接发送下一条消息。`
+      : `当前会话（${targetSessionId}）没有正在执行的任务。`;
+
+    this.recordActivity({
+      kind: "action",
+      status: aborted ? "warning" : "info",
+      ...(platform ? { platform } : {}),
+      ...(effectiveScope ? { scopeKey: effectiveScope } : {}),
+      sessionId: targetSessionId,
+      summary: aborted
+        ? `已中止会话 ${targetSessionId} 的进行中任务${opts?.actor ? `（操作人：${opts.actor}）` : ""}`
+        : `收到中止指令，但会话 ${targetSessionId} 当前处于空闲状态`,
+      ...(opts?.reason ? { detail: opts.reason } : {}),
+    });
+
+    return {
+      ok: true,
+      scopeKey: effectiveScope,
+      sessionId: targetSessionId,
+      aborted,
+      summary,
+    };
+  }
+
+  /**
+   * Relays (migrates) a bound Session cleanly from `fromScopeKey` to `toScopeKey`:
+   * unbinds source, binds target to the exact same `sessionId` preserving settings, syncs runtime,
+   * and best-effort notifies both scopes with honest delivery outcomes.
+   */
+  async relaySession(args: {
+    fromScopeKey: string;
+    toScopeKey: string;
+    force?: boolean;
+    actor?: string;
+  }): Promise<WorldRelaySessionResult> {
+    const fromScopeKey = args.fromScopeKey.trim();
+    const toScopeKey = args.toScopeKey.trim();
+
+    const validateScopeKey = (sk: string, label: string): ParsedScopeKey => {
+      if (!sk) {
+        throw new WorldControllerError(400, "invalid_scope_key", `${label}不能为空。`);
+      }
+      const parts = sk.split("/").filter(Boolean);
+      const prefix = parts[0];
+      if (!isWorldPlatform(prefix) || parts.length < 3) {
+        throw new WorldControllerError(
+          400,
+          "invalid_scope_key",
+          `${label}格式无效（${sk}），必须以有效平台前缀开头（如 telegram/bot/private/123）。`,
+        );
+      }
+      return parseScopeKey(sk, prefix);
+    };
+
+    const parsedFrom = validateScopeKey(fromScopeKey, "源空间 scopeKey");
+    const parsedTo = validateScopeKey(toScopeKey, "目标空间 scopeKey");
+
+    if (fromScopeKey === toScopeKey) {
+      throw new WorldControllerError(
+        400,
+        "same_scope_key",
+        "源空间与目标空间完全相同，无需进行会话接力迁移。",
+      );
+    }
+
+    const allBindings = this.deps.worldState.listBindings();
+    const sourceBindings = allBindings.filter((b) => b.enabled && b.scopeKey === fromScopeKey);
+    if (sourceBindings.length === 0) {
+      throw new WorldControllerError(
+        404,
+        "source_binding_not_found",
+        `源空间「${fromScopeKey}」未找到已启用的会话绑定，无法发起接力迁移。`,
+      );
+    }
+
+    const primarySource = this.prioritizeExactPassThroughBindings(sourceBindings)[0]!;
+    const sessionId = primarySource.sessionId;
+
+    const targetBindings = allBindings.filter((b) => b.enabled && b.scopeKey === toScopeKey);
+    const conflictingTargets = targetBindings.filter((b) => b.sessionId !== sessionId);
+    if (conflictingTargets.length > 0 && !args.force) {
+      throw new WorldControllerError(
+        409,
+        "target_scope_occupied",
+        `目标空间「${toScopeKey}」已绑定到其他会话（${conflictingTargets[0]!.sessionId}）。如需强制接管，请指定 force: true。`,
+      );
+    }
+
+    const removedBindingNames: string[] = [];
+    if (conflictingTargets.length > 0 && args.force) {
+      for (const conflict of conflictingTargets) {
+        this.deps.worldState.deleteBinding(conflict.name);
+        removedBindingNames.push(conflict.name);
+      }
+    }
+
+    for (const src of sourceBindings) {
+      this.deps.worldState.deleteBinding(src.name);
+      removedBindingNames.push(src.name);
+    }
+
+    const existingTargetMeta =
+      targetBindings[0] ?? allBindings.find((b) => b.scopeKey === toScopeKey);
+    const discoveredTarget = this.deps.worldState
+      .listDiscoveredScopes()
+      .find((d) => d.scopeKey === toScopeKey);
+    const toChatLabel =
+      existingTargetMeta?.chatLabel ??
+      discoveredTarget?.chatLabel ??
+      (parsedTo.platform === "github"
+        ? parsedTo.chatId
+        : parsedTo.chatKind === "private"
+          ? `${PLATFORM_LABELS[parsedTo.platform]} 私聊`
+          : `${PLATFORM_LABELS[parsedTo.platform]} 群聊 ${parsedTo.chatId}`);
+    const toTopicLabel =
+      existingTargetMeta?.topicLabel ?? discoveredTarget?.topicLabel ?? parsedTo.threadId;
+
+    const existingSameSessionOnTarget = targetBindings.find((b) => b.sessionId === sessionId);
+    const createdBindingName =
+      existingSameSessionOnTarget?.name ??
+      sanitizeSlug(
+        `relay-${parsedTo.platform}-${parsedTo.botId}-${parsedTo.chatId}-${sessionId.slice(-6)}`,
+      );
+
+    const createdBinding = this.deps.worldState.upsertBinding({
+      name: createdBindingName,
+      scopeKey: toScopeKey,
+      sessionId,
+      botId: parsedTo.botId,
+      platform: parsedTo.platform,
+      chatKind: existingTargetMeta?.chatKind ?? discoveredTarget?.chatKind ?? parsedTo.chatKind,
+      chatLabel: toChatLabel,
+      ...(toTopicLabel ? { topicLabel: toTopicLabel } : {}),
+      on: primarySource.on,
+      observe: primarySource.observe,
+      back: primarySource.back,
+      emit: primarySource.emit,
+      split: primarySource.split,
+      markdown: primarySource.markdown,
+      retainHistory: primarySource.retainHistory,
+      ...(primarySource.allowProactiveTool !== undefined
+        ? { allowProactiveTool: primarySource.allowProactiveTool }
+        : {}),
+      ...(primarySource.syncDesktopOutput !== undefined
+        ? { syncDesktopOutput: primarySource.syncDesktopOutput }
+        : {}),
+      enabled: true,
+    });
+    this.deps.worldState.deleteDiscoveredScope(toScopeKey);
+    this.sync();
+
+    const fromLabel = primarySource.chatLabel || fromScopeKey;
+    const toLabel = createdBinding.chatLabel || toScopeKey;
+    const notifiedScopes: Array<{ scopeKey: string; delivered: boolean; reason?: string }> = [];
+
+    const notifyOne = async (
+      targetScope: string,
+      bindingForSend: WorldBindingRecord,
+      parsedScope: ParsedScopeKey,
+      text: string,
+    ) => {
+      const perms = this.scopePlatformPermissions.get(targetScope);
+      if (perms?.proactiveSend === false) {
+        notifiedScopes.push({
+          scopeKey: targetScope,
+          delivered: false,
+          reason: "平台侧未开通主动发消息权限",
+        });
+        return;
+      }
+      try {
+        const receipt = await this.deliverOutbound({
+          binding: bindingForSend,
+          chatId: parsedScope.chatId,
+          ...(parsedScope.threadId ? { threadId: parsedScope.threadId } : {}),
+          text,
+          markdown: bindingForSend.markdown,
+          lease: null,
+          activitySummary: `已向 ${PLATFORM_LABELS[bindingForSend.platform]}「${bindingForSend.chatLabel}」发送会话接力通知`,
+        });
+        if (receipt.transportDelivered === false) {
+          notifiedScopes.push({
+            scopeKey: targetScope,
+            delivered: false,
+            reason: receipt.transportError ?? "transport_send_failed",
+          });
+        } else {
+          notifiedScopes.push({ scopeKey: targetScope, delivered: true });
+        }
+      } catch (err) {
+        notifiedScopes.push({
+          scopeKey: targetScope,
+          delivered: false,
+          reason: err instanceof Error ? err.message : String(err),
+        });
+      }
+    };
+
+    await notifyOne(
+      fromScopeKey,
+      primarySource,
+      parsedFrom,
+      `📋 本会话已接力迁移至「${toLabel}」，后续对话将在目标空间继续。`,
+    );
+    await notifyOne(
+      toScopeKey,
+      createdBinding,
+      parsedTo,
+      `📋 已接力来自「${fromLabel}」的会话上下文（原聊天历史保留在源空间，AI 记忆已无缝衔接）。`,
+    );
+
+    const summary = `已将会话 ${sessionId} 从「${fromLabel}」（${fromScopeKey}）接力迁移至「${toLabel}」（${toScopeKey}）。`;
+    this.recordActivity({
+      kind: "isolation",
+      status: "ok",
+      platform: createdBinding.platform,
+      scopeKey: toScopeKey,
+      chatLabel: toLabel,
+      sessionId,
+      summary: `${summary}${args.actor ? `（操作人：${args.actor}）` : ""}`,
+    });
+
+    return {
+      ok: true,
+      fromScopeKey,
+      toScopeKey,
+      sessionId,
+      removedBindingNames,
+      createdBindingName,
+      notifiedScopes,
+      summary,
+    };
+  }
+
+  /**
+   * Lists all enabled scope-to-session bindings enriched with Pass-Through state, active turn status,
+   * Worker metadata, and global Worker/queue counters.
+   */
+  listActiveSessionsSummary(filter?: {
+    accountName?: string;
+    platform?: WorldPlatform;
+    botId?: string;
+  }): WorldActiveSessionsSummary {
+    const accounts = this.deps.worldState.listAccounts();
+    const accountByBot = new Map<string, WorldAccountRecord>();
+    for (const acc of accounts) {
+      const k = `${acc.platform}:${acc.botId}`;
+      if (!accountByBot.has(k) || acc.enabled) {
+        accountByBot.set(k, acc);
+      }
+    }
+
+    let filterPlatform = filter?.platform;
+    let filterBotId = filter?.botId?.trim() || undefined;
+    if (filter?.accountName?.trim()) {
+      const acc = this.deps.worldState.findAccount(filter.accountName.trim());
+      if (acc) {
+        filterPlatform = acc.platform;
+        filterBotId = acc.botId;
+      } else {
+        return {
+          sessions: [],
+          activeWorkerCount: this.listWorkerRuns({ status: "running" }).length,
+          maxConcurrentWorkers: this.maxConcurrentWorkers,
+          queuedDispatchCount: this.queuedDispatchCount,
+        };
+      }
+    }
+
+    const workers = this.listWorkerRuns();
+    const workerBySession = new Map<string, WorldWorkerRunView>();
+    const workerByScope = new Map<string, WorldWorkerRunView>();
+    for (const w of workers) {
+      if (!workerBySession.has(w.sessionId)) workerBySession.set(w.sessionId, w);
+      if (!workerByScope.has(w.scopeKey) || w.status === "running") {
+        workerByScope.set(w.scopeKey, w);
+      }
+    }
+
+    const nowMs = this.now();
+    const enabledBindings = this.deps.worldState
+      .listBindings()
+      .filter((b) => {
+        if (!b.enabled) return false;
+        if (filterPlatform && b.platform !== filterPlatform) return false;
+        if (filterBotId && b.botId !== filterBotId) return false;
+        return true;
+      });
+
+    const sessions: WorldActiveSessionSummaryItem[] = enabledBindings.map((b) => {
+      const acc = accountByBot.get(`${b.platform}:${b.botId}`);
+      const accGranularity = acc
+        ? (acc.sessionGranularity ?? normalizeWorldSessionGranularity(acc.config.sessionGranularity))
+        : "per_channel";
+      const accSessionId = acc
+        ? (acc.accountSessionId ?? asNonEmptyString(acc.config.accountSessionId))
+        : undefined;
+      const isPassThrough = Boolean(
+        acc && accGranularity === "per_account" && accSessionId && b.sessionId !== accSessionId,
+      );
+      const turn = this.activeTurnsBySession.get(b.sessionId);
+      const running = Boolean(turn && !turn.aborted);
+      const worker = workerBySession.get(b.sessionId) ?? workerByScope.get(b.scopeKey);
+      return {
+        bindingName: b.name,
+        scopeKey: b.scopeKey,
+        sessionId: b.sessionId,
+        platform: b.platform,
+        platformLabel: PLATFORM_LABELS[b.platform],
+        botId: b.botId,
+        chatKind: b.chatKind,
+        chatLabel: b.chatLabel,
+        ...(b.topicLabel ? { topicLabel: b.topicLabel } : {}),
+        on: b.on,
+        back: b.back,
+        isPassThrough,
+        activeTurn: running,
+        ...(running && turn
+          ? {
+              activeTurnElapsedMs: Math.max(0, nowMs - turn.startedAtMs),
+              activeTurnStepCount: turn.stepCount,
+              ...(turn.lastTool ? { activeTurnLastTool: turn.lastTool } : {}),
+            }
+          : {}),
+        ...(worker
+          ? {
+              workerStatus: worker.status,
+              ...(worker.branch ? { workerBranch: worker.branch } : {}),
+              ...(worker.prUrl ? { prUrl: worker.prUrl } : {}),
+            }
+          : {}),
+      };
+    });
+
+    const activeWorkerCount = workers.filter((w) => w.status === "running").length;
+    return {
+      sessions,
+      activeWorkerCount,
+      maxConcurrentWorkers: this.maxConcurrentWorkers,
+      queuedDispatchCount: this.queuedDispatchCount,
+    };
+  }
+
+  /**
+   * Lists persisted interactive questions (`world_ask_user`).
+   */
+  listQuestions(filter?: { scopeKey?: string; status?: WorldQuestionStatus }): WorldQuestionRecord[] {
+    return this.deps.worldState.listQuestions(filter);
+  }
+
+  /**
+   * Sends a generic interactive question (2–4 options) to any World scope:
+   * - Telegram / Discord: native button rows (`callbackData: "wask:<qid>:<optId>"`, <= 40 bytes)
+   * - QQ / GitHub / WeChat / Feishu: cleanly numbered plain-Chinese text prompt
+   * Persists in `world_questions` for crash-safe tracking and answer correlation.
+   */
+  async askUser(args: WorldAskUserArgs): Promise<WorldAskUserResult> {
+    const scopeKey = args.scopeKey.trim();
+    if (!scopeKey) {
+      throw new WorldControllerError(400, "invalid_scope_key", "scopeKey 不能为空。");
+    }
+    const firstSeg = scopeKey.split("/")[0];
+    if (!isWorldPlatform(firstSeg)) {
+      throw new WorldControllerError(
+        400,
+        "invalid_scope_key",
+        `无效的平台 scopeKey：${scopeKey}`,
+      );
+    }
+    const question = args.question.trim();
+    if (!question) {
+      throw new WorldControllerError(400, "invalid_question", "提问内容（question）不能为空。");
+    }
+    if (!Array.isArray(args.options) || args.options.length < 2 || args.options.length > 4) {
+      throw new WorldControllerError(
+        400,
+        "invalid_question_options",
+        "交互式提问必须提供 2 至 4 个选项。",
+      );
+    }
+
+    const usedIds = new Set<string>();
+    const normalizedOptions: WorldQuestionOption[] = args.options.map((raw, idx) => {
+      const label = typeof raw?.label === "string" ? raw.label.trim() : "";
+      if (!label) {
+        throw new WorldControllerError(
+          400,
+          "invalid_question_options",
+          `第 ${idx + 1} 个选项缺少有效文本（label）。`,
+        );
+      }
+      let id =
+        typeof raw?.id === "string" && /^[A-Za-z0-9_-]{1,16}$/.test(raw.id.trim())
+          ? raw.id.trim()
+          : `opt${idx + 1}`;
+      if (usedIds.has(id)) {
+        id = `opt${idx + 1}`;
+      }
+      usedIds.add(id);
+      const description =
+        typeof raw?.description === "string" && raw.description.trim()
+          ? raw.description.trim()
+          : undefined;
+      return {
+        id,
+        label,
+        ...(description ? { description } : {}),
+      };
+    });
+
+    const timeoutSec = Math.max(
+      30,
+      Math.min(
+        3600,
+        Math.floor(
+          typeof args.timeoutSec === "number" && Number.isFinite(args.timeoutSec)
+            ? args.timeoutSec
+            : 600,
+        ),
+      ),
+    );
+    const nowMs = this.now();
+    const createdAt = new Date(nowMs).toISOString();
+    const expiresAt = new Date(nowMs + timeoutSec * 1000).toISOString();
+    const id = `q_${randomUUID().slice(0, 8)}`;
+
+    const parsed = parseScopeKey(scopeKey, firstSeg);
+    const existingBinding = this.prioritizeExactPassThroughBindings(
+      this.deps.worldState.listBindings().filter((b) => b.enabled && b.scopeKey === scopeKey),
+    )[0];
+    const discovered = this.deps.worldState
+      .listDiscoveredScopes()
+      .find((d) => d.scopeKey === scopeKey);
+    const sessionId = args.sessionId?.trim() || existingBinding?.sessionId;
+    const allowedSenderIds = Array.isArray(args.allowedSenderIds)
+      ? [...new Set(args.allowedSenderIds.map((s) => String(s ?? "").trim()).filter(Boolean))]
+      : undefined;
+
+    const renderMode: "buttons" | "text" =
+      parsed.platform === "telegram" || parsed.platform === "discord" ? "buttons" : "text";
+
+    const sendBinding: WorldBindingRecord = existingBinding ?? {
+      name: `question:${parsed.platform}:${parsed.botId}`,
+      scopeKey,
+      sessionId: sessionId ?? "world_question",
+      botId: parsed.botId,
+      platform: parsed.platform,
+      chatKind: discovered?.chatKind ?? parsed.chatKind,
+      chatLabel:
+        discovered?.chatLabel ??
+        (parsed.platform === "github"
+          ? parsed.chatId
+          : parsed.chatKind === "private"
+            ? `${PLATFORM_LABELS[parsed.platform]} 私聊`
+            : `${PLATFORM_LABELS[parsed.platform]} 群聊 ${parsed.chatId}`),
+      ...(discovered?.topicLabel
+        ? { topicLabel: discovered.topicLabel }
+        : parsed.threadId
+          ? { topicLabel: parsed.threadId }
+          : {}),
+      on: "off",
+      observe: false,
+      back: "send",
+      emit: "final",
+      split: false,
+      markdown: true,
+      retainHistory: this.deps.messagingHistory.getPolicy(scopeKey).retain,
+      allowProactiveTool: true,
+      syncDesktopOutput: false,
+      enabled: true,
+      createdAt,
+      updatedAt: createdAt,
+    };
+
+    let buttons: WorldOutboundButton[][] | undefined;
+    let promptText: string;
+    if (renderMode === "buttons") {
+      const flatButtons: WorldOutboundButton[] = normalizedOptions.map((opt) => ({
+        label: opt.label,
+        callbackData: `wask:${id}:${opt.id}`,
+        style: "primary",
+      }));
+      buttons = [];
+      for (let i = 0; i < flatButtons.length; i += 2) {
+        buttons.push(flatButtons.slice(i, i + 2));
+      }
+      const descLines = normalizedOptions
+        .filter((o) => o.description)
+        .map((o) => `• ${o.label}：${o.description}`);
+      promptText = [`❓ ${question}`, ...descLines].join("\n");
+    } else {
+      const optionLines = normalizedOptions.map(
+        (o, idx) => `${idx + 1}. ${o.label}${o.description ? ` — ${o.description}` : ""}`,
+      );
+      promptText = [
+        `❓ ${question}`,
+        ...optionLines,
+        "请直接回复编号或选项名称作答",
+      ].join("\n");
+    }
+
+    const receipt = await this.deliverOutbound({
+      binding: sendBinding,
+      chatId: parsed.chatId,
+      ...(parsed.threadId ? { threadId: parsed.threadId } : {}),
+      text: promptText,
+      markdown: true,
+      lease: null,
+      ...(buttons ? { buttons } : {}),
+      activitySummary: `已向 ${PLATFORM_LABELS[parsed.platform]}「${sendBinding.chatLabel}」发起交互式提问（${id}）`,
+    });
+
+    const messageId = receipt.remoteMessageId ?? receipt.id;
+    const saved = this.deps.worldState.upsertQuestion({
+      id,
+      scopeKey,
+      ...(sessionId ? { sessionId } : {}),
+      question,
+      options: normalizedOptions,
+      ...(allowedSenderIds && allowedSenderIds.length > 0 ? { allowedSenderIds } : {}),
+      status: "pending",
+      messageId,
+      renderMode,
+      expiresAt,
+      createdAt,
+      updatedAt: createdAt,
+    });
+
+    return {
+      question: saved,
+      delivery: {
+        delivered: receipt.transportDelivered !== false,
+        ok: receipt.transportDelivered !== false,
+        renderMode,
+        ...(messageId ? { messageId } : {}),
+        receipt,
+        ...(receipt.transportError ? { reason: receipt.transportError } : {}),
+      },
+    };
+  }
+
+  /**
+   * Resolves an interactive question (`wask:<qid>:<optId>`, text reply, or desktop HTTP API):
+   * validates existence, idempotency, expiration, authorization, freezes original button card,
+   * and continues the originating Session with a structured user-answer turn.
+   */
+  async answerQuestion(
+    questionId: string,
+    args: WorldAnswerQuestionArgs,
+  ): Promise<WorldAnswerQuestionResult> {
+    const q = this.deps.worldState.findQuestion(questionId.trim());
+    if (!q) {
+      return {
+        ok: false,
+        status: "not_found",
+        summary: `未找到编号为「${questionId}」的交互式提问。`,
+        reason: `未找到编号为「${questionId}」的交互式提问。`,
+      };
+    }
+
+    if (q.status === "answered") {
+      const summary = `该提问已由 ${q.answeredBy ?? "用户"} 作答（选择：${q.answerText ?? q.selectedOptionId ?? ""}），本次重复操作已幂等忽略。`;
+      return {
+        ok: true,
+        duplicate: true,
+        status: "duplicate",
+        question: q,
+        summary,
+      };
+    }
+
+    if (q.status === "expired" || q.status === "cancelled") {
+      const reason = q.status === "expired" ? "该提问已过期，无法继续作答。" : "该提问已取消。";
+      return {
+        ok: false,
+        status: q.status,
+        question: q,
+        summary: reason,
+        reason,
+      };
+    }
+
+    const nowMs = this.now();
+    const expiresMs = Date.parse(q.expiresAt);
+    if (Number.isFinite(expiresMs) && nowMs > expiresMs) {
+      const expired = this.deps.worldState.upsertQuestion({
+        ...q,
+        status: "expired",
+        updatedAt: new Date(nowMs).toISOString(),
+      });
+      const reason = "该提问已超过有效作答时间，已自动标记为过期。";
+      return {
+        ok: false,
+        status: "expired",
+        question: expired,
+        summary: reason,
+        reason,
+      };
+    }
+
+    // Authorization check: local_desktop always allowed; IM callers must match allowedSenderIds or be trusted_controller
+    const isLocalDesktop = args.answeredBy === "local_desktop";
+    const firstSeg = q.scopeKey.split("/")[0];
+    const parsedScope = isWorldPlatform(firstSeg) ? parseScopeKey(q.scopeKey, firstSeg) : null;
+    if (!isLocalDesktop && q.allowedSenderIds && q.allowedSenderIds.length > 0) {
+      const callerId = args.senderId?.trim() || args.answeredBy.trim();
+      const isTrusted =
+        parsedScope && callerId
+          ? this.isTrustedController(parsedScope.platform, parsedScope.botId, callerId)
+          : false;
+      const isAllowedSender = callerId !== "" && q.allowedSenderIds.includes(callerId);
+      if (!isTrusted && !isAllowedSender) {
+        const reason =
+          "权限不足：您不在该提问的允许作答名单中，仅指定用户或获授权的可信主人可以作答。";
+        this.recordActivity({
+          kind: "action",
+          status: "warning",
+          ...(parsedScope ? { platform: parsedScope.platform } : {}),
+          scopeKey: q.scopeKey,
+          ...(q.sessionId ? { sessionId: q.sessionId } : {}),
+          summary: `已拦截未授权的交互式提问作答（${args.answeredBy}）`,
+          detail: reason,
+        });
+        return {
+          ok: false,
+          status: "unauthorized",
+          question: q,
+          summary: reason,
+          reason,
+        };
+      }
+    }
+
+    const matched = matchQuestionOption(q.options, {
+      ...(args.optionId !== undefined ? { optionId: args.optionId } : {}),
+      ...(args.text !== undefined ? { text: args.text } : {}),
+    });
+    if (!matched) {
+      const hint = q.options.map((o, i) => `${i + 1}. ${o.label}`).join(" / ");
+      const reason = `无效选项，请选择有效编号或选项名称：${hint}`;
+      return {
+        ok: false,
+        status: "invalid_option",
+        question: q,
+        summary: reason,
+        reason,
+      };
+    }
+
+    const updated = this.deps.worldState.upsertQuestion({
+      ...q,
+      status: "answered",
+      selectedOptionId: matched.id,
+      answerText: matched.label,
+      answeredBy: args.answeredBy,
+      updatedAt: new Date(nowMs).toISOString(),
+    });
+
+    // Best-effort freeze/edit original Telegram/Discord button card
+    if (
+      updated.renderMode === "buttons" &&
+      updated.messageId &&
+      parsedScope &&
+      (parsedScope.platform === "telegram" || parsedScope.platform === "discord") &&
+      this.transportSupervisor.getTransport(parsedScope.platform, parsedScope.botId)
+    ) {
+      const editAction =
+        parsedScope.platform === "telegram" ? "telegram.message.edit" : "discord.message.edit";
+      try {
+        await this.transportSupervisor.callAction(parsedScope.platform, parsedScope.botId, {
+          scopeKey: updated.scopeKey,
+          chatId: parsedScope.chatId,
+          chatKind: parsedScope.chatKind,
+          ...(parsedScope.threadId ? { threadId: parsedScope.threadId } : {}),
+          action: editAction,
+          args: {
+            messageId: updated.messageId,
+            text: `✅ 已选择：${matched.label}（由 ${args.answeredBy} 确认）\n原问题：${updated.question}`,
+            clearButtons: true,
+          },
+          eventId: updated.messageId,
+        });
+      } catch (err) {
+        this.log(
+          `[world] failed to freeze question card (${updated.id}): ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    this.recordActivity({
+      kind: "action",
+      status: "ok",
+      ...(parsedScope ? { platform: parsedScope.platform } : {}),
+      scopeKey: updated.scopeKey,
+      ...(updated.sessionId ? { sessionId: updated.sessionId } : {}),
+      summary: `交互式提问 ${updated.id} 已作答：「${matched.label}」（${args.answeredBy}）`,
+    });
+
+    // Continue originating Session seamlessly if `q.sessionId` exists
+    let continuedSession = false;
+    if (updated.sessionId) {
+      const answerRecords: AmspRecord[] = [
+        userText(
+          [
+            `[交互式提问已作答 · ${updated.id}]`,
+            `问题：${updated.question}`,
+            `已选选项：${matched.label}（optionId=${matched.id}）`,
+            `作答人：${args.answeredBy}`,
+          ].join("\n"),
+        ),
+      ];
+      const matchedBinding = this.deps.worldState
+        .listBindings()
+        .find((b) => b.enabled && b.scopeKey === updated.scopeKey && b.sessionId === updated.sessionId);
+      if (matchedBinding && parsedScope) {
+        const eventId = args.interactionId ?? `qans_${updated.id}_${nowMs}`;
+        const syntheticFrame: NormalizedFrame = {
+          platform: matchedBinding.platform,
+          botId: matchedBinding.botId,
+          chatKind: matchedBinding.chatKind,
+          chatId: parsedScope.chatId,
+          ...(parsedScope.threadId ? { threadId: parsedScope.threadId } : {}),
+          chatLabel: matchedBinding.chatLabel,
+          ...(matchedBinding.topicLabel ? { topicLabel: matchedBinding.topicLabel } : {}),
+          eventId,
+          senderId: args.senderId?.trim() || args.answeredBy,
+          senderLabel: args.answeredBy,
+          mentioned: true,
+          text: matched.label,
+          attachments: [],
+          historyAttachments: [],
+          timestampMs: nowMs,
+          rawFrame: { questionId: updated.id, optionId: matched.id },
+        };
+        const syntheticReq: WorldIngestRequest = {
+          platform: matchedBinding.platform,
+          botId: matchedBinding.botId,
+          scopeKey: matchedBinding.scopeKey,
+          frame: syntheticFrame.rawFrame,
+          waitForReplyMs: 0,
+        };
+        const deliveryRec = this.createDeliveryRecord(matchedBinding, eventId, syntheticReq);
+        continuedSession = true;
+        void this.dispatchToSession(
+          matchedBinding,
+          syntheticFrame,
+          answerRecords,
+          null,
+          deliveryRec,
+          syntheticReq,
+        ).catch((err: unknown) => {
+          this.log(
+            `[world] question continuation dispatch failed (${updated.id}): ${err instanceof Error ? err.message : String(err)}`,
+          );
+        });
+      } else {
+        try {
+          await this.deps.runner.startTask(updated.sessionId, answerRecords, { queueIfBusy: true });
+          continuedSession = true;
+        } catch (err) {
+          this.log(
+            `[world] question continuation startTask failed (${updated.id}): ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      status: "answered",
+      question: updated,
+      continuedSession,
+      summary: `已确认选择「${matched.label}」（${updated.id}）。`,
+    };
+  }
+
+  private formatScopeStatusMessage(
+    scopeKey: string,
+    primary: WorldBindingRecord | undefined,
+    fallbackChatLabel: string,
+    fallbackTopicLabel?: string,
+  ): string {
+    const allBindings = this.deps.worldState.listBindings();
+    const accounts = this.deps.worldState.listAccounts();
+    const firstSeg = scopeKey.split("/")[0];
+    const platform: WorldPlatform = primary?.platform ?? (isWorldPlatform(firstSeg) ? firstSeg : "qq");
+    const botId = primary?.botId ?? (scopeKey.split("/")[1] || "default");
+    const acc = accounts.find((a) => a.platform === platform && a.botId === botId);
+    const accGranularity = acc
+      ? (acc.sessionGranularity ?? normalizeWorldSessionGranularity(acc.config.sessionGranularity))
+      : "per_channel";
+    const accSessionId = acc
+      ? (acc.accountSessionId ?? asNonEmptyString(acc.config.accountSessionId))
+      : undefined;
+    const isPassThrough = Boolean(
+      primary?.enabled && acc && accGranularity === "per_account" && accSessionId && primary.sessionId !== accSessionId,
+    );
+
+    const isolation = computeScopeIsolation(scopeKey, allBindings, []);
+    const activeTurn = primary ? this.activeTurnsBySession.get(primary.sessionId) : undefined;
+    const turnRunning = Boolean(activeTurn && !activeTurn.aborted);
+    const elapsedMs = turnRunning && activeTurn ? Math.max(0, this.now() - activeTurn.startedAtMs) : 0;
+    const workers = this.listWorkerRuns();
+    const activeWorkers = workers.filter((w) => w.status === "running").length;
+    const observedUsage = primary ? this.lastObservedUsageBySession.get(primary.sessionId) : undefined;
+
+    const chatLabel = primary?.chatLabel ?? fallbackChatLabel;
+    const topicLabel = primary?.topicLabel ?? fallbackTopicLabel;
+    const lines = [
+      `📊 空间状态：${chatLabel}${topicLabel ? ` / ${topicLabel}` : ""}`,
+      `• 空间标识：${scopeKey}`,
+      primary
+        ? `• 绑定会话：${primary.sessionId}（${primary.enabled ? "已启用" : "已暂停"}，唤醒=${primary.on}，回发=${primary.back}）`
+        : "• 绑定会话：未绑定",
+      `• 隔离/路由：${isolation.label}${isPassThrough ? " · Pass-Through 直通模式" : ""}`,
+      turnRunning && activeTurn
+        ? `• 当前任务：运行中（已耗时 ${elapsedMs}ms / ${(elapsedMs / 1000).toFixed(1)}s${activeTurn.stepCount > 0 ? `，步骤 ${activeTurn.stepCount}` : ""}${activeTurn.lastTool ? `，最近工具 ${activeTurn.lastTool}` : ""}）`
+        : "• 当前任务：空闲",
+      `• 排队消息数：${this.queuedDispatchCount}`,
+      `• 活跃 Worker：${activeWorkers} / ${this.maxConcurrentWorkers}`,
+    ];
+    if (observedUsage) {
+      const parts: string[] = [];
+      if (observedUsage.inputTokens !== undefined) parts.push(`输入 ${observedUsage.inputTokens}`);
+      if (observedUsage.outputTokens !== undefined) parts.push(`输出 ${observedUsage.outputTokens}`);
+      if (observedUsage.totalTokens !== undefined) parts.push(`总计 ${observedUsage.totalTokens}`);
+      if (parts.length > 0) {
+        lines.push(`• 原生用量（实测）：${parts.join(" / ")} tokens`);
+      }
+    }
+    return lines.join("\n");
+  }
+
+  private formatActiveSessionsMessage(summary: WorldActiveSessionsSummary): string {
+    const header = `📋 活跃绑定会话列表（共 ${summary.sessions.length} 项 · 活跃 Worker ${summary.activeWorkerCount} / ${summary.maxConcurrentWorkers} · 排队消息 ${summary.queuedDispatchCount}）`;
+    if (summary.sessions.length === 0) {
+      return `${header}\n当前该机器人暂无已启用的绑定会话。`;
+    }
+    const lines = summary.sessions.slice(0, 20).map((s, idx) => {
+      const tags: string[] = [];
+      if (s.isPassThrough) tags.push("Pass-Through直通");
+      if (s.activeTurn) {
+        const sec = ((s.activeTurnElapsedMs ?? 0) / 1000).toFixed(1);
+        tags.push(`运行中 ${sec}s`);
+      } else {
+        tags.push("空闲");
+      }
+      if (s.workerStatus) {
+        tags.push(`Worker:${s.workerStatus}${s.workerBranch ? `@${s.workerBranch}` : ""}`);
+      }
+      return `${idx + 1}. ${s.chatLabel}${s.topicLabel ? ` / ${s.topicLabel}` : ""} → 会话 ${s.sessionId} [${tags.join(" · ")}]\n   scope: ${s.scopeKey}${s.prUrl ? `\n   PR: ${s.prUrl}` : ""}`;
+    });
+    return [header, ...lines].join("\n");
+  }
+
+  private fireTurnProgressReaction(
+    binding: WorldBindingRecord,
+    frame: NormalizedFrame,
+    targetMessageId: string,
+    emoji: string,
+  ): void {
+    const activeTransport = this.transportSupervisor.getTransport(binding.platform, binding.botId);
+    if (activeTransport) {
+      void this.transportSupervisor
+        .callAction(binding.platform, binding.botId, {
+          scopeKey: binding.scopeKey,
+          chatId: frame.chatId,
+          chatKind: binding.chatKind,
+          ...(frame.threadId ? { threadId: frame.threadId } : {}),
+          action: "reaction.add",
+          args: { emoji, content: emoji, messageId: targetMessageId },
+          eventId: targetMessageId,
+        })
+        .catch(() => {
+          // Best-effort progress feedback — never throw or block main turn.
+        });
+      return;
+    }
+    // Offline/demo mode: record cleanly without blocking.
+    this.recordActivity({
+      kind: "action",
+      status: "info",
+      platform: binding.platform,
+      scopeKey: binding.scopeKey,
+      chatLabel: binding.chatLabel,
+      sessionId: binding.sessionId,
+      summary: `已为 ${PLATFORM_LABELS[binding.platform]}「${binding.chatLabel}」标记进度表情 ${emoji}`,
+      detail: `reaction.add(${emoji}) -> ${targetMessageId}`,
+    });
+  }
+
+  private buildStopCallbackData(sessionId: string): string {
+    const direct = `wstop:${sessionId}`;
+    if (Buffer.byteLength(direct, "utf8") <= 64) {
+      return direct;
+    }
+    const shortToken = randomUUID().replace(/-/g, "").slice(0, 12);
+    this.stopCallbackSessionAliases.set(shortToken, sessionId);
+    if (this.stopCallbackSessionAliases.size > 1_000) {
+      const oldest = this.stopCallbackSessionAliases.keys().next().value;
+      if (oldest !== undefined) this.stopCallbackSessionAliases.delete(oldest);
+    }
+    return `wstop:${shortToken}`;
+  }
+
   /**
    * Ingests an authentic platform protocol frame (QQ / Feishu / Telegram / Discord / WeChat / GitHub)
    * through the real `world-im` runtime -> deduplication -> opt-in history -> binding/autoSession
@@ -7009,13 +8511,184 @@ export class WorldLiveController {
       };
     }
 
-    // 0b. Discord Slash Commands (`INTERACTION_CREATE` type=2: `/status`, `/new`, `/share`)
+    // 0a2. `wstop:<sessionId>` stop-turn button callback (Telegram callback_query / Discord INTERACTION_CREATE / canonical)
+    const stopCb = extractStopCallback(req);
+    if (stopCb) {
+      const targetSessionId =
+        this.stopCallbackSessionAliases.get(stopCb.rawSessionToken) ?? stopCb.rawSessionToken;
+      const activeTurn = this.activeTurnsBySession.get(targetSessionId);
+      const triggerOrigin = this.activeTriggerBySession.get(targetSessionId);
+      const bindingForSession = this.deps.worldState
+        .listBindings()
+        .find((b) => b.enabled && b.sessionId === targetSessionId);
+      const resolvedScope =
+        stopCb.scopeKey ??
+        activeTurn?.scopeKey ??
+        bindingForSession?.scopeKey ??
+        `${req.platform}/${stopCb.botId}`;
+      const callerId = stopCb.senderId?.trim();
+      const isTrusted = callerId
+        ? this.isTrustedController(req.platform, stopCb.botId, callerId)
+        : false;
+      const isDm = stopCb.chatKind === "private";
+      const isOriginatingSender = Boolean(
+        callerId &&
+          ((activeTurn?.senderId && activeTurn.senderId === callerId) ||
+            (triggerOrigin?.senderId && triggerOrigin.senderId === callerId)),
+      );
+
+      const answerTelegramCb = async (toastText: string, showAlert = false) => {
+        if (
+          req.platform === "telegram" &&
+          stopCb.callbackQueryId &&
+          this.transportSupervisor.getTransport("telegram", stopCb.botId)
+        ) {
+          await this.transportSupervisor
+            .callAction("telegram", stopCb.botId, {
+              scopeKey: resolvedScope,
+              chatId: stopCb.chatId ?? "0",
+              chatKind: stopCb.chatKind ?? "group",
+              ...(stopCb.threadId ? { threadId: stopCb.threadId } : {}),
+              action: "telegram.callback.answer",
+              args: {
+                callbackQueryId: stopCb.callbackQueryId,
+                text: toastText,
+                showAlert,
+              },
+            })
+            .catch(() => {});
+        }
+      };
+
+      if (!isTrusted && !isDm && !isOriginatingSender) {
+        const denyMsg =
+          "权限不足：仅获授权的可信主人或当前任务的发起人可以点击停止按钮中止回复。";
+        this.recordActivity({
+          kind: "action",
+          status: "warning",
+          platform: req.platform,
+          scopeKey: resolvedScope,
+          sessionId: targetSessionId,
+          summary: `已拦截未授权的停止按钮点击（${stopCb.senderLabel || stopCb.senderId || "unknown"}）`,
+          detail: denyMsg,
+        });
+        await answerTelegramCb(denyMsg, true);
+        return {
+          outcome: "denied",
+          reason: "stop_unauthorized",
+          scopeKey: resolvedScope,
+          eventId: stopCb.interactionId,
+          sessionId: targetSessionId,
+        };
+      }
+
+      const stopRes = await this.abortScopeTurn(resolvedScope, {
+        sessionId: targetSessionId,
+        ...(stopCb.senderLabel || stopCb.senderId
+          ? { actor: stopCb.senderLabel || stopCb.senderId }
+          : {}),
+        reason: "button_stop",
+      });
+      await answerTelegramCb(stopRes.aborted ? "⏹ 已停止当前任务" : "当前无正在运行的任务", false);
+      this.inboundCount += 1;
+      this.lastEventAt = new Date(nowMs).toISOString();
+      return {
+        outcome: "observed",
+        reason: stopRes.aborted ? "turn_aborted" : "turn_not_running",
+        scopeKey: resolvedScope,
+        eventId: stopCb.interactionId,
+        ...(stopRes.sessionId ? { sessionId: stopRes.sessionId } : {}),
+      };
+    }
+
+    // 0a3. `wask:<questionId>:<optionId>` interactive question button callback
+    const questionCb = extractQuestionCallback(req);
+    if (questionCb) {
+      const existingQ = this.deps.worldState.findQuestion(questionCb.questionId);
+      const resolvedScope =
+        questionCb.scopeKey ??
+        existingQ?.scopeKey ??
+        `${req.platform}/${questionCb.botId}`;
+      const answerRes = await this.answerQuestion(questionCb.questionId, {
+        optionId: questionCb.optionId,
+        answeredBy: questionCb.senderLabel || questionCb.senderId || `${req.platform}_user`,
+        ...(questionCb.senderId ? { senderId: questionCb.senderId } : {}),
+        interactionId: questionCb.interactionId,
+      });
+
+      if (
+        req.platform === "telegram" &&
+        questionCb.callbackQueryId &&
+        this.transportSupervisor.getTransport("telegram", questionCb.botId)
+      ) {
+        void this.transportSupervisor
+          .callAction("telegram", questionCb.botId, {
+            scopeKey: resolvedScope,
+            chatId: questionCb.chatId ?? "0",
+            chatKind: questionCb.chatKind ?? "group",
+            ...(questionCb.threadId ? { threadId: questionCb.threadId } : {}),
+            action: "telegram.callback.answer",
+            args: {
+              callbackQueryId: questionCb.callbackQueryId,
+              text: answerRes.ok
+                ? answerRes.duplicate
+                  ? "该提问已完成选择"
+                  : `✅ 已选择：${answerRes.question?.answerText ?? questionCb.optionId}`
+                : (answerRes.reason ?? answerRes.summary),
+              showAlert: !answerRes.ok,
+            },
+          })
+          .catch(() => {});
+      }
+
+      if (answerRes.status === "unauthorized") {
+        return {
+          outcome: "denied",
+          reason: answerRes.reason ?? "question_unauthorized",
+          scopeKey: resolvedScope,
+          eventId: questionCb.interactionId,
+        };
+      }
+      if (answerRes.status === "duplicate") {
+        return {
+          outcome: "duplicate",
+          duplicate: true,
+          reason: answerRes.summary,
+          scopeKey: resolvedScope,
+          eventId: questionCb.interactionId,
+          ...(answerRes.question?.sessionId ? { sessionId: answerRes.question.sessionId } : {}),
+        };
+      }
+      if (!answerRes.ok) {
+        return {
+          outcome: "conflict",
+          conflictCode: answerRes.status === "not_found" ? "not_found" : "already_resolved",
+          reason: answerRes.reason ?? answerRes.summary,
+          scopeKey: resolvedScope,
+          eventId: questionCb.interactionId,
+        };
+      }
+      this.inboundCount += 1;
+      this.lastEventAt = new Date(nowMs).toISOString();
+      return {
+        outcome: "observed",
+        reason: "question_answered",
+        scopeKey: resolvedScope,
+        eventId: questionCb.interactionId,
+        ...(answerRes.question?.sessionId ? { sessionId: answerRes.question.sessionId } : {}),
+      };
+    }
+
+    // 0b. Discord Slash Commands (`INTERACTION_CREATE` type=2: `/status`, `/new`, `/share`, `/stop`, `/sessions`, `/relay`)
     const slashCmd = extractDiscordSlashCommand(req);
     if (
       slashCmd &&
       (slashCmd.commandName === "status" ||
         slashCmd.commandName === "new" ||
-        slashCmd.commandName === "share")
+        slashCmd.commandName === "share" ||
+        slashCmd.commandName === "stop" ||
+        slashCmd.commandName === "sessions" ||
+        slashCmd.commandName === "relay")
     ) {
       return await this.handleDiscordSlashCommand(slashCmd, req, nowMs);
     }
@@ -7118,6 +8791,42 @@ export class WorldLiveController {
         bindings = [created];
         autoCreatedSession = true;
       } else {
+        // Check if an unbound scope has a single active pending interactive question matching this text reply.
+        const unboundPendingQs = this.deps.worldState
+          .listQuestions({ scopeKey, status: "pending" })
+          .filter((q) => {
+            const exp = Date.parse(q.expiresAt);
+            return !Number.isFinite(exp) || nowMs <= exp;
+          });
+        if (
+          unboundPendingQs.length === 1 &&
+          matchQuestionOption(unboundPendingQs[0]!.options, { text: normalized.text.trim() })
+        ) {
+          const targetQ = unboundPendingQs[0]!;
+          const answerRes = await this.answerQuestion(targetQ.id, {
+            text: normalized.text.trim(),
+            answeredBy: normalized.senderLabel || normalized.senderId,
+            senderId: normalized.senderId,
+            interactionId: req.interactionId ?? `txt_${normalized.eventId}`,
+          });
+          if (answerRes.status === "unauthorized") {
+            return {
+              outcome: "denied",
+              reason: "question_unauthorized",
+              scopeKey,
+              eventId: normalized.eventId,
+            };
+          }
+          if (answerRes.ok) {
+            return {
+              outcome: "observed",
+              reason: "question_answered",
+              scopeKey,
+              eventId: normalized.eventId,
+              ...(answerRes.question?.sessionId ? { sessionId: answerRes.question.sessionId } : {}),
+            };
+          }
+        }
         const discovered = this.tryRecordDiscoveredScope(scopeKey, normalized, nowMs);
         if (discovered) {
           this.recordActivity({
@@ -7166,6 +8875,7 @@ export class WorldLiveController {
     this.recordInboundHistory(scopeKey, normalized, primary);
 
     // 5. Enforce `on` (`off` / `mention` / `all`) and `observe`, deduplicating by (scopeKey, sessionId).
+    const trimmedText = normalized.text.trim();
     const wakingBindings = this.deduplicateBindingsByScopeSession(
       bindings.filter((b) => {
         if (!b.enabled) return false;
@@ -7175,7 +8885,28 @@ export class WorldLiveController {
       }),
     );
 
-    if (wakingBindings.length === 0) {
+    // Allow explicit unified control commands (`/stop`, `/sessions`, `/status`, `/relay`) and
+    // matching plain-text answers to a single pending interactive question even without `@mention`
+    // in group chats where an enabled non-`off` binding exists.
+    const enabledNonOffBindings = this.deduplicateBindingsByScopeSession(
+      bindings.filter((b) => b.enabled && b.on !== "off"),
+    );
+    const pendingQuestionsForScope = this.deps.worldState
+      .listQuestions({ scopeKey, status: "pending" })
+      .filter((q) => {
+        const exp = Date.parse(q.expiresAt);
+        return !Number.isFinite(exp) || nowMs <= exp;
+      });
+    const singlePendingQuestion =
+      pendingQuestionsForScope.length === 1 ? pendingQuestionsForScope[0]! : null;
+    const matchesPendingQuestionOption = Boolean(
+      singlePendingQuestion && matchQuestionOption(singlePendingQuestion.options, { text: trimmedText }),
+    );
+    const isDirectControlOrQuestionReply =
+      enabledNonOffBindings.length > 0 &&
+      (isUnifiedControlCommand(trimmedText) || matchesPendingQuestionOption);
+
+    if (wakingBindings.length === 0 && !isDirectControlOrQuestionReply) {
       const anyObserve = bindings.some((b) => b.on === "off" || b.observe);
       this.recordActivity({
         kind: "skipped",
@@ -7200,8 +8931,7 @@ export class WorldLiveController {
       };
     }
 
-    const activePrimary = wakingBindings[0]!;
-    const trimmedText = normalized.text.trim();
+    const activePrimary = wakingBindings[0] ?? enabledNonOffBindings[0]!;
 
     // 5b. Text fallback approval commands (`/confirm`, `/approve`, `/reject`):
     //     STRICT SECURITY BOUNDARY:
@@ -7386,6 +9116,292 @@ export class WorldLiveController {
         effect: guardOutcome.effect,
         receipts: [receipt],
       };
+    }
+
+    // 5c. Unified Cross-Platform IM Control Commands (`/stop`, `/sessions`, `/status`, `/relay`)
+    //     Intercepted BEFORE FIFO wait & LLM dispatch, obeying strict trust tiers!
+    const unifiedCmdMatch = /^\/(stop|sessions|status|relay)(?:@[A-Za-z0-9_]+)?(?:\s+(.*))?$/i.exec(
+      trimmedText,
+    );
+    if (unifiedCmdMatch) {
+      const cmdVerb = unifiedCmdMatch[1]!.toLowerCase();
+      const cmdArgStr = (unifiedCmdMatch[2] ?? "").trim();
+      const senderIsTrusted = this.isTrustedController(
+        activePrimary.platform,
+        activePrimary.botId,
+        normalized.senderId,
+      );
+
+      if (cmdVerb === "stop") {
+        const activeTurn = this.activeTurnsBySession.get(activePrimary.sessionId);
+        const triggerOrigin = this.activeTriggerBySession.get(activePrimary.sessionId);
+        const isOriginatingSender = Boolean(
+          normalized.senderId &&
+            ((activeTurn?.senderId && activeTurn.senderId === normalized.senderId) ||
+              (triggerOrigin?.senderId && triggerOrigin.senderId === normalized.senderId)),
+        );
+        if (activePrimary.chatKind !== "private" && !senderIsTrusted && !isOriginatingSender) {
+          const denyMsg =
+            "权限不足：仅获授权的可信主人或当前任务的发起人可以在群聊中使用 /stop 中止回复。";
+          const receipt = await this.deliverOutbound({
+            binding: activePrimary,
+            chatId: normalized.chatId,
+            threadId: normalized.threadId,
+            replyToMessageId: normalized.eventId,
+            text: denyMsg,
+            markdown: activePrimary.markdown,
+            lease,
+          });
+          return {
+            outcome: "denied",
+            reason: "stop_unauthorized",
+            scopeKey,
+            eventId: normalized.eventId,
+            sessionId: activePrimary.sessionId,
+            viaWorldRuntime,
+            receipts: [receipt],
+          };
+        }
+        const stopRes = await this.abortScopeTurn(scopeKey, {
+          sessionId: activePrimary.sessionId,
+          actor: normalized.senderLabel || normalized.senderId,
+          reason: "im_stop_command",
+        });
+        const receipt = await this.deliverOutbound({
+          binding: activePrimary,
+          chatId: normalized.chatId,
+          threadId: normalized.threadId,
+          replyToMessageId: normalized.eventId,
+          text: stopRes.summary,
+          markdown: activePrimary.markdown,
+          lease,
+        });
+        return {
+          outcome: "observed",
+          reason: stopRes.aborted ? "turn_aborted" : "turn_not_running",
+          scopeKey,
+          eventId: normalized.eventId,
+          sessionId: stopRes.sessionId ?? activePrimary.sessionId,
+          viaWorldRuntime,
+          receipts: [receipt],
+        };
+      }
+
+      if (cmdVerb === "sessions") {
+        if (activePrimary.chatKind !== "private" && !senderIsTrusted) {
+          const denyMsg =
+            "权限不足：仅获授权的可信主人或私聊可使用 /sessions 查看活跃绑定会话列表。";
+          const receipt = await this.deliverOutbound({
+            binding: activePrimary,
+            chatId: normalized.chatId,
+            threadId: normalized.threadId,
+            replyToMessageId: normalized.eventId,
+            text: denyMsg,
+            markdown: activePrimary.markdown,
+            lease,
+          });
+          return {
+            outcome: "denied",
+            reason: "sessions_unauthorized",
+            scopeKey,
+            eventId: normalized.eventId,
+            sessionId: activePrimary.sessionId,
+            viaWorldRuntime,
+            receipts: [receipt],
+          };
+        }
+        const summary = this.listActiveSessionsSummary({
+          platform: activePrimary.platform,
+          botId: activePrimary.botId,
+        });
+        const receipt = await this.deliverOutbound({
+          binding: activePrimary,
+          chatId: normalized.chatId,
+          threadId: normalized.threadId,
+          replyToMessageId: normalized.eventId,
+          text: this.formatActiveSessionsMessage(summary),
+          markdown: activePrimary.markdown,
+          lease,
+        });
+        return {
+          outcome: "observed",
+          reason: "im_sessions_command",
+          scopeKey,
+          eventId: normalized.eventId,
+          sessionId: activePrimary.sessionId,
+          viaWorldRuntime,
+          receipts: [receipt],
+        };
+      }
+
+      if (cmdVerb === "status") {
+        const statusText = this.formatScopeStatusMessage(
+          scopeKey,
+          activePrimary,
+          normalized.chatLabel,
+          normalized.topicLabel,
+        );
+        const receipt = await this.deliverOutbound({
+          binding: activePrimary,
+          chatId: normalized.chatId,
+          threadId: normalized.threadId,
+          replyToMessageId: normalized.eventId,
+          text: statusText,
+          markdown: activePrimary.markdown,
+          lease,
+        });
+        return {
+          outcome: "observed",
+          reason: "im_status_command",
+          scopeKey,
+          eventId: normalized.eventId,
+          sessionId: activePrimary.sessionId,
+          viaWorldRuntime,
+          receipts: [receipt],
+        };
+      }
+
+      // `/relay <targetScopeKey> [--force]` — strictly trusted_controller only!
+      if (!senderIsTrusted) {
+        const denyMsg =
+          "权限不足：/relay 会话接力迁移仅限获授权的可信主人执行。请先在电脑端「我的机器人与群 → 谁可以指挥机器人」中完成授权。";
+        const receipt = await this.deliverOutbound({
+          binding: activePrimary,
+          chatId: normalized.chatId,
+          threadId: normalized.threadId,
+          replyToMessageId: normalized.eventId,
+          text: denyMsg,
+          markdown: activePrimary.markdown,
+          lease,
+        });
+        return {
+          outcome: "denied",
+          reason: "relay_unauthorized",
+          scopeKey,
+          eventId: normalized.eventId,
+          sessionId: activePrimary.sessionId,
+          viaWorldRuntime,
+          receipts: [receipt],
+        };
+      }
+      const tokens = cmdArgStr.split(/\s+/).filter(Boolean);
+      const force = tokens.includes("--force") || tokens.includes("-f");
+      const toScopeKey = tokens.find((t) => t !== "--force" && t !== "-f") ?? "";
+      if (!toScopeKey) {
+        const receipt = await this.deliverOutbound({
+          binding: activePrimary,
+          chatId: normalized.chatId,
+          threadId: normalized.threadId,
+          replyToMessageId: normalized.eventId,
+          text: "用法：/relay <目标 scopeKey> [--force]\n例如：/relay telegram/bot1/private/12345",
+          markdown: activePrimary.markdown,
+          lease,
+        });
+        return {
+          outcome: "observed",
+          reason: "relay_usage_hint",
+          scopeKey,
+          eventId: normalized.eventId,
+          sessionId: activePrimary.sessionId,
+          viaWorldRuntime,
+          receipts: [receipt],
+        };
+      }
+      try {
+        const relayRes = await this.relaySession({
+          fromScopeKey: scopeKey,
+          toScopeKey,
+          force,
+          actor: normalized.senderLabel || normalized.senderId,
+        });
+        const receipt = await this.deliverOutbound({
+          binding: activePrimary,
+          chatId: normalized.chatId,
+          threadId: normalized.threadId,
+          replyToMessageId: normalized.eventId,
+          text: `✅ ${relayRes.summary}`,
+          markdown: activePrimary.markdown,
+          lease,
+        });
+        return {
+          outcome: "observed",
+          reason: "session_relayed",
+          scopeKey,
+          eventId: normalized.eventId,
+          sessionId: relayRes.sessionId,
+          viaWorldRuntime,
+          receipts: [receipt],
+        };
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const receipt = await this.deliverOutbound({
+          binding: activePrimary,
+          chatId: normalized.chatId,
+          threadId: normalized.threadId,
+          replyToMessageId: normalized.eventId,
+          text: `❌ 会话接力迁移失败：${errMsg}`,
+          markdown: activePrimary.markdown,
+          lease,
+        });
+        return {
+          outcome: err instanceof WorldControllerError && err.statusCode === 409 ? "conflict" : "denied",
+          reason: err instanceof WorldControllerError ? err.code : "relay_failed",
+          scopeKey,
+          eventId: normalized.eventId,
+          sessionId: activePrimary.sessionId,
+          viaWorldRuntime,
+          receipts: [receipt],
+        };
+      }
+    }
+
+    // 5d. Plain-text answer matching for a single active pending interactive question in `scopeKey`
+    if (singlePendingQuestion && matchesPendingQuestionOption) {
+      const answerRes = await this.answerQuestion(singlePendingQuestion.id, {
+        text: trimmedText,
+        answeredBy: normalized.senderLabel || normalized.senderId,
+        senderId: normalized.senderId,
+        interactionId: req.interactionId ?? `txt_${normalized.eventId}`,
+      });
+      if (answerRes.status === "unauthorized") {
+        const receipt = await this.deliverOutbound({
+          binding: activePrimary,
+          chatId: normalized.chatId,
+          threadId: normalized.threadId,
+          replyToMessageId: normalized.eventId,
+          text: answerRes.reason ?? answerRes.summary,
+          markdown: activePrimary.markdown,
+          lease,
+        });
+        return {
+          outcome: "denied",
+          reason: "question_unauthorized",
+          scopeKey,
+          eventId: normalized.eventId,
+          viaWorldRuntime,
+          receipts: [receipt],
+        };
+      }
+      if (answerRes.ok) {
+        const receipt = await this.deliverOutbound({
+          binding: activePrimary,
+          chatId: normalized.chatId,
+          threadId: normalized.threadId,
+          replyToMessageId: normalized.eventId,
+          text: `✅ 已收到选择：${answerRes.question?.answerText ?? trimmedText}`,
+          markdown: activePrimary.markdown,
+          lease,
+        });
+        return {
+          outcome: "observed",
+          reason: "question_answered",
+          scopeKey,
+          eventId: normalized.eventId,
+          ...(answerRes.question?.sessionId ? { sessionId: answerRes.question.sessionId } : {}),
+          viaWorldRuntime,
+          receipts: [receipt],
+        };
+      }
     }
 
     const isNewCmd = /^\/new(?:\s|$)/i.test(trimmedText);
@@ -7961,12 +9977,14 @@ export class WorldLiveController {
         .filter((c) => c.status === "locked")
         .map((c) => c.label)
         .slice(0, 4);
+      const statusText = this.formatScopeStatusMessage(
+        cmd.scopeKey,
+        primary,
+        cmd.chatLabel,
+        cmd.topicLabel,
+      );
       const lines = [
-        `📊 **频道状态：${primary?.chatLabel ?? cmd.chatLabel}${primary?.topicLabel ?? cmd.topicLabel ? ` / ${primary?.topicLabel ?? cmd.topicLabel}` : ""}**`,
-        `• 空间标识：\`${cmd.scopeKey}\``,
-        primary
-          ? `• 绑定状态：${primary.enabled ? "✅ 已绑定" : "⏸️ 已暂停"}（会话 \`${primary.sessionId}\`，唤醒=${primary.on}，回发=${primary.back}）`
-          : "• 绑定状态：未绑定 AI 对话（请在「我的机器人与群」中关联）",
+        statusText,
         `• 本机记录：${historyPolicy.retain || primary?.retainHistory ? `已开启（${localHistoryCount} 条）` : "未开启"}`,
         ...(allowedCaps.length > 0 ? [`• 可用能力：${allowedCaps.join("、")}`] : []),
         ...(lockedCaps.length > 0 ? [`• 未开通能力：${lockedCaps.join("、")}`] : []),
@@ -7980,6 +9998,122 @@ export class WorldLiveController {
         ...(primary ? { sessionId: primary.sessionId, bindingNames: enabledBindings.map((b) => b.name) } : {}),
         receipts: [receipt],
       };
+    }
+
+    if (cmd.commandName === "stop") {
+      const activeTurn = primary ? this.activeTurnsBySession.get(primary.sessionId) : undefined;
+      const triggerOrigin = primary ? this.activeTriggerBySession.get(primary.sessionId) : undefined;
+      const isTrusted = this.isTrustedController("discord", cmd.botId, cmd.senderId);
+      const isOriginating = Boolean(
+        cmd.senderId &&
+          ((activeTurn?.senderId && activeTurn.senderId === cmd.senderId) ||
+            (triggerOrigin?.senderId && triggerOrigin.senderId === cmd.senderId)),
+      );
+      if (cmd.chatKind !== "private" && !isTrusted && !isOriginating) {
+        const denyMsg =
+          "权限不足：仅获授权的可信主人或当前任务的发起人可以在频道中使用 /stop 中止回复。";
+        const receipt = await sendSlashReply(denyMsg);
+        return {
+          outcome: "denied",
+          reason: "stop_unauthorized",
+          scopeKey: cmd.scopeKey,
+          eventId: cmd.interactionId,
+          ...(primary ? { sessionId: primary.sessionId } : {}),
+          receipts: [receipt],
+        };
+      }
+      const stopRes = await this.abortScopeTurn(cmd.scopeKey, {
+        ...(primary ? { sessionId: primary.sessionId } : {}),
+        actor: cmd.senderLabel || cmd.senderId,
+        reason: "discord_slash_stop",
+      });
+      const receipt = await sendSlashReply(stopRes.summary, stopRes.sessionId);
+      return {
+        outcome: "observed",
+        reason: stopRes.aborted ? "turn_aborted" : "turn_not_running",
+        scopeKey: cmd.scopeKey,
+        eventId: cmd.interactionId,
+        ...(stopRes.sessionId ? { sessionId: stopRes.sessionId } : {}),
+        receipts: [receipt],
+      };
+    }
+
+    if (cmd.commandName === "sessions") {
+      const isTrusted = this.isTrustedController("discord", cmd.botId, cmd.senderId);
+      if (cmd.chatKind !== "private" && !isTrusted) {
+        const receipt = await sendSlashReply(
+          "权限不足：仅获授权的可信主人或私聊可使用 /sessions 查看活跃会话列表。",
+        );
+        return {
+          outcome: "denied",
+          reason: "sessions_unauthorized",
+          scopeKey: cmd.scopeKey,
+          eventId: cmd.interactionId,
+          receipts: [receipt],
+        };
+      }
+      const summary = this.listActiveSessionsSummary({ platform: "discord", botId: cmd.botId });
+      const receipt = await sendSlashReply(this.formatActiveSessionsMessage(summary));
+      return {
+        outcome: "observed",
+        reason: "discord_slash_sessions",
+        scopeKey: cmd.scopeKey,
+        eventId: cmd.interactionId,
+        receipts: [receipt],
+      };
+    }
+
+    if (cmd.commandName === "relay") {
+      const isTrusted = this.isTrustedController("discord", cmd.botId, cmd.senderId);
+      if (!isTrusted) {
+        const receipt = await sendSlashReply("权限不足：/relay 会话接力迁移仅限获授权的可信主人执行。");
+        return {
+          outcome: "denied",
+          reason: "relay_unauthorized",
+          scopeKey: cmd.scopeKey,
+          eventId: cmd.interactionId,
+          receipts: [receipt],
+        };
+      }
+      const targetScope = asNonEmptyString(cmd.options.target ?? cmd.options.to ?? cmd.options.scopeKey) ?? "";
+      const force = cmd.options.force === true;
+      if (!targetScope) {
+        const receipt = await sendSlashReply("用法：/relay target:<目标 scopeKey>");
+        return {
+          outcome: "observed",
+          reason: "relay_usage_hint",
+          scopeKey: cmd.scopeKey,
+          eventId: cmd.interactionId,
+          receipts: [receipt],
+        };
+      }
+      try {
+        const relayRes = await this.relaySession({
+          fromScopeKey: cmd.scopeKey,
+          toScopeKey: targetScope,
+          force,
+          actor: cmd.senderLabel || cmd.senderId,
+        });
+        const receipt = await sendSlashReply(`✅ ${relayRes.summary}`, relayRes.sessionId);
+        return {
+          outcome: "observed",
+          reason: "session_relayed",
+          scopeKey: cmd.scopeKey,
+          eventId: cmd.interactionId,
+          sessionId: relayRes.sessionId,
+          receipts: [receipt],
+        };
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const receipt = await sendSlashReply(`❌ 会话接力迁移失败：${errMsg}`);
+        return {
+          outcome: err instanceof WorldControllerError && err.statusCode === 409 ? "conflict" : "denied",
+          reason: err instanceof WorldControllerError ? err.code : "relay_failed",
+          scopeKey: cmd.scopeKey,
+          eventId: cmd.interactionId,
+          receipts: [receipt],
+        };
+      }
     }
 
     if (cmd.commandName === "new") {
@@ -10205,6 +12339,13 @@ export class WorldLiveController {
   ): Promise<WorldOutboxReceipt[]> {
     const runSessionId = binding.sessionId;
     const delivered: WorldOutboxReceipt[] = [];
+    const turnProgressMode = this.getAccountTurnProgressMode(binding.platform, binding.botId);
+    const reactionTargetId = (frame.replyToMessageId ?? frame.eventId)?.trim() || undefined;
+    const supportsLiveEdit =
+      turnProgressMode === "live_edit" &&
+      (binding.platform === "telegram" || binding.platform === "discord") &&
+      binding.back !== "off" &&
+      Boolean(this.transportSupervisor.getTransport(binding.platform, binding.botId));
 
     let resolveDone!: (receipts: WorldOutboxReceipt[]) => void;
     const donePromise = new Promise<WorldOutboxReceipt[]>((resolve) => {
@@ -10218,8 +12359,74 @@ export class WorldLiveController {
     let finalDelivered = false;
     let heldReply: string | null = null;
     let sendChain: Promise<void> = Promise.resolve();
+    let progressEditChain: Promise<void> = Promise.resolve();
     let unsubscribe: (() => void) | null = null;
     let safetyTimer: ReturnType<typeof setTimeout> | null = null;
+    let placeholderMsgId: string | null = null;
+    let placeholderFinalized = false;
+    let lastProgressEditAtMs = 0;
+    const turnStartedAtMs = this.now();
+
+    const editPlaceholderBestEffort = (text: string, clearButtons: boolean): Promise<boolean> => {
+      if (!placeholderMsgId) return Promise.resolve(false);
+      if (binding.platform !== "telegram" && binding.platform !== "discord") {
+        return Promise.resolve(false);
+      }
+      const msgId = placeholderMsgId;
+      const editAction =
+        binding.platform === "telegram" ? "telegram.message.edit" : "discord.message.edit";
+      const op = progressEditChain
+        .catch(() => {})
+        .then(async () => {
+          const res = await this.transportSupervisor.callAction(binding.platform, binding.botId, {
+            scopeKey: binding.scopeKey,
+            chatId: frame.chatId,
+            chatKind: binding.chatKind,
+            ...(frame.threadId ? { threadId: frame.threadId } : {}),
+            action: editAction,
+            args: {
+              messageId: msgId,
+              text,
+              ...(clearButtons ? { clearButtons: true } : {}),
+            },
+            eventId: msgId,
+          });
+          return res.ok;
+        })
+        .catch(() => false);
+      progressEditChain = op.then(() => {});
+      return op;
+    };
+
+    const recordObservedUsage = (candidate: unknown): void => {
+      if (!isRecord(candidate)) return;
+      const pickNum = (...keys: string[]): number | undefined => {
+        for (const k of keys) {
+          const v = candidate[k];
+          if (typeof v === "number" && Number.isFinite(v) && v >= 0) return Math.floor(v);
+        }
+        return undefined;
+      };
+      const inputTokens = pickNum("inputTokens", "input_tokens", "promptTokens", "prompt_tokens");
+      const outputTokens = pickNum(
+        "outputTokens",
+        "output_tokens",
+        "completionTokens",
+        "completion_tokens",
+      );
+      const totalTokens = pickNum("totalTokens", "total_tokens");
+      if (inputTokens === undefined && outputTokens === undefined && totalTokens === undefined) {
+        return;
+      }
+      this.lastObservedUsageBySession.set(runSessionId, {
+        ...(inputTokens !== undefined ? { inputTokens } : {}),
+        ...(outputTokens !== undefined ? { outputTokens } : {}),
+        ...(totalTokens !== undefined ? { totalTokens } : {}),
+        observedAt: new Date(this.now()).toISOString(),
+      });
+    };
+
+    let activeTurn!: ActiveSessionTurn;
 
     const releaseInboundTracking = () => {
       if (!inboundTracked) return;
@@ -10233,9 +12440,12 @@ export class WorldLiveController {
       if (this.activeTriggerBySession.get(runSessionId)?.eventId === frame.eventId) {
         this.activeTriggerBySession.delete(runSessionId);
       }
+      if (this.activeTurnsBySession.get(runSessionId) === activeTurn) {
+        this.activeTurnsBySession.delete(runSessionId);
+      }
     };
 
-    const cleanup = () => {
+    const cleanup = (finishMode: "completed" | "aborted" | "error" | "timeout" = "completed") => {
       releaseInboundTracking();
       if (safetyTimer) {
         clearTimeout(safetyTimer);
@@ -10244,7 +12454,7 @@ export class WorldLiveController {
       if (unsubscribe) {
         const unsub = unsubscribe;
         unsubscribe = null;
-        this.activeWatchers.delete(cleanup);
+        this.activeWatchers.delete(cleanupWatcher);
         try {
           unsub();
         } catch {
@@ -10253,12 +12463,46 @@ export class WorldLiveController {
       }
       if (!settled) {
         settled = true;
+        if (placeholderMsgId && !placeholderFinalized) {
+          placeholderFinalized = true;
+          if (activeTurn.aborted || finishMode === "aborted") {
+            void editPlaceholderBestEffort("⏹ 已停止处理。", true);
+          } else if (finishMode === "completed") {
+            void editPlaceholderBestEffort("✅ 已完成", true);
+          }
+        }
+        if (
+          turnProgressMode === "reaction" &&
+          reactionTargetId &&
+          !activeTurn.aborted &&
+          finishMode === "completed"
+        ) {
+          this.fireTurnProgressReaction(binding, frame, reactionTargetId, "✅");
+        }
         resolveDone(delivered);
       }
     };
 
+    const cleanupWatcher = () => cleanup("aborted");
+
+    activeTurn = {
+      scopeKey: binding.scopeKey,
+      sessionId: runSessionId,
+      ...(frame.senderId ? { senderId: frame.senderId } : {}),
+      ...(frame.senderLabel ? { senderLabel: frame.senderLabel } : {}),
+      eventId: frame.eventId,
+      aborted: false,
+      forceFinish: () => {
+        activeTurn.aborted = true;
+        cleanup("aborted");
+      },
+      startedAtMs: turnStartedAtMs,
+      stepCount: 0,
+    };
+
     const enqueueDelivery = (body: string) => {
       sendChain = sendChain.then(async () => {
+        if (activeTurn.aborted) return;
         if (isNoReplyText(body)) {
           this.recordActivity({
             kind: "skipped",
@@ -10279,6 +12523,8 @@ export class WorldLiveController {
         ) {
           await new Promise((r) => setTimeout(r, Math.min(10_000, Math.floor(req.simulateDelayMs!))));
         }
+
+        if (activeTurn.aborted) return;
 
         // `sendChecked` Pre-Send Verification (dsh-im-inspired, Contract 5):
         const fresh = this.deps.worldState.findBinding(binding.name);
@@ -10345,6 +12591,88 @@ export class WorldLiveController {
           finalDelivered = true;
         }
         const pieces = fresh.split ? splitReplyLines(body) : [body];
+
+        // Live-edit in-place completion when a single message fits within the platform edit cap.
+        if (
+          placeholderMsgId &&
+          !placeholderFinalized &&
+          pieces.length === 1 &&
+          req.simulateUncertainError !== true
+        ) {
+          const singleText = pieces[0]!;
+          const maxEditChars = fresh.platform === "discord" ? 2_000 : 4_000;
+          if (singleText.length <= maxEditChars) {
+            const editedOk = await editPlaceholderBestEffort(singleText, true);
+            if (editedOk) {
+              placeholderFinalized = true;
+              const nowMs = this.now();
+              const receiptId = `out_${randomUUID().slice(0, 12)}`;
+              const replyId =
+                fresh.back === "reply" || Boolean(frame.metadata?.reviewCommentId)
+                  ? (frame.replyToMessageId ?? frame.eventId)
+                  : undefined;
+              const receipt: WorldOutboxReceipt = {
+                id: receiptId,
+                scopeKey: fresh.scopeKey,
+                platform: fresh.platform,
+                botId: fresh.botId,
+                chatId: frame.chatId,
+                ...(frame.threadId ? { threadId: frame.threadId } : {}),
+                ...(replyId ? { replyToMessageId: replyId } : {}),
+                sessionId: fresh.sessionId,
+                text: singleText,
+                markdown: fresh.markdown,
+                deliveredAt: new Date(nowMs).toISOString(),
+                viaWorldRuntime: false,
+                transportDelivered: true,
+                remoteMessageId: placeholderMsgId,
+              };
+              this.outbox.push(receipt);
+              while (this.outbox.length > MAX_OUTBOX_ENTRIES) this.outbox.shift();
+              this.outboundCount += 1;
+              this.lastEventAt = receipt.deliveredAt;
+              this.recordActivity({
+                kind: "outbound",
+                status: "ok",
+                platform: fresh.platform,
+                scopeKey: fresh.scopeKey,
+                chatLabel: fresh.chatLabel,
+                sessionId: fresh.sessionId,
+                summary: `已通过实时编辑向 ${PLATFORM_LABELS[fresh.platform]}「${fresh.chatLabel}」送达最终回复`,
+                ...(this.safeActivityPreview(singleText)
+                  ? { detail: this.safeActivityPreview(singleText) }
+                  : {}),
+                at: receipt.deliveredAt,
+              });
+              if (this.deps.messagingHistory.getPolicy(fresh.scopeKey).retain) {
+                this.deps.messagingHistory.append(
+                  {
+                    scopeKey: fresh.scopeKey,
+                    eventId: receiptId,
+                    platform: fresh.platform,
+                    senderId: `bot:${fresh.botId}`,
+                    senderLabel: "机器人回复",
+                    direction: "outbound",
+                    body: singleText,
+                    createdAtMs: nowMs,
+                  },
+                  nowMs,
+                );
+              }
+              delivered.push(receipt);
+              this.transitionDelivery(
+                deliveryRecord,
+                "delivered",
+                renamedDisplayOnly
+                  ? `群显示名已变更为「${fresh.chatLabel}」，已原地编辑更新最终回复。`
+                  : "已原地编辑进度消息为最终回复并移除停止按钮。",
+                { receiptId: receipt.id, chatLabel: fresh.chatLabel },
+              );
+              return;
+            }
+          }
+        }
+
         for (const piece of pieces) {
           try {
             if (req.simulateUncertainError === true) {
@@ -10389,7 +12717,24 @@ export class WorldLiveController {
             return;
           }
         }
+
+        if (placeholderMsgId && !placeholderFinalized) {
+          placeholderFinalized = true;
+          await editPlaceholderBestEffort("✅ 已完成", true);
+        }
       });
+    };
+
+    const handleProgressStep = (toolName: string) => {
+      activeTurn.stepCount += 1;
+      activeTurn.lastTool = toolName;
+      if (!placeholderMsgId || placeholderFinalized || activeTurn.aborted) return;
+      const now = this.now();
+      if (lastProgressEditAtMs !== 0 && now - lastProgressEditAtMs < 1_500) return;
+      lastProgressEditAtMs = now;
+      const elapsedSec = Math.max(0, Math.round((now - activeTurn.startedAtMs) / 1000));
+      const text = `⏳ 正在处理中…（第 ${activeTurn.stepCount} 步 · ${toolName} · 已耗时 ${elapsedSec}s）`;
+      void editPlaceholderBestEffort(text, false);
     };
 
     const channel = this.deps.channels.get(runSessionId);
@@ -10403,17 +12748,33 @@ export class WorldLiveController {
       }
 
       if (evt.event === "server_event") {
-        const ev = data as { type?: string; state?: string };
+        const ev = data as Record<string, unknown>;
+        if (ev.usage !== undefined) {
+          recordObservedUsage(ev.usage);
+        } else if (ev.type === "usage") {
+          recordObservedUsage(ev);
+        }
+        if (ev.type === "tool_call" || ev.type === "tool_start" || ev.type === "status") {
+          const toolLabel =
+            asNonEmptyString(ev.tool) ??
+            asNonEmptyString(ev.toolName) ??
+            asNonEmptyString(ev.name) ??
+            asNonEmptyString(ev.status);
+          if (toolLabel) {
+            handleProgressStep(toolLabel);
+          }
+          return;
+        }
         if (ev.type === "task_state" && typeof ev.state === "string") {
           if (ev.state === "running") {
             sawRunning = true;
           } else if (ev.state === "idle" && (sawRunning || heldReply !== null || delivered.length > 0)) {
             const finalText = heldReply;
             heldReply = null;
-            if (finalText !== null) {
+            if (finalText !== null && !activeTurn.aborted) {
               enqueueDelivery(finalText);
             }
-            void sendChain.finally(() => cleanup());
+            void sendChain.finally(() => cleanup(activeTurn.aborted ? "aborted" : "completed"));
           }
         }
         return;
@@ -10421,14 +12782,45 @@ export class WorldLiveController {
 
       const msg = data as AmspRecord;
       if (msg.origin !== undefined && msg.origin.length > 0) return;
-      const payload = msg.payload as { type?: string; role?: string; text?: string };
+      const payload = (msg.payload as unknown as Record<string, unknown> | undefined) ?? {};
+      if (payload.usage !== undefined) {
+        recordObservedUsage(payload.usage);
+      } else if (payload.type === "usage") {
+        recordObservedUsage(payload);
+      }
       if (msg.type === "event_msg") {
         if (payload.type === "compaction_begin") inCompaction = true;
         else if (payload.type === "compaction_end") inCompaction = false;
+        else if (
+          payload.type === "tool_call" ||
+          payload.type === "tool_start" ||
+          payload.type === "tool_use" ||
+          payload.type === "status"
+        ) {
+          const toolLabel =
+            asNonEmptyString(payload.name) ??
+            asNonEmptyString(payload.tool) ??
+            asNonEmptyString(payload.toolName) ??
+            asNonEmptyString(payload.label);
+          if (toolLabel) {
+            handleProgressStep(toolLabel);
+          }
+        }
         return;
       }
       if (msg.type !== "model_msg" || inCompaction) return;
+      if (payload.type === "tool_call" || payload.type === "tool_use") {
+        const toolLabel =
+          asNonEmptyString(payload.name) ??
+          asNonEmptyString(payload.tool_name) ??
+          asNonEmptyString(payload.toolName);
+        if (toolLabel) {
+          handleProgressStep(toolLabel);
+        }
+        return;
+      }
       if (payload.type === "text" && payload.role === "assistant" && typeof payload.text === "string") {
+        if (activeTurn.aborted) return;
         const body = toFallbackMarkdown(payload.text).trim();
         if (!body) return;
         const fresh = this.isBindingStillOnSession(binding.name, runSessionId);
@@ -10448,8 +12840,8 @@ export class WorldLiveController {
       }
     });
 
-    this.activeWatchers.add(cleanup);
-    safetyTimer = setTimeout(() => cleanup(), WATCHER_SAFETY_TTL_MS);
+    this.activeWatchers.add(cleanupWatcher);
+    safetyTimer = setTimeout(() => cleanup("timeout"), WATCHER_SAFETY_TTL_MS);
 
     this.activeInboundSessions.set(
       runSessionId,
@@ -10473,11 +12865,50 @@ export class WorldLiveController {
       senderId: frame.senderId,
       ...(frame.senderLabel ? { senderLabel: frame.senderLabel } : {}),
       eventId: frame.eventId,
-      startedAtMs: this.now(),
+      startedAtMs: turnStartedAtMs,
     });
+    this.activeTurnsBySession.set(runSessionId, activeTurn);
     inboundTracked = true;
 
     try {
+      if (turnProgressMode === "reaction" && reactionTargetId) {
+        this.fireTurnProgressReaction(binding, frame, reactionTargetId, "👀");
+      } else if (supportsLiveEdit) {
+        try {
+          const replyId =
+            binding.back === "reply" ? (frame.replyToMessageId ?? frame.eventId) : undefined;
+          const stopBtnData = this.buildStopCallbackData(runSessionId);
+          const placeholderRes = await this.transportSupervisor.sendMessage(
+            binding.platform,
+            binding.botId,
+            {
+              scopeKey: binding.scopeKey,
+              chatKind: binding.chatKind,
+              chatId: frame.chatId,
+              ...(frame.threadId ? { threadId: frame.threadId } : {}),
+              ...(replyId ? { replyToMessageId: replyId } : {}),
+              text: "⏳ 正在处理中…",
+              markdown: false,
+              mode: replyId ? "reply" : "send",
+              buttons: [
+                [
+                  {
+                    label: "⏹ 停止",
+                    callbackData: stopBtnData,
+                    style: "danger",
+                  },
+                ],
+              ],
+            },
+          );
+          if (placeholderRes.ok && placeholderRes.remoteMessageId) {
+            placeholderMsgId = placeholderRes.remoteMessageId;
+          }
+        } catch {
+          // Best-effort placeholder; never block main turn execution.
+        }
+      }
+
       void this.transportSupervisor.sendTyping(binding.platform, binding.botId, {
         scopeKey: binding.scopeKey,
         chatId: frame.chatId,
@@ -10486,7 +12917,7 @@ export class WorldLiveController {
       });
       await this.deps.runner.startTask(runSessionId, inputRecords, { queueIfBusy: true });
     } catch (err) {
-      cleanup();
+      cleanup("error");
       throw err;
     }
 

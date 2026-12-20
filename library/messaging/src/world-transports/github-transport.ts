@@ -3225,14 +3225,29 @@ export class GitHubWorldTransport implements WorldPlatformTransport {
           req.args?.content ?? req.args?.reaction ?? req.args?.emoji ?? "👍",
         );
         const content = normalizeGitHubReaction(rawReaction);
-        const rawCommentId = String(req.args?.commentId ?? req.eventId ?? "").trim();
-        const isPrReviewComment = /^pr_review_comment:(\d+)$/i.exec(rawCommentId);
-        const isCommentTarget = !isPrReviewComment && rawCommentId !== "" && /^\d+$/.test(rawCommentId);
+        const explicitReviewId =
+          req.args?.reviewCommentId !== undefined && req.args?.reviewCommentId !== null
+            ? String(req.args.reviewCommentId).trim().replace(/^pr_review_comment:/i, "")
+            : "";
+        const rawCommentId = String(
+          req.args?.commentId ?? req.args?.messageId ?? req.eventId ?? "",
+        ).trim();
+        const prReviewMatch = /^pr_review_comment:(\d+)$/i.exec(rawCommentId);
+        const prReviewCommentId =
+          prReviewMatch?.[1] ?? (/^\d+$/.test(explicitReviewId) ? explicitReviewId : "");
+        const issueCommentPrefixed = /^(?:issue_comment|comment):(\d+)$/i.exec(rawCommentId);
+        const issueCommentId = prReviewCommentId
+          ? ""
+          : issueCommentPrefixed
+            ? issueCommentPrefixed[1]!
+            : /^\d+$/.test(rawCommentId)
+              ? rawCommentId
+              : "";
 
-        const endpoint = isPrReviewComment
-          ? `${this.apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/comments/${encodeURIComponent(isPrReviewComment[1]!)}/reactions`
-          : isCommentTarget
-            ? `${this.apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/comments/${encodeURIComponent(rawCommentId)}/reactions`
+        const endpoint = prReviewCommentId
+          ? `${this.apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/comments/${encodeURIComponent(prReviewCommentId)}/reactions`
+          : issueCommentId
+            ? `${this.apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/comments/${encodeURIComponent(issueCommentId)}/reactions`
             : `${this.apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${issueNumber}/reactions`;
 
         const res = await this.fetchWithAuth(endpoint, {
@@ -3257,10 +3272,10 @@ export class GitHubWorldTransport implements WorldPlatformTransport {
             owner,
             repo,
             number: issueNumber,
-            ...(isPrReviewComment
-              ? { reviewCommentId: isPrReviewComment[1]! }
-              : isCommentTarget
-                ? { commentId: rawCommentId }
+            ...(prReviewCommentId
+              ? { reviewCommentId: prReviewCommentId }
+              : issueCommentId
+                ? { commentId: issueCommentId }
                 : {}),
             content,
           },

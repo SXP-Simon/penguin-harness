@@ -49,6 +49,7 @@ import {
   normalizeWorldGroupJoinPolicy,
   normalizeWorldMemberToolPolicy,
   normalizeWorldSessionGranularity,
+  normalizeWorldTurnProgressMode,
   parseGitHubScopePath,
   type WorldAccountRecord,
   type WorldAccountTestRequest,
@@ -75,9 +76,12 @@ import {
   type WorldOverviewResponse,
   type WorldPendingOwnerClaim,
   type WorldPlatform,
+  type WorldQuestionOption,
+  type WorldQuestionStatus,
   type WorldRuntimeStatus,
   type WorldScopeNode,
   type WorldSessionGranularity,
+  type WorldTurnProgressMode,
 } from "./world-vocabulary.js";
 
 export interface WorldRouteDeps {
@@ -662,6 +666,9 @@ function buildOverview(
       autoSession: acc.autoSession,
       sessionGranularity,
       groupJoinPolicy,
+      turnProgressMode: deps.controller
+        ? deps.controller.getAccountTurnProgressMode(acc.platform, acc.botId)
+        : normalizeWorldTurnProgressMode(acc.turnProgressMode ?? acc.config.turnProgressMode),
       ...(accountSessionId ? { accountSessionId } : {}),
       agentId: acc.agentId,
       scopeCount: 0,
@@ -1016,6 +1023,9 @@ function buildOverview(
   const workers = deps.controller
     ? deps.controller.listWorkerRuns()
     : deps.worldState.listWorkerRuns();
+  const questions = deps.controller
+    ? deps.controller.listQuestions()
+    : deps.worldState.listQuestions();
 
   return {
     bots: [...botMap.values()],
@@ -1033,6 +1043,7 @@ function buildOverview(
     pendingOwners,
     filters,
     workers,
+    questions,
   };
 }
 
@@ -1461,6 +1472,284 @@ export function worldRoutes(deps: WorldRouteDeps): Hono<AppEnv> {
       throw new HttpError(404, "world_worker_not_found", "未找到对应的 Worker 运行记录。");
     }
     return c.json({ worker });
+  });
+
+  app.post("/runtime/stop", async (c) => {
+    if (!deps.controller) {
+      throw new HttpError(503, "world_runtime_unavailable", "World 实时运行时未挂载，无法中止会话任务。");
+    }
+    const body = await readJson(c);
+    const scopeKey = optionalString(body, "scopeKey", { maxLen: 400 })?.trim() ?? "";
+    const sessionId = optionalString(body, "sessionId", { maxLen: 200 })?.trim();
+    if (!scopeKey && !sessionId) {
+      throw badRequest("scopeKey 与 sessionId 至少需提供一项。");
+    }
+    const actor = optionalString(body, "actor", { maxLen: 120 })?.trim();
+    const reason = optionalString(body, "reason", { maxLen: 300 })?.trim();
+    try {
+      const result = await deps.controller.abortScopeTurn(scopeKey, {
+        ...(sessionId ? { sessionId } : {}),
+        ...(actor ? { actor } : {}),
+        ...(reason ? { reason } : {}),
+      });
+      return c.json(result);
+    } catch (err) {
+      rethrowControllerError(err);
+    }
+  });
+
+  app.post("/runtime/relay", async (c) => {
+    if (!deps.controller) {
+      throw new HttpError(503, "world_runtime_unavailable", "World 实时运行时未挂载，无法执行会话接力迁移。");
+    }
+    const body = await readJson(c);
+    const fromScopeKey = requireString(body, "fromScopeKey", { minLen: 1, maxLen: 400 }).trim();
+    const toScopeKey = requireString(body, "toScopeKey", { minLen: 1, maxLen: 400 }).trim();
+    const force = optionalBoolean(body, "force") ?? false;
+    const actor = optionalString(body, "actor", { maxLen: 120 })?.trim();
+    try {
+      const result = await deps.controller.relaySession({
+        fromScopeKey,
+        toScopeKey,
+        force,
+        ...(actor ? { actor } : {}),
+      });
+      return c.json(result);
+    } catch (err) {
+      rethrowControllerError(err);
+    }
+  });
+
+  app.post("/runtime/ask", async (c) => {
+    if (!deps.controller) {
+      throw new HttpError(503, "world_runtime_unavailable", "World 实时运行时未挂载，无法发送交互式提问。");
+    }
+    const body = await readJson(c);
+    const scopeKey = requireString(body, "scopeKey", { minLen: 1, maxLen: 400 }).trim();
+    const question = requireString(body, "question", { minLen: 1, maxLen: 2000 }).trim();
+    const sessionId = optionalString(body, "sessionId", { maxLen: 200 })?.trim();
+    const rawOptions = (body as { options?: unknown }).options;
+    if (!Array.isArray(rawOptions) || rawOptions.length < 2 || rawOptions.length > 4) {
+      throw badRequest("options 必须为包含 2 至 4 个选项的数组。");
+    }
+    const options: WorldQuestionOption[] = rawOptions.map((item, idx) => {
+      if (typeof item === "string") {
+        return { id: `opt${idx + 1}`, label: item.trim() };
+      }
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        throw badRequest(`第 ${idx + 1} 个选项格式无效。`);
+      }
+      const rec = item as Record<string, unknown>;
+      const id = typeof rec.id === "string" && rec.id.trim() ? rec.id.trim() : `opt${idx + 1}`;
+      const label = typeof rec.label === "string" ? rec.label.trim() : "";
+      const description =
+        typeof rec.description === "string" && rec.description.trim()
+          ? rec.description.trim()
+          : undefined;
+      return { id, label, ...(description ? { description } : {}) };
+    });
+    const rawAllowed = (body as { allowedSenderIds?: unknown }).allowedSenderIds;
+    const allowedSenderIds = Array.isArray(rawAllowed)
+      ? rawAllowed.map((v) => String(v ?? "").trim()).filter(Boolean)
+      : undefined;
+    const rawTimeout = (body as { timeoutSec?: unknown }).timeoutSec;
+    const timeoutSec =
+      typeof rawTimeout === "number" && Number.isFinite(rawTimeout) ? rawTimeout : undefined;
+    try {
+      const result = await deps.controller.askUser({
+        scopeKey,
+        ...(sessionId ? { sessionId } : {}),
+        question,
+        options,
+        ...(allowedSenderIds && allowedSenderIds.length > 0 ? { allowedSenderIds } : {}),
+        ...(timeoutSec !== undefined ? { timeoutSec } : {}),
+      });
+      return c.json(result, 201);
+    } catch (err) {
+      rethrowControllerError(err);
+    }
+  });
+
+  app.get("/runtime/questions", (c) => {
+    const scopeKey = c.req.query("scopeKey")?.trim() || undefined;
+    const rawStatus = c.req.query("status")?.trim();
+    let status: WorldQuestionStatus | undefined;
+    if (rawStatus) {
+      if (
+        rawStatus !== "pending" &&
+        rawStatus !== "answered" &&
+        rawStatus !== "expired" &&
+        rawStatus !== "cancelled"
+      ) {
+        throw badRequest('status 必须为 "pending"、"answered"、"expired" 或 "cancelled"。');
+      }
+      status = rawStatus;
+    }
+    const filter = {
+      ...(scopeKey ? { scopeKey } : {}),
+      ...(status ? { status } : {}),
+    };
+    const questions = deps.controller
+      ? deps.controller.listQuestions(filter)
+      : deps.worldState.listQuestions(filter);
+    return c.json({ questions });
+  });
+
+  app.post("/runtime/questions/:id/answer", async (c) => {
+    const id = safeDecodeParam(c.req.param("id")).trim();
+    if (!id) throw badRequest("questionId 不能为空。");
+    const body = await readJson(c);
+    const optionId = optionalString(body, "optionId", { maxLen: 100 })?.trim();
+    const text = optionalString(body, "text", { maxLen: 500 })?.trim();
+    const answeredBy =
+      optionalString(body, "answeredBy", { maxLen: 120 })?.trim() || "local_desktop";
+    const senderId = optionalString(body, "senderId", { maxLen: 160 })?.trim();
+    const interactionId = optionalString(body, "interactionId", { maxLen: 160 })?.trim();
+
+    if (!optionId && !text) {
+      throw badRequest("optionId 与 text 至少需提供一项。");
+    }
+
+    if (deps.controller) {
+      const result = await deps.controller.answerQuestion(id, {
+        ...(optionId ? { optionId } : {}),
+        ...(text ? { text } : {}),
+        answeredBy,
+        ...(senderId ? { senderId } : {}),
+        ...(interactionId ? { interactionId } : {}),
+      });
+      if (result.status === "not_found") {
+        throw new HttpError(404, "question_not_found", result.reason ?? result.summary);
+      }
+      if (result.status === "unauthorized") {
+        throw new HttpError(403, "question_unauthorized", result.reason ?? result.summary);
+      }
+      if (result.status === "expired" || result.status === "cancelled") {
+        throw new HttpError(409, `question_${result.status}`, result.reason ?? result.summary);
+      }
+      if (result.status === "invalid_option") {
+        throw badRequest(result.reason ?? result.summary);
+      }
+      return c.json(result);
+    }
+
+    // Fallback without live controller (direct worldState update)
+    const q = deps.worldState.findQuestion(id);
+    if (!q) {
+      throw new HttpError(404, "question_not_found", `未找到编号为「${id}」的交互式提问。`);
+    }
+    if (q.status === "answered") {
+      return c.json({
+        ok: true,
+        duplicate: true,
+        status: "duplicate",
+        question: q,
+        summary: `该提问已完成作答（${q.answerText ?? q.selectedOptionId ?? ""}）。`,
+      });
+    }
+    if (q.status === "expired" || q.status === "cancelled") {
+      throw new HttpError(409, `question_${q.status}`, "该提问已失效，无法作答。");
+    }
+    const expMs = Date.parse(q.expiresAt);
+    if (Number.isFinite(expMs) && Date.now() > expMs) {
+      deps.worldState.upsertQuestion({ ...q, status: "expired" });
+      throw new HttpError(409, "question_expired", "该提问已过期，无法继续作答。");
+    }
+    const matched =
+      (optionId
+        ? q.options.find((o) => o.id === optionId || o.id.toLowerCase() === optionId.toLowerCase())
+        : undefined) ??
+      (text
+        ? (() => {
+            const num = /^(\d{1,2})$/.exec(text);
+            if (num) {
+              const idx = Number(num[1]) - 1;
+              if (idx >= 0 && idx < q.options.length) return q.options[idx];
+            }
+            const lower = text.toLowerCase();
+            return q.options.find(
+              (o) => o.id.toLowerCase() === lower || o.label.trim().toLowerCase() === lower,
+            );
+          })()
+        : undefined);
+    if (!matched) {
+      throw badRequest("未匹配到有效选项。");
+    }
+    const updated = deps.worldState.upsertQuestion({
+      ...q,
+      status: "answered",
+      selectedOptionId: matched.id,
+      answerText: matched.label,
+      answeredBy,
+    });
+    return c.json({
+      ok: true,
+      status: "answered",
+      question: updated,
+      summary: `已确认选择「${matched.label}」。`,
+    });
+  });
+
+  app.get("/runtime/sessions", (c) => {
+    const accountName = c.req.query("accountName")?.trim() || undefined;
+    if (deps.controller) {
+      return c.json(
+        deps.controller.listActiveSessionsSummary({
+          ...(accountName ? { accountName } : {}),
+        }),
+      );
+    }
+    const accounts = deps.worldState.listAccounts();
+    const accountByBot = new Map(accounts.map((a) => [`${a.platform}:${a.botId}`, a]));
+    const targetAccount = accountName ? deps.worldState.findAccount(accountName) : undefined;
+    const workers = deps.worldState.listWorkerRuns();
+    const enabled = deps.worldState.listBindings().filter((b) => {
+      if (!b.enabled) return false;
+      if (accountName) {
+        if (!targetAccount) return false;
+        return b.platform === targetAccount.platform && b.botId === targetAccount.botId;
+      }
+      return true;
+    });
+    const sessions = enabled.map((b) => {
+      const acc = accountByBot.get(`${b.platform}:${b.botId}`);
+      const gran = acc
+        ? (acc.sessionGranularity ?? normalizeWorldSessionGranularity(acc.config.sessionGranularity))
+        : "per_channel";
+      const accSessionId = acc
+        ? (acc.accountSessionId ??
+            (typeof acc.config.accountSessionId === "string" ? acc.config.accountSessionId : undefined))
+        : undefined;
+      const worker = workers.find((w) => w.sessionId === b.sessionId || w.scopeKey === b.scopeKey);
+      return {
+        bindingName: b.name,
+        scopeKey: b.scopeKey,
+        sessionId: b.sessionId,
+        platform: b.platform,
+        platformLabel: PLATFORM_LABELS[b.platform],
+        botId: b.botId,
+        chatKind: b.chatKind,
+        chatLabel: b.chatLabel,
+        ...(b.topicLabel ? { topicLabel: b.topicLabel } : {}),
+        on: b.on,
+        back: b.back,
+        isPassThrough: Boolean(acc && gran === "per_account" && accSessionId && b.sessionId !== accSessionId),
+        activeTurn: false,
+        ...(worker
+          ? {
+              workerStatus: worker.status,
+              ...(worker.branch ? { workerBranch: worker.branch } : {}),
+              ...(worker.prUrl ? { prUrl: worker.prUrl } : {}),
+            }
+          : {}),
+      };
+    });
+    return c.json({
+      sessions,
+      activeWorkerCount: workers.filter((w) => w.status === "running").length,
+      maxConcurrentWorkers: 3,
+      queuedDispatchCount: 0,
+    });
   });
 
   // ---- Persisted Runtime Inbound Filters (`world_inbound_filters`) ----
@@ -2621,6 +2910,15 @@ function deriveBotIdFromCredentials(
     ) {
       throw badRequest('groupJoinPolicy 必须为 "discover_only" 或 "auto_session"。');
     }
+    const rawTurnProgressMode = (body as { turnProgressMode?: unknown }).turnProgressMode;
+    if (
+      rawTurnProgressMode !== undefined &&
+      rawTurnProgressMode !== "off" &&
+      rawTurnProgressMode !== "reaction" &&
+      rawTurnProgressMode !== "live_edit"
+    ) {
+      throw badRequest('turnProgressMode 必须为 "off"、"reaction" 或 "live_edit"。');
+    }
 
     const autoSession = optionalBoolean(body, "autoSession") ?? true;
     const retainHistory = optionalBoolean(body, "retainHistory") ?? false;
@@ -2661,6 +2959,10 @@ function deriveBotIdFromCredentials(
     if (rawGroupJoinPolicy !== undefined) safeConfig.groupJoinPolicy = rawGroupJoinPolicy;
     else if (typeof safeConfig.groupJoinPolicy === "string") {
       safeConfig.groupJoinPolicy = normalizeWorldGroupJoinPolicy(safeConfig.groupJoinPolicy);
+    }
+    if (rawTurnProgressMode !== undefined) safeConfig.turnProgressMode = rawTurnProgressMode;
+    else if (typeof safeConfig.turnProgressMode === "string") {
+      safeConfig.turnProgressMode = normalizeWorldTurnProgressMode(safeConfig.turnProgressMode);
     }
     const effectiveAppId = credentials?.appId ?? topAppId;
     if (effectiveAppId) safeConfig.appId = effectiveAppId;
@@ -2911,22 +3213,47 @@ function deriveBotIdFromCredentials(
     const name = safeDecodeParam(c.req.param("name")).trim();
     const body = await readJson(c);
     const rawPolicy = (body as { memberToolPolicy?: unknown }).memberToolPolicy;
-    if (
-      rawPolicy !== "chat_only" &&
-      rawPolicy !== "workspace_readonly" &&
-      rawPolicy !== "inherit"
-    ) {
-      throw badRequest('memberToolPolicy 必须为 "chat_only"、"workspace_readonly" 或 "inherit"。');
+    const rawProgressMode = (body as { turnProgressMode?: unknown }).turnProgressMode;
+
+    if (rawPolicy === undefined && rawProgressMode === undefined) {
+      throw badRequest("请至少提供 memberToolPolicy 或 turnProgressMode 之一。");
     }
-    const policy: WorldMemberToolPolicy = rawPolicy;
+
+    let policy: WorldMemberToolPolicy | undefined;
+    if (rawPolicy !== undefined) {
+      if (
+        rawPolicy !== "chat_only" &&
+        rawPolicy !== "workspace_readonly" &&
+        rawPolicy !== "inherit"
+      ) {
+        throw badRequest('memberToolPolicy 必须为 "chat_only"、"workspace_readonly" 或 "inherit"。');
+      }
+      policy = rawPolicy;
+    }
+
+    let turnProgressMode: WorldTurnProgressMode | undefined;
+    if (rawProgressMode !== undefined) {
+      if (
+        rawProgressMode !== "off" &&
+        rawProgressMode !== "reaction" &&
+        rawProgressMode !== "live_edit"
+      ) {
+        throw badRequest('turnProgressMode 必须为 "off"、"reaction" 或 "live_edit"。');
+      }
+      turnProgressMode = rawProgressMode;
+    }
 
     if (deps.controller) {
       try {
-        const res = deps.controller.setAccountMemberToolPolicy(name, policy);
+        const res = deps.controller.setAccountSecuritySettings(name, {
+          ...(policy !== undefined ? { memberToolPolicy: policy } : {}),
+          ...(turnProgressMode !== undefined ? { turnProgressMode } : {}),
+        });
         return c.json({
           ok: true,
           accountName: res.account.name,
           memberToolPolicy: res.memberToolPolicy,
+          turnProgressMode: res.turnProgressMode,
         });
       } catch (err) {
         if (err instanceof WorldControllerError) {
@@ -2940,6 +3267,10 @@ function deriveBotIdFromCredentials(
     if (!account) {
       throw new HttpError(404, "world_account_not_found", `未找到机器人账号「${name}」。`);
     }
+    const nextPolicy = policy ?? normalizeWorldMemberToolPolicy(account.config.memberToolPolicy);
+    const nextProgress =
+      turnProgressMode ??
+      normalizeWorldTurnProgressMode(account.turnProgressMode ?? account.config.turnProgressMode);
     deps.worldState.upsertAccount({
       name: account.name,
       platform: account.platform,
@@ -2951,9 +3282,18 @@ function deriveBotIdFromCredentials(
       defaultBack: account.defaultBack,
       retainHistory: account.retainHistory,
       enabled: account.enabled,
-      config: { ...account.config, memberToolPolicy: policy },
+      config: {
+        ...account.config,
+        memberToolPolicy: nextPolicy,
+        turnProgressMode: nextProgress,
+      },
     });
-    return c.json({ ok: true, accountName: account.name, memberToolPolicy: policy });
+    return c.json({
+      ok: true,
+      accountName: account.name,
+      memberToolPolicy: nextPolicy,
+      turnProgressMode: nextProgress,
+    });
   });
 
   app.patch("/accounts/:name/granularity", async (c) => {

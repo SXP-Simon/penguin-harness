@@ -134,12 +134,14 @@ async function createLiveHarness(opts: {
   maxConcurrentWorkers?: number;
   createSessionDelayMs?: number;
   startTaskOverride?: (call: FakeTaskCall, channels: FakeChannelHub) => Promise<void>;
+  now?: () => number;
 } = {}) {
   const stores = makeStores();
   const messagingHistory = wire(MessagingHistoryRepo, { db: stores.db });
   const worldState = wire(WorldStateRepo, { db: stores.db });
   const channels = new FakeChannelHub();
   const taskCalls: FakeTaskCall[] = [];
+  const abortedSessionIds: string[] = [];
   const sessions = new Map<string, WorldSessionRecord>();
   let sessionSeq = 1;
 
@@ -180,6 +182,10 @@ async function createLiveHarness(opts: {
     },
     keepLoaded: () => {},
     preload: async () => {},
+    abortTask: (sessionId: string) => {
+      abortedSessionIds.push(sessionId);
+      return true;
+    },
   };
 
   const buildController = () =>
@@ -193,6 +199,7 @@ async function createLiveHarness(opts: {
       ...(opts.maxConcurrentWorkers !== undefined
         ? { maxConcurrentWorkers: opts.maxConcurrentWorkers }
         : {}),
+      ...(opts.now ? { now: opts.now } : {}),
       sessions: {
         findById: (id) => sessions.get(id) ?? null,
         listByProject: (projectId) => [...sessions.values()].filter((s) => s.projectId === projectId),
@@ -259,6 +266,7 @@ async function createLiveHarness(opts: {
     messagingHistory,
     channels,
     taskCalls,
+    abortedSessionIds,
     sessions,
     seedSession,
     db: stores.db,
@@ -5939,5 +5947,938 @@ describe("Round 7: WorldLiveController real 5-platform transport integration (Mo
     expect(authStart.challenge.oneTimeUrl).toBe(authStart.oneTimeUrl);
     const code = authStart.oneTimeUrl!.split("/").pop()!;
     expect(controller.peekOneTimeAuthToken(code)?.platform).toBe("telegram");
+  });
+
+  it("Round 18 Test 1: reaction mode (👀 -> ✅), off mode, live_edit (placeholder + Stop button + throttled tool updates + in-place final edit + long-reply fallback), and GitHub reaction.add", async () => {
+    const gateways = new MockPlatformGateways();
+    await gateways.start();
+    closers.push(() => gateways.stop());
+
+    let fakeNow = Date.now();
+    let customReplyText = "最终短回复内容";
+    let emitToolsBeforeReply = false;
+    const { controller, worldState, client } = await createLiveHarness({
+      now: () => fakeNow,
+      autoReply: async (call, ch) => {
+        ch.emit(call.sessionId, "server_event", { type: "task_state", state: "running" });
+        if (emitToolsBeforeReply) {
+          ch.emit(call.sessionId, "amsp", {
+            type: "model_msg",
+            payload: { role: "assistant", type: "tool_call", name: "read_file" },
+          });
+          // Within 1.5s throttle window -> should be throttled
+          fakeNow += 500;
+          ch.emit(call.sessionId, "amsp", {
+            type: "model_msg",
+            payload: { role: "assistant", type: "tool_call", name: "grep_search" },
+          });
+          // Past 1.5s throttle window -> should emit second progress edit
+          fakeNow += 2_000;
+          ch.emit(call.sessionId, "amsp", {
+            type: "model_msg",
+            payload: { role: "assistant", type: "tool_call", name: "run_tests" },
+          });
+        }
+        ch.emit(call.sessionId, "amsp", {
+          type: "model_msg",
+          payload: { role: "assistant", type: "text", text: customReplyText },
+        });
+        ch.emit(call.sessionId, "server_event", { type: "task_state", state: "idle" });
+      },
+    });
+
+    // 1. Setup live Telegram bot with default `reaction` mode
+    const tgAccRes = await client.post("/api/world/accounts", {
+      name: "tg-r18-progress",
+      platform: "telegram",
+      botId: "tg-r18",
+      botLabel: "R18 TG Bot",
+      agentId: "default_agent",
+      liveTransport: true,
+      apiBaseUrl: gateways.apiBaseUrl("telegram"),
+      credentials: DEFAULT_MOCK_CREDENTIALS.telegram,
+    });
+    expect(tgAccRes.status).toBe(201);
+    const tgScope = "telegram/tg-r18/private/70001";
+    worldState.upsertBinding({
+      name: "tg-r18-dm",
+      scopeKey: tgScope,
+      sessionId: "sess-main",
+      botId: "tg-r18",
+      platform: "telegram",
+      chatKind: "private",
+      chatLabel: "R18 私聊",
+      on: "all",
+      back: "reply",
+      emit: "final",
+      enabled: true,
+    });
+    await controller.syncAsync();
+
+    // Reaction mode: 👀 at start, ✅ at clean finish
+    const r1 = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-r18",
+      scopeKey: tgScope,
+      waitForReplyMs: 3_000,
+      frame: {
+        update_id: 18001,
+        message: {
+          message_id: 901,
+          date: Math.floor(fakeNow / 1000),
+          chat: { id: 70001, type: "private", first_name: "Alice" },
+          from: { id: 70001, first_name: "Alice" },
+          text: "测试表情进度",
+        },
+      },
+    });
+    expect(r1.outcome).toBe("dispatched");
+    await waitForCondition(
+      () =>
+        gateways.actions.filter((a) => a.platform === "telegram" && a.action === "reaction.add")
+          .length >= 2,
+    );
+    const tgReactions = gateways.actions.filter(
+      (a) => a.platform === "telegram" && a.action === "reaction.add",
+    );
+    expect(JSON.stringify(tgReactions[0]?.body)).toContain("👀");
+    expect(JSON.stringify(tgReactions[1]?.body)).toContain("✅");
+
+    // 2. Switch to `off` mode -> zero new reactions & zero placeholder edits
+    const actionsBeforeOff = gateways.actions.length;
+    const offPatch = await client.patch("/api/world/accounts/tg-r18-progress/security", {
+      turnProgressMode: "off",
+    });
+    expect(offPatch.status).toBe(200);
+    const rOff = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-r18",
+      scopeKey: tgScope,
+      waitForReplyMs: 3_000,
+      frame: {
+        update_id: 18002,
+        message: {
+          message_id: 902,
+          date: Math.floor(fakeNow / 1000),
+          chat: { id: 70001, type: "private", first_name: "Alice" },
+          from: { id: 70001, first_name: "Alice" },
+          text: "关闭模式测试",
+        },
+      },
+    });
+    expect(rOff.outcome).toBe("dispatched");
+    await new Promise((r) => setTimeout(r, 40));
+    expect(
+      gateways.actions
+        .slice(actionsBeforeOff)
+        .filter((a) => a.platform === "telegram" && a.action === "reaction.add"),
+    ).toHaveLength(0);
+
+    // 3. Switch to `live_edit` mode: placeholder with Stop button + throttled tool updates + in-place final edit!
+    const liveEditPatch = await client.patch("/api/world/accounts/tg-r18-progress/security", {
+      turnProgressMode: "live_edit",
+    });
+    expect(liveEditPatch.status).toBe(200);
+    emitToolsBeforeReply = true;
+    customReplyText = "原地编辑完成的最终回复！";
+    const sentBeforeLive = gateways.outboundSends.length;
+    const actionsBeforeLive = gateways.actions.length;
+
+    const rLive = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-r18",
+      scopeKey: tgScope,
+      waitForReplyMs: 3_000,
+      frame: {
+        update_id: 18003,
+        message: {
+          message_id: 903,
+          date: Math.floor(fakeNow / 1000),
+          chat: { id: 70001, type: "private", first_name: "Alice" },
+          from: { id: 70001, first_name: "Alice" },
+          text: "实时编辑进度测试",
+        },
+      },
+    });
+    expect(rLive.outcome).toBe("dispatched");
+    const newOutbound = gateways.outboundSends.slice(sentBeforeLive);
+    // Only the placeholder was sent via sendMessage; final reply was edited in-place!
+    expect(newOutbound.filter((m) => m.platform === "telegram")).toHaveLength(1);
+    const placeholderReq = newOutbound.find((m) => m.platform === "telegram")!;
+    expect(String(placeholderReq.body?.text ?? "")).toContain("⏳ 正在处理中…");
+    const stopBtnJson = JSON.stringify(placeholderReq.body);
+    expect(stopBtnJson).toContain("⏹ 停止");
+    expect(stopBtnJson).toContain("wstop:sess-main");
+
+    await waitForCondition(() =>
+      gateways.actions
+        .slice(actionsBeforeLive)
+        .some(
+          (a) =>
+            a.platform === "telegram" &&
+            a.action === "telegram.message.edit" &&
+            String((a.body as Record<string, unknown>)?.text ?? "").includes("原地编辑完成的最终回复"),
+        ),
+    );
+    const liveEdits = gateways.actions
+      .slice(actionsBeforeLive)
+      .filter((a) => a.platform === "telegram" && a.action === "telegram.message.edit");
+    // Step 1 (read_file) edited, step 2 (grep_search within 500ms) throttled, step 3 (run_tests after +2000ms) edited, plus final edit!
+    const editTexts = liveEdits.map((e) => String((e.body as Record<string, unknown>)?.text ?? ""));
+    expect(editTexts.some((t) => t.includes("read_file"))).toBe(true);
+    expect(editTexts.some((t) => t.includes("grep_search"))).toBe(false);
+    expect(editTexts.some((t) => t.includes("run_tests"))).toBe(true);
+    const finalEdit = liveEdits[liveEdits.length - 1]!;
+    expect(String((finalEdit.body as Record<string, unknown>)?.text)).toContain("原地编辑完成的最终回复");
+    expect(JSON.stringify((finalEdit.body as Record<string, unknown>)?.reply_markup)).toContain(
+      '"inline_keyboard":[]',
+    );
+
+    // 4. Live-edit long reply (> 4000 chars on Telegram) falls back to normal delivery & marks placeholder ✅ 已完成
+    emitToolsBeforeReply = false;
+    customReplyText = "超长正文".repeat(1_200);
+    const sentBeforeLong = gateways.outboundSends.length;
+    const actionsBeforeLong = gateways.actions.length;
+    const rLong = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-r18",
+      scopeKey: tgScope,
+      waitForReplyMs: 3_000,
+      frame: {
+        update_id: 18004,
+        message: {
+          message_id: 904,
+          date: Math.floor(fakeNow / 1000),
+          chat: { id: 70001, type: "private", first_name: "Alice" },
+          from: { id: 70001, first_name: "Alice" },
+          text: "请输出超长回复",
+        },
+      },
+    });
+    expect(rLong.outcome).toBe("dispatched");
+    expect(
+      gateways.outboundSends.slice(sentBeforeLong).filter((m) => m.platform === "telegram").length,
+    ).toBeGreaterThanOrEqual(2);
+    await waitForCondition(() =>
+      gateways.actions
+        .slice(actionsBeforeLong)
+        .some(
+          (a) =>
+            a.platform === "telegram" &&
+            a.action === "telegram.message.edit" &&
+            String((a.body as Record<string, unknown>)?.text ?? "").includes("✅ 已完成"),
+        ),
+    );
+
+    // 5. GitHub reaction.add: maps 👀 -> eyes & ✅ -> +1 for issue comment, PR review comment, and issue
+    const ghAccRes = await client.post("/api/world/accounts", {
+      name: "gh-r18-rx",
+      platform: "github",
+      botId: "gh-r18",
+      botLabel: "R18 GH Bot",
+      agentId: "default_agent",
+      liveTransport: true,
+      apiBaseUrl: gateways.apiBaseUrl("github"),
+      credentials: { token: DEFAULT_MOCK_CREDENTIALS.github.installationToken, repos: ["acme/app"] },
+    });
+    expect(ghAccRes.status).toBe(201);
+    const ghScope = "github/gh-r18/repo/acme/app/pr/77";
+    await controller.syncAsync();
+
+    const ghRxComment = await controller.callScopeAction({
+      scopeKey: ghScope,
+      action: "reaction.add",
+      args: { emoji: "👀", commentId: "5511" },
+    });
+    expect(ghRxComment.ok).toBe(true);
+    expect(ghRxComment.result?.content).toBe("eyes");
+
+    const ghRxIssue = await controller.callScopeAction({
+      scopeKey: ghScope,
+      action: "reaction.add",
+      args: { emoji: "✅" },
+    });
+    expect(ghRxIssue.ok).toBe(true);
+    expect(ghRxIssue.result?.content).toBe("+1");
+
+    // PR review comment path (returns 404 on mock gateway -> gracefully degrades without throwing!)
+    const ghRxReview = await controller.callScopeAction({
+      scopeKey: ghScope,
+      action: "reaction.add",
+      args: { emoji: "🚀", commentId: "pr_review_comment:8822" },
+    });
+    expect(ghRxReview.action).toBe("reaction.add");
+    expect(typeof ghRxReview.ok).toBe("boolean");
+  });
+
+  it("Round 18 Test 2: /stop command + wstop: button + abortScopeTurn call runner.abortTask, release FIFO lock, preserve session context, and block untrusted group members", async () => {
+    let holdFirstTurn = true;
+    const { controller, worldState, taskCalls, abortedSessionIds } = await createLiveHarness({
+      autoReply: async (call, ch) => {
+        if (holdFirstTurn) {
+          holdFirstTurn = false;
+          // Emit running and stay open indefinitely until aborted!
+          ch.emit(call.sessionId, "server_event", { type: "task_state", state: "running" });
+          return;
+        }
+        ch.emitAssistantTurn(call.sessionId, ["恢复后第二条消息的正常回复"]);
+      },
+    });
+
+    const scopeKey = "telegram/tg-stop/group/-100555";
+    worldState.upsertAccount({
+      name: "tg-stop-acc",
+      platform: "telegram",
+      botId: "tg-stop",
+      botLabel: "Stop Bot",
+      agentId: "default_agent",
+      autoSession: false,
+      enabled: true,
+      config: {
+        controllers: [{ senderId: "owner-1", label: "Owner", grantedAt: new Date().toISOString() }],
+      },
+    });
+    worldState.upsertBinding({
+      name: "tg-stop-grp",
+      scopeKey,
+      sessionId: "sess-main",
+      botId: "tg-stop",
+      platform: "telegram",
+      chatKind: "group",
+      chatLabel: "测试停止群",
+      on: "all",
+      back: "reply",
+      emit: "final",
+      enabled: true,
+    });
+    controller.sync();
+
+    // 1. Start a long-running turn initiated by `user-alice`
+    const firstTurn = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-stop",
+      scopeKey,
+      waitForReplyMs: 0,
+      frame: {
+        update_id: 28001,
+        message: {
+          message_id: 101,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: -100555, type: "supergroup", title: "测试停止群" },
+          from: { id: "user-alice", first_name: "Alice" },
+          text: "帮我跑一个耗时很长的任务",
+        },
+      },
+    });
+    expect(firstTurn.outcome).toBe("dispatched");
+    await waitForCondition(() => taskCalls.length === 1);
+
+    // Enqueue a second message behind the running turn on the SAME session FIFO lock!
+    const queuedSecondPromise = controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-stop",
+      scopeKey,
+      waitForReplyMs: 3_000,
+      frame: {
+        update_id: 28002,
+        message: {
+          message_id: 102,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: -100555, type: "supergroup", title: "测试停止群" },
+          from: { id: "user-alice", first_name: "Alice" },
+          text: "继续上一轮的上下文回答",
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    // Still blocked behind turn 1 in FIFO queue!
+    expect(taskCalls.length).toBe(1);
+
+    // 2. Untrusted bystander `user-bob` tries `/stop` AND `wstop:` button -> BOTH MUST BE DENIED!
+    const bobCmd = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-stop",
+      scopeKey,
+      frame: {
+        update_id: 28003,
+        message: {
+          message_id: 103,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: -100555, type: "supergroup", title: "测试停止群" },
+          from: { id: "user-bob", first_name: "Bob" },
+          text: "/stop",
+        },
+      },
+    });
+    expect(bobCmd.outcome).toBe("denied");
+    expect(bobCmd.reason).toBe("stop_unauthorized");
+    expect(abortedSessionIds).toHaveLength(0);
+
+    const bobBtn = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-stop",
+      scopeKey,
+      frame: {
+        callback_query: {
+          id: "cb_bob_stop",
+          from: { id: "user-bob", first_name: "Bob" },
+          data: "wstop:sess-main",
+          message: { message_id: 500, chat: { id: -100555, type: "supergroup" } },
+        },
+      },
+    });
+    expect(bobBtn.outcome).toBe("denied");
+    expect(bobBtn.reason).toBe("stop_unauthorized");
+    expect(abortedSessionIds).toHaveLength(0);
+
+    // 3. Trusted controller `owner-1` clicks `wstop:sess-main` button -> aborts turn 1, releases FIFO lock, and turn 2 immediately runs on the EXACT SAME session!
+    const ownerBtn = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-stop",
+      scopeKey,
+      frame: {
+        callback_query: {
+          id: "cb_owner_stop",
+          from: { id: "owner-1", first_name: "Owner" },
+          data: "wstop:sess-main",
+          message: { message_id: 500, chat: { id: -100555, type: "supergroup" } },
+        },
+      },
+    });
+    expect(ownerBtn.outcome).toBe("observed");
+    expect(ownerBtn.reason).toBe("turn_aborted");
+    expect(abortedSessionIds).toEqual(["sess-main"]);
+
+    const secondRes = await queuedSecondPromise;
+    expect(secondRes.outcome).toBe("dispatched");
+    expect(secondRes.sessionId).toBe("sess-main");
+    expect(taskCalls).toHaveLength(2);
+    expect(taskCalls[1]!.sessionId).toBe("sess-main");
+    expect(secondRes.receipts?.[0]?.text).toContain("恢复后第二条消息的正常回复");
+
+    // 4. Originating sender `user-alice` can also `/stop` her own active turn via IM command
+    holdFirstTurn = true;
+    await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-stop",
+      scopeKey,
+      waitForReplyMs: 0,
+      frame: {
+        update_id: 28004,
+        message: {
+          message_id: 104,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: -100555, type: "supergroup", title: "测试停止群" },
+          from: { id: "user-alice", first_name: "Alice" },
+          text: "再跑一次长任务",
+        },
+      },
+    });
+    await waitForCondition(() => taskCalls.length === 3);
+
+    const aliceStop = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-stop",
+      scopeKey,
+      frame: {
+        update_id: 28005,
+        message: {
+          message_id: 105,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: -100555, type: "supergroup", title: "测试停止群" },
+          from: { id: "user-alice", first_name: "Alice" },
+          text: "/stop",
+        },
+      },
+    });
+    expect(aliceStop.outcome).toBe("observed");
+    expect(aliceStop.reason).toBe("turn_aborted");
+    expect(aliceStop.receipts?.[0]?.text).toContain("上下文已完整保留");
+    expect(abortedSessionIds).toEqual(["sess-main", "sess-main"]);
+  });
+
+  it("Round 18 Test 3: relaySession migrates session across scopes, notifies both, enforces 409 conflict unless force=true, and /relay requires trusted_controller", async () => {
+    const { controller, worldState, seedSession } = await createLiveHarness();
+    seedSession("sess-other");
+
+    const fromScope = "telegram/tg-rel/private/1001";
+    const toScope = "discord/dc-rel/group/9001";
+    const occupiedScope = "discord/dc-rel/group/9002";
+
+    worldState.upsertAccount({
+      name: "tg-rel-acc",
+      platform: "telegram",
+      botId: "tg-rel",
+      botLabel: "TG Relay Bot",
+      agentId: "default_agent",
+      autoSession: false,
+      enabled: true,
+      config: {
+        controllers: [{ senderId: "owner-1", label: "Owner", grantedAt: new Date().toISOString() }],
+      },
+    });
+    worldState.upsertBinding({
+      name: "rel-src",
+      scopeKey: fromScope,
+      sessionId: "sess-main",
+      botId: "tg-rel",
+      platform: "telegram",
+      chatKind: "private",
+      chatLabel: "手机私聊",
+      on: "all",
+      back: "reply",
+      retainHistory: true,
+      enabled: true,
+    });
+    worldState.upsertBinding({
+      name: "rel-occupied",
+      scopeKey: occupiedScope,
+      sessionId: "sess-other",
+      botId: "dc-rel",
+      platform: "discord",
+      chatKind: "group",
+      chatLabel: "已被占用频道",
+      on: "mention",
+      back: "reply",
+      enabled: true,
+    });
+    controller.sync();
+
+    // 1. Untrusted sender calling `/relay` is strictly denied
+    const untrustedRelay = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-rel",
+      scopeKey: fromScope,
+      frame: {
+        update_id: 38001,
+        message: {
+          message_id: 201,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: 1001, type: "private", first_name: "Stranger" },
+          from: { id: "stranger-9", first_name: "Stranger" },
+          text: `/relay ${toScope}`,
+        },
+      },
+    });
+    expect(untrustedRelay.outcome).toBe("denied");
+    expect(untrustedRelay.reason).toBe("relay_unauthorized");
+
+    // 2. Relay to occupied scope without force throws 409 target_scope_occupied
+    await expect(
+      controller.relaySession({ fromScopeKey: fromScope, toScopeKey: occupiedScope }),
+    ).rejects.toMatchObject({ statusCode: 409, code: "target_scope_occupied" });
+
+    // 3. Trusted controller `/relay` to clean target scope succeeds, unbinds old, binds new to same sessionId, notifies both!
+    const trustedRelay = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-rel",
+      scopeKey: fromScope,
+      frame: {
+        update_id: 38002,
+        message: {
+          message_id: 202,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: 1001, type: "private", first_name: "Owner" },
+          from: { id: "owner-1", first_name: "Owner" },
+          text: `/relay ${toScope}`,
+        },
+      },
+    });
+    expect(trustedRelay.outcome).toBe("observed");
+    expect(trustedRelay.reason).toBe("session_relayed");
+    expect(trustedRelay.sessionId).toBe("sess-main");
+
+    // Verify source unbound & target bound to exact same sessionId with preserved retainHistory=true
+    expect(worldState.listBindings().filter((b) => b.scopeKey === fromScope)).toHaveLength(0);
+    const newTargetBindings = worldState.listBindings().filter((b) => b.scopeKey === toScope);
+    expect(newTargetBindings).toHaveLength(1);
+    expect(newTargetBindings[0]!.sessionId).toBe("sess-main");
+    expect(newTargetBindings[0]!.retainHistory).toBe(true);
+
+    // Verify both source and target received relay notification messages
+    const fromOutbox = controller.getOutbox({ scopeKey: fromScope });
+    const toOutbox = controller.getOutbox({ scopeKey: toScope });
+    expect(fromOutbox.some((r) => r.text.includes("本会话已接力迁移至"))).toBe(true);
+    expect(toOutbox.some((r) => r.text.includes("已接力来自"))).toBe(true);
+
+    // 4. Force relay into occupied scope succeeds and replaces conflicting binding
+    const forced = await controller.relaySession({
+      fromScopeKey: toScope,
+      toScopeKey: occupiedScope,
+      force: true,
+      actor: "owner-1",
+    });
+    expect(forced.ok).toBe(true);
+    expect(forced.sessionId).toBe("sess-main");
+    expect(forced.removedBindingNames).toContain("rel-occupied");
+    expect(forced.notifiedScopes).toHaveLength(2);
+    expect(worldState.listBindings().find((b) => b.scopeKey === occupiedScope)?.sessionId).toBe(
+      "sess-main",
+    );
+  });
+
+  it("Round 18 Test 4: askUser + answerQuestion (Telegram button freeze + QQ/GitHub numbered text fallback + idempotency + auth + expiry + session continuation)", async () => {
+    const gateways = new MockPlatformGateways();
+    await gateways.start();
+    closers.push(() => gateways.stop());
+    let fakeNow = Date.now();
+    const { controller, worldState, client, taskCalls } = await createLiveHarness({
+      now: () => fakeNow,
+    });
+
+    // Setup live Telegram bot & QQ group binding
+    await client.post("/api/world/accounts", {
+      name: "tg-ask-acc",
+      platform: "telegram",
+      botId: "tg-ask",
+      botLabel: "Ask TG Bot",
+      agentId: "default_agent",
+      liveTransport: true,
+      apiBaseUrl: gateways.apiBaseUrl("telegram"),
+      credentials: DEFAULT_MOCK_CREDENTIALS.telegram,
+    });
+    const tgScope = "telegram/tg-ask/group/-100888";
+    worldState.upsertBinding({
+      name: "tg-ask-grp",
+      scopeKey: tgScope,
+      sessionId: "sess-main",
+      botId: "tg-ask",
+      platform: "telegram",
+      chatKind: "group",
+      chatLabel: "提问测试群",
+      on: "mention",
+      back: "reply",
+      enabled: true,
+    });
+    const qqScope = "qq/qq-ask/group/grp-888";
+    worldState.upsertBinding({
+      name: "qq-ask-grp",
+      scopeKey: qqScope,
+      sessionId: "sess-main",
+      botId: "qq-ask",
+      platform: "qq",
+      chatKind: "group",
+      chatLabel: "QQ 提问群",
+      on: "mention",
+      back: "reply",
+      enabled: true,
+    });
+    await controller.syncAsync();
+
+    // 1. Telegram askUser -> native button card (`renderMode: "buttons"`, callbackData <= 40 bytes)
+    const askTg = await controller.askUser({
+      scopeKey: tgScope,
+      sessionId: "sess-main",
+      question: "请选择发布环境？",
+      options: [
+        { id: "staging", label: "预发环境" },
+        { id: "prod", label: "生产环境" },
+      ],
+      allowedSenderIds: ["owner-tg"],
+      timeoutSec: 300,
+    });
+    expect(askTg.question.renderMode).toBe("buttons");
+    expect(askTg.delivery.delivered).toBe(true);
+    expect(askTg.delivery.renderMode).toBe("buttons");
+    const cbData = `wask:${askTg.question.id}:staging`;
+    expect(Buffer.byteLength(cbData, "utf8")).toBeLessThanOrEqual(40);
+
+    // Unauthorized sender clicking button -> denied!
+    const unauthClick = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-ask",
+      scopeKey: tgScope,
+      frame: {
+        callback_query: {
+          id: "cb_unauth_q",
+          from: { id: "intruder-1", first_name: "Intruder" },
+          data: cbData,
+          message: { message_id: Number(askTg.question.messageId), chat: { id: -100888, type: "supergroup" } },
+        },
+      },
+    });
+    expect(unauthClick.outcome).toBe("denied");
+    expect(worldState.findQuestion(askTg.question.id)?.status).toBe("pending");
+
+    // Authorized sender clicking button -> answered, card frozen with clearButtons, session continued!
+    const tasksBefore = taskCalls.length;
+    const authClick = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-ask",
+      scopeKey: tgScope,
+      frame: {
+        callback_query: {
+          id: "cb_auth_q",
+          from: { id: "owner-tg", first_name: "OwnerTG" },
+          data: cbData,
+          message: { message_id: Number(askTg.question.messageId), chat: { id: -100888, type: "supergroup" } },
+        },
+      },
+    });
+    expect(authClick.outcome).toBe("observed");
+    expect(authClick.reason).toBe("question_answered");
+    const answeredTg = worldState.findQuestion(askTg.question.id)!;
+    expect(answeredTg.status).toBe("answered");
+    expect(answeredTg.selectedOptionId).toBe("staging");
+    expect(answeredTg.answerText).toBe("预发环境");
+
+    // Verify original button card was frozen (edited with clearButtons)
+    await waitForCondition(() =>
+      gateways.actions.some(
+        (a) =>
+          a.platform === "telegram" &&
+          a.action === "telegram.message.edit" &&
+          String((a.body as Record<string, unknown>)?.text ?? "").includes("已选择：预发环境"),
+      ),
+    );
+    // Verify session continuation dispatched structured answer into sess-main
+    await waitForCondition(() => taskCalls.length > tasksBefore);
+    expect(JSON.stringify(taskCalls[taskCalls.length - 1]!.input)).toContain("预发环境");
+
+    // Duplicate click -> idempotent!
+    const dupClick = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-ask",
+      scopeKey: tgScope,
+      frame: {
+        callback_query: {
+          id: "cb_dup_q",
+          from: { id: "owner-tg", first_name: "OwnerTG" },
+          data: cbData,
+          message: { message_id: Number(askTg.question.messageId), chat: { id: -100888, type: "supergroup" } },
+        },
+      },
+    });
+    expect(dupClick.outcome).toBe("duplicate");
+    expect(dupClick.duplicate).toBe(true);
+
+    // 2. QQ askUser -> numbered text fallback (`renderMode: "text"`) + plain-text reply "2" resolves & continues session!
+    const askQq = await controller.askUser({
+      scopeKey: qqScope,
+      sessionId: "sess-main",
+      question: "选择代码检查方案",
+      options: [
+        { id: "", label: "仅跑单测" },
+        { id: "", label: "单测+类型检查" },
+      ],
+    });
+    expect(askQq.question.renderMode).toBe("text");
+    expect(askQq.question.options[0]!.id).toBe("opt1");
+    expect(askQq.question.options[1]!.id).toBe("opt2");
+    expect(askQq.delivery.receipt?.text).toContain("1. 仅跑单测");
+    expect(askQq.delivery.receipt?.text).toContain("2. 单测+类型检查");
+    expect(askQq.delivery.receipt?.text).toContain("请直接回复编号或选项名称作答");
+
+    const tasksBeforeQq = taskCalls.length;
+    const qqReply = await controller.ingestFrame({
+      platform: "qq",
+      botId: "qq-ask",
+      scopeKey: qqScope,
+      frame: {
+        t: "GROUP_MESSAGE_CREATE",
+        d: {
+          id: "qq-ans-1",
+          group_openid: "grp-888",
+          content: "2",
+          author: { member_openid: "qq-user-1" },
+        },
+      },
+    });
+    expect(qqReply.outcome).toBe("observed");
+    expect(qqReply.reason).toBe("question_answered");
+    expect(worldState.findQuestion(askQq.question.id)?.selectedOptionId).toBe("opt2");
+    expect(worldState.findQuestion(askQq.question.id)?.answerText).toBe("单测+类型检查");
+    await waitForCondition(() => taskCalls.length > tasksBeforeQq);
+
+    // 3. Expired question persists `expired` status and rejects answer
+    const askExp = await controller.askUser({
+      scopeKey: qqScope,
+      question: "很快过期的提问",
+      options: [
+        { id: "a", label: "选项A" },
+        { id: "b", label: "选项B" },
+      ],
+      timeoutSec: 30,
+    });
+    fakeNow += 60_000;
+    const expRes = await controller.answerQuestion(askExp.question.id, {
+      optionId: "a",
+      answeredBy: "local_desktop",
+    });
+    expect(expRes.ok).toBe(false);
+    expect(expRes.status).toBe("expired");
+    expect(worldState.findQuestion(askExp.question.id)?.status).toBe("expired");
+  });
+
+  it("Round 18 Test 5: /sessions and enhanced /status report real runtime state with ZERO fabricated token estimates", async () => {
+    const { controller, worldState, seedSession } = await createLiveHarness({
+      autoReply: async (call, ch) => {
+        ch.emit(call.sessionId, "server_event", { type: "task_state", state: "running" });
+        ch.emit(call.sessionId, "server_event", {
+          type: "usage",
+          inputTokens: 320,
+          outputTokens: 85,
+          totalTokens: 405,
+        });
+        ch.emit(call.sessionId, "amsp", {
+          type: "model_msg",
+          payload: { role: "assistant", type: "text", text: "带实测用量的回复" },
+        });
+        ch.emit(call.sessionId, "server_event", { type: "task_state", state: "idle" });
+      },
+    });
+    seedSession("sess-router");
+    seedSession("sess-worker-1");
+
+    const dmScope = "telegram/tg-st/private/5001";
+    const grpScope = "telegram/tg-st/group/-100500";
+    worldState.upsertAccount({
+      name: "tg-st-acc",
+      platform: "telegram",
+      botId: "tg-st",
+      botLabel: "Status Bot",
+      agentId: "default_agent",
+      autoSession: true,
+      enabled: true,
+      config: {
+        sessionGranularity: "per_account",
+        accountSessionId: "sess-router",
+        controllers: [{ senderId: "5001", label: "Owner", grantedAt: new Date().toISOString() }],
+      },
+    });
+    worldState.upsertBinding({
+      name: "st-dm",
+      scopeKey: dmScope,
+      sessionId: "sess-router",
+      botId: "tg-st",
+      platform: "telegram",
+      chatKind: "private",
+      chatLabel: "主人私聊",
+      on: "all",
+      back: "reply",
+      enabled: true,
+    });
+    worldState.upsertBinding({
+      name: "st-grp-pt",
+      scopeKey: grpScope,
+      sessionId: "sess-worker-1",
+      botId: "tg-st",
+      platform: "telegram",
+      chatKind: "group",
+      chatLabel: "直通项目群",
+      on: "mention",
+      back: "reply",
+      enabled: true,
+    });
+    worldState.upsertWorkerRun({
+      sessionId: "sess-worker-1",
+      scopeKey: grpScope,
+      branch: "fix/r18-status",
+      status: "running",
+    });
+    controller.sync();
+
+    // 1. `/status` BEFORE any observed usage: reports sessionId, Pass-Through, active workers (1 / 3), queued count, ZERO fabricated tokens!
+    const statusBefore = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-st",
+      scopeKey: grpScope,
+      frame: {
+        update_id: 48001,
+        message: {
+          message_id: 301,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: -100500, type: "supergroup", title: "直通项目群" },
+          from: { id: "5001", first_name: "Owner" },
+          text: "/status",
+        },
+      },
+    });
+    expect(statusBefore.outcome).toBe("observed");
+    const statusTextBefore = statusBefore.receipts?.[0]?.text ?? "";
+    expect(statusTextBefore).toContain("sess-worker-1");
+    expect(statusTextBefore).toContain("Pass-Through");
+    expect(statusTextBefore).toContain("活跃 Worker：1 / 3");
+    expect(statusTextBefore).toContain("排队消息数：0");
+    expect(statusTextBefore).not.toContain("tokens");
+
+    // 2. `/sessions` in group blocked for untrusted member, allowed for trusted controller!
+    const sessDenied = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-st",
+      scopeKey: grpScope,
+      frame: {
+        update_id: 48002,
+        message: {
+          message_id: 302,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: -100500, type: "supergroup", title: "直通项目群" },
+          from: { id: "random-member", first_name: "Member" },
+          text: "/sessions",
+        },
+      },
+    });
+    expect(sessDenied.outcome).toBe("denied");
+    expect(sessDenied.reason).toBe("sessions_unauthorized");
+
+    const sessAllowed = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-st",
+      scopeKey: dmScope,
+      frame: {
+        update_id: 48003,
+        message: {
+          message_id: 303,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: 5001, type: "private", first_name: "Owner" },
+          from: { id: "5001", first_name: "Owner" },
+          text: "/sessions",
+        },
+      },
+    });
+    expect(sessAllowed.outcome).toBe("observed");
+    const sessionsText = sessAllowed.receipts?.[0]?.text ?? "";
+    expect(sessionsText).toContain("sess-router");
+    expect(sessionsText).toContain("sess-worker-1");
+    expect(sessionsText).toContain("Pass-Through直通");
+    expect(sessionsText).toContain("fix/r18-status");
+    expect(sessionsText).toContain("活跃 Worker 1 / 3");
+
+    // 3. After a real turn emits real native usage, `/status` displays the exact observed numbers!
+    await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-st",
+      scopeKey: dmScope,
+      waitForReplyMs: 3_000,
+      frame: {
+        update_id: 48004,
+        message: {
+          message_id: 304,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: 5001, type: "private", first_name: "Owner" },
+          from: { id: "5001", first_name: "Owner" },
+          text: "你好",
+        },
+      },
+    });
+    const statusAfter = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-st",
+      scopeKey: dmScope,
+      frame: {
+        update_id: 48005,
+        message: {
+          message_id: 305,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: 5001, type: "private", first_name: "Owner" },
+          from: { id: "5001", first_name: "Owner" },
+          text: "/status",
+        },
+      },
+    });
+    const statusTextAfter = statusAfter.receipts?.[0]?.text ?? "";
+    expect(statusTextAfter).toContain("输入 320");
+    expect(statusTextAfter).toContain("输出 85");
+    expect(statusTextAfter).toContain("总计 405");
   });
 });

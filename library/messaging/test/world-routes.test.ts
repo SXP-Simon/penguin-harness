@@ -1736,4 +1736,238 @@ describe("World Management HTTP API (/api/world/...)", () => {
     await controller.stopAsync();
     stores.close();
   });
+
+  it("Round 18 HTTP API: /runtime/stop, /runtime/relay, /runtime/ask, /runtime/questions, /runtime/questions/:id/answer, /runtime/sessions, PATCH /accounts/:name/security turnProgressMode, and overview fields", async () => {
+    const stores = makeStores();
+    const messagingHistory = wire(MessagingHistoryRepo, { db: stores.db });
+    const worldState = wire(WorldStateRepo, { db: stores.db });
+    const abortedSessions: string[] = [];
+
+    const controller = new WorldLiveController({
+      worldState,
+      messagingHistory,
+      runner: {
+        statusOf: () => "idle",
+        startTask: async (sessionId) => ({ sessionId, queued: false }),
+        keepLoaded: () => {},
+        preload: async () => {},
+        abortTask: (sessionId) => {
+          abortedSessions.push(sessionId);
+          return true;
+        },
+      },
+      channels: {
+        get: () => ({ subscribe: () => () => {} }),
+      },
+    });
+    await controller.start();
+
+    const identities = new TestIdentities();
+    const user = identities.add("owner-r18", true);
+    const app = new Hono<AppEnv>();
+    app.onError(handleError);
+    app.use("*", identities.middleware());
+    app.route(
+      "/api/world",
+      worldRoutes({
+        worldState,
+        messagingHistory,
+        messagingRepo: stores.messagingRepo,
+        messaging: stubBridge(),
+        controller,
+      }),
+    );
+    const client = testClient(app, user);
+
+    // 1. POST /accounts with turnProgressMode + PATCH /accounts/:name/security updating turnProgressMode
+    const accRes = await client.post("/api/world/accounts", {
+      name: "tg-r18-http",
+      platform: "telegram",
+      botId: "tg-r18-http",
+      botLabel: "HTTP R18 Bot",
+      agentId: "default_agent",
+      turnProgressMode: "reaction",
+    });
+    expect(accRes.status).toBe(201);
+
+    const secRes = await client.patch("/api/world/accounts/tg-r18-http/security", {
+      memberToolPolicy: "workspace_readonly",
+      turnProgressMode: "live_edit",
+    });
+    expect(secRes.status).toBe(200);
+    const secBody = (await secRes.json()) as {
+      ok: boolean;
+      memberToolPolicy: string;
+      turnProgressMode: string;
+    };
+    expect(secBody.ok).toBe(true);
+    expect(secBody.memberToolPolicy).toBe("workspace_readonly");
+    expect(secBody.turnProgressMode).toBe("live_edit");
+
+    // Partial update with only turnProgressMode preserves memberToolPolicy
+    const secRes2 = await client.patch("/api/world/accounts/tg-r18-http/security", {
+      turnProgressMode: "off",
+    });
+    expect(secRes2.status).toBe(200);
+    const secBody2 = (await secRes2.json()) as {
+      memberToolPolicy: string;
+      turnProgressMode: string;
+    };
+    expect(secBody2.memberToolPolicy).toBe("workspace_readonly");
+    expect(secBody2.turnProgressMode).toBe("off");
+
+    // 2. Bind two scopes and verify GET /runtime/sessions
+    const scopeA = "telegram/tg-r18-http/private/8001";
+    const scopeB = "discord/dc-r18-http/group/8002";
+    const scopeOccupied = "discord/dc-r18-http/group/8003";
+    worldState.upsertBinding({
+      name: "r18-a",
+      scopeKey: scopeA,
+      sessionId: "sess-r18-1",
+      botId: "tg-r18-http",
+      platform: "telegram",
+      chatKind: "private",
+      chatLabel: "私聊 A",
+      on: "all",
+      back: "reply",
+      enabled: true,
+    });
+    worldState.upsertBinding({
+      name: "r18-occ",
+      scopeKey: scopeOccupied,
+      sessionId: "sess-r18-2",
+      botId: "dc-r18-http",
+      platform: "discord",
+      chatKind: "group",
+      chatLabel: "频道 C",
+      on: "mention",
+      back: "reply",
+      enabled: true,
+    });
+    controller.sync();
+
+    const sessRes = await client.get("/api/world/runtime/sessions?accountName=tg-r18-http");
+    expect(sessRes.status).toBe(200);
+    const sessBody = (await sessRes.json()) as {
+      sessions: Array<{ scopeKey: string; sessionId: string; activeTurn: boolean }>;
+      activeWorkerCount: number;
+      maxConcurrentWorkers: number;
+      queuedDispatchCount: number;
+    };
+    expect(sessBody.sessions).toHaveLength(1);
+    expect(sessBody.sessions[0]!.scopeKey).toBe(scopeA);
+    expect(sessBody.sessions[0]!.sessionId).toBe("sess-r18-1");
+    expect(sessBody.sessions[0]!.activeTurn).toBe(false);
+
+    // 3. POST /runtime/stop calls runner.abortTask
+    const stopRes = await client.post("/api/world/runtime/stop", {
+      scopeKey: scopeA,
+      actor: "owner-r18",
+    });
+    expect(stopRes.status).toBe(200);
+    const stopBody = (await stopRes.json()) as { ok: boolean; sessionId: string; aborted: boolean };
+    expect(stopBody.ok).toBe(true);
+    expect(stopBody.sessionId).toBe("sess-r18-1");
+    expect(stopBody.aborted).toBe(true);
+    expect(abortedSessions).toContain("sess-r18-1");
+
+    // 4. POST /runtime/relay: 409 on occupied scope without force, 200 on clean target, 200 with force=true
+    const relayConflict = await client.post("/api/world/runtime/relay", {
+      fromScopeKey: scopeA,
+      toScopeKey: scopeOccupied,
+    });
+    expect(relayConflict.status).toBe(409);
+
+    const relayOk = await client.post("/api/world/runtime/relay", {
+      fromScopeKey: scopeA,
+      toScopeKey: scopeB,
+      actor: "owner-r18",
+    });
+    expect(relayOk.status).toBe(200);
+    const relayBody = (await relayOk.json()) as {
+      ok: boolean;
+      sessionId: string;
+      notifiedScopes: Array<{ scopeKey: string; delivered: boolean }>;
+    };
+    expect(relayBody.ok).toBe(true);
+    expect(relayBody.sessionId).toBe("sess-r18-1");
+    expect(relayBody.notifiedScopes).toHaveLength(2);
+
+    const relayForced = await client.post("/api/world/runtime/relay", {
+      fromScopeKey: scopeB,
+      toScopeKey: scopeOccupied,
+      force: true,
+    });
+    expect(relayForced.status).toBe(200);
+
+    // 5. POST /runtime/ask + GET /runtime/questions + POST /runtime/questions/:id/answer + GET /overview
+    const askRes = await client.post("/api/world/runtime/ask", {
+      scopeKey: scopeOccupied,
+      sessionId: "sess-r18-1",
+      question: "是否立即发布 v2.0？",
+      options: [
+        { id: "yes", label: "立即发布" },
+        { id: "no", label: "暂缓发布" },
+      ],
+      allowedSenderIds: ["allowed-user"],
+      timeoutSec: 300,
+    });
+    expect(askRes.status).toBe(201);
+    const askBody = (await askRes.json()) as {
+      question: { id: string; status: string; renderMode: string };
+      delivery: { delivered: boolean; renderMode: string };
+    };
+    expect(askBody.question.status).toBe("pending");
+    expect(askBody.question.renderMode).toBe("buttons");
+
+    const listQRes = await client.get("/api/world/runtime/questions?status=pending");
+    expect(listQRes.status).toBe(200);
+    const listQBody = (await listQRes.json()) as { questions: Array<{ id: string }> };
+    expect(listQBody.questions.some((q) => q.id === askBody.question.id)).toBe(true);
+
+    // Unauthorized IM caller gets 403
+    const unauthAns = await client.post(`/api/world/runtime/questions/${askBody.question.id}/answer`, {
+      optionId: "yes",
+      answeredBy: "stranger-user",
+      senderId: "stranger-user",
+    });
+    expect(unauthAns.status).toBe(403);
+
+    // Desktop (`local_desktop`) answer succeeds with 200
+    const deskAns = await client.post(`/api/world/runtime/questions/${askBody.question.id}/answer`, {
+      optionId: "yes",
+      answeredBy: "local_desktop",
+    });
+    expect(deskAns.status).toBe(200);
+    const deskAnsBody = (await deskAns.json()) as {
+      ok: boolean;
+      question: { status: string; selectedOptionId: string; answerText: string };
+    };
+    expect(deskAnsBody.ok).toBe(true);
+    expect(deskAnsBody.question.status).toBe("answered");
+    expect(deskAnsBody.question.selectedOptionId).toBe("yes");
+
+    // Repeat answer is idempotent (200 with duplicate: true)
+    const dupAns = await client.post(`/api/world/runtime/questions/${askBody.question.id}/answer`, {
+      optionId: "no",
+      answeredBy: "local_desktop",
+    });
+    expect(dupAns.status).toBe(200);
+    const dupAnsBody = (await dupAns.json()) as { ok: boolean; duplicate: boolean };
+    expect(dupAnsBody.ok).toBe(true);
+    expect(dupAnsBody.duplicate).toBe(true);
+
+    // GET /overview includes `bots[].turnProgressMode` and `questions`!
+    const ovRes = await client.get("/api/world/overview");
+    expect(ovRes.status).toBe(200);
+    const ov = (await ovRes.json()) as WorldOverviewResponse;
+    const bot = ov.bots.find((b) => b.accountName === "tg-r18-http");
+    expect(bot?.turnProgressMode).toBe("off");
+    expect(ov.questions?.some((q) => q.id === askBody.question.id && q.status === "answered")).toBe(
+      true,
+    );
+
+    await controller.stopAsync();
+    stores.close();
+  });
 });
