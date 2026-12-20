@@ -11,6 +11,7 @@ import type { Hono } from "hono";
 import type { AppEnv } from "@prismshadow/penguin-library-http";
 import { HttpError } from "@prismshadow/penguin-library-http";
 import { WorldControllerError } from "../world-live-controller.js";
+import { hasWebhookSecret, saveWebhookSecret } from "../world/auth-vault.js";
 import { diagnoseBotSetupFallback } from "../world-capabilities.js";
 import {
   normalizeWorldControllers,
@@ -28,15 +29,18 @@ import {
   badRequest,
   buildOverview,
   deriveBotIdFromCredentials,
+  diagnoseAccountFallback,
   hasSecretCredential,
   isWorldBackMode,
   isWorldOnMode,
   isWorldPlatform,
   legacyRowHasCredentials,
+  listAccountControllersAndSpeakers,
   optionalBoolean,
   optionalString,
   parseCredentialsInput,
   parseReposList,
+  patchAccountConfigFallback,
   persistLegacyCredentials,
   PLATFORM_LABELS,
   readJson,
@@ -96,7 +100,6 @@ export function registerOverviewRoutes(
       ...(gatewayUrl ? { gatewayUrl } : {}),
     };
 
-    const key = `${rawPlatform}:${botId}`;
     const legacyHasCreds = (deps.messagingRepo?.listAll() ?? []).some(
       (row) =>
         row.channel === rawPlatform &&
@@ -112,24 +115,7 @@ export function registerOverviewRoutes(
       return c.json(result, 200);
     }
 
-    const hasCredentials = fallbackState.credentialPresence.get(key) === true || legacyHasCreds;
-    const receiverReady = deps.worldState
-      .listAccounts()
-      .some((a) => a.enabled && a.platform === rawPlatform && a.botId === botId);
-    const hasBindings = deps.worldState
-      .listBindings()
-      .some((b) => b.enabled && b.platform === rawPlatform && b.botId === botId);
-    const discoveredCount = deps.worldState
-      .listDiscoveredScopes()
-      .filter((d) => d.platform === rawPlatform && d.botId === botId).length;
-    const result = diagnoseBotSetupFallback(testReq, {
-      hasCredentials,
-      receiverReady,
-      hasBindings,
-      discoveredCount,
-    });
-    fallbackState.diagnostics.set(key, result);
-    return c.json(result, 200);
+    return c.json(diagnoseAccountFallback(deps, fallbackState, testReq, legacyHasCreds), 200);
   });
 
   app.post("/accounts", async (c) => {
@@ -254,6 +240,17 @@ export function registerOverviewRoutes(
       deps.controller?.saveBotCredentials(rawPlatform, botId, credentials);
       persistLegacyCredentials(deps, rawPlatform, botId, sessionId, credentials);
     }
+    const topWebhookSecret = optionalString(body, "webhookSecret", { maxLen: 500 })?.trim();
+    const effectiveWebhookSecret = credentials?.webhookSecret?.trim() || topWebhookSecret;
+    if (effectiveWebhookSecret) {
+      saveWebhookSecret(deps.worldState, {
+        platform: rawPlatform,
+        botId,
+        accountName: name,
+        webhookSecret: effectiveWebhookSecret,
+        credentialStorePath: deps.credentialStorePath,
+      });
+    }
 
     const account = deps.worldState.upsertAccount({
       name,
@@ -337,17 +334,7 @@ export function registerOverviewRoutes(
     if (!account) {
       throw new HttpError(404, "world_account_not_found", `未找到机器人账号「${name}」。`);
     }
-    const controllers = deps.controller
-      ? deps.controller.listBotControllers(account.platform, account.botId)
-      : normalizeWorldControllers(account.config.controllers);
-    const recentSpeakers = deps.controller
-      ? deps.controller.listBotRecentSpeakers(account.platform, account.botId)
-      : deps.worldState
-          .listRecentSpeakers({ platform: account.platform, botId: account.botId })
-          .map((sp) => ({
-            ...sp,
-            isTrusted: controllers.some((ctrl) => ctrl.senderId === sp.senderId),
-          }));
+    const { controllers, recentSpeakers } = listAccountControllersAndSpeakers(deps, account);
     return c.json({
       accountName: account.name,
       platform: account.platform,
@@ -386,48 +373,27 @@ export function registerOverviewRoutes(
           201,
         );
       } catch (err) {
-        if (err instanceof WorldControllerError) {
-          throw new HttpError(err.statusCode, err.code, err.message);
-        }
-        throw err;
+        rethrowControllerError(err);
       }
     }
 
-    const account = deps.worldState.findAccount(name);
-    if (!account) {
-      throw new HttpError(404, "world_account_not_found", `未找到机器人账号「${name}」。`);
-    }
-    const existing = normalizeWorldControllers(account.config.controllers);
-    const nextControllers = [
-      ...existing.filter((item) => item.senderId !== senderId),
-      {
-        senderId,
-        ...(label ? { label } : {}),
-        ...(sourceScopeKey ? { sourceScopeKey } : {}),
-        ...(sourceChatLabel ? { sourceChatLabel } : {}),
-        grantedAt: new Date().toISOString(),
-      },
-    ];
-    deps.worldState.upsertAccount({
-      name: account.name,
-      platform: account.platform,
-      botId: account.botId,
-      botLabel: account.botLabel,
-      agentId: account.agentId,
-      autoSession: account.autoSession,
-      defaultOn: account.defaultOn,
-      defaultBack: account.defaultBack,
-      retainHistory: account.retainHistory,
-      enabled: account.enabled,
-      config: { ...account.config, controllers: nextControllers },
+    let nextControllers: ReturnType<typeof normalizeWorldControllers> = [];
+    const updated = patchAccountConfigFallback(deps.worldState, name, (account) => {
+      const existing = normalizeWorldControllers(account.config.controllers);
+      nextControllers = [
+        ...existing.filter((item) => item.senderId !== senderId),
+        {
+          senderId,
+          ...(label ? { label } : {}),
+          ...(sourceScopeKey ? { sourceScopeKey } : {}),
+          ...(sourceChatLabel ? { sourceChatLabel } : {}),
+          grantedAt: new Date().toISOString(),
+        },
+      ];
+      return { ...account.config, controllers: nextControllers };
     });
-    const recentSpeakers = deps.worldState
-      .listRecentSpeakers({ platform: account.platform, botId: account.botId })
-      .map((sp) => ({
-        ...sp,
-        isTrusted: nextControllers.some((ctrl) => ctrl.senderId === sp.senderId),
-      }));
-    return c.json({ ok: true, accountName: account.name, controllers: nextControllers, recentSpeakers }, 201);
+    const { recentSpeakers } = listAccountControllersAndSpeakers(deps, updated);
+    return c.json({ ok: true, accountName: updated.name, controllers: nextControllers, recentSpeakers }, 201);
   });
 
   app.delete("/accounts/:name/controllers/:senderId", (c) => {
@@ -449,40 +415,20 @@ export function registerOverviewRoutes(
           ),
         });
       } catch (err) {
-        if (err instanceof WorldControllerError) {
-          throw new HttpError(err.statusCode, err.code, err.message);
-        }
-        throw err;
+        rethrowControllerError(err);
       }
     }
 
-    const account = deps.worldState.findAccount(name);
-    if (!account) {
-      throw new HttpError(404, "world_account_not_found", `未找到机器人账号「${name}」。`);
-    }
-    const existing = normalizeWorldControllers(account.config.controllers);
-    const nextControllers = existing.filter((item) => item.senderId !== senderId);
-    const removed = nextControllers.length !== existing.length;
-    deps.worldState.upsertAccount({
-      name: account.name,
-      platform: account.platform,
-      botId: account.botId,
-      botLabel: account.botLabel,
-      agentId: account.agentId,
-      autoSession: account.autoSession,
-      defaultOn: account.defaultOn,
-      defaultBack: account.defaultBack,
-      retainHistory: account.retainHistory,
-      enabled: account.enabled,
-      config: { ...account.config, controllers: nextControllers },
+    let removed = false;
+    let nextControllers: ReturnType<typeof normalizeWorldControllers> = [];
+    const updated = patchAccountConfigFallback(deps.worldState, name, (account) => {
+      const existing = normalizeWorldControllers(account.config.controllers);
+      nextControllers = existing.filter((item) => item.senderId !== senderId);
+      removed = nextControllers.length !== existing.length;
+      return { ...account.config, controllers: nextControllers };
     });
-    const recentSpeakers = deps.worldState
-      .listRecentSpeakers({ platform: account.platform, botId: account.botId })
-      .map((sp) => ({
-        ...sp,
-        isTrusted: nextControllers.some((ctrl) => ctrl.senderId === sp.senderId),
-      }));
-    return c.json({ ok: true, removed, accountName: account.name, controllers: nextControllers, recentSpeakers });
+    const { recentSpeakers } = listAccountControllersAndSpeakers(deps, updated);
+    return c.json({ ok: true, removed, accountName: updated.name, controllers: nextControllers, recentSpeakers });
   });
 
   app.patch("/accounts/:name/security", async (c) => {
@@ -490,9 +436,17 @@ export function registerOverviewRoutes(
     const body = await readJson(c);
     const rawPolicy = (body as { memberToolPolicy?: unknown }).memberToolPolicy;
     const rawProgressMode = (body as { turnProgressMode?: unknown }).turnProgressMode;
+    const parsedCreds = parseCredentialsInput((body as { credentials?: unknown }).credentials);
+    const rawWebhookSecret =
+      optionalString(body, "webhookSecret", { maxLen: 500 })?.trim() ||
+      parsedCreds?.webhookSecret?.trim();
 
-    if (rawPolicy === undefined && rawProgressMode === undefined) {
-      throw badRequest("请至少提供 memberToolPolicy 或 turnProgressMode 之一。");
+    if (
+      rawPolicy === undefined &&
+      rawProgressMode === undefined &&
+      !rawWebhookSecret
+    ) {
+      throw badRequest("请至少提供 memberToolPolicy、turnProgressMode 或 webhookSecret 之一。");
     }
 
     let policy: WorldMemberToolPolicy | undefined;
@@ -519,7 +473,30 @@ export function registerOverviewRoutes(
       turnProgressMode = rawProgressMode;
     }
 
-    if (deps.controller) {
+    const existingAccount = deps.worldState.findAccount(name);
+    if (!existingAccount) {
+      throw new HttpError(404, "world_account_not_found", `未找到机器人账号「${name}」。`);
+    }
+
+    // Persist webhookSecret strictly in 0o600 vault — NEVER in SQLite config_json, NEVER echoed!
+    if (rawWebhookSecret) {
+      saveWebhookSecret(deps.worldState, {
+        platform: existingAccount.platform,
+        botId: existingAccount.botId,
+        accountName: existingAccount.name,
+        webhookSecret: rawWebhookSecret,
+        credentialStorePath: deps.credentialStorePath,
+      });
+    }
+
+    const webhookConfigured = hasWebhookSecret(deps.worldState, {
+      platform: existingAccount.platform,
+      botId: existingAccount.botId,
+      accountName: existingAccount.name,
+      credentialStorePath: deps.credentialStorePath,
+    });
+
+    if (deps.controller && (policy !== undefined || turnProgressMode !== undefined)) {
       try {
         const res = deps.controller.setAccountSecuritySettings(name, {
           ...(policy !== undefined ? { memberToolPolicy: policy } : {}),
@@ -530,45 +507,32 @@ export function registerOverviewRoutes(
           accountName: res.account.name,
           memberToolPolicy: res.memberToolPolicy,
           turnProgressMode: res.turnProgressMode,
+          ...(webhookConfigured ? { hasWebhookSecret: true } : {}),
         });
       } catch (err) {
-        if (err instanceof WorldControllerError) {
-          throw new HttpError(err.statusCode, err.code, err.message);
-        }
-        throw err;
+        rethrowControllerError(err);
       }
     }
 
-    const account = deps.worldState.findAccount(name);
-    if (!account) {
-      throw new HttpError(404, "world_account_not_found", `未找到机器人账号「${name}」。`);
-    }
-    const nextPolicy = policy ?? normalizeWorldMemberToolPolicy(account.config.memberToolPolicy);
+    const nextPolicy = policy ?? normalizeWorldMemberToolPolicy(existingAccount.config.memberToolPolicy);
     const nextProgress =
       turnProgressMode ??
-      normalizeWorldTurnProgressMode(account.turnProgressMode ?? account.config.turnProgressMode);
-    deps.worldState.upsertAccount({
-      name: account.name,
-      platform: account.platform,
-      botId: account.botId,
-      botLabel: account.botLabel,
-      agentId: account.agentId,
-      autoSession: account.autoSession,
-      defaultOn: account.defaultOn,
-      defaultBack: account.defaultBack,
-      retainHistory: account.retainHistory,
-      enabled: account.enabled,
-      config: {
+      normalizeWorldTurnProgressMode(
+        existingAccount.turnProgressMode ?? existingAccount.config.turnProgressMode,
+      );
+    if (policy !== undefined || turnProgressMode !== undefined) {
+      patchAccountConfigFallback(deps.worldState, name, (account) => ({
         ...account.config,
         memberToolPolicy: nextPolicy,
         turnProgressMode: nextProgress,
-      },
-    });
+      }));
+    }
     return c.json({
       ok: true,
-      accountName: account.name,
+      accountName: existingAccount.name,
       memberToolPolicy: nextPolicy,
       turnProgressMode: nextProgress,
+      ...(webhookConfigured ? { hasWebhookSecret: true } : {}),
     });
   });
 
@@ -595,23 +559,10 @@ export function registerOverviewRoutes(
       }
     }
 
-    const account = deps.worldState.findAccount(name);
-    if (!account) {
-      throw new HttpError(404, "world_account_not_found", `未找到机器人账号「${name}」。`);
-    }
-    const updated = deps.worldState.upsertAccount({
-      name: account.name,
-      platform: account.platform,
-      botId: account.botId,
-      botLabel: account.botLabel,
-      agentId: account.agentId,
-      autoSession: account.autoSession,
-      defaultOn: account.defaultOn,
-      defaultBack: account.defaultBack,
-      retainHistory: account.retainHistory,
-      enabled: account.enabled,
-      config: { ...account.config, sessionGranularity: granularity },
-    });
+    const updated = patchAccountConfigFallback(deps.worldState, name, (account) => ({
+      ...account.config,
+      sessionGranularity: granularity,
+    }));
     return c.json({
       ok: true,
       accountName: updated.name,

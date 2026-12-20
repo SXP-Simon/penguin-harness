@@ -8,13 +8,11 @@
  *
  * ZERO imports from `../world-routes.js`.
  */
-import { randomUUID } from "node:crypto";
 import type { Context, Hono } from "hono";
 import type { AppEnv } from "@prismshadow/penguin-library-http";
 import { HttpError } from "@prismshadow/penguin-library-http";
 import type { UpsertWorldInboundFilterInput } from "../repos/world-state.js";
 import type {
-  WorldBindingRecord,
   WorldChatKind,
   WorldHookFilterDirection,
   WorldHookFilterOnError,
@@ -24,6 +22,8 @@ import type {
 import {
   badRequest,
   evaluateCompatibility,
+  fallbackRequestCrossGroupShare,
+  fallbackSplitScopeIndependent,
   isWorldBackMode,
   isWorldChatKind,
   isWorldEmitMode,
@@ -378,29 +378,12 @@ export function registerBindingFilterRoutes(app: Hono<AppEnv>, deps: WorldRouteD
 
     if (deps.controller) {
       try {
-        const result = await deps.controller.splitScopeToIndependentSession(scopeKey);
-        return c.json(result, 200);
+        return c.json(await deps.controller.splitScopeToIndependentSession(scopeKey), 200);
       } catch (err) {
         rethrowControllerError(err);
       }
     }
-
-    const scopeBindings = deps.worldState.listBindings().filter((b) => b.scopeKey === scopeKey);
-    if (scopeBindings.length === 0) {
-      throw new HttpError(404, "world_scope_not_bound", "未找到该聊天的挂载记录，请先为它关联对话。");
-    }
-    const anchor = scopeBindings.find((b) => b.enabled) ?? scopeBindings[0]!;
-    const previousSessionId = anchor.sessionId;
-    const newSessionId = `sess_indep_${randomUUID().slice(0, 10)}`;
-    let updatedPrimary: WorldBindingRecord = { ...anchor, sessionId: newSessionId };
-    for (const b of scopeBindings) {
-      const patched = deps.worldState.patchBinding(b.name, { sessionId: newSessionId });
-      if (patched && b.name === anchor.name) {
-        updatedPrimary = patched;
-      }
-    }
-    const summary = `已为「${anchor.chatLabel}」创建全新独立对话，后续发言将与其它群完全隔离（原对话记录已完整保留）。`;
-    return c.json({ binding: updatedPrimary, newSessionId, previousSessionId, summary }, 200);
+    return c.json(fallbackSplitScopeIndependent(deps.worldState, scopeKey), 200);
   });
 
   app.post("/scopes/:scopeKey/request-share", async (c) => {
@@ -412,74 +395,21 @@ export function registerBindingFilterRoutes(app: Hono<AppEnv>, deps: WorldRouteD
 
     if (deps.controller) {
       try {
-        const result = deps.controller.requestCrossGroupShare(scopeKey, {
-          ...(targetScopeKey ? { targetScopeKey } : {}),
-          requestedBy,
-        });
-        return c.json(result, 201);
+        return c.json(
+          deps.controller.requestCrossGroupShare(scopeKey, {
+            ...(targetScopeKey ? { targetScopeKey } : {}),
+            requestedBy,
+          }),
+          201,
+        );
       } catch (err) {
         rethrowControllerError(err);
       }
     }
-
-    const allBindings = deps.worldState.listBindings();
-    const sourceBinding =
-      allBindings.find((b) => b.enabled && b.scopeKey === scopeKey) ??
-      allBindings.find((b) => b.scopeKey === scopeKey);
-    if (!sourceBinding) {
-      throw new HttpError(404, "world_scope_not_bound", "未找到该群聊的挂载记录，请先为它关联对话。");
-    }
-    if (sourceBinding.chatKind !== "group") {
-      throw new HttpError(400, "world_private_share_forbidden", "私聊会话严格隔离，不允许参与跨群共享。");
-    }
-
-    let targetBinding: WorldBindingRecord | undefined;
-    if (targetScopeKey) {
-      if (targetScopeKey === scopeKey) {
-        throw new HttpError(400, "world_same_scope_share", "源群与目标群不能是同一个群聊。");
-      }
-      targetBinding =
-        allBindings.find((b) => b.enabled && b.scopeKey === targetScopeKey) ??
-        allBindings.find((b) => b.scopeKey === targetScopeKey);
-      if (!targetBinding) {
-        throw new HttpError(404, "world_target_scope_not_found", "未找到目标群聊的挂载记录，请先为目标群关联对话。");
-      }
-      if (targetBinding.chatKind !== "group") {
-        throw new HttpError(400, "world_private_share_forbidden", "目标聊天为私聊，私聊会话绝不参与跨群共享。");
-      }
-    } else {
-      const otherGroupBindings = allBindings.filter(
-        (b) => b.enabled && b.chatKind === "group" && b.scopeKey !== scopeKey,
-      );
-      targetBinding =
-        otherGroupBindings.find(
-          (b) => b.platform === sourceBinding.platform && b.botId === sourceBinding.botId,
-        ) ?? otherGroupBindings[0];
-    }
-
-    const approval = deps.worldState.createApproval({
-      kind: "cross_group_share",
-      title: targetBinding
-        ? `跨群共享会话授权：${sourceBinding.chatLabel} ↔ ${targetBinding.chatLabel}`
-        : "跨群共享会话授权",
-      summary: targetBinding
-        ? `请求创建全新共享会话，让「${sourceBinding.chatLabel}」与「${targetBinding.chatLabel}」共享同一 AI 对话上下文。`
-        : `请求为「${sourceBinding.chatLabel}」创建独立跨群共享会话。`,
-      impact: targetBinding
-        ? `批准后将创建全新共享会话，并将「${sourceBinding.chatLabel}」与「${targetBinding.chatLabel}」共同挂载至该会话，绝不触碰任何私聊会话。`
-        : "批准后将创建独立跨群共享会话并完成群挂载，绝不触碰任何私聊会话。",
-      sourceScopeKey: sourceBinding.scopeKey,
-      ...(targetBinding ? { targetScopeKey: targetBinding.scopeKey } : {}),
-      sessionId: sourceBinding.sessionId,
-      requestedBy,
-      payload: {
-        sourceBindingName: sourceBinding.name,
-        ...(targetBinding ? { targetBindingName: targetBinding.name } : {}),
-        platform: sourceBinding.platform,
-        botId: sourceBinding.botId,
-      },
-    });
-    return c.json({ approval }, 201);
+    return c.json(
+      fallbackRequestCrossGroupShare(deps.worldState, scopeKey, targetScopeKey, requestedBy),
+      201,
+    );
   });
 
   // ---- Multi-to-many Scope <-> Session bindings ----

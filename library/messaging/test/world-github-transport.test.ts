@@ -1,4 +1,4 @@
-import { generateKeyPairSync } from "node:crypto";
+import { createHmac, generateKeyPairSync } from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -9,9 +9,13 @@ import {
   checkBindingCompatibility,
 } from "../src/world-capabilities.js";
 import {
+  GitHubWebhookDeliveryCache,
   GitHubWorldTransport,
+  normalizeGitHubWebhookEvent,
   parseGitHubRepoTarget,
   parseGitHubTarget,
+  verifyGitHubWebhookSignature,
+  type GitHubActionResult,
   type WorldTransportInboundPayload,
 } from "../src/world-transports/index.js";
 
@@ -963,7 +967,7 @@ describe("Round 14: GitHub Repository Maintainer Transport & Capabilities", () =
     expect(filesRes.result?.totalDeletions).toBe(10);
     expect(filesRes.result?.truncated).toBe(true);
     const returnedFiles = filesRes.result?.files as Array<{ filename: string; patch?: string }>;
-    expect(returnedFiles[0]!.patch!.length).toBeLessThanOrEqual(1_530);
+    expect(returnedFiles[0]!.patch!.length).toBeLessThanOrEqual(3_030);
     expect(returnedFiles[0]!.patch).toContain("[truncated]");
     expect(returnedFiles[15]!.patch).toContain("[truncated");
 
@@ -1423,5 +1427,354 @@ describe("Round 14: GitHub Repository Maintainer Transport & Capabilities", () =
       },
     });
     expect(dcMatrix.map((m) => m.key)).toContain("discord.commands.sync");
+  });
+
+  it("8. Round 20: verifyGitHubWebhookSignature (valid / tampered / missing prefix), bounded delivery cache, and normalizeGitHubWebhookEvent (issue_comment, pr_review_comment, discussion_comment, bot self-loop skip)", () => {
+    const secret = ["whsec", "round20", "secret", "999"].join("_");
+    const rawBody = JSON.stringify({
+      action: "created",
+      repository: { full_name: `${owner}/${repo}` },
+      issue: { number: 42, title: "Fix parser", pull_request: { url: "https://api.github.com/pulls/42" } },
+      comment: {
+        id: 7001,
+        body: "@penguin-maintainer 请复核这次修改",
+        html_url: `https://github.com/${owner}/${repo}/pull/42#issuecomment-7001`,
+        created_at: "2026-12-20T10:00:00Z",
+        user: { id: 101, login: "alice", type: "User" },
+      },
+    });
+    const validSig = `sha256=${createHmac("sha256", secret).update(rawBody).digest("hex")}`;
+
+    // Signature verification
+    expect(verifyGitHubWebhookSignature(rawBody, validSig, secret)).toBe(true);
+    expect(verifyGitHubWebhookSignature(Buffer.from(rawBody, "utf8"), validSig, secret)).toBe(true);
+    expect(verifyGitHubWebhookSignature(`${rawBody} `, validSig, secret)).toBe(false); // tampered
+    expect(verifyGitHubWebhookSignature(rawBody, validSig.slice("sha256=".length), secret)).toBe(false); // missing prefix
+    expect(verifyGitHubWebhookSignature(rawBody, validSig, "wrong-secret")).toBe(false);
+    expect(verifyGitHubWebhookSignature(rawBody, undefined, secret)).toBe(false);
+
+    // Bounded delivery cache
+    const cache = new GitHubWebhookDeliveryCache(10);
+    expect(cache.checkAndRecord("deliv-1")).toEqual({ duplicate: false, deliveryId: "deliv-1" });
+    expect(cache.checkAndRecord("deliv-1")).toEqual({ duplicate: true, deliveryId: "deliv-1" });
+    for (let i = 2; i <= 12; i++) {
+      cache.checkAndRecord(`deliv-${i}`);
+    }
+    expect(cache.size).toBe(10);
+    expect(cache.has("deliv-1")).toBe(false); // evicted oldest
+    expect(cache.has("deliv-12")).toBe(true);
+
+    // normalize: ping
+    const pingRes = normalizeGitHubWebhookEvent({
+      eventName: "ping",
+      payload: { zen: "Keep it logically awesome.", hook_id: 123 },
+      botId: "gh-maint",
+    });
+    expect(pingRes).toEqual({ kind: "ping", zen: "Keep it logically awesome.", hookId: 123 });
+
+    // normalize: issue_comment on PR -> canonical pr scopeKey
+    const icRes = normalizeGitHubWebhookEvent({
+      eventName: "issue_comment",
+      deliveryId: "deliv-ic-1",
+      payload: JSON.parse(rawBody) as Record<string, unknown>,
+      botId: "gh-maint",
+      botLogin: "penguin-maintainer",
+    });
+    expect(icRes.kind).toBe("inbound");
+    if (icRes.kind === "inbound") {
+      expect(icRes.payload.scopeKey).toBe(`github/gh-maint/repo/${owner}/${repo}/pr/42`);
+      expect(icRes.payload.frame.commentId).toBe("7001");
+      expect(icRes.payload.frame.mentioned).toBe(true);
+    }
+
+    // normalize: pull_request_review_comment preserves path/line/diff_hunk
+    const prcRes = normalizeGitHubWebhookEvent({
+      eventName: "pull_request_review_comment",
+      deliveryId: "deliv-prc-1",
+      botId: "gh-maint",
+      botLogin: "penguin-maintainer",
+      payload: {
+        action: "created",
+        repository: { full_name: `${owner}/${repo}` },
+        pull_request: { number: 77, title: "Refactor" },
+        comment: {
+          id: 8881,
+          path: "src/index.ts",
+          line: 45,
+          diff_hunk: "@@ -40,3 +40,5 @@\n+const x = 1;",
+          body: "@penguin-maintainer 请加空值守卫",
+          html_url: `https://github.com/${owner}/${repo}/pull/77#discussion_r8881`,
+          created_at: "2026-12-20T10:01:00Z",
+          user: { id: 202, login: "bob", type: "User" },
+        },
+      },
+    });
+    expect(prcRes.kind).toBe("inbound");
+    if (prcRes.kind === "inbound") {
+      expect(prcRes.payload.scopeKey).toBe(`github/gh-maint/repo/${owner}/${repo}/pr/77`);
+      expect(prcRes.payload.frame.commentId).toBe("pr_review_comment:8881");
+      expect(prcRes.payload.frame.path).toBe("src/index.ts");
+      expect(prcRes.payload.frame.line).toBe(45);
+      expect(String(prcRes.payload.frame.diffHunk)).toContain("+const x = 1;");
+      expect(String(prcRes.payload.frame.body)).toContain("[PR 代码行评 src/index.ts:45]");
+    }
+
+    // normalize: discussion_comment -> canonical discussion scopeKey
+    const dcRes = normalizeGitHubWebhookEvent({
+      eventName: "discussion_comment",
+      deliveryId: "deliv-dc-1",
+      botId: "gh-maint",
+      botLogin: "penguin-maintainer",
+      payload: {
+        action: "created",
+        repository: { full_name: `${owner}/${repo}` },
+        discussion: { node_id: "D_kwDO_12", number: 12, title: "Design Q&A" },
+        comment: {
+          node_id: "DC_kwDO_99",
+          body: "@penguin-maintainer 如何配置多仓库？",
+          html_url: `https://github.com/${owner}/${repo}/discussions/12#discussioncomment-99`,
+          created_at: "2026-12-20T10:02:00Z",
+          user: { id: 303, login: "carol", type: "User" },
+        },
+      },
+    });
+    expect(dcRes.kind).toBe("inbound");
+    if (dcRes.kind === "inbound") {
+      expect(dcRes.payload.scopeKey).toBe(`github/gh-maint/repo/${owner}/${repo}/discussion/12`);
+      expect(dcRes.payload.frame.discussionCommentId).toBe("DC_kwDO_99");
+      expect(dcRes.payload.frame.mentioned).toBe(true);
+    }
+
+    // normalize: bot self-event skipped to prevent loops
+    const botSelf = normalizeGitHubWebhookEvent({
+      eventName: "issue_comment",
+      deliveryId: "deliv-bot-1",
+      botId: "gh-maint",
+      botLogin: "penguin-maintainer",
+      payload: {
+        action: "created",
+        repository: { full_name: `${owner}/${repo}` },
+        issue: { number: 42, title: "Fix" },
+        comment: {
+          id: 7002,
+          body: "Automated reply",
+          user: { id: 999, login: "penguin-maintainer[bot]", type: "Bot" },
+        },
+      },
+    });
+    expect(botSelf).toEqual({ kind: "ignored", reason: "bot_self_event" });
+  });
+
+  it("9. Round 20: Large-PR diff budget truncation (55 files -> default 30 returned, 25 truncated, truncatedPatchCount > 0)", async () => {
+    const prScope = `github/gh-maint/repo/${owner}/${repo}/pr/155`;
+    const largeFiles = Array.from({ length: 55 }, (_, i) => ({
+      filename: `src/pkg/file-${i + 1}.ts`,
+      status: "modified",
+      additions: 40,
+      deletions: 5,
+      changes: 45,
+      patch: `+${"X".repeat(i === 0 ? 4_500 : 1_200)}`,
+    }));
+    gw.prFiles.set(155, largeFiles);
+
+    const t = createTransport();
+    const res = await t.callAction({
+      scopeKey: prScope,
+      chatId: `${owner}/${repo}`,
+      chatKind: "group",
+      action: "github.pr.files",
+    });
+    expect(res.ok).toBe(true);
+    expect(res.result?.totalFiles).toBe(55);
+    expect(res.result?.returnedFiles).toBe(30);
+    expect(res.result?.truncatedFiles).toBe(25);
+    expect(Number(res.result?.truncatedPatchCount)).toBeGreaterThan(0);
+    expect(res.result?.truncated).toBe(true);
+    expect(res.result?.totalAdditions).toBe(55 * 40);
+    expect(res.result?.totalDeletions).toBe(55 * 5);
+    const returned = res.result?.files as Array<{ filename: string; patch?: string }>;
+    expect(returned).toHaveLength(30);
+    expect(returned[0]!.patch!.length).toBeLessThanOrEqual(3_030);
+
+    // Custom budget override
+    const customRes = await t.callAction({
+      scopeKey: prScope,
+      chatId: `${owner}/${repo}`,
+      chatKind: "group",
+      action: "github.pr.files",
+      args: { maxFiles: 10, maxPatchCharsPerFile: 500, maxTotalPatchChars: 2_000 },
+    });
+    expect(customRes.ok).toBe(true);
+    expect(customRes.result?.totalFiles).toBe(55);
+    expect(customRes.result?.returnedFiles).toBe(10);
+    expect(customRes.result?.truncatedFiles).toBe(45);
+    expect(Number(customRes.result?.truncatedPatchCount)).toBeGreaterThan(0);
+  });
+
+  it("10. Round 20: 405 & 409 merge conflict returns structured conflict recovery metadata (reopen_worker_rebase)", async () => {
+    const prScope = `github/gh-maint/repo/${owner}/${repo}/pr/109`;
+    const t = createTransport();
+
+    gw.mergeBehavior = { mode: "405", message: "Pull Request is not mergeable" };
+    const res405 = (await t.callAction({
+      scopeKey: prScope,
+      chatId: `${owner}/${repo}`,
+      chatKind: "group",
+      action: "github.pr.merge",
+    })) as GitHubActionResult;
+    expect(res405.ok).toBe(false);
+    expect(res405.errorCode).toBe("merge_conflict");
+    expect(res405.conflict).toBe(true);
+    expect(res405.mergeableState).toBe("dirty");
+    expect(res405.suggestedAction).toBe("reopen_worker_rebase");
+    expect(res405.httpStatus).toBe(405);
+    expect(res405.result?.conflict).toBe(true);
+    expect(res405.result?.suggestedAction).toBe("reopen_worker_rebase");
+
+    gw.mergeBehavior = { mode: "409", message: "Head branch was modified" };
+    const res409 = (await t.callAction({
+      scopeKey: prScope,
+      chatId: `${owner}/${repo}`,
+      chatKind: "group",
+      action: "github.pr.merge",
+    })) as GitHubActionResult;
+    expect(res409.ok).toBe(false);
+    expect(res409.errorCode).toBe("merge_conflict");
+    expect(res409.conflict).toBe(true);
+    expect(res409.mergeableState).toBe("dirty");
+    expect(res409.suggestedAction).toBe("reopen_worker_rebase");
+    expect(res409.httpStatus).toBe(409);
+    expect(res409.detail).toContain("Head branch was modified");
+  });
+
+  it("11. Round 20: Multi-repo concurrent isolation (org/repo-a + org/repo-b) with independent ETags and zero cross-repo scope collision", async () => {
+    const etagsSeen: Record<string, string[]> = { "org/repo-a": [], "org/repo-b": [] };
+    const repoComments: Record<string, MockIssueComment[]> = {
+      "org/repo-a": [],
+      "org/repo-b": [],
+    };
+    const repoEtagRev: Record<string, number> = { "org/repo-a": 1, "org/repo-b": 1 };
+
+    const multiServer = http.createServer(async (req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      const pathname = url.pathname;
+      const method = (req.method ?? "GET").toUpperCase();
+      const json = (status: number, payload: unknown, headers: Record<string, string> = {}) => {
+        res.writeHead(status, { "content-type": "application/json", ...headers });
+        res.end(JSON.stringify(payload));
+      };
+
+      if (method === "GET" && pathname === "/app") {
+        return json(200, { id: 123456, slug: "penguin-multi", name: "Penguin Multi" });
+      }
+      if (method === "POST" && pathname === "/app/installations/987654/access_tokens") {
+        return json(201, {
+          token: ["ghs", "MultiRepoTokenSecret12345678"].join("_"),
+          expires_at: new Date(Date.now() + 3600_000).toISOString(),
+        });
+      }
+      if (method === "POST" && pathname === "/graphql") {
+        return json(200, {
+          data: { repository: { hasDiscussionsEnabled: false, discussions: { nodes: [] } } },
+        });
+      }
+
+      const m = /^\/repos\/([^/]+)\/([^/]+)(\/.*)?$/.exec(pathname);
+      if (m) {
+        const repoKey = `${m[1]}/${m[2]}`;
+        const tail = m[3] ?? "";
+        if (tail === "/issues/comments") {
+          const etag = `"etag-${repoKey}-${repoEtagRev[repoKey] ?? 1}"`;
+          const inm = req.headers["if-none-match"];
+          if (typeof inm === "string") {
+            etagsSeen[repoKey]?.push(inm);
+            if (inm === etag) {
+              res.writeHead(304);
+              res.end();
+              return;
+            }
+          }
+          return json(200, repoComments[repoKey] ?? [], { etag });
+        }
+        if (tail === "/issues" || tail === "/pulls/comments") {
+          return json(200, []);
+        }
+        if (tail === "/issues/7") {
+          return json(200, {
+            id: 700,
+            number: 7,
+            title: `Issue 7 in ${repoKey}`,
+            user: { id: 1, login: "alice", type: "User" },
+            ...(repoKey === "org/repo-b" ? { pull_request: { url: "https://api.github.com/pulls/7" } } : {}),
+          });
+        }
+      }
+      return json(404, { message: "not found" });
+    });
+
+    await new Promise<void>((resolve) => multiServer.listen(0, "127.0.0.1", () => resolve()));
+    const addr = multiServer.address() as AddressInfo;
+    const multiBaseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const multiInbound: WorldTransportInboundPayload[] = [];
+    const multiTransport = new GitHubWorldTransport({
+      botId: "gh-multi",
+      credentials: {
+        appId: "123456",
+        installationId: "987654",
+        privateKeyPem,
+        repos: ["org/repo-a", "org/repo-b"],
+      },
+      endpoints: { apiBaseUrl: multiBaseUrl, pollIntervalMs: 25 },
+      callbacks: {
+        onInbound: (p) => {
+          multiInbound.push(p);
+        },
+      },
+    });
+
+    try {
+      await multiTransport.start();
+      await waitFor(() => multiTransport.getStatus().state === "connected");
+      await waitFor(
+        () => etagsSeen["org/repo-a"]!.length >= 1 && etagsSeen["org/repo-b"]!.length >= 1,
+      );
+
+      // Push comments with the EXACT SAME numeric comment ID (500) on BOTH repos!
+      const nowIso = new Date().toISOString();
+      repoComments["org/repo-a"]!.push({
+        id: 500,
+        issue_url: "https://api.github.com/repos/org/repo-a/issues/7",
+        html_url: "https://github.com/org/repo-a/issues/7#issuecomment-500",
+        body: "@penguin-multi repo-a issue 7",
+        user: { id: 10, login: "alice", type: "User" },
+        created_at: nowIso,
+        updated_at: nowIso,
+      });
+      repoEtagRev["org/repo-a"] = 2;
+
+      repoComments["org/repo-b"]!.push({
+        id: 500,
+        issue_url: "https://api.github.com/repos/org/repo-b/issues/7",
+        html_url: "https://github.com/org/repo-b/pull/7#issuecomment-500",
+        body: "@penguin-multi repo-b pr 7",
+        user: { id: 11, login: "bob", type: "User" },
+        created_at: nowIso,
+        updated_at: nowIso,
+      });
+      repoEtagRev["org/repo-b"] = 2;
+
+      await waitFor(() => multiInbound.length >= 2);
+      const scopes = multiInbound.map((e) => e.scopeKey).sort();
+      expect(scopes).toEqual([
+        "github/gh-multi/repo/org/repo-a/issue/7",
+        "github/gh-multi/repo/org/repo-b/pr/7",
+      ]);
+      expect(etagsSeen["org/repo-a"]![0]).toBe('"etag-org/repo-a-1"');
+      expect(etagsSeen["org/repo-b"]![0]).toBe('"etag-org/repo-b-1"');
+    } finally {
+      await multiTransport.stop();
+      await new Promise<void>((resolve) => multiServer.close(() => resolve()));
+    }
   });
 });

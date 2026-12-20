@@ -11,7 +11,6 @@
  *
  * ZERO imports from `../world-routes.js`.
  */
-import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import type { Hono } from "hono";
 import type { AppEnv } from "@prismshadow/penguin-library-http";
@@ -21,42 +20,43 @@ import {
   getWorldAuthChallengeKind,
   type WorldProactiveSendAttachment,
 } from "../world-live-controller.js";
+import { saveWebhookSecret } from "../world/auth-vault.js";
 import { getWorldGuideRecipes } from "../world-recipes.js";
 import {
   diagnoseBotSetupFallback,
   evaluateExplain,
 } from "../world-capabilities.js";
-import {
-  normalizeWorldControllers,
-  normalizeWorldSessionGranularity,
-  type WorldAccountTestRequest,
-  type WorldAuthAccountSummary,
-  type WorldBindingRecord,
-  type WorldDeliveryState,
-  type WorldExplainRequest,
-  type WorldMessagePart,
-  type WorldOneTimeAuthSubmit,
-  type WorldPlatform,
-  type WorldQuestionOption,
-  type WorldQuestionStatus,
-  type WorldRuntimeStatus,
+import type {
+  WorldAccountTestRequest,
+  WorldDeliveryState,
+  WorldExplainRequest,
+  WorldMessagePart,
+  WorldQuestionOption,
+  WorldQuestionStatus,
+  WorldRuntimeStatus,
 } from "../world-vocabulary.js";
 import {
   AUTH_PLATFORMS_ORDER,
   badRequest,
+  buildFallbackAuthAccounts,
   computeFallbackPendingOwnerClaims,
+  consumeFallbackOneTimeToken,
+  createFallbackOneTimeToken,
   deriveBotIdFromCredentials,
-  FALLBACK_ONETIME_AUTH_TTL_MS,
+  fallbackClaimFirstOwner,
+  fallbackListActiveSessions,
+  fallbackResolveQuestion,
+  handleGitHubWebhookRequest,
   hasSecretCredential,
   isWorldBackMode,
   isWorldDeliveryState,
   isWorldExplainPreset,
   isWorldOnMode,
   isWorldPlatform,
-  legacyRowHasCredentials,
   optionalBoolean,
   optionalString,
   parseCredentialsInput,
+  peekFallbackOneTimeToken,
   PLATFORM_LABELS,
   readJson,
   renderOneTimeAuthFormHtml,
@@ -639,61 +639,13 @@ export function registerRuntimeRoutes(
       return c.json(result);
     }
 
-    // Fallback without live controller (direct worldState update)
-    const q = deps.worldState.findQuestion(id);
-    if (!q) {
-      throw new HttpError(404, "question_not_found", `未找到编号为「${id}」的交互式提问。`);
-    }
-    if (q.status === "answered") {
-      return c.json({
-        ok: true,
-        duplicate: true,
-        status: "duplicate",
-        question: q,
-        summary: `该提问已完成作答（${q.answerText ?? q.selectedOptionId ?? ""}）。`,
-      });
-    }
-    if (q.status === "expired" || q.status === "cancelled") {
-      throw new HttpError(409, `question_${q.status}`, "该提问已失效，无法作答。");
-    }
-    const expMs = Date.parse(q.expiresAt);
-    if (Number.isFinite(expMs) && Date.now() > expMs) {
-      deps.worldState.upsertQuestion({ ...q, status: "expired" });
-      throw new HttpError(409, "question_expired", "该提问已过期，无法继续作答。");
-    }
-    const matched =
-      (optionId
-        ? q.options.find((o) => o.id === optionId || o.id.toLowerCase() === optionId.toLowerCase())
-        : undefined) ??
-      (text
-        ? (() => {
-            const num = /^(\d{1,2})$/.exec(text);
-            if (num) {
-              const idx = Number(num[1]) - 1;
-              if (idx >= 0 && idx < q.options.length) return q.options[idx];
-            }
-            const lower = text.toLowerCase();
-            return q.options.find(
-              (o) => o.id.toLowerCase() === lower || o.label.trim().toLowerCase() === lower,
-            );
-          })()
-        : undefined);
-    if (!matched) {
-      throw badRequest("未匹配到有效选项。");
-    }
-    const updated = deps.worldState.upsertQuestion({
-      ...q,
-      status: "answered",
-      selectedOptionId: matched.id,
-      answerText: matched.label,
-      answeredBy,
-    });
-    return c.json({
-      ok: true,
-      status: "answered",
-      question: updated,
-      summary: `已确认选择「${matched.label}」。`,
-    });
+    return c.json(
+      fallbackResolveQuestion(deps.worldState, id, {
+        ...(optionId ? { optionId } : {}),
+        ...(text ? { text } : {}),
+        answeredBy,
+      }),
+    );
   });
 
   app.get("/runtime/sessions", (c) => {
@@ -705,94 +657,19 @@ export function registerRuntimeRoutes(
         }),
       );
     }
-    const accounts = deps.worldState.listAccounts();
-    const accountByBot = new Map(accounts.map((a) => [`${a.platform}:${a.botId}`, a]));
-    const targetAccount = accountName ? deps.worldState.findAccount(accountName) : undefined;
-    const workers = deps.worldState.listWorkerRuns();
-    const enabled = deps.worldState.listBindings().filter((b) => {
-      if (!b.enabled) return false;
-      if (accountName) {
-        if (!targetAccount) return false;
-        return b.platform === targetAccount.platform && b.botId === targetAccount.botId;
-      }
-      return true;
-    });
-    const sessions = enabled.map((b) => {
-      const acc = accountByBot.get(`${b.platform}:${b.botId}`);
-      const gran = acc
-        ? (acc.sessionGranularity ?? normalizeWorldSessionGranularity(acc.config.sessionGranularity))
-        : "per_channel";
-      const accSessionId = acc
-        ? (acc.accountSessionId ??
-            (typeof acc.config.accountSessionId === "string" ? acc.config.accountSessionId : undefined))
-        : undefined;
-      const worker = workers.find((w) => w.sessionId === b.sessionId || w.scopeKey === b.scopeKey);
-      return {
-        bindingName: b.name,
-        scopeKey: b.scopeKey,
-        sessionId: b.sessionId,
-        platform: b.platform,
-        platformLabel: PLATFORM_LABELS[b.platform],
-        botId: b.botId,
-        chatKind: b.chatKind,
-        chatLabel: b.chatLabel,
-        ...(b.topicLabel ? { topicLabel: b.topicLabel } : {}),
-        on: b.on,
-        back: b.back,
-        isPassThrough: Boolean(acc && gran === "per_account" && accSessionId && b.sessionId !== accSessionId),
-        activeTurn: false,
-        ...(worker
-          ? {
-              workerStatus: worker.status,
-              ...(worker.branch ? { workerBranch: worker.branch } : {}),
-              ...(worker.prUrl ? { prUrl: worker.prUrl } : {}),
-            }
-          : {}),
-      };
-    });
-    return c.json({
-      sessions,
-      activeWorkerCount: workers.filter((w) => w.status === "running").length,
-      maxConcurrentWorkers: 3,
-      queuedDispatchCount: 0,
-    });
+    return c.json(fallbackListActiveSessions(deps.worldState, accountName));
   });
 
-  // ---- CLI-First Unified `world auth`, First-Message Owner Claim & Built-in Guide Recipes ----
+  // ---- Real-Time GitHub Webhook Endpoint (standalone route parity with `/api/world/webhooks`) ----
+  app.post("/webhooks/github/:accountName", (c) => handleGitHubWebhookRequest(c, deps));
 
-  const buildFallbackAuthAccounts = (): WorldAuthAccountSummary[] =>
-    deps.worldState.listAccounts().map((acc) => {
-      const key = `${acc.platform}:${acc.botId}`;
-      const legacyHasCreds = (deps.messagingRepo?.listAll() ?? []).some(
-        (row) =>
-          row.channel === acc.platform &&
-          row.accountId === acc.botId &&
-          legacyRowHasCredentials(row.channel, row.config),
-      );
-      const hasCredentials = Boolean(fallbackState.credentialPresence.get(key) || legacyHasCreds);
-      const controllers = normalizeWorldControllers(acc.config.controllers);
-      const sessionGranularity =
-        acc.sessionGranularity ?? normalizeWorldSessionGranularity(acc.config.sessionGranularity);
-      return {
-        name: acc.name,
-        platform: acc.platform,
-        platformLabel: PLATFORM_LABELS[acc.platform],
-        botId: acc.botId,
-        botLabel: acc.botLabel,
-        enabled: acc.enabled,
-        hasCredentials,
-        connected: false,
-        transportState: acc.enabled ? "disconnected" : "disconnected",
-        controllerCount: controllers.length,
-        sessionGranularity,
-      };
-    });
+  // ---- CLI-First Unified `world auth`, First-Message Owner Claim & Built-in Guide Recipes ----
 
   app.get("/auth/status", (c) => {
     if (deps.controller) {
       return c.json(deps.controller.getAuthStatus());
     }
-    const accounts = buildFallbackAuthAccounts();
+    const accounts = buildFallbackAuthAccounts(deps, fallbackState);
     const pendingOwners = computeFallbackPendingOwnerClaims(deps.worldState);
     const platforms = AUTH_PLATFORMS_ORDER.map((platform) => {
       const matching = accounts.filter((a) => a.platform === platform);
@@ -807,13 +684,6 @@ export function registerRuntimeRoutes(
     });
     return c.json({ accounts, pendingOwners, platforms });
   });
-
-  const purgeFallbackOneTimeTokens = () => {
-    const now = Date.now();
-    for (const [k, v] of fallbackState.oneTimeAuthTokens.entries()) {
-      if (now >= v.expiresAtMs) fallbackState.oneTimeAuthTokens.delete(k);
-    }
-  };
 
   app.post("/auth/start", async (c) => {
     const body = await readJson(c);
@@ -838,19 +708,11 @@ export function registerRuntimeRoutes(
       });
     }
     const baseChallenge = buildWorldAuthChallenge(rawPlatform, { serverUrl });
-    purgeFallbackOneTimeTokens();
-    const now = Date.now();
-    const code = randomBytes(24).toString("base64url");
-    fallbackState.oneTimeAuthTokens.set(code, {
-      platform: rawPlatform,
-      createdAtMs: now,
-      expiresAtMs: now + FALLBACK_ONETIME_AUTH_TTL_MS,
-    });
-    const challenge = {
-      ...baseChallenge,
-      oneTimeUrl: `${serverUrl.replace(/\/+$/, "")}/api/world/auth/onetime/${code}`,
-    };
-    const existingAccounts = buildFallbackAuthAccounts().filter((a) => a.platform === rawPlatform);
+    const oneTime = createFallbackOneTimeToken(fallbackState, rawPlatform, serverUrl);
+    const challenge = { ...baseChallenge, oneTimeUrl: oneTime.url };
+    const existingAccounts = buildFallbackAuthAccounts(deps, fallbackState).filter(
+      (a) => a.platform === rawPlatform,
+    );
     return c.json({ challenge, existingAccounts });
   });
 
@@ -880,33 +742,14 @@ export function registerRuntimeRoutes(
       }
     }
 
-    purgeFallbackOneTimeTokens();
-    const code = randomBytes(24).toString("base64url");
-    const createdAtMs = Date.now();
-    const expiresAtMs = createdAtMs + FALLBACK_ONETIME_AUTH_TTL_MS;
-    fallbackState.oneTimeAuthTokens.set(code, { platform: rawPlatform, createdAtMs, expiresAtMs });
-    const submit: WorldOneTimeAuthSubmit = {
-      code,
-      platform: rawPlatform,
-      platformLabel: PLATFORM_LABELS[rawPlatform],
-      url: `${serverUrl}/api/world/auth/onetime/${code}`,
-      expiresAt: new Date(expiresAtMs).toISOString(),
-      securityNotice:
-        "一次性本机安全提交链接（5 分钟内有效，提交一次后立即失效）。凭证将直接写入本机保险库，绝不经过聊天记录或大模型上下文。",
-    };
-    return c.json({ submit }, 201);
+    return c.json({ submit: createFallbackOneTimeToken(fallbackState, rawPlatform, serverUrl) }, 201);
   });
 
   app.get("/auth/onetime/:code", (c) => {
     const code = safeDecodeParam(c.req.param("code")).trim();
-    let entry: { platform: WorldPlatform; expiresAtMs: number } | null = null;
-    if (deps.controller) {
-      entry = deps.controller.peekOneTimeAuthToken(code);
-    } else {
-      purgeFallbackOneTimeTokens();
-      const found = fallbackState.oneTimeAuthTokens.get(code);
-      entry = found && Date.now() < found.expiresAtMs ? found : null;
-    }
+    const entry = deps.controller
+      ? deps.controller.peekOneTimeAuthToken(code)
+      : peekFallbackOneTimeToken(fallbackState, code);
     c.header("Cache-Control", "no-store");
     if (!entry) {
       return c.html(renderOneTimeAuthGoneHtml(), 410);
@@ -924,19 +767,9 @@ export function registerRuntimeRoutes(
     c.header("Cache-Control", "no-store");
 
     // Immediately consume & delete code (strict single-use!).
-    let entry: { platform: WorldPlatform; expiresAtMs: number } | null = null;
-    if (deps.controller) {
-      entry = deps.controller.consumeOneTimeAuthToken(code);
-    } else {
-      purgeFallbackOneTimeTokens();
-      const found = fallbackState.oneTimeAuthTokens.get(code);
-      if (found) {
-        fallbackState.oneTimeAuthTokens.delete(code);
-        if (Date.now() < found.expiresAtMs) {
-          entry = found;
-        }
-      }
-    }
+    const entry = deps.controller
+      ? deps.controller.consumeOneTimeAuthToken(code)
+      : consumeFallbackOneTimeToken(fallbackState, code);
 
     if (!entry) {
       if (wantsHtml) {
@@ -1056,6 +889,15 @@ export function registerRuntimeRoutes(
     const key = `${platform}:${botId}`;
     fallbackState.credentialPresence.set(key, true);
     deps.controller?.saveBotCredentials(platform, botId, credentials);
+    if (credentials.webhookSecret) {
+      saveWebhookSecret(deps.worldState, {
+        platform,
+        botId,
+        accountName: name,
+        webhookSecret: credentials.webhookSecret,
+        credentialStorePath: deps.credentialStorePath,
+      });
+    }
 
     const account = deps.worldState.upsertAccount({
       name,
@@ -1150,86 +992,15 @@ export function registerRuntimeRoutes(
       }
     }
 
-    const matchingAccounts = deps.worldState
-      .listAccounts()
-      .filter((a) => a.platform === rawPlatform && a.botId === botId);
-    const account = matchingAccounts.find((a) => a.enabled) ?? matchingAccounts[0];
-    if (!account) {
-      throw new HttpError(404, "world_account_not_found", `未找到机器人账号（${rawPlatform}:${botId}）。`);
-    }
-    const recentSpeaker = deps.worldState
-      .listRecentSpeakers({ platform: rawPlatform, botId })
-      .find((sp) => sp.senderId === senderId);
-    const effectiveLabel = label || recentSpeaker?.senderLabel;
-    const existingControllers = normalizeWorldControllers(account.config.controllers);
-    const controller = {
-      senderId,
-      ...(effectiveLabel ? { label: effectiveLabel } : {}),
-      ...(recentSpeaker?.scopeKey ? { sourceScopeKey: recentSpeaker.scopeKey } : {}),
-      ...(recentSpeaker?.chatLabel ? { sourceChatLabel: recentSpeaker.chatLabel } : {}),
-      grantedAt: new Date().toISOString(),
-    };
-    const nextControllers = [
-      ...existingControllers.filter((item) => item.senderId !== senderId),
-      controller,
-    ];
-    deps.worldState.upsertAccount({
-      name: account.name,
-      platform: account.platform,
-      botId: account.botId,
-      botLabel: account.botLabel,
-      agentId: account.agentId,
-      autoSession: account.autoSession,
-      defaultOn: account.defaultOn,
-      defaultBack: account.defaultBack,
-      retainHistory: account.retainHistory,
-      enabled: account.enabled,
-      config: { ...account.config, controllers: nextControllers },
-    });
-
-    let binding: WorldBindingRecord | undefined;
-    let sessionId: string | undefined;
-    if (bindPrivateChat !== false) {
-      const privateScopeKey = `${rawPlatform}/${botId}/private/${senderId}`;
-      const existingPrivate = deps.worldState
-        .listBindings()
-        .find((b) => b.enabled && b.scopeKey === privateScopeKey);
-      if (existingPrivate) {
-        binding = existingPrivate;
-        sessionId = existingPrivate.sessionId;
-      } else {
-        sessionId = `sess_owner_${sanitizeSlug(`${rawPlatform}-${botId}`)}`;
-        binding = deps.worldState.upsertBinding({
-          name: sanitizeSlug(`owner-${rawPlatform}-${botId.slice(-8)}-${senderId.slice(-6)}`),
-          scopeKey: privateScopeKey,
-          sessionId,
-          botId,
-          platform: rawPlatform,
-          chatKind: "private",
-          chatLabel: effectiveLabel ? `${effectiveLabel}（主人私聊）` : `${PLATFORM_LABELS[rawPlatform]} 主人私聊`,
-          on: "all",
-          observe: false,
-          back: "reply",
-          emit: "final",
-          split: false,
-          markdown: true,
-          retainHistory: account.retainHistory,
-          allowProactiveTool: true,
-          enabled: true,
-        });
-        deps.worldState.deleteDiscoveredScope(privateScopeKey);
-      }
-    }
-    return c.json({
-      ok: true,
-      accountName: account.name,
-      controller,
-      ...(binding ? { binding } : {}),
-      ...(sessionId ? { sessionId } : {}),
-      summary: binding
-        ? `已将「${effectiveLabel || senderId}」设为可信主人并自动绑定私聊会话（${sessionId}）。`
-        : `已将「${effectiveLabel || senderId}」设为可信主人。`,
-    });
+    return c.json(
+      fallbackClaimFirstOwner(deps.worldState, {
+        platform: rawPlatform,
+        botId,
+        senderId,
+        ...(label ? { label } : {}),
+        ...(bindPrivateChat !== undefined ? { bindPrivateChat } : {}),
+      }),
+    );
   });
 
   app.get("/guide", (c) => {

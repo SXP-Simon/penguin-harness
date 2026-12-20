@@ -34,7 +34,7 @@ import {
   messagingAccountsRoutes,
   messagingAccountHoldersRoutes,
 } from "@prismshadow/penguin-library-messaging/account-routes";
-import { worldRoutes } from "@prismshadow/penguin-library-messaging/world-routes";
+import { worldRoutes, worldWebhookRoutes } from "@prismshadow/penguin-library-messaging/world-routes";
 import { WorldLiveController } from "@prismshadow/penguin-library-messaging/world-live-controller";
 import {
   createWorldAgentTools,
@@ -195,6 +195,12 @@ export class MessagingAccountsModule {
   contributes: {
     "HttpModule.routes": [
       {
+        id: "messaging.world.webhooks",
+        prefix: "/api/world/webhooks",
+        auth: "none",
+        order: 282,
+      },
+      {
         id: "messaging.world",
         prefix: "/api/world",
         auth: "user",
@@ -217,15 +223,17 @@ export class WorldMessagingModule {
   @Use() private readonly agents!: AgentIndex;
   @Use() private readonly projectConfig!: ProjectConfigStore;
   @Use() private readonly log!: Log;
+  @Bind("messaging.world.webhooks") worldWebhooksRoutesGroup!: Hono<AppEnv>;
   @Bind("messaging.world") worldRoutesGroup!: Hono<AppEnv>;
 
   async setup({ effect }: ClassCtx) {
+    const credentialStorePath = path.join(this.paths.root, "world-credentials.json");
     const controller = new WorldLiveController({
       worldState: this.worldState,
       messagingHistory: this.messagingHistory,
       runner: this.runner,
       channels: this.channels,
-      credentialStorePath: path.join(this.paths.root, "world-credentials.json"),
+      credentialStorePath,
       mediaStagingDir: path.join(this.paths.root, "world-media"),
       legacyCredentialsProvider: () => {
         const credsMap = new Map<string, WorldTransportCredentials>();
@@ -364,12 +372,15 @@ export class WorldMessagingModule {
       controller.stop();
     });
 
-    this.worldRoutesGroup = worldRoutes({
+    const routeDeps = {
       worldState: this.worldState,
       messagingHistory: this.messagingHistory,
       messagingRepo: this.messagingRepo,
       messaging: this.messaging,
       controller,
-    });
+      credentialStorePath,
+    };
+    this.worldWebhooksRoutesGroup = worldWebhookRoutes(routeDeps);
+    this.worldRoutesGroup = worldRoutes(routeDeps);
   }
 }

@@ -1,6 +1,12 @@
 /**
  * World Management HTTP API (`/api/world/...`) integration tests (Contract 2).
  */
+import { createHmac, generateKeyPairSync } from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { Hono } from "hono";
 import { wire } from "@prismshadow/penguin-core/kernel";
@@ -9,7 +15,7 @@ import { handleError } from "@prismshadow/penguin-library-http/errors";
 import { MessagingHistoryRepo } from "../src/repos/messaging-history.js";
 import { WorldStateRepo } from "../src/repos/world-state.js";
 import { WorldLiveController } from "../src/world-live-controller.js";
-import { worldRoutes } from "../src/world-routes.js";
+import { worldRoutes, worldWebhookRoutes } from "../src/world-routes.js";
 import type {
   WorldAccountRecord,
   WorldApprovalRecord,
@@ -2240,5 +2246,396 @@ describe("World Management HTTP API (/api/world/...)", () => {
     });
     expect(badBoard.status).toBe(422);
     expect(worldState.findInboundFilter("board-no-filter-leak:outbound")).toBeNull();
+  });
+
+  it("Round 20 HTTP API: GitHub Webhook HMAC-SHA256 verification (401 invalid, 200 ping, 200 ingest, 200 duplicate), 0o600 vault persistence, and zero secret leak", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "world-r20-webhook-"));
+    const credentialStorePath = path.join(tmpDir, "world-credentials.json");
+    const stores = makeStores();
+    const messagingHistory = wire(MessagingHistoryRepo, { db: stores.db });
+    const worldState = wire(WorldStateRepo, { db: stores.db });
+
+    const startedTasks: Array<{ sessionId: string; prompt: string }> = [];
+    const controller = new WorldLiveController({
+      worldState,
+      messagingHistory,
+      credentialStorePath,
+      runner: {
+        statusOf: () => "idle",
+        startTask: async (sessionId, input) => {
+          startedTasks.push({ sessionId, prompt: typeof input === "string" ? input : JSON.stringify(input) });
+          return { sessionId, queued: false };
+        },
+        keepLoaded: () => {},
+        preload: async () => {},
+      },
+      channels: {
+        get: () => ({ subscribe: () => () => {} }),
+      },
+    });
+    await controller.start();
+    closers.push(async () => {
+      await controller.stopAsync();
+      stores.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    const identities = new TestIdentities();
+    const user = identities.add("owner-r20-wh", true);
+    const routeDeps = {
+      worldState,
+      messagingHistory,
+      messagingRepo: stores.messagingRepo,
+      messaging: stubBridge(),
+      controller,
+      credentialStorePath,
+    };
+
+    const app = new Hono<AppEnv>();
+    app.onError(handleError);
+    // Unauthenticated webhook mount BEFORE auth middleware (mirrors server module order 282 < 283)
+    app.route("/api/world/webhooks", worldWebhookRoutes(routeDeps));
+    app.use("/api/world/*", identities.middleware());
+    app.route("/api/world", worldRoutes(routeDeps));
+    const client = testClient(app, user);
+
+    const webhookSecret = ["whsec", "vault", "secret", "r20"].join("_");
+
+    // 1. Register GitHub account with credentials.webhookSecret (must NOT persist in SQLite or echo)
+    const createAccRes = await client.post("/api/world/accounts", {
+      name: "gh-r20-hook",
+      platform: "github",
+      botId: "gh-hook-bot",
+      botLabel: "GitHub Webhook Bot",
+      agentId: "agent-dev",
+      autoSession: false,
+      credentials: {
+        appId: "222333",
+        installationId: "444555",
+        webhookSecret,
+        repos: ["acme/demo"],
+      },
+    });
+    expect(createAccRes.status).toBe(201);
+    const createAccText = await createAccRes.text();
+    expect(createAccText).not.toContain(webhookSecret);
+    const savedAcc = worldState.findAccount("gh-r20-hook")!;
+    expect(JSON.stringify(savedAcc.config)).not.toContain(webhookSecret);
+    expect(fs.existsSync(path.join(tmpDir, "world-webhook-secrets.json"))).toBe(true);
+
+    // Bind PR scope so ingestFrame dispatches directly
+    const prScopeKey = "github/gh-hook-bot/repo/acme/demo/pr/18";
+    const bindRes = await client.post("/api/world/bindings", {
+      name: "gh-pr-18-bind",
+      scopeKey: prScopeKey,
+      sessionId: "sess-gh-pr-18",
+      botId: "gh-hook-bot",
+      platform: "github",
+      chatKind: "group",
+      chatLabel: "acme/demo",
+      topicLabel: "#18",
+      on: "all",
+      back: "reply",
+    });
+    expect(bindRes.status).toBe(201);
+
+    const eventPayload = JSON.stringify({
+      action: "created",
+      repository: { full_name: "acme/demo" },
+      issue: { number: 18, title: "Webhook feature", pull_request: { url: "https://api.github.com/pulls/18" } },
+      comment: {
+        id: 9101,
+        body: "@penguin 请审查这个 PR",
+        html_url: "https://github.com/acme/demo/pull/18#issuecomment-9101",
+        created_at: "2026-12-20T11:00:00Z",
+        user: { id: 101, login: "alice", type: "User" },
+      },
+    });
+    const sign = (body: string, sec: string) =>
+      `sha256=${createHmac("sha256", sec).update(body).digest("hex")}`;
+
+    // 2. Missing signature -> 401
+    const missingSigRes = await app.request("/api/world/webhooks/github/gh-r20-hook", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-github-event": "issue_comment",
+        "x-github-delivery": "deliv-r20-missing",
+      },
+      body: eventPayload,
+    });
+    expect(missingSigRes.status).toBe(401);
+    const missingBody = (await missingSigRes.json()) as { ok: boolean; code: string };
+    expect(missingBody.ok).toBe(false);
+    expect(missingBody.code).toBe("invalid_webhook_signature");
+
+    // 3. Tampered signature -> 401
+    const tamperedRes = await app.request("/api/world/webhooks/github/gh-r20-hook", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-github-event": "issue_comment",
+        "x-github-delivery": "deliv-r20-tampered",
+        "x-hub-signature-256": sign(`${eventPayload}tampered`, webhookSecret),
+      },
+      body: eventPayload,
+    });
+    expect(tamperedRes.status).toBe(401);
+
+    // 4. Ping event with valid HMAC -> 200
+    const pingPayload = JSON.stringify({ zen: "Responsive is better than fast." });
+    const pingRes = await app.request("/api/world/webhooks/github/gh-r20-hook", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-github-event": "ping",
+        "x-github-delivery": "deliv-r20-ping",
+        "x-hub-signature-256": sign(pingPayload, webhookSecret),
+      },
+      body: pingPayload,
+    });
+    expect(pingRes.status).toBe(200);
+    expect(await pingRes.json()).toMatchObject({
+      ok: true,
+      event: "ping",
+      zen: "Responsive is better than fast.",
+    });
+
+    // 5. Valid HMAC-SHA256 issue_comment -> 200 + ingestFrame triggered!
+    const validRes = await app.request("/api/world/webhooks/github/gh-r20-hook", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-github-event": "issue_comment",
+        "x-github-delivery": "deliv-r20-valid-1",
+        "x-hub-signature-256": sign(eventPayload, webhookSecret),
+      },
+      body: eventPayload,
+    });
+    expect(validRes.status).toBe(200);
+    const validBody = (await validRes.json()) as {
+      ok: boolean;
+      deliveryId: string;
+      scopeKey: string;
+      ingested: boolean;
+    };
+    expect(validBody.ok).toBe(true);
+    expect(validBody.deliveryId).toBe("deliv-r20-valid-1");
+    expect(validBody.scopeKey).toBe(prScopeKey);
+    expect(validBody.ingested).toBe(true);
+    expect(controller.status().inboundCount).toBeGreaterThanOrEqual(1);
+    const countAfterFirst = controller.status().inboundCount;
+
+    // 6. Duplicate X-GitHub-Delivery -> 200 { duplicate: true } without re-ingesting!
+    const dupRes = await app.request("/api/world/webhooks/github/gh-r20-hook", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-github-event": "issue_comment",
+        "x-github-delivery": "deliv-r20-valid-1",
+        "x-hub-signature-256": sign(eventPayload, webhookSecret),
+      },
+      body: eventPayload,
+    });
+    expect(dupRes.status).toBe(200);
+    expect(await dupRes.json()).toEqual({
+      ok: true,
+      duplicate: true,
+      deliveryId: "deliv-r20-valid-1",
+    });
+    expect(controller.status().inboundCount).toBe(countAfterFirst);
+
+    // 7. Rotate webhookSecret via PATCH /accounts/:name/security (still never echoed or stored in SQLite)
+    const rotatedSecret = ["whsec", "rotated", "r20"].join("_");
+    const rotateRes = await client.patch("/api/world/accounts/gh-r20-hook/security", {
+      webhookSecret: rotatedSecret,
+    });
+    expect(rotateRes.status).toBe(200);
+    const rotateText = await rotateRes.text();
+    expect(rotateText).not.toContain(rotatedSecret);
+    expect(JSON.parse(rotateText)).toMatchObject({ ok: true, hasWebhookSecret: true });
+    expect(JSON.stringify(worldState.findAccount("gh-r20-hook")?.config ?? {})).not.toContain(rotatedSecret);
+
+    // Old secret now fails (401), new secret succeeds (200)
+    const oldSecretRes = await app.request("/api/world/webhooks/github/gh-r20-hook", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-github-event": "ping",
+        "x-hub-signature-256": sign(pingPayload, webhookSecret),
+      },
+      body: pingPayload,
+    });
+    expect(oldSecretRes.status).toBe(401);
+
+    const newSecretRes = await app.request("/api/world/webhooks/github/gh-r20-hook", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-github-event": "ping",
+        "x-hub-signature-256": sign(pingPayload, rotatedSecret),
+      },
+      body: pingPayload,
+    });
+    expect(newSecretRes.status).toBe(200);
+  });
+
+  it("Round 20 HTTP API: github_pr_merge approval hitting HTTP 409 conflict returns clear Chinese conflict summary and auto-dispatches Worker rebase", async () => {
+    const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const privatePem = privateKey.export({ type: "pkcs1", format: "pem" }).toString();
+
+    // Local mock GitHub API returning 409 conflict on PUT .../merge
+    const ghServer = http.createServer(async (req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      const method = (req.method ?? "GET").toUpperCase();
+      const json = (status: number, payload: unknown) => {
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(JSON.stringify(payload));
+      };
+      if (method === "GET" && url.pathname === "/app") {
+        return json(200, { id: 555666, slug: "penguin-merge-bot", name: "Penguin Merge Bot" });
+      }
+      if (method === "POST" && url.pathname === "/app/installations/777888/access_tokens") {
+        return json(201, {
+          token: ["ghs", "ConflictTestToken12345678"].join("_"),
+          expires_at: new Date(Date.now() + 3600_000).toISOString(),
+        });
+      }
+      if (method === "PUT" && url.pathname === "/repos/acme/demo/pulls/44/merge") {
+        return json(409, { message: "Head branch was modified. Review and try the merge again." });
+      }
+      if (method === "POST" && url.pathname === "/graphql") {
+        return json(200, {
+          data: { repository: { hasDiscussionsEnabled: false, discussions: { nodes: [] } } },
+        });
+      }
+      return json(200, []);
+    });
+    await new Promise<void>((resolve) => ghServer.listen(0, "127.0.0.1", () => resolve()));
+    const ghBaseUrl = `http://127.0.0.1:${(ghServer.address() as AddressInfo).port}`;
+
+    const stores = makeStores();
+    const messagingHistory = wire(MessagingHistoryRepo, { db: stores.db });
+    const worldState = wire(WorldStateRepo, { db: stores.db });
+
+    const dispatchedPrompts: Array<{ sessionId: string; prompt: string }> = [];
+    const controller = new WorldLiveController({
+      worldState,
+      messagingHistory,
+      runner: {
+        statusOf: () => "idle",
+        startTask: async (sessionId, input) => {
+          dispatchedPrompts.push({
+            sessionId,
+            prompt: typeof input === "string" ? input : JSON.stringify(input),
+          });
+          return { sessionId, queued: false };
+        },
+        keepLoaded: () => {},
+        preload: async () => {},
+      },
+      channels: {
+        get: () => ({ subscribe: () => () => {} }),
+      },
+    });
+    await controller.start();
+    closers.push(async () => {
+      await controller.stopAsync();
+      stores.close();
+      await new Promise<void>((resolve) => ghServer.close(() => resolve()));
+    });
+
+    const identities = new TestIdentities();
+    const user = identities.add("owner-r20-merge", true);
+    const app = new Hono<AppEnv>();
+    app.onError(handleError);
+    app.use("*", identities.middleware());
+    app.route(
+      "/api/world",
+      worldRoutes({
+        worldState,
+        messagingHistory,
+        messagingRepo: stores.messagingRepo,
+        messaging: stubBridge(),
+        controller,
+      }),
+    );
+    const client = testClient(app, user);
+
+    // 1. Configure live GitHub account pointing to local mock server
+    const accRes = await client.post("/api/world/accounts", {
+      name: "gh-conflict-acc",
+      platform: "github",
+      botId: "gh-merge-1",
+      agentId: "agent-dev",
+      liveTransport: true,
+      apiBaseUrl: ghBaseUrl,
+      config: { pollIntervalMs: 60_000 },
+      credentials: {
+        appId: "555666",
+        installationId: "777888",
+        privateKeyPem: privatePem,
+        repos: ["acme/demo"],
+      },
+    });
+    expect(accRes.status).toBe(201);
+
+    // 2. Seed PR binding + associated Worker Run for PR #44
+    const prScopeKey = "github/gh-merge-1/repo/acme/demo/pr/44";
+    const workerSessionId = "sess-worker-pr-44";
+    worldState.upsertBinding({
+      name: "worker-pr-44-bind",
+      scopeKey: prScopeKey,
+      sessionId: workerSessionId,
+      botId: "gh-merge-1",
+      platform: "github",
+      chatKind: "group",
+      chatLabel: "acme/demo",
+      topicLabel: "#44",
+      on: "all",
+      observe: false,
+      back: "reply",
+      emit: "final",
+      split: false,
+      markdown: true,
+      retainHistory: false,
+      enabled: true,
+    });
+    worldState.upsertWorkerRun({
+      sessionId: workerSessionId,
+      scopeKey: prScopeKey,
+      branch: "feat/fix-pr-44",
+      prUrl: "https://github.com/acme/demo/pull/44",
+      status: "completed",
+      summary: "PR #44 ready for merge",
+    });
+
+    // 3. Create & approve github_pr_merge -> hits HTTP 409 conflict
+    const mergeReqRes = await client.post("/api/world/approvals/github-pr-merge", {
+      scopeKey: prScopeKey,
+      mergeMethod: "squash",
+      reason: "Ready to merge",
+    });
+    expect(mergeReqRes.status).toBe(201);
+    const { approval } = (await mergeReqRes.json()) as { approval: WorldApprovalRecord };
+
+    const resolveRes = await client.post(`/api/world/approvals/${approval.id}/resolve`, {
+      decision: "approve",
+    });
+    expect(resolveRes.status).toBe(200);
+    const resolvedBody = (await resolveRes.json()) as WorldResolveApprovalResponse;
+    expect(resolvedBody.effect?.applied).toBe(false);
+    expect(resolvedBody.effect?.conflict).toBe(true);
+    expect(resolvedBody.effect?.suggestedAction).toBe("reopen_worker_rebase");
+    expect(resolvedBody.effect?.reopenedWorkerSessionId).toBe(workerSessionId);
+    expect(resolvedBody.effect?.summary).toContain("合并冲突");
+    expect(resolvedBody.effect?.summary).toContain(workerSessionId);
+
+    // Verify Worker Session automatically received rebase-fix instruction!
+    expect(dispatchedPrompts.some((d) => d.sessionId === workerSessionId)).toBe(true);
+    const rebaseTask = dispatchedPrompts.find((d) => d.sessionId === workerSessionId)!;
+    expect(rebaseTask.prompt).toContain("rebase");
+    expect(rebaseTask.prompt).toContain("acme/demo#44");
+    expect(rebaseTask.prompt).toContain("feat/fix-pr-44");
   });
 });

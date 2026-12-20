@@ -11,6 +11,7 @@
 import type { Hono } from "hono";
 import type { AppEnv } from "@prismshadow/penguin-library-http";
 import { HttpError } from "@prismshadow/penguin-library-http";
+import { buildGitHubMergeConflictRebasePrompt } from "../world/approvals.js";
 import {
   parseGitHubScopePath,
   type WorldApprovalStatus,
@@ -22,6 +23,7 @@ import {
   readJson,
   readOptionalJson,
   requireString,
+  respondApprovalGuardedOutcome,
   rethrowControllerError,
   safeDecodeParam,
   type WorldRouteDeps,
@@ -200,58 +202,52 @@ export function registerApprovalRoutes(app: Hono<AppEnv>, deps: WorldRouteDeps):
         ...(viewVersion !== undefined ? { viewVersion } : {}),
         ...(interactionId ? { interactionId } : {}),
       });
-      if (outcome.status === "not_found") {
-        throw new HttpError(404, "world_approval_not_found", "未找到对应的审批请求。");
+      // Best-effort auto-dispatch rebase instruction to associated Worker Session on 405/409 conflict
+      if (
+        outcome.status === "accepted" &&
+        outcome.effect.kind === "github_pr_merge" &&
+        outcome.effect.conflict === true &&
+        outcome.effect.suggestedAction === "reopen_worker_rebase" &&
+        outcome.effect.reopenedWorkerSessionId
+      ) {
+        const prScopeKey = outcome.approval.sourceScopeKey ?? outcome.approval.targetScopeKey ?? "";
+        const ghParsed = parseGitHubScopePath(prScopeKey);
+        const owner =
+          (typeof outcome.approval.payload.owner === "string" && outcome.approval.payload.owner) ||
+          ghParsed?.owner ||
+          "";
+        const repo =
+          (typeof outcome.approval.payload.repo === "string" && outcome.approval.payload.repo) ||
+          ghParsed?.repo ||
+          "";
+        const prNumber =
+          typeof outcome.approval.payload.prNumber === "number"
+            ? outcome.approval.payload.prNumber
+            : (ghParsed?.number ?? 0);
+        if (prScopeKey && owner && repo && prNumber > 0) {
+          const worker = deps.worldState.findWorkerRun(outcome.effect.reopenedWorkerSessionId);
+          const rebasePrompt = buildGitHubMergeConflictRebasePrompt({
+            owner,
+            repo,
+            prNumber,
+            detail: outcome.effect.summary,
+            ...(worker?.branch ? { branch: worker.branch } : {}),
+          });
+          try {
+            await deps.controller.handoverScope({
+              scopeKey: prScopeKey,
+              sessionId: outcome.effect.reopenedWorkerSessionId,
+              prompt: rebasePrompt,
+              forceNew: true,
+            });
+          } catch {
+            // Best-effort worker rebase dispatch — never fails approval resolution response.
+          }
+        }
       }
-      if (outcome.status === "duplicate") {
-        return c.json({
-          approval: outcome.approval,
-          ...(outcome.effect ? { effect: outcome.effect } : {}),
-          duplicate: true,
-          guardStatus: "duplicate",
-        });
-      }
-      if (outcome.status === "stale_view") {
-        return c.json(
-          {
-            error: {
-              code: "stale_view",
-              message: outcome.reason,
-              details: {
-                currentViewVersion: String(outcome.currentViewVersion),
-                status: outcome.approval.status,
-              },
-            },
-            approval: outcome.approval,
-          },
-          409,
-        );
-      }
-      if (outcome.status === "already_resolved") {
-        return c.json(
-          {
-            error: {
-              code: "already_resolved",
-              message: outcome.reason,
-              details: {
-                currentViewVersion: String(outcome.approval.viewVersion ?? 1),
-                status: outcome.approval.status,
-              },
-            },
-            approval: outcome.approval,
-          },
-          409,
-        );
-      }
-      return c.json({
-        approval: outcome.approval,
-        effect: outcome.effect,
-        duplicate: false,
-        guardStatus: "accepted",
-      });
+      return respondApprovalGuardedOutcome(c, outcome);
     }
 
-    // Fallback when routes run without a mounted WorldLiveController (still full guard!)
     const guarded = deps.worldState.resolveApprovalGuarded(id, {
       decision,
       resolvedBy,
@@ -259,53 +255,6 @@ export function registerApprovalRoutes(app: Hono<AppEnv>, deps: WorldRouteDeps):
       ...(viewVersion !== undefined ? { viewVersion } : {}),
       ...(interactionId ? { interactionId } : {}),
     });
-    if (guarded.status === "not_found") {
-      throw new HttpError(404, "world_approval_not_found", "未找到对应的审批请求。");
-    }
-    if (guarded.status === "duplicate") {
-      return c.json({
-        approval: guarded.approval,
-        ...(guarded.cachedEffect ? { effect: guarded.cachedEffect } : {}),
-        duplicate: true,
-        guardStatus: "duplicate",
-      });
-    }
-    if (guarded.status === "stale_view") {
-      return c.json(
-        {
-          error: {
-            code: "stale_view",
-            message: guarded.reason,
-            details: {
-              currentViewVersion: String(guarded.currentViewVersion),
-              status: guarded.approval.status,
-            },
-          },
-          approval: guarded.approval,
-        },
-        409,
-      );
-    }
-    if (guarded.status === "already_resolved") {
-      return c.json(
-        {
-          error: {
-            code: "already_resolved",
-            message: guarded.reason,
-            details: {
-              currentViewVersion: String(guarded.approval.viewVersion ?? 1),
-              status: guarded.approval.status,
-            },
-          },
-          approval: guarded.approval,
-        },
-        409,
-      );
-    }
-    return c.json({
-      approval: guarded.approval,
-      duplicate: false,
-      guardStatus: "accepted",
-    });
+    return respondApprovalGuardedOutcome(c, guarded);
   });
 }
