@@ -19,6 +19,7 @@ import type {
   WorldCursorRecord,
   WorldDiagnosticResult,
   WorldExplainResponse,
+  WorldHookFilterRule,
   WorldInboundFilterRule,
   WorldOneTimeAuthSubmit,
   WorldOverviewResponse,
@@ -1969,5 +1970,275 @@ describe("World Management HTTP API (/api/world/...)", () => {
 
     await controller.stopAsync();
     stores.close();
+  });
+
+  it("Round 19 HTTP API: v2 symmetric inbound/outbound /filters CRUD, validation, query filtering, and GET /overview visibility", async () => {
+    const stores = makeStores();
+    const messagingHistory = wire(MessagingHistoryRepo, { db: stores.db });
+    const worldState = wire(WorldStateRepo, { db: stores.db });
+
+    const controller = new WorldLiveController({
+      worldState,
+      messagingHistory,
+      runner: {
+        statusOf: () => "idle",
+        startTask: async (sessionId) => ({ sessionId, queued: false }),
+        keepLoaded: () => {},
+        preload: async () => {},
+      },
+      channels: {
+        get: () => ({ subscribe: () => () => {} }),
+      },
+    });
+    await controller.start();
+    closers.push(async () => {
+      await controller.stopAsync();
+      stores.close();
+    });
+
+    const identities = new TestIdentities();
+    const user = identities.add("owner-r19", true);
+    const app = new Hono<AppEnv>();
+    app.onError(handleError);
+    app.use("*", identities.middleware());
+    app.route(
+      "/api/world",
+      worldRoutes({
+        worldState,
+        messagingHistory,
+        messagingRepo: stores.messagingRepo,
+        messaging: stubBridge(),
+        controller,
+      }),
+    );
+    const client = testClient(app, user);
+
+    // 1. Create outbound filter rule with bindingName & onError: "drop"
+    const outRes = await client.post("/api/world/filters", {
+      name: "redact-internal-ip",
+      scopeKey: "telegram/bot19/group/-10019",
+      direction: "outbound",
+      bindingName: "tg-team-19",
+      kind: "command",
+      config: { command: "node", args: ["redact.mjs"], timeoutMs: 3000 },
+      onError: "drop",
+      enabled: true,
+    });
+    expect(outRes.status).toBe(201);
+    const { filter: outRule } = (await outRes.json()) as { filter: WorldHookFilterRule };
+    expect(outRule.name).toBe("redact-internal-ip");
+    expect(outRule.direction).toBe("outbound");
+    expect(outRule.bindingName).toBe("tg-team-19");
+    expect(outRule.kind).toBe("command");
+    expect(outRule.onError).toBe("drop");
+
+    // 2. Create inbound filter rule (default direction -> "inbound") with onError: "dispatch"
+    const inRes = await client.post("/api/world/filters", {
+      name: "sample-30pct",
+      scopeKey: "telegram/*",
+      kind: "command",
+      config: { command: "node", args: ["sample.mjs"] },
+      onError: "dispatch",
+      enabled: true,
+    });
+    expect(inRes.status).toBe(201);
+    const { filter: inRule } = (await inRes.json()) as { filter: WorldHookFilterRule };
+    expect(inRule.direction).toBe("inbound");
+    expect(inRule.onError).toBe("dispatch");
+
+    // 3. Reject direction="outbound" + kind="debounce" with 400
+    const badOutDebounce = await client.post("/api/world/filters", {
+      name: "bad-outbound-debounce",
+      scopeKey: "*",
+      direction: "outbound",
+      kind: "debounce",
+      config: { windowMs: 2000 },
+    });
+    expect(badOutDebounce.status).toBe(400);
+    const badOutDebounceBody = (await badOutDebounce.json()) as { error: { message: string } };
+    expect(badOutDebounceBody.error.message).toContain("debounce");
+
+    // 4. Reject invalid direction and invalid direction+onError combos with 400
+    expect(
+      (
+        await client.post("/api/world/filters", {
+          name: "bad-dir",
+          scopeKey: "*",
+          direction: "sideways",
+          kind: "command",
+          config: { command: "node" },
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await client.post("/api/world/filters", {
+          name: "bad-in-onerror",
+          scopeKey: "*",
+          direction: "inbound",
+          kind: "command",
+          config: { command: "node" },
+          onError: "send",
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await client.post("/api/world/filters", {
+          name: "bad-out-onerror",
+          scopeKey: "*",
+          direction: "outbound",
+          kind: "command",
+          config: { command: "node" },
+          onError: "dispatch",
+        })
+      ).status,
+    ).toBe(400);
+
+    // 5. GET /filters supports ?direction=&scopeKey=&bindingName= filtering & rejects invalid direction
+    const listAll = (await (await client.get("/api/world/filters")).json()) as {
+      filters: WorldHookFilterRule[];
+    };
+    expect(listAll.filters).toHaveLength(2);
+
+    const listOutbound = (await (
+      await client.get("/api/world/filters?direction=outbound&bindingName=tg-team-19")
+    ).json()) as { filters: WorldHookFilterRule[] };
+    expect(listOutbound.filters).toHaveLength(1);
+    expect(listOutbound.filters[0]!.name).toBe("redact-internal-ip");
+
+    const listInbound = (await (
+      await client.get(`/api/world/filters?direction=inbound&scopeKey=${encodeURIComponent("telegram/*")}`)
+    ).json()) as { filters: WorldHookFilterRule[] };
+    expect(listInbound.filters).toHaveLength(1);
+    expect(listInbound.filters[0]!.name).toBe("sample-30pct");
+
+    expect((await client.get("/api/world/filters?direction=bogus")).status).toBe(400);
+
+    // 6. GET /overview includes both inbound & outbound persisted rules
+    const ov = (await (await client.get("/api/world/overview")).json()) as WorldOverviewResponse;
+    expect(ov.filters?.some((f) => f.name === "redact-internal-ip" && f.direction === "outbound")).toBe(true);
+    expect(ov.filters?.some((f) => f.name === "sample-30pct" && f.direction === "inbound")).toBe(true);
+
+    // 7. DELETE /filters/:name removes outbound filter cleanly
+    const delOut = await client.delete("/api/world/filters/redact-internal-ip");
+    expect(delOut.status).toBe(200);
+    expect(((await delOut.json()) as { deleted: boolean }).deleted).toBe(true);
+    const listOutboundAfter = (await (
+      await client.get("/api/world/filters?direction=outbound")
+    ).json()) as { filters: WorldHookFilterRule[] };
+    expect(listOutboundAfter.filters).toHaveLength(0);
+  });
+
+  it("Round 19 HTTP API: POST /bindings & PATCH /bindings/:name attach/clear inboundFilter, outboundFilter, and inboundScript/outboundScript", async () => {
+    const { client, worldState } = createWorldHarness();
+    const scopeKey = "qq/bot19/group/grp_hooks";
+
+    // 1. POST /bindings with explicit inboundFilter & outboundFilter
+    const createRes = await client.post("/api/world/bindings", {
+      name: "qq-hooks-bind",
+      scopeKey,
+      sessionId: "sess-r19-1",
+      botId: "bot19",
+      platform: "qq",
+      chatKind: "group",
+      chatLabel: "过滤测试群",
+      on: "all",
+      back: "reply",
+      inboundFilter: "custom-in-rule",
+      outboundFilter: "custom-out-rule",
+    });
+    expect(createRes.status).toBe(201);
+    const { binding: created } = (await createRes.json()) as { binding: WorldBindingRecord };
+    expect(created.inboundFilter).toBe("custom-in-rule");
+    expect(created.outboundFilter).toBe("custom-out-rule");
+
+    // Verify exposed on GET /overview
+    const ov1 = (await (await client.get("/api/world/overview")).json()) as WorldOverviewResponse;
+    const b1 = ov1.bindings.find((b) => b.name === "qq-hooks-bind");
+    expect(b1?.inboundFilter).toBe("custom-in-rule");
+    expect(b1?.outboundFilter).toBe("custom-out-rule");
+
+    // 2. PATCH /bindings/:name updates inboundFilter & clears outboundFilter with null
+    const patch1 = await client.patch("/api/world/bindings/qq-hooks-bind", {
+      inboundFilter: "updated-in-rule",
+      outboundFilter: null,
+    });
+    expect(patch1.status).toBe(200);
+    const { binding: patched1 } = (await patch1.json()) as { binding: WorldBindingRecord };
+    expect(patched1.inboundFilter).toBe("updated-in-rule");
+    expect(patched1.outboundFilter).toBeUndefined();
+
+    // 3. POST /bindings with inboundScript + outboundScript auto-upserts <bindingName>:inbound & <bindingName>:outbound
+    const scriptBindRes = await client.post("/api/world/bindings", {
+      name: "tg-script-bind",
+      scopeKey: "telegram/bot19/group/-10099",
+      sessionId: "sess-r19-2",
+      botId: "bot19",
+      platform: "telegram",
+      chatKind: "group",
+      chatLabel: "双端脚本群",
+      inboundScript: {
+        command: "node",
+        args: ["in-filter.mjs"],
+        timeoutMs: 4000,
+        onError: "dispatch",
+      },
+      outboundScript: "/usr/local/bin/redact-out.sh",
+    });
+    expect(scriptBindRes.status).toBe(201);
+    const { binding: scriptBinding } = (await scriptBindRes.json()) as { binding: WorldBindingRecord };
+    expect(scriptBinding.inboundFilter).toBe("tg-script-bind:inbound");
+    expect(scriptBinding.outboundFilter).toBe("tg-script-bind:outbound");
+
+    // Auto-created rules appear in GET /filters?bindingName=tg-script-bind and GET /overview
+    const attachedFilters = (await (
+      await client.get("/api/world/filters?bindingName=tg-script-bind")
+    ).json()) as { filters: WorldHookFilterRule[] };
+    expect(attachedFilters.filters).toHaveLength(2);
+    const autoIn = attachedFilters.filters.find((f) => f.name === "tg-script-bind:inbound");
+    const autoOut = attachedFilters.filters.find((f) => f.name === "tg-script-bind:outbound");
+    expect(autoIn?.direction).toBe("inbound");
+    expect(autoIn?.config).toEqual({ command: "node", args: ["in-filter.mjs"], timeoutMs: 4000 });
+    expect(autoIn?.onError).toBe("dispatch");
+    expect(autoOut?.direction).toBe("outbound");
+    expect(autoOut?.config).toEqual({ command: "/usr/local/bin/redact-out.sh" });
+
+    // 4. PATCH /bindings/:name with outboundScript: null unlinks outboundFilter, and PATCH with object upserts it again
+    const unlinkPatch = await client.patch("/api/world/bindings/tg-script-bind", {
+      outboundScript: null,
+    });
+    expect(unlinkPatch.status).toBe(200);
+    expect(((await unlinkPatch.json()) as { binding: WorldBindingRecord }).binding.outboundFilter).toBeUndefined();
+
+    const relinkPatch = await client.patch("/api/world/bindings/tg-script-bind", {
+      outboundScript: { command: "node", args: ["out-v2.mjs"], onError: "drop" },
+    });
+    expect(relinkPatch.status).toBe(200);
+    expect(((await relinkPatch.json()) as { binding: WorldBindingRecord }).binding.outboundFilter).toBe(
+      "tg-script-bind:outbound",
+    );
+
+    const ov2 = (await (await client.get("/api/world/overview")).json()) as WorldOverviewResponse;
+    expect(ov2.bindings.find((b) => b.name === "tg-script-bind")?.outboundFilter).toBe(
+      "tg-script-bind:outbound",
+    );
+    expect(ov2.filters?.some((f) => f.name === "tg-script-bind:outbound" && f.direction === "outbound")).toBe(
+      true,
+    );
+
+    // 5. Incompatible binding (422) with outboundScript writes ZERO filter rules to DB
+    const badBoard = await client.post("/api/world/bindings", {
+      name: "board-no-filter-leak",
+      scopeKey: "board/b1/board/kanban_99",
+      sessionId: "sess-r19-bad",
+      botId: "b1",
+      platform: "board",
+      resourceKind: "board",
+      chatLabel: "非法看板",
+      outboundScript: { command: "node", args: ["should-not-persist.mjs"] },
+    });
+    expect(badBoard.status).toBe(422);
+    expect(worldState.findInboundFilter("board-no-filter-leak:outbound")).toBeNull();
   });
 });
