@@ -34,12 +34,18 @@ import {
   type WorldOverviewResponse,
   type WorldPendingOwnerClaim,
   type WorldPlatform,
+  type WorldQuestionOption,
+  type WorldQuestionRecord,
+  type WorldQuestionStatus,
   type WorldRecentSpeakerRecord,
+  type WorldRelaySessionResult,
   type WorldResolveApprovalResponse,
   type WorldRuntimeStatus,
   type WorldScopeMessagesResponse,
   type WorldSessionGranularity,
+  type WorldStopTurnResult,
   type WorldTrustedControllerRecord,
+  type WorldTurnProgressMode,
   type WorldWorkerRunRecord,
   type WorldWorkerRunStatus,
 } from "../../world-vocabulary";
@@ -50,7 +56,13 @@ export type {
   WorldGroupJoinPolicy,
   WorldInboundFilterKind,
   WorldInboundFilterRule,
+  WorldQuestionOption,
+  WorldQuestionRecord,
+  WorldQuestionStatus,
+  WorldRelaySessionResult,
   WorldSessionGranularity,
+  WorldStopTurnResult,
+  WorldTurnProgressMode,
   WorldWorkerRunRecord,
   WorldWorkerRunStatus,
 };
@@ -309,6 +321,7 @@ export async function getWorldOverview(): Promise<WorldOverviewResponse> {
     ...(Array.isArray(raw?.pendingOwners) ? { pendingOwners: raw.pendingOwners } : {}),
     ...(Array.isArray(raw?.filters) ? { filters: raw.filters } : {}),
     ...(Array.isArray(raw?.workers) ? { workers: raw.workers } : {}),
+    ...(Array.isArray(raw?.questions) ? { questions: raw.questions } : {}),
     recentActivity: Array.isArray(raw?.recentActivity) ? raw.recentActivity : [],
   };
 }
@@ -610,15 +623,92 @@ export function revokeWorldAccountController(
   );
 }
 
+export interface UpdateWorldAccountSecurityPayload {
+  memberToolPolicy?: WorldMemberToolPolicy;
+  turnProgressMode?: WorldTurnProgressMode;
+}
+
+export interface UpdateWorldAccountSecurityResponse {
+  ok: true;
+  accountName: string;
+  memberToolPolicy?: WorldMemberToolPolicy;
+  turnProgressMode?: WorldTurnProgressMode;
+}
+
 export function updateWorldAccountSecurity(
   accountName: string,
-  body: { memberToolPolicy: WorldMemberToolPolicy },
-): Promise<{ ok: true; accountName: string; memberToolPolicy: WorldMemberToolPolicy }> {
+  body: UpdateWorldAccountSecurityPayload,
+): Promise<UpdateWorldAccountSecurityResponse> {
   return apiFetch(`/api/world/accounts/${encodeURIComponent(accountName)}/security`, {
     method: "PATCH",
     body,
     server: null,
   });
+}
+
+export const updateAccountSecurity = updateWorldAccountSecurity;
+
+export function updateAccountProgressMode(
+  accountName: string,
+  turnProgressMode: WorldTurnProgressMode,
+): Promise<UpdateWorldAccountSecurityResponse> {
+  return updateWorldAccountSecurity(accountName, { turnProgressMode });
+}
+
+export function stopWorldScopeTurn(
+  scopeKey: string,
+  sessionId?: string,
+  reason?: string,
+): Promise<WorldStopTurnResult> {
+  return apiFetch<WorldStopTurnResult>("/api/world/runtime/stop", {
+    method: "POST",
+    body: {
+      scopeKey,
+      ...(sessionId ? { sessionId } : {}),
+      ...(reason ? { reason } : {}),
+    },
+    server: null,
+  });
+}
+
+export function relayWorldSession(
+  fromScopeKey: string,
+  toScopeKey: string,
+  force?: boolean,
+): Promise<WorldRelaySessionResult> {
+  return apiFetch<WorldRelaySessionResult>("/api/world/runtime/relay", {
+    method: "POST",
+    body: {
+      fromScopeKey,
+      toScopeKey,
+      ...(force !== undefined ? { force } : {}),
+    },
+    server: null,
+  });
+}
+
+export interface AnswerWorldQuestionResponse {
+  ok: boolean;
+  duplicate?: boolean;
+  question: WorldQuestionRecord;
+  summary: string;
+}
+
+export function answerWorldQuestion(
+  questionId: string,
+  optionId: string,
+): Promise<AnswerWorldQuestionResponse> {
+  return apiFetch<AnswerWorldQuestionResponse>(
+    `/api/world/runtime/questions/${encodeURIComponent(questionId)}/answer`,
+    {
+      method: "POST",
+      body: {
+        optionId,
+        answeredBy: "local_desktop",
+      },
+      server: null,
+    },
+  );
 }
 
 export interface ClaimWorldFirstOwnerPayload {

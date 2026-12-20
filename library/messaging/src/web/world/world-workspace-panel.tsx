@@ -553,6 +553,7 @@ export function WorldWorkspacePanel({
   const pendingApprovals =
     (overview?.approvals ?? []).filter((a) => a.status === "pending");
   const pendingOwners = overview?.pendingOwners ?? [];
+  const pendingQuestions = (overview?.questions ?? []).filter((q) => q.status === "pending");
   const recentActivity = overview?.recentActivity ?? [];
   const runtime = overview?.runtime;
   const botCount = overview?.bots?.length ?? runtime?.activeReceivers?.length ?? 0;
@@ -932,6 +933,20 @@ export function WorldWorkspacePanel({
             </span>
             <Button variant="primary" size="sm" onClick={() => setSubView("tree")}>
               前往认主
+            </Button>
+          </div>
+        </Notice>
+      )}
+
+      {/* Subtle top cue when world_ask_user questions await desktop answer on another sub-tab */}
+      {subView !== "tree" && pendingQuestions.length > 0 && (
+        <Notice tone="attention">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span>
+              ❓ 有 {pendingQuestions.length} 个待确认提问正等待你点选回答。
+            </span>
+            <Button variant="primary" size="sm" onClick={() => setSubView("tree")}>
+              前往回答
             </Button>
           </div>
         </Notice>

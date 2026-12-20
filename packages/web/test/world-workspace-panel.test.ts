@@ -94,6 +94,7 @@ function stubWorldServer(
     pendingOwnersOverride?: Array<Record<string, unknown>>;
     filtersOverride?: Array<Record<string, unknown>>;
     workersOverride?: Array<Record<string, unknown>>;
+    questionsOverride?: Array<Record<string, unknown>>;
     runtimeOverride?: Record<string, unknown>;
     historySource?: "remote" | "local_db" | "none";
     historyNotice?: string;
@@ -107,6 +108,14 @@ function stubWorldServer(
   let conflictMode = opts.conflictOnResolve === true;
   let sharedMode = opts.sharedIsolation === true;
   let memberToolPolicy: "chat_only" | "workspace_readonly" | "inherit" = "chat_only";
+  let turnProgressMode: "off" | "reaction" | "live_edit" = "reaction";
+  let lastSecurityPatchRequest: Record<string, unknown> | null = null;
+  let stopRequests: Array<Record<string, unknown>> = [];
+  let relayRequests: Array<Record<string, unknown>> = [];
+  let questionAnswerRequests: Array<{ id: string; body: Record<string, unknown> }> = [];
+  let questions: Array<Record<string, unknown>> = opts.questionsOverride
+    ? opts.questionsOverride.map((q) => ({ ...q }))
+    : [];
   let controllers: Array<{
     senderId: string;
     label?: string;
@@ -297,6 +306,7 @@ function stubWorldServer(
             hasCredentials: true,
             controllers: [...controllers],
             memberToolPolicy,
+            turnProgressMode,
             recentSpeakers: baseRecentSpeakers.map((s) => ({
               ...s,
               isTrusted: controllers.some((c) => c.senderId === s.senderId),
@@ -584,6 +594,7 @@ function stubWorldServer(
         ...(pendingOwners.length > 0 ? { pendingOwners } : {}),
         ...(filters.length > 0 ? { filters } : {}),
         ...(workers.length > 0 ? { workers } : {}),
+        ...(questions.length > 0 ? { questions } : {}),
       });
     }
     if (path === "/api/world/filters" && method === "POST") {
@@ -649,11 +660,81 @@ function stubWorldServer(
       });
     }
     if (path === "/api/world/accounts/acc-tg-42/security" && method === "PATCH") {
-      const req = (body ?? {}) as { memberToolPolicy?: "chat_only" | "workspace_readonly" | "inherit" };
+      const req = (body ?? {}) as {
+        memberToolPolicy?: "chat_only" | "workspace_readonly" | "inherit";
+        turnProgressMode?: "off" | "reaction" | "live_edit";
+      };
+      lastSecurityPatchRequest = req as Record<string, unknown>;
       if (req.memberToolPolicy) {
         memberToolPolicy = req.memberToolPolicy;
       }
-      return json({ ok: true, accountName: "acc-tg-42", memberToolPolicy });
+      if (req.turnProgressMode) {
+        turnProgressMode = req.turnProgressMode;
+      }
+      return json({ ok: true, accountName: "acc-tg-42", memberToolPolicy, turnProgressMode });
+    }
+    if (path === "/api/world/runtime/stop" && method === "POST") {
+      const req = (body ?? {}) as { scopeKey: string; sessionId?: string; reason?: string };
+      stopRequests = [...stopRequests, req as Record<string, unknown>];
+      return json({
+        ok: true,
+        scopeKey: req.scopeKey,
+        ...(req.sessionId ? { sessionId: req.sessionId } : {}),
+        aborted: true,
+        clearedQueued: 1,
+        summary: `已停止 ${req.scopeKey} 当前轮任务并清理 1 条排队消息。`,
+      });
+    }
+    if (path === "/api/world/runtime/relay" && method === "POST") {
+      const req = (body ?? {}) as { fromScopeKey: string; toScopeKey: string; force?: boolean };
+      relayRequests = [...relayRequests, req as Record<string, unknown>];
+      return json({
+        ok: true,
+        fromScopeKey: req.fromScopeKey,
+        toScopeKey: req.toScopeKey,
+        sessionId: "s1",
+        removedBindingNames: ["tg-release-s1"],
+        createdBindingName: "relay-to-target",
+        notifiedScopes: [{ scopeKey: req.toScopeKey, delivered: true }],
+        summary: "已将当前对话无缝接力到目标群。",
+      });
+    }
+    if (
+      path.startsWith("/api/world/runtime/questions/") &&
+      path.endsWith("/answer") &&
+      method === "POST"
+    ) {
+      const id = decodeURIComponent(
+        path.slice("/api/world/runtime/questions/".length, -"/answer".length),
+      );
+      const req = (body ?? {}) as { optionId?: string; answeredBy?: string };
+      questionAnswerRequests = [
+        ...questionAnswerRequests,
+        { id, body: req as Record<string, unknown> },
+      ];
+      let updated: Record<string, unknown> | undefined;
+      questions = questions.map((q) => {
+        if (q.id !== id) return q;
+        const optsList = Array.isArray(q.options)
+          ? (q.options as Array<{ id: string; label: string }>)
+          : [];
+        const picked = optsList.find((o) => o.id === req.optionId);
+        updated = {
+          ...q,
+          status: "answered",
+          selectedOptionId: req.optionId,
+          answerText: picked?.label ?? req.optionId,
+          answeredBy: req.answeredBy ?? "local_desktop",
+          updatedAt: "2026-12-20T05:05:00Z",
+        };
+        return updated;
+      });
+      return json({
+        ok: true,
+        duplicate: false,
+        question: updated ?? { id, status: "answered", selectedOptionId: req.optionId },
+        summary: `已选择：${String(updated?.answerText ?? req.optionId ?? "")}`,
+      });
     }
     if (path === "/api/world/runtime/explain" && method === "POST") {
       const req = (body ?? {}) as { preset?: string };
@@ -912,6 +993,18 @@ function stubWorldServer(
     },
     get deletedFilterNames() {
       return deletedFilterNames;
+    },
+    get lastSecurityPatchRequest() {
+      return lastSecurityPatchRequest;
+    },
+    get stopRequests() {
+      return stopRequests;
+    },
+    get relayRequests() {
+      return relayRequests;
+    },
+    get questionAnswerRequests() {
+      return questionAnswerRequests;
     },
   };
 }
@@ -2320,5 +2413,213 @@ describe("World Workspace Panel inside MessagingPanel (Round 4)", () => {
     } finally {
       unregister();
     }
+  });
+
+  it("Round 18: renders and switches 任务过程反馈 (off / reaction / live_edit) via PATCH /api/world/accounts/:name/security", async () => {
+    const server = stubWorldServer();
+    await mount(inProject(h(MessagingPanel, { sessionId: "s1", active: false })));
+    await waitFor(() => document.body.textContent?.includes("任务过程反馈") === true);
+
+    const reactionBtn = button("表情提示（👀 接单 → ✅ 完成）");
+    const liveEditBtn = button("实时刷新进度与「停止」按钮（TG / Discord）");
+    const offBtn = button("关闭过程提示（仅发最终回复）");
+
+    expect(reactionBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(liveEditBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(offBtn.getAttribute("aria-pressed")).toBe("false");
+
+    // Switch to live_edit
+    await click(liveEditBtn);
+    await waitFor(() => server.lastSecurityPatchRequest?.turnProgressMode === "live_edit");
+    expect(server.lastSecurityPatchRequest).toEqual({ turnProgressMode: "live_edit" });
+    await waitFor(() => button("实时刷新进度与「停止」按钮（TG / Discord）").getAttribute("aria-pressed") === "true");
+
+    // Switch to off
+    await click(button("关闭过程提示（仅发最终回复）"));
+    await waitFor(() => server.lastSecurityPatchRequest?.turnProgressMode === "off");
+    expect(server.lastSecurityPatchRequest).toEqual({ turnProgressMode: "off" });
+    await waitFor(() => button("关闭过程提示（仅发最终回复）").getAttribute("aria-pressed") === "true");
+
+    // Switch back to reaction
+    await click(button("表情提示（👀 接单 → ✅ 完成）"));
+    await waitFor(() => server.lastSecurityPatchRequest?.turnProgressMode === "reaction");
+    expect(server.lastSecurityPatchRequest).toEqual({ turnProgressMode: "reaction" });
+    await waitFor(() => button("表情提示（👀 接单 → ✅ 完成）").getAttribute("aria-pressed") === "true");
+  });
+
+  it("Round 18: supports 「⏹ 停止当前轮」 on bound scope & running Workers and 「↗ 接力到其他群」 inline relay flow", async () => {
+    const server = stubWorldServer({
+      workersOverride: [
+        {
+          sessionId: "worker-r18-run",
+          scopeKey: "github/6296498/repo/SXP-Simon/world-sandbox-test/pr/48",
+          branch: "feat/r18-live-progress",
+          status: "running",
+          summary: "正在运行 R18 后台 Worker",
+          startedAt: "2026-12-20T04:50:00Z",
+          updatedAt: "2026-12-20T04:51:00Z",
+        },
+        {
+          sessionId: "worker-r18-done",
+          scopeKey: "github/6296498/repo/SXP-Simon/world-sandbox-test/pr/47",
+          branch: "feat/r18-done",
+          status: "completed",
+          summary: "已完成的 Worker 不显示停止按钮",
+          startedAt: "2026-12-20T04:40:00Z",
+          updatedAt: "2026-12-20T04:45:00Z",
+        },
+      ],
+    });
+
+    await mount(inRoutedProject("/chat/s1", h(MessagingPanel, { sessionId: "s1", active: false })));
+    await waitFor(() => document.body.textContent?.includes("后台 Worker 运行状态") === true);
+
+    // Expect 2 "⏹ 停止当前轮" buttons: 1 for the running Worker (not the completed one) + 1 for the selected bound scope
+    const stopButtons = [...document.querySelectorAll("button")].filter(
+      (b) => b.textContent?.trim() === "⏹ 停止当前轮",
+    );
+    expect(stopButtons.length).toBe(2);
+
+    // 1. Click Stop on the running Worker row (first in DOM)
+    await click(stopButtons[0]!);
+    await waitFor(() => server.stopRequests.length === 1);
+    expect(server.stopRequests[0]).toEqual({
+      scopeKey: "github/6296498/repo/SXP-Simon/world-sandbox-test/pr/48",
+      sessionId: "worker-r18-run",
+    });
+
+    // 2. Click Stop on the selected bound scope detail card (second in DOM)
+    await click(stopButtons[1]!);
+    await waitFor(() => server.stopRequests.length === 2);
+    expect(server.stopRequests[1]).toEqual({
+      scopeKey: "telegram/bot42/group/-10088/topic/7",
+      sessionId: "s1",
+    });
+    await waitFor(
+      () =>
+        document.body.textContent?.includes(
+          "已停止 telegram/bot42/group/-10088/topic/7 当前轮任务并清理 1 条排队消息。",
+        ) === true,
+    );
+
+    // 3. Open "↗ 接力到其他群" inline mini-form, select discovered peer scope and confirm relay
+    await click(button("↗ 接力到其他群"));
+    await waitFor(() => document.querySelector('select[aria-label="选择接力目标群"]') !== null);
+    const selectEl = document.querySelector<HTMLSelectElement>(
+      'select[aria-label="选择接力目标群"]',
+    );
+    expect(selectEl?.value).toBe("telegram/bot42/group/-10099");
+
+    await click(button("确认接力"));
+    await waitFor(() => server.relayRequests.length === 1);
+    expect(server.relayRequests[0]).toEqual({
+      fromScopeKey: "telegram/bot42/group/-10088/topic/7",
+      toScopeKey: "telegram/bot42/group/-10099",
+    });
+    await waitFor(
+      () => document.body.textContent?.includes("原聊天记录留在源群，AI 记忆已无缝衔接") === true,
+    );
+
+    // 4. Also supports manually typing a custom target scopeKey
+    await click(button("↗ 接力到其他群"));
+    const customInput = document.querySelector<HTMLInputElement>(
+      'input[aria-label="手动输入接力目标"]',
+    );
+    expect(customInput).not.toBeNull();
+    await type(customInput!, "discord/bot99/group/chan-888");
+    await click(button("确认接力"));
+    await waitFor(() => server.relayRequests.length === 2);
+    expect(server.relayRequests[1]).toEqual({
+      fromScopeKey: "telegram/bot42/group/-10088/topic/7",
+      toScopeKey: "discord/bot99/group/chan-888",
+    });
+  });
+
+  it("Round 18: renders interactive 「待确认提问」 cards and supports desktop click-to-answer", async () => {
+    const server = stubWorldServer({
+      questionsOverride: [
+        {
+          id: "q_r18_pending",
+          scopeKey: "telegram/bot42/group/-10088/topic/7",
+          sessionId: "s1",
+          question: "这次发布要走灰度环境还是直接上生产？",
+          options: [
+            { id: "opt_canary", label: "先走灰度 10%", description: "稳妥验证后再全量" },
+            { id: "opt_prod", label: "直接全量发布" },
+          ],
+          status: "pending",
+          renderMode: "buttons",
+          expiresAt: "2026-12-20T06:00:00Z",
+          createdAt: "2026-12-20T05:00:00Z",
+          updatedAt: "2026-12-20T05:00:00Z",
+        },
+        {
+          id: "q_r18_answered",
+          scopeKey: "telegram/bot42/group/-10099",
+          sessionId: "s1",
+          question: "日志级别要开 debug 吗？",
+          options: [
+            { id: "opt_info", label: "保持 info" },
+            { id: "opt_debug", label: "临时开 debug" },
+          ],
+          status: "answered",
+          selectedOptionId: "opt_info",
+          answerText: "保持 info",
+          answeredBy: "tg_owner_1",
+          renderMode: "text",
+          expiresAt: "2026-12-20T05:30:00Z",
+          createdAt: "2026-12-20T04:50:00Z",
+          updatedAt: "2026-12-20T04:51:00Z",
+        },
+        {
+          id: "q_r18_expired",
+          scopeKey: "telegram/bot42/group/-10099",
+          question: "是否同步发送邮件通知？",
+          options: [{ id: "opt_yes", label: "发送" }],
+          status: "expired",
+          renderMode: "text",
+          expiresAt: "2026-12-20T04:30:00Z",
+          createdAt: "2026-12-20T04:00:00Z",
+          updatedAt: "2026-12-20T04:30:00Z",
+        },
+      ],
+    });
+
+    await mount(inProject(h(MessagingPanel, { sessionId: "s1", active: false })));
+    await waitFor(() => document.body.textContent?.includes("待确认提问") === true);
+
+    // Check badges, render mode pills, target scopes, and answered/expired states
+    expect(document.body.textContent).toContain("1 个待回答");
+    expect(document.body.textContent).toContain("待回答");
+    expect(document.body.textContent).toContain("已回答");
+    expect(document.body.textContent).toContain("已超时");
+    expect(document.body.textContent).toContain("原生按钮");
+    expect(document.body.textContent).toContain("编号文本");
+    expect(document.body.textContent).toContain("这次发布要走灰度环境还是直接上生产？");
+    expect(document.body.textContent).toContain("✅ 已选择：保持 info（由 tg_owner_1 回答）");
+
+    // Switching to another sub-tab shows subtle top cue banner for pending questions
+    await click(button("回复规则"));
+    await waitFor(() => document.body.textContent?.includes("前往回答") === true);
+    await click(button("前往回答"));
+    await waitFor(() => document.body.textContent?.includes("先走灰度 10%") === true);
+
+    // Desktop click-to-answer calls POST /api/world/runtime/questions/:id/answer with answeredBy: "local_desktop"
+    await click(button("先走灰度 10%"));
+    await waitFor(() => server.questionAnswerRequests.length === 1);
+    expect(server.questionAnswerRequests[0]).toEqual({
+      id: "q_r18_pending",
+      body: {
+        optionId: "opt_canary",
+        answeredBy: "local_desktop",
+      },
+    });
+
+    // After refresh, the answered question shows ✅ 已选择 with 电脑端主人
+    await waitFor(
+      () =>
+        document.body.textContent?.includes("✅ 已选择：先走灰度 10%（由 电脑端主人 回答）") ===
+        true,
+    );
   });
 });

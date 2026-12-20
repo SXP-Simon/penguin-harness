@@ -19,27 +19,33 @@ import {
   toastError,
   toastSuccess,
 } from "@prismshadow/penguin-ui";
-import type {
-  WorldAccountRecord,
-  WorldBindingRecord,
-  WorldBotInfo,
-  WorldCursorRecord,
-  WorldDeliveryRecord,
-  WorldDiagnosticResult,
-  WorldHistoryAttachment,
-  WorldInboundFilterRule,
-  WorldOverviewResponse,
-  WorldPendingOwnerClaim,
-  WorldPlatform,
-  WorldScopeCapabilityItem,
-  WorldScopeIsolationInfo,
-  WorldScopeMessagesResponse,
-  WorldScopeNode,
-  WorldSessionGranularity,
-  WorldWorkerRunRecord,
-  WorldWorkerRunStatus,
+import {
+  normalizeWorldTurnProgressMode,
+  type WorldAccountRecord,
+  type WorldBindingRecord,
+  type WorldBotInfo,
+  type WorldCursorRecord,
+  type WorldDeliveryRecord,
+  type WorldDiagnosticResult,
+  type WorldHistoryAttachment,
+  type WorldInboundFilterRule,
+  type WorldOverviewResponse,
+  type WorldPendingOwnerClaim,
+  type WorldPlatform,
+  type WorldQuestionOption,
+  type WorldQuestionRecord,
+  type WorldQuestionStatus,
+  type WorldScopeCapabilityItem,
+  type WorldScopeIsolationInfo,
+  type WorldScopeMessagesResponse,
+  type WorldScopeNode,
+  type WorldSessionGranularity,
+  type WorldTurnProgressMode,
+  type WorldWorkerRunRecord,
+  type WorldWorkerRunStatus,
 } from "../../world-vocabulary";
 import {
+  answerWorldQuestion,
   claimWorldFirstOwner,
   COMPATIBILITY_BADGE_META,
   deleteWorldInboundFilter,
@@ -51,8 +57,11 @@ import {
   HISTORY_SOURCE_BADGE_META,
   parseGitHubScopeKey,
   purgeScopeMessages,
+  relayWorldSession,
   setScopeHistoryPolicy,
+  stopWorldScopeTurn,
   testWorldAccountConnection,
+  updateAccountProgressMode,
   upsertWorldInboundFilter,
   WORLD_PLATFORM_META,
   type ClaimWorldFirstOwnerResponse,
@@ -144,6 +153,73 @@ function resolveBotGranularity(
   if (acc?.sessionGranularity === "per_account") return "per_account";
   if (acc?.config?.sessionGranularity === "per_account") return "per_account";
   return "per_channel";
+}
+
+function resolveBotTurnProgressMode(
+  bot: WorldBotInfo,
+  accounts: readonly WorldAccountRecord[],
+): WorldTurnProgressMode {
+  if (
+    bot.turnProgressMode === "off" ||
+    bot.turnProgressMode === "reaction" ||
+    bot.turnProgressMode === "live_edit"
+  ) {
+    return bot.turnProgressMode;
+  }
+  const acc = accounts.find(
+    (a) =>
+      (bot.accountName && a.name === bot.accountName) ||
+      (a.platform === bot.platform && a.botId === bot.botId),
+  );
+  if (acc?.turnProgressMode) {
+    return normalizeWorldTurnProgressMode(acc.turnProgressMode);
+  }
+  if (acc?.config?.turnProgressMode !== undefined) {
+    return normalizeWorldTurnProgressMode(acc.config.turnProgressMode);
+  }
+  return "reaction";
+}
+
+const TURN_PROGRESS_MODE_OPTIONS: ReadonlyArray<{
+  value: WorldTurnProgressMode;
+  label: string;
+  shortLabel: string;
+  tone: "success" | "info" | "neutral";
+}> = [
+  {
+    value: "reaction",
+    label: "表情提示（👀 接单 → ✅ 完成）",
+    shortLabel: "表情提示",
+    tone: "success",
+  },
+  {
+    value: "live_edit",
+    label: "实时刷新进度与「停止」按钮（TG / Discord）",
+    shortLabel: "实时进度",
+    tone: "info",
+  },
+  {
+    value: "off",
+    label: "关闭过程提示（仅发最终回复）",
+    shortLabel: "已关闭",
+    tone: "neutral",
+  },
+];
+
+const QUESTION_STATUS_META: Readonly<
+  Record<WorldQuestionStatus, { label: string; tone: "attention" | "success" | "neutral" }>
+> = {
+  pending: { label: "待回答", tone: "attention" },
+  answered: { label: "已回答", tone: "success" },
+  expired: { label: "已超时", tone: "neutral" },
+  cancelled: { label: "已取消", tone: "neutral" },
+};
+
+function formatQuestionAnsweredBy(answeredBy?: string): string | undefined {
+  const trimmed = answeredBy?.trim();
+  if (!trimmed) return undefined;
+  if (trimmed === "local_desktop") return "电脑端主人";
+  return trimmed;
 }
 
 type InspectorTab = "overview" | "sessions" | "history" | "deliveries";
@@ -364,10 +440,27 @@ export function WorldTreeView({
     summary: string;
     sessionId?: string;
   } | null>(null);
+  const [savingProgressBotKey, setSavingProgressBotKey] = useState<string | null>(null);
+  const [stoppingKey, setStoppingKey] = useState<string | null>(null);
+  const [stopFeedback, setStopFeedback] = useState<{ scopeKey: string; summary: string } | null>(
+    null,
+  );
+  const [relayOpen, setRelayOpen] = useState(false);
+  const [relayTargetKey, setRelayTargetKey] = useState("");
+  const [relayCustomKey, setRelayCustomKey] = useState("");
+  const [relayBusy, setRelayBusy] = useState(false);
+  const [relayFeedback, setRelayFeedback] = useState<{
+    fromScopeKey: string;
+    toScopeKey: string;
+    sessionId?: string;
+    summary: string;
+  } | null>(null);
+  const [answeringQuestionId, setAnsweringQuestionId] = useState<string | null>(null);
 
   const pendingOwners = overview.pendingOwners ?? [];
   const workers: WorldWorkerRunRecord[] = overview.workers ?? [];
   const inboundFilters: WorldInboundFilterRule[] = overview.filters ?? [];
+  const questions: WorldQuestionRecord[] = overview.questions ?? [];
 
   const selectedScope = useMemo(
     () => overview.scopes.find((s) => s.scopeKey === selectedScopeKey) ?? overview.scopes[0] ?? null,
@@ -434,6 +527,50 @@ export function WorldTreeView({
     [overview.scopes, selectedScope],
   );
 
+  const relayCandidates = useMemo(() => {
+    if (!selectedScope) return [] as Array<{ scopeKey: string; label: string }>;
+    const seen = new Set<string>([selectedScope.scopeKey]);
+    const out: Array<{ scopeKey: string; label: string }> = [];
+    for (const peer of overview.scopes) {
+      if (seen.has(peer.scopeKey)) continue;
+      seen.add(peer.scopeKey);
+      out.push({
+        scopeKey: peer.scopeKey,
+        label: `[${peer.platformLabel}] ${peer.chatLabel}${peer.topicLabel ? ` / ${peer.topicLabel}` : ""}`,
+      });
+    }
+    for (const disc of overview.discoveredScopes ?? []) {
+      if (seen.has(disc.scopeKey)) continue;
+      seen.add(disc.scopeKey);
+      const platLabel = WORLD_PLATFORM_META[disc.platform]?.badgeLabel ?? disc.platform;
+      out.push({
+        scopeKey: disc.scopeKey,
+        label: `[${platLabel}] ${disc.chatLabel}${disc.topicLabel ? ` / ${disc.topicLabel}` : ""}（刚发现）`,
+      });
+    }
+    return out;
+  }, [overview.discoveredScopes, overview.scopes, selectedScope]);
+
+  const scopeLabelByKey = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const s of overview.scopes) {
+      map.set(
+        s.scopeKey,
+        `[${s.platformLabel}] ${s.chatLabel}${s.topicLabel ? ` / ${s.topicLabel}` : ""}`,
+      );
+    }
+    for (const d of overview.discoveredScopes ?? []) {
+      if (!map.has(d.scopeKey)) {
+        const platLabel = WORLD_PLATFORM_META[d.platform]?.badgeLabel ?? d.platform;
+        map.set(
+          d.scopeKey,
+          `[${platLabel}] ${d.chatLabel}${d.topicLabel ? ` / ${d.topicLabel}` : ""}`,
+        );
+      }
+    }
+    return map;
+  }, [overview.discoveredScopes, overview.scopes]);
+
   const selectedIsolation = useMemo(
     () =>
       selectedScope
@@ -464,6 +601,21 @@ export function WorldTreeView({
       setShareTargetKey(peerScopes[0]!.scopeKey);
     }
   }, [peerScopes, shareTargetKey]);
+
+  useEffect(() => {
+    if (relayCandidates.length === 0) {
+      setRelayTargetKey("");
+      return;
+    }
+    if (!relayCandidates.some((c) => c.scopeKey === relayTargetKey)) {
+      setRelayTargetKey(relayCandidates[0]!.scopeKey);
+    }
+  }, [relayCandidates, relayTargetKey]);
+
+  useEffect(() => {
+    setRelayOpen(false);
+    setRelayCustomKey("");
+  }, [selectedScope?.scopeKey]);
 
   useEffect(() => {
     setTargetSessionId(currentSessionId);
@@ -718,6 +870,103 @@ export function WorldTreeView({
     }
   };
 
+  const handleChangeTurnProgressMode = async (
+    bot: WorldBotInfo,
+    nextMode: WorldTurnProgressMode,
+  ) => {
+    const accountName =
+      bot.accountName ??
+      overview.accounts.find((a) => a.platform === bot.platform && a.botId === bot.botId)?.name;
+    if (!accountName) {
+      toastError("请先在「添加机器人」保存该机器人账号，再调整任务过程反馈。");
+      return;
+    }
+    const currentMode = resolveBotTurnProgressMode(bot, overview.accounts);
+    if (nextMode === currentMode) return;
+    const key = `${bot.platform}:${bot.botId}`;
+    setSavingProgressBotKey(key);
+    try {
+      await updateAccountProgressMode(accountName, nextMode);
+      const chosen = TURN_PROGRESS_MODE_OPTIONS.find((o) => o.value === nextMode);
+      toastSuccess(`已切换任务过程反馈：${chosen?.label ?? nextMode}`);
+      await onRefresh();
+    } catch (err) {
+      toastError(friendlyWorldError(err, "更新任务过程反馈失败，请稍后重试。"));
+    } finally {
+      setSavingProgressBotKey(null);
+    }
+  };
+
+  const handleStopTurn = async (scopeKey: string, sessionId?: string) => {
+    const key = `${scopeKey}:${sessionId ?? ""}`;
+    setStoppingKey(key);
+    try {
+      const res = await stopWorldScopeTurn(scopeKey, sessionId);
+      const summary =
+        res.summary || (res.aborted ? "已停止当前轮任务。" : "当前没有正在运行的任务。");
+      setStopFeedback({ scopeKey, summary });
+      toastSuccess(summary);
+      await onRefresh();
+    } catch (err) {
+      toastError(friendlyWorldError(err, "停止当前轮失败，请稍后重试。"));
+    } finally {
+      setStoppingKey(null);
+    }
+  };
+
+  const handleConfirmRelay = async (fromScope: WorldScopeNode) => {
+    const toScopeKey = (relayCustomKey.trim() || relayTargetKey.trim()).trim();
+    if (!toScopeKey) {
+      toastError("请先选择或输入要接力的目标群。");
+      return;
+    }
+    setRelayBusy(true);
+    try {
+      const res = await relayWorldSession(fromScope.scopeKey, toScopeKey);
+      if (!res.ok) {
+        toastError(res.summary || "接力到其他群失败，请稍后重试。");
+        return;
+      }
+      const noticeText = res.summary?.includes("原聊天记录留在源群")
+        ? res.summary
+        : `原聊天记录留在源群，AI 记忆已无缝衔接。${res.summary ? ` ${res.summary}` : ""}`;
+      setRelayFeedback({
+        fromScopeKey: fromScope.scopeKey,
+        toScopeKey,
+        ...(res.sessionId ? { sessionId: res.sessionId } : {}),
+        summary: noticeText,
+      });
+      setRelayOpen(false);
+      setRelayCustomKey("");
+      toastSuccess("原聊天记录留在源群，AI 记忆已无缝衔接");
+      await onRefresh();
+    } catch (err) {
+      toastError(friendlyWorldError(err, "接力到其他群失败，请稍后重试。"));
+    } finally {
+      setRelayBusy(false);
+    }
+  };
+
+  const handleAnswerQuestion = async (
+    question: WorldQuestionRecord,
+    opt: WorldQuestionOption,
+  ) => {
+    setAnsweringQuestionId(question.id);
+    try {
+      const res = await answerWorldQuestion(question.id, opt.id);
+      if (res.duplicate) {
+        toastSuccess("该提问已回答过，无需重复提交");
+      } else {
+        toastSuccess(res.summary || `已回答：${opt.label}`);
+      }
+      await onRefresh();
+    } catch (err) {
+      toastError(friendlyWorldError(err, "提交回答失败，请稍后重试。"));
+    } finally {
+      setAnsweringQuestionId(null);
+    }
+  };
+
   const runningWorkerCount = workers.filter((w) => w.status === "running").length;
   const activeWorkerCount = overview.runtime?.activeWorkerCount ?? runningWorkerCount;
   const maxConcurrentWorkers = overview.runtime?.maxConcurrentWorkers ?? 3;
@@ -791,15 +1040,31 @@ export function WorldTreeView({
                       </div>
                     )}
                   </div>
-                  {worker.sessionId && onOpenSession && (
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => onOpenSession(worker.sessionId)}
-                    >
-                      打开 Worker 对话 →
-                    </Button>
-                  )}
+                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                    {worker.status === "running" && (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={
+                          busy || stoppingKey === `${worker.scopeKey}:${worker.sessionId ?? ""}`
+                        }
+                        onClick={() => void handleStopTurn(worker.scopeKey, worker.sessionId)}
+                      >
+                        {stoppingKey === `${worker.scopeKey}:${worker.sessionId ?? ""}`
+                          ? "停止中…"
+                          : "⏹ 停止当前轮"}
+                      </Button>
+                    )}
+                    {worker.sessionId && onOpenSession && (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => onOpenSession(worker.sessionId)}
+                      >
+                        打开 Worker 对话 →
+                      </Button>
+                    )}
+                  </div>
                 </div>
               );
             })}
@@ -968,10 +1233,93 @@ export function WorldTreeView({
     </>
   );
 
+  const pendingQuestionCount = questions.filter((q) => q.status === "pending").length;
+  const questionsStripSection =
+    questions.length > 0 ? (
+      <div className="space-y-2 rounded-xl border border-amber-500/35 bg-amber-500/5 p-2.5 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="font-semibold text-fg">待确认提问</span>
+            {pendingQuestionCount > 0 ? (
+              <Badge tone="attention" size="sm">
+                {pendingQuestionCount} 个待回答
+              </Badge>
+            ) : (
+              <Badge tone="neutral" size="sm">
+                {questions.length} 条记录
+              </Badge>
+            )}
+          </div>
+          <span className="text-[11px] text-fg-muted">
+            电脑端可直接点选回答，群里与电脑端结果实时同步
+          </span>
+        </div>
+        <div className="space-y-1.5">
+          {questions.map((q) => {
+            const statusMeta = QUESTION_STATUS_META[q.status] ?? QUESTION_STATUS_META.pending;
+            const scopeDisplay = scopeLabelByKey.get(q.scopeKey) ?? q.scopeKey;
+            const chosenOpt = q.options.find((o) => o.id === q.selectedOptionId);
+            const chosenLabel =
+              chosenOpt?.label || q.answerText || q.selectedOptionId || "已确认";
+            const answeredByLabel = formatQuestionAnsweredBy(q.answeredBy);
+            return (
+              <div
+                key={q.id}
+                className="space-y-1.5 rounded-lg border border-line/70 bg-surface px-2.5 py-2"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                    <Badge tone={statusMeta.tone} size="sm">
+                      {statusMeta.label}
+                    </Badge>
+                    <Badge tone="neutral" size="sm">
+                      {scopeDisplay}
+                    </Badge>
+                    {q.renderMode && (
+                      <Badge tone={q.renderMode === "buttons" ? "info" : "neutral"} size="sm">
+                        {q.renderMode === "buttons" ? "原生按钮" : "编号文本"}
+                      </Badge>
+                    )}
+                  </div>
+                </div>
+                <div className="text-xs font-medium leading-relaxed text-fg">{q.question}</div>
+                {q.status === "pending" && (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                    {q.options.map((opt) => (
+                      <Button
+                        key={opt.id}
+                        variant="secondary"
+                        size="sm"
+                        disabled={busy || answeringQuestionId === q.id}
+                        title={opt.description}
+                        onClick={() => void handleAnswerQuestion(q, opt)}
+                      >
+                        {opt.label}
+                      </Button>
+                    ))}
+                  </div>
+                )}
+                {q.status === "answered" && (
+                  <div className="text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                    ✅ 已选择：{chosenLabel}
+                    {answeredByLabel ? `（由 ${answeredByLabel} 回答）` : ""}
+                  </div>
+                )}
+                {q.status === "expired" && (
+                  <div className="text-[11px] text-fg-muted">该提问已超时，未收到回答。</div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    ) : null;
+
   if (overview.bots.length === 0) {
     return (
       <div className="space-y-3">
         {pendingOwnersSection}
+        {questionsStripSection}
         {workersStripSection}
         <EmptyState
           title="还没有添加任何聊天机器人"
@@ -994,6 +1342,7 @@ export function WorldTreeView({
   return (
     <div className="space-y-2.5">
       {pendingOwnersSection}
+      {questionsStripSection}
       {workersStripSection}
       {/* Compact switcher & fold bar for split-pane comfort */}
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line/80 bg-surface-subtle/40 px-2.5 py-1.5">
@@ -1221,6 +1570,12 @@ export function WorldTreeView({
           activeBot.platformLabel,
         );
         const activeGranularity = resolveBotGranularity(activeBot, overview.accounts);
+        const activeTurnProgress = resolveBotTurnProgressMode(activeBot, overview.accounts);
+        const activeAccountName =
+          activeBot.accountName ??
+          overview.accounts.find(
+            (a) => a.platform === activeBot.platform && a.botId === activeBot.botId,
+          )?.name;
         return (
           <div className="space-y-2.5 rounded-xl border border-line bg-surface p-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1251,6 +1606,11 @@ export function WorldTreeView({
                 onOpenSession={onOpenSession}
               />
             )}
+            <BotTurnProgressRow
+              mode={activeTurnProgress}
+              disabled={!activeAccountName || busy || savingProgressBotKey === activeBotKey}
+              onChange={(next) => void handleChangeTurnProgressMode(activeBot, next)}
+            />
             {activeBot.transportState === "error" && activeBot.lastTransportError && (
               <Notice tone="danger">{activeBot.lastTransportError}</Notice>
             )}
@@ -1334,6 +1694,149 @@ export function WorldTreeView({
             </Badge>
           </div>
 
+          {/* Quick Actions for Bound Scope: Stop Current Turn & Relay to Another Scope */}
+          {selectedScope.boundSessionIds.length > 0 && (
+            <div className="space-y-2 rounded-lg border border-line/70 bg-surface-subtle/35 px-2.5 py-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <span className="text-[11px] font-medium text-fg-subtle">快捷控制</span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={
+                      busy ||
+                      stoppingKey ===
+                        `${selectedScope.scopeKey}:${selectedScope.boundSessionIds[0] ?? ""}`
+                    }
+                    onClick={() =>
+                      void handleStopTurn(
+                        selectedScope.scopeKey,
+                        selectedScope.boundSessionIds[0],
+                      )
+                    }
+                  >
+                    {stoppingKey ===
+                    `${selectedScope.scopeKey}:${selectedScope.boundSessionIds[0] ?? ""}`
+                      ? "停止中…"
+                      : "⏹ 停止当前轮"}
+                  </Button>
+                  <Button
+                    variant={relayOpen ? "primary" : "secondary"}
+                    size="sm"
+                    aria-expanded={relayOpen}
+                    disabled={busy || relayBusy}
+                    onClick={() => setRelayOpen((v) => !v)}
+                  >
+                    ↗ 接力到其他群
+                  </Button>
+                </div>
+              </div>
+
+              {stopFeedback && stopFeedback.scopeKey === selectedScope.scopeKey && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line/70 bg-surface px-2.5 py-1.5 text-[11px] text-fg">
+                  <span>{stopFeedback.summary}</span>
+                  <button
+                    type="button"
+                    onClick={() => setStopFeedback(null)}
+                    className="rounded px-1.5 py-0.5 text-[10px] text-fg-muted hover:bg-surface-subtle hover:text-fg"
+                  >
+                    知道了
+                  </button>
+                </div>
+              )}
+
+              {relayFeedback &&
+                (relayFeedback.fromScopeKey === selectedScope.scopeKey ||
+                  relayFeedback.toScopeKey === selectedScope.scopeKey) && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] text-fg">
+                    <span className="min-w-0 flex-1">{relayFeedback.summary}</span>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {relayFeedback.sessionId && onOpenSession && (
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          onClick={() => onOpenSession(relayFeedback.sessionId!)}
+                        >
+                          打开对话 →
+                        </Button>
+                      )}
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => setRelayFeedback(null)}
+                      >
+                        知道了
+                      </Button>
+                    </div>
+                  </div>
+                )}
+
+              {relayOpen && (
+                <div className="space-y-2 rounded-lg border border-line/70 bg-surface p-2">
+                  <div className="text-[11px] leading-relaxed text-fg-muted">
+                    把当前 AI 对话无缝交接给另一个群：原聊天记录留在源群，AI 记忆已无缝衔接。
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {relayCandidates.length > 0 && (
+                      <select
+                        aria-label="选择接力目标群"
+                        value={relayTargetKey}
+                        onChange={(e) => {
+                          setRelayTargetKey(e.target.value);
+                          setRelayCustomKey("");
+                        }}
+                        className="h-8 min-w-[10rem] flex-1 rounded-control border border-line bg-surface px-2 text-xs text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+                      >
+                        {relayCandidates.map((cand) => (
+                          <option key={cand.scopeKey} value={cand.scopeKey}>
+                            {cand.label}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                    <input
+                      type="text"
+                      aria-label="手动输入接力目标"
+                      value={relayCustomKey}
+                      onChange={(e) => setRelayCustomKey(e.target.value)}
+                      placeholder={
+                        relayCandidates.length > 0
+                          ? "或手动输入目标 scopeKey"
+                          : "输入目标群 scopeKey"
+                      }
+                      className="h-8 min-w-[10rem] flex-1 rounded-control border border-line bg-surface px-2 text-xs text-fg placeholder:text-fg-muted focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center justify-end gap-1.5">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={relayBusy}
+                      onClick={() => {
+                        setRelayOpen(false);
+                        setRelayCustomKey("");
+                      }}
+                    >
+                      取消
+                    </Button>
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={
+                        busy ||
+                        relayBusy ||
+                        !(relayCustomKey.trim() || relayTargetKey.trim())
+                      }
+                      onClick={() => void handleConfirmRelay(selectedScope)}
+                    >
+                      {relayBusy ? "接力中…" : "确认接力"}
+                    </Button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Highlighted Auto-Discovered Unbound Group Action Card */}
           {selectedScope.discovered && (
             <div className="space-y-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs">
@@ -1409,6 +1912,15 @@ export function WorldTreeView({
               {activeBot && (() => {
                 const activeTransport = getTransportBadgeMeta(activeBot);
                 const activeGranularity = resolveBotGranularity(activeBot, overview.accounts);
+                const activeTurnProgress = resolveBotTurnProgressMode(
+                  activeBot,
+                  overview.accounts,
+                );
+                const activeAccountName =
+                  activeBot.accountName ??
+                  overview.accounts.find(
+                    (a) => a.platform === activeBot.platform && a.botId === activeBot.botId,
+                  )?.name;
                 return (
                   <div className="space-y-2">
                     <div className="space-y-1 rounded-lg border border-line/70 bg-surface-subtle/40 px-2.5 py-2 text-xs">
@@ -1443,6 +1955,11 @@ export function WorldTreeView({
                         onOpenSession={onOpenSession}
                       />
                     )}
+                    <BotTurnProgressRow
+                      mode={activeTurnProgress}
+                      disabled={!activeAccountName || busy || savingProgressBotKey === activeBotKey}
+                      onChange={(next) => void handleChangeTurnProgressMode(activeBot, next)}
+                    />
                   </div>
                 );
               })()}
@@ -1967,6 +2484,46 @@ export function WorldTreeView({
         scope={selectedScope}
         platform={selectedScope?.platform ?? activeBot?.platform}
       />
+    </div>
+  );
+}
+
+function BotTurnProgressRow({
+  mode,
+  disabled,
+  onChange,
+}: {
+  mode: WorldTurnProgressMode;
+  disabled: boolean;
+  onChange: (next: WorldTurnProgressMode) => void;
+}) {
+  const activeMeta =
+    TURN_PROGRESS_MODE_OPTIONS.find((o) => o.value === mode) ?? TURN_PROGRESS_MODE_OPTIONS[0]!;
+  return (
+    <div className="space-y-1.5 rounded-lg border border-line/70 bg-surface-subtle/40 px-2.5 py-2 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-1.5">
+        <span className="font-medium text-fg-subtle">任务过程反馈</span>
+        <Badge tone={activeMeta.tone} size="sm">
+          {activeMeta.shortLabel}
+        </Badge>
+      </div>
+      <div className="flex flex-wrap items-center gap-1.5">
+        {TURN_PROGRESS_MODE_OPTIONS.map((opt) => {
+          const active = opt.value === mode;
+          return (
+            <Button
+              key={opt.value}
+              variant={active ? "primary" : "secondary"}
+              size="sm"
+              aria-pressed={active}
+              disabled={disabled}
+              onClick={() => onChange(opt.value)}
+            >
+              {opt.label}
+            </Button>
+          );
+        })}
+      </div>
     </div>
   );
 }
