@@ -99,6 +99,16 @@ flowchart LR
 - **yetone 维护 `magpie` 实践**：IM 双向指挥 + 仓库巡检（通过 `cursor + ls` 增量巡检 + `NO_REPLY` 静默 + Router 派工 + 原生审批卡片闭环实现）。
 - **`xmanrui/dsh-im`**：全平台扫码/密钥自检诊断、首消息发现与延迟投递复核（CLI 优先、三端渐进降级）。
 
+### 多人并发与跨端混聊安全约束（开箱即用基线）
+当多个群友在同一个 IM 群、多位外部贡献者在同一个 GitHub PR/Issue、或多个群在同一 `per_account` Router 会话中**毫秒级并发发言**时，调度原语层必须原生保障以下 4 条零业务硬编码不变量：
+1. **Per-Session 严格 FIFO 串行调度（单活 Watcher + 单活 `triggerOrigin`）**：
+   - 同一个 `sessionId` 内任意时刻仅允许 1 个活跃 Watcher、1 个 `activeTriggerBySession` 与 1 组 `origin` 回发目标；前一条消息任务彻底完成并卸下 Watcher 后，才轮到下一条设置自身身份与 `origin` 并启动；
+   - 不同 `sessionId`（如多个隔离群或不同 Issue/PR）保持 100% 并发执行互不阻塞；
+   - 从根源消灭：**同秒 N 倍重复回发**、**`per_account` 并发跨群串回复泄漏**、以及**陌生人与主人并发覆盖 `activeTriggerBySession` 造成的 TOCTOU 越权/误降级**。
+2. **发言人信任角色显式标注**：外部入站信封明确携带 `senderTrustTier` 与中文角色标签（`授权主人/维护者` vs `普通群友/外部贡献者`），保证多人混聊或 IM+GitHub 跨端共享会话中模型绝不混淆权限来源，且每次回复严格绑定各自原消息/原代码行 `origin`。
+3. **同 Scope 防重复派工互斥锁**：`handover` 若发现目标 `scopeKey` 已有 `running` 状态的活跃 Worker（未显式传 `forceNew: true`），直接返回现有 Worker 信息而不重复拉起两套冲突 Worktree。
+4. **全局并发 Worker 上限护栏（`maxConcurrentWorkers`，默认 3）**：防止大量社区 Issue/PR 并发涌入瞬间耗尽本机 CPU/内存/磁盘；达到上限时返回结构化 `worker_concurrency_limit` 与当前活跃 Worker 列表，由 Router 自然排队调度。
+
 ---
 
 ## 五、需求面收敛：基于 Round 14 现状的 4 项精简原子增量

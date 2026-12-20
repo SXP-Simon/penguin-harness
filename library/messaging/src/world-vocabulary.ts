@@ -594,6 +594,8 @@ export interface WorldAuthChallenge {
   steps: string[];
   cliCommand: string;
   webUrl?: string;
+  /** Optional 5-minute single-use local secure submit URL (for zero-redirect chat cards & pure-IM fallback). */
+  oneTimeUrl?: string;
   qrSupported: boolean;
   qrEndpoint?: string;
   fields: Array<{
@@ -903,6 +905,12 @@ export interface WorldRuntimeStatus {
   inboundCount: number;
   outboundCount: number;
   lastEventAt: string | null;
+  /** Number of inbound dispatches currently waiting in per-session FIFO serial queues. */
+  queuedDispatchCount?: number;
+  /** Number of currently running isolated Worker sessions. */
+  activeWorkerCount?: number;
+  /** Maximum concurrent running Worker sessions allowed before guardrails engage (default 3). */
+  maxConcurrentWorkers?: number;
 }
 
 export interface WorldOutboxReceipt {
