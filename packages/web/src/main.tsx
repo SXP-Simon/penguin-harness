@@ -30,6 +30,7 @@ import { App } from "./app";
 import { bootInstallScope, watchInstallScope } from "./lib/install-scope";
 import { installSelectionCopy } from "./lib/selection-copy";
 import { bootWeb } from "./web-root";
+import { registerWorldOnboardInlineCard } from "@prismshadow/penguin-library-messaging/web";
 import type { AppRouterProps } from "./web-app/router";
 // The global shortcut dispatcher installs itself at module evaluation (a React effect would
 // leave a post-paint window where a chord is dead); the import is what evaluates it.
@@ -47,6 +48,10 @@ setShortcutBlocker(hasEscLayers);
 // Copying selected text writes plain text alone, from every surface at once — never the
 // browser's HTML with the theme's colours inlined (lib/selection-copy.ts).
 installSelectionCopy(document);
+
+// Register chat-inline Day 0 World onboarding card for `world_onboard` tool calls without
+// coupling `library/session` to `library/messaging`.
+registerWorldOnboardInlineCard();
 
 const container = document.getElementById("root");
 if (!container) throw new Error("#root mount point not found");

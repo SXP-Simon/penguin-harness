@@ -14,6 +14,14 @@ import { createElement as h, Fragment } from "react";
 import type { ReactNode } from "react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { MessagingPanel } from "@prismshadow/penguin-library-messaging/web/messaging-panel";
+import {
+  WorldOnboardCard,
+  parseWorldOnboardResult,
+  registerWorldOnboardInlineCard,
+} from "@prismshadow/penguin-library-messaging/web/world/world-onboard-card";
+import { SessionWorkGroup } from "@prismshadow/penguin-library-session/web/chat/work-group";
+import type { StreamRenderContext } from "@prismshadow/penguin-library-session/web/chat/message-stream";
+import type { ToolCallItem } from "../src/lib/amsp/stream-model";
 import { ChatSessionContext, type ChatSession } from "../src/lib/chat-session";
 import { ProjectProvider } from "../src/state/project";
 import { json, stubFetch } from "./helpers/fetch";
@@ -86,6 +94,7 @@ function stubWorldServer(
     pendingOwnersOverride?: Array<Record<string, unknown>>;
     filtersOverride?: Array<Record<string, unknown>>;
     workersOverride?: Array<Record<string, unknown>>;
+    runtimeOverride?: Record<string, unknown>;
     historySource?: "remote" | "local_db" | "none";
     historyNotice?: string;
     historyAttachments?: Array<Record<string, unknown>>;
@@ -270,6 +279,7 @@ function stubWorldServer(
           inboundCount: 12,
           outboundCount: 8,
           lastEventAt: "2026-12-18T10:06:00Z",
+          ...(opts.runtimeOverride ?? {}),
         },
         bots: opts.botsOverride ?? [
           {
@@ -2137,5 +2147,178 @@ describe("World Workspace Panel inside MessagingPanel (Round 4)", () => {
     await waitFor(() => document.body.textContent?.includes("机器人整号规则") === true);
     expect(document.body.textContent).toContain("新拉进陌生群时的行为");
     expect(document.body.textContent).toContain("先静默发现再通知我（防社死推荐）");
+  });
+
+  it("Round 17: renders Worker concurrency badge (并发运行 X / Y) and queue depth pill (排队中 N)", async () => {
+    stubWorldServer({
+      runtimeOverride: {
+        activeWorkerCount: 2,
+        maxConcurrentWorkers: 3,
+        queuedDispatchCount: 4,
+      },
+      workersOverride: [
+        {
+          sessionId: "worker-r17-1",
+          scopeKey: "telegram/bot42/group/-10088/topic/7",
+          branch: "feat/r17-worker-1",
+          status: "running",
+          summary: "正在运行 Worker 任务 1",
+          startedAt: "2026-12-20T03:40:00Z",
+          updatedAt: "2026-12-20T03:41:00Z",
+        },
+        {
+          sessionId: "worker-r17-2",
+          scopeKey: "github/6296498/repo/SXP-Simon/world-sandbox-test/pr/45",
+          branch: "feat/r17-worker-2",
+          status: "running",
+          summary: "正在运行 Worker 任务 2",
+          startedAt: "2026-12-20T03:42:00Z",
+          updatedAt: "2026-12-20T03:43:00Z",
+        },
+      ],
+    });
+
+    await mount(inRoutedProject("/chat/s1", h(MessagingPanel, { sessionId: "s1", active: false })));
+    await waitFor(() => document.body.textContent?.includes("后台 Worker 运行状态") === true);
+
+    expect(document.body.textContent).toContain("并发运行 2 / 3");
+    expect(document.body.textContent).toContain("排队中 4");
+
+    // Fallback check when runtime omits activeWorkerCount / maxConcurrentWorkers / queuedDispatchCount
+    await unmountAll();
+    stubWorldServer({
+      workersOverride: [
+        {
+          sessionId: "worker-r17-fallback",
+          scopeKey: "telegram/bot42/group/-10088/topic/7",
+          status: "running",
+          summary: "单任务回退测试",
+          startedAt: "2026-12-20T03:44:00Z",
+          updatedAt: "2026-12-20T03:44:30Z",
+        },
+      ],
+    });
+    await mount(inRoutedProject("/chat/s1", h(MessagingPanel, { sessionId: "s1", active: false })));
+    await waitFor(() => document.body.textContent?.includes("并发运行 1 / 3") === true);
+    expect(document.body.textContent).not.toContain("排队中");
+  });
+
+  it("Round 17: renders chat-inline WorldOnboardCard (oneTimeUrl, copyable CLI, QR hint, security notice) and wires into SessionWorkGroup", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    const telegramToolOutput = JSON.stringify({
+      ok: true,
+      action: "start",
+      worldOnboardCard: true,
+      challenge: {
+        platform: "telegram",
+        platformLabel: "Telegram",
+        kind: "credential_input",
+        title: "接入 Telegram 机器人",
+        summary: "通过本机安全录入表或无回显终端命令保存 Bot Token。",
+        steps: [
+          "在 Telegram 找到 @BotFather 并发送 /newbot 创建机器人",
+          "点击下方本机安全录入表粘贴 Bot Token 并完成探活",
+          "给机器人发送第一条私聊消息，然后在电脑端确认认主",
+        ],
+        cliCommand: "penguin world --server http://127.0.0.1:7369 auth set telegram --prompt",
+        oneTimeUrl: "http://127.0.0.1:7369/api/world/auth/onetime/tk_r17_abc",
+        qrSupported: false,
+        fields: [{ key: "botToken", label: "Bot Token", required: true, secret: true }],
+        securityNotice: "安全红线：绝不在聊天框发送明文 Bot Token。",
+      },
+    });
+
+    // Non-card payloads (e.g. action: "status") must not render an onboarding card
+    expect(parseWorldOnboardResult(JSON.stringify({ ok: true, action: "status", accounts: [] }))).toBeNull();
+    expect(parseWorldOnboardResult("not-json")).toBeNull();
+
+    // 1. Direct WorldOnboardCard rendering for Telegram
+    await mount(h(WorldOnboardCard, { rawOutput: telegramToolOutput }));
+    expect(document.body.textContent).toContain("Telegram");
+    expect(document.body.textContent).toContain("接入 Telegram 机器人");
+    expect(document.body.textContent).toContain("在 Telegram 找到 @BotFather 并发送 /newbot 创建机器人");
+    expect(document.body.textContent).toContain("密钥直写本机保险库，绝不进入聊天记录和大模型上下文");
+
+    const oneTimeLink = document.querySelector<HTMLAnchorElement>(
+      'a[href="http://127.0.0.1:7369/api/world/auth/onetime/tk_r17_abc"]',
+    );
+    expect(oneTimeLink).not.toBeNull();
+    expect(oneTimeLink?.textContent).toContain("🔐 打开本机安全录入表（5 分钟有效，不进聊天记录）");
+    expect(oneTimeLink?.getAttribute("target")).toBe("_blank");
+    expect(oneTimeLink?.getAttribute("rel")).toBe("noopener noreferrer");
+
+    await click(button("复制命令"));
+    await waitFor(() => writeText.mock.calls.length === 1);
+    expect(writeText).toHaveBeenCalledWith(
+      "penguin world --server http://127.0.0.1:7369 auth set telegram --prompt",
+    );
+    await waitFor(() => document.body.textContent?.includes("已复制") === true);
+
+    // 2. QR-supported platform (WeChat) renders QR scan hint
+    await unmountAll();
+    const wechatToolOutput = JSON.stringify({
+      ok: true,
+      action: "start",
+      worldOnboardCard: true,
+      challenge: {
+        platform: "wechat",
+        platformLabel: "微信",
+        kind: "qr_scan",
+        title: "接入 微信 机器人",
+        summary: "支持手机扫码一键登录，无需手动复制密钥。",
+        steps: ["打开微信扫一扫完成确认", "自动上线后发送首条消息完成认主"],
+        cliCommand: "penguin world --server http://127.0.0.1:7369 auth login wechat --qr",
+        qrSupported: true,
+        fields: [],
+        securityNotice: "密钥直写本机保险库，绝不进入聊天记录和大模型上下文",
+      },
+    });
+    await mount(h(WorldOnboardCard, { rawOutput: wechatToolOutput }));
+    expect(document.body.textContent).toContain("支持手机扫码");
+    expect(document.body.textContent).toContain("远程控制 → 添加机器人");
+    expect(document.body.textContent).toContain("auth login wechat --qr");
+
+    // 3. End-to-end chat stream integration: SessionWorkGroup stays inline even when settled/folded
+    await unmountAll();
+    const unregister = registerWorldOnboardInlineCard();
+    try {
+      const toolItem: ToolCallItem = {
+        kind: "tool_call",
+        id: 101,
+        toolCallId: "tc_onboard_1",
+        name: "world_onboard",
+        argumentsText: JSON.stringify({ action: "start", platform: "telegram" }),
+        callStreaming: false,
+        callComplete: true,
+        output: telegramToolOutput,
+        outputStreaming: false,
+        outputComplete: true,
+      };
+      const streamCtx: StreamRenderContext = {
+        pendingApprovals: new Map(),
+        onApprove: vi.fn().mockResolvedValue(undefined),
+        origin: [],
+        taskRunning: false,
+      };
+      // isLast=false mimics a settled turn where SessionStepGroup is collapsed by default
+      await mount(
+        h(SessionWorkGroup, {
+          items: [toolItem],
+          ctx: streamCtx,
+          isLast: false,
+        }),
+      );
+      const cards = document.querySelectorAll('[data-testid="world-onboard-card"]');
+      expect(cards.length).toBe(1);
+      expect(cards[0]?.textContent).toContain("🔐 打开本机安全录入表（5 分钟有效，不进聊天记录）");
+      expect(cards[0]?.textContent).toContain("密钥直写本机保险库，绝不进入聊天记录和大模型上下文");
+    } finally {
+      unregister();
+    }
   });
 });

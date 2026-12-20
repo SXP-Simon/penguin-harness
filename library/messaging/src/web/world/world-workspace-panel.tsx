@@ -701,6 +701,11 @@ export function WorldWorkspacePanel({
                 {summaryTransportBadge.label}
               </Badge>
             )}
+            {(runtime?.queuedDispatchCount ?? 0) > 0 && (
+              <Badge tone="attention" size="sm">
+                排队中 {runtime!.queuedDispatchCount}
+              </Badge>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">

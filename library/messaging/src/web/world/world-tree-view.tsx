@@ -718,8 +718,13 @@ export function WorldTreeView({
     }
   };
 
+  const runningWorkerCount = workers.filter((w) => w.status === "running").length;
+  const activeWorkerCount = overview.runtime?.activeWorkerCount ?? runningWorkerCount;
+  const maxConcurrentWorkers = overview.runtime?.maxConcurrentWorkers ?? 3;
+  const queuedDispatchCount = overview.runtime?.queuedDispatchCount ?? 0;
+
   const workersStripSection =
-    workers.length > 0 ? (
+    workers.length > 0 || activeWorkerCount > 0 || queuedDispatchCount > 0 ? (
       <div className="space-y-2 rounded-xl border border-line/80 bg-surface-subtle/40 p-2.5 text-xs">
         <div className="flex flex-wrap items-center justify-between gap-1.5">
           <div className="flex flex-wrap items-center gap-1.5">
@@ -727,66 +732,79 @@ export function WorldTreeView({
             <Badge tone="info" size="sm">
               {workers.length} 个任务
             </Badge>
+            <Badge
+              tone={activeWorkerCount >= maxConcurrentWorkers ? "attention" : "neutral"}
+              size="sm"
+            >
+              并发运行 {activeWorkerCount} / {maxConcurrentWorkers}
+            </Badge>
+            {queuedDispatchCount > 0 && (
+              <Badge tone="attention" size="sm">
+                排队中 {queuedDispatchCount}
+              </Badge>
+            )}
           </div>
           <span className="text-[11px] text-fg-muted">
-            运行中 {workers.filter((w) => w.status === "running").length} · 已完成{" "}
+            运行中 {runningWorkerCount} · 已完成{" "}
             {workers.filter((w) => w.status === "completed").length}
           </span>
         </div>
-        <div className="space-y-1.5">
-          {workers.map((worker) => {
-            const statusMeta = WORKER_STATUS_META[worker.status] ?? WORKER_STATUS_META.running;
-            const summaryLine = worker.summary || worker.promptPreview;
-            return (
-              <div
-                key={`${worker.sessionId}:${worker.scopeKey}`}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line/70 bg-surface px-2.5 py-2"
-              >
-                <div className="min-w-0 flex-1 space-y-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <Badge tone={statusMeta.tone} size="sm">
-                      {statusMeta.label}
-                    </Badge>
-                    {worker.branch && (
-                      <Badge tone="neutral" size="sm">
-                        🌿 {worker.branch}
+        {workers.length > 0 && (
+          <div className="space-y-1.5">
+            {workers.map((worker) => {
+              const statusMeta = WORKER_STATUS_META[worker.status] ?? WORKER_STATUS_META.running;
+              const summaryLine = worker.summary || worker.promptPreview;
+              return (
+                <div
+                  key={`${worker.sessionId}:${worker.scopeKey}`}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line/70 bg-surface px-2.5 py-2"
+                >
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Badge tone={statusMeta.tone} size="sm">
+                        {statusMeta.label}
                       </Badge>
+                      {worker.branch && (
+                        <Badge tone="neutral" size="sm">
+                          🌿 {worker.branch}
+                        </Badge>
+                      )}
+                      <span className="truncate font-mono text-[11px] text-fg-muted">
+                        {worker.scopeKey}
+                      </span>
+                    </div>
+                    {summaryLine && (
+                      <div className="truncate text-[11px] leading-relaxed text-fg-subtle">
+                        {summaryLine}
+                      </div>
                     )}
-                    <span className="truncate font-mono text-[11px] text-fg-muted">
-                      {worker.scopeKey}
-                    </span>
+                    {worker.prUrl && (
+                      <div className="truncate text-[11px]">
+                        <a
+                          href={worker.prUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="font-medium text-accent underline-offset-2 hover:underline"
+                        >
+                          {worker.prUrl}
+                        </a>
+                      </div>
+                    )}
                   </div>
-                  {summaryLine && (
-                    <div className="truncate text-[11px] leading-relaxed text-fg-subtle">
-                      {summaryLine}
-                    </div>
-                  )}
-                  {worker.prUrl && (
-                    <div className="truncate text-[11px]">
-                      <a
-                        href={worker.prUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="font-medium text-accent underline-offset-2 hover:underline"
-                      >
-                        {worker.prUrl}
-                      </a>
-                    </div>
+                  {worker.sessionId && onOpenSession && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => onOpenSession(worker.sessionId)}
+                    >
+                      打开 Worker 对话 →
+                    </Button>
                   )}
                 </div>
-                {worker.sessionId && onOpenSession && (
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => onOpenSession(worker.sessionId)}
-                  >
-                    打开 Worker 对话 →
-                  </Button>
-                )}
-              </div>
-            );
-          })}
-        </div>
+              );
+            })}
+          </div>
+        )}
       </div>
     ) : null;
 
