@@ -29,6 +29,11 @@ import {
   type WorldAgentToolsController,
   type WorldProactiveSendResult,
 } from "../src/world-agent-tools.js";
+import {
+  createControlWorldAgentTools,
+  createMessagingWorldAgentTools,
+  createWriteWorldAgentTools,
+} from "../src/world/tool-defs-write.js";
 import type {
   WorldApprovalRecord,
   WorldDeliveryRecord,
@@ -2752,5 +2757,70 @@ describe("Host Tools Seam (packages/core) + World Agent Tools", () => {
     const histDef = listed.find((t) => t.name === "world_read_history");
     expect(sendDef?.description).toContain("解耦");
     expect(histDef?.description).toContain("解耦");
+  });
+
+  it("Round 20: modular write split preserves exact canonical 18-tool order and thin barrel compatibility", () => {
+    const harness = createTestHarness({ sessionId: "sess_r20_order" });
+    const deps = {
+      worldState: harness.worldState,
+      messagingHistory: harness.messagingHistory,
+      controller: harness.controller,
+    };
+    const ctx = { workspaceDir: "/tmp/r20", sessionId: "sess_r20_order", agentId: "agent_r20" };
+
+    const allTools = createWorldAgentTools(deps, ctx);
+    expect(allTools.map((t) => t.name)).toEqual([
+      "world_list_scopes",
+      "world_inspect_capabilities",
+      "world_read_history",
+      "world_explain_routing",
+      "world_request_action",
+      "world_send_message",
+      "world_manage_binding",
+      "world_call_action",
+      "world_guide",
+      "world_cursor",
+      "world_onboard",
+      "world_claim_owner",
+      "world_handover_scope",
+      "world_filter",
+      "world_worker_status",
+      "world_ask_user",
+      "world_relay_session",
+      "world_stop_turn",
+    ]);
+
+    const write = createWriteWorldAgentTools(deps, ctx);
+    const messaging = createMessagingWorldAgentTools(deps, ctx);
+    const control = createControlWorldAgentTools(deps, ctx);
+
+    expect(Object.values(messaging).map((t) => t.name)).toEqual([
+      "world_send_message",
+      "world_call_action",
+      "world_ask_user",
+      "world_relay_session",
+      "world_stop_turn",
+    ]);
+    expect(Object.values(control).map((t) => t.name)).toEqual([
+      "world_request_action",
+      "world_manage_binding",
+      "world_onboard",
+      "world_claim_owner",
+      "world_handover_scope",
+      "world_filter",
+    ]);
+    expect(Object.keys(write)).toEqual([
+      "requestActionTool",
+      "sendMessageTool",
+      "manageBindingTool",
+      "callActionTool",
+      "onboardTool",
+      "claimOwnerTool",
+      "handoverScopeTool",
+      "filterTool",
+      "askUserTool",
+      "relaySessionTool",
+      "stopTurnTool",
+    ]);
   });
 });

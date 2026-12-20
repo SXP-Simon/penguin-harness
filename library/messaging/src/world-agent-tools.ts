@@ -6,9 +6,12 @@
  * - `./world/tool-guard.ts`: `createWorldHostToolGuard`, controller interfaces, trust-tier & scope helpers
  * - `./world/tool-defs-read.ts`: read/query tools (`world_list_scopes`, `world_inspect_capabilities`,
  *   `world_read_history`, `world_explain_routing`, `world_guide`, `world_cursor`, `world_worker_status`)
- * - `./world/tool-defs-write.ts`: write/control tools (`world_request_action`, `world_send_message`,
- *   `world_manage_binding`, `world_call_action`, `world_onboard`, `world_claim_owner`,
- *   `world_handover_scope`, `world_filter`, `world_ask_user`, `world_relay_session`, `world_stop_turn`)
+ * - `./world/tool-defs-write.ts`: thin barrel combining:
+ *   - `./world/tool-defs-messaging.ts`: messaging/interaction write tools (`world_send_message`,
+ *     `world_call_action`, `world_ask_user`, `world_relay_session`, `world_stop_turn`)
+ *   - `./world/tool-defs-control.ts`: control/governance write tools (`world_request_action`,
+ *     `world_manage_binding`, `world_onboard`, `world_claim_owner`, `world_handover_scope`,
+ *     `world_filter`)
  *
  * Security & governance invariants:
  * - Zero secret leakage: raw bot credentials (`appSecret`, `botToken`, `token`, `account.config`)
