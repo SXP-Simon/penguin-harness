@@ -17,6 +17,61 @@ export function normalizeWorldGroupJoinPolicy(raw: unknown): WorldGroupJoinPolic
   return raw === "discover_only" ? "discover_only" : "auto_session";
 }
 
+export type WorldTurnProgressMode = "off" | "reaction" | "live_edit";
+
+export function normalizeWorldTurnProgressMode(raw: unknown): WorldTurnProgressMode {
+  if (raw === "off" || raw === "live_edit" || raw === "reaction") {
+    return raw;
+  }
+  return "reaction";
+}
+
+export interface WorldQuestionOption {
+  id: string;
+  label: string;
+  description?: string;
+}
+
+export type WorldQuestionStatus = "pending" | "answered" | "expired" | "cancelled";
+
+export interface WorldQuestionRecord {
+  id: string;
+  scopeKey: string;
+  sessionId?: string;
+  question: string;
+  options: WorldQuestionOption[];
+  allowedSenderIds?: string[];
+  status: WorldQuestionStatus;
+  selectedOptionId?: string;
+  answerText?: string;
+  answeredBy?: string;
+  messageId?: string;
+  renderMode?: "buttons" | "text";
+  expiresAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WorldRelaySessionResult {
+  ok: boolean;
+  fromScopeKey: string;
+  toScopeKey: string;
+  sessionId: string;
+  removedBindingNames: string[];
+  createdBindingName: string;
+  notifiedScopes: Array<{ scopeKey: string; delivered: boolean; reason?: string }>;
+  summary: string;
+}
+
+export interface WorldStopTurnResult {
+  ok: boolean;
+  scopeKey: string;
+  sessionId?: string;
+  aborted: boolean;
+  clearedQueued?: number;
+  summary: string;
+}
+
 export type WorldInboundFilterKind = "debounce" | "command";
 
 export interface WorldInboundFilterRule {
@@ -748,6 +803,8 @@ export interface WorldBotInfo {
   accountSessionId?: string;
   /** Policy when bot receives a first message from an unbound group (`discover_only` vs `auto_session`). */
   groupJoinPolicy?: WorldGroupJoinPolicy;
+  /** Lightweight turn progress feedback mode (`off`, `reaction` 👀->✅, or `live_edit` progress message + Stop button). */
+  turnProgressMode?: WorldTurnProgressMode;
   agentId?: string;
   scopeCount: number;
   hasCredentials?: boolean;
@@ -848,6 +905,8 @@ export interface WorldAccountRecord {
   accountSessionId?: string;
   /** Policy for newly encountered unbound groups (`discover_only` prevents unsolicited replies). */
   groupJoinPolicy?: WorldGroupJoinPolicy;
+  /** Turn progress feedback mode (`off` | `reaction` | `live_edit`, default `reaction`). */
+  turnProgressMode?: WorldTurnProgressMode;
   defaultOn: WorldOnMode;
   defaultBack: WorldBackMode;
   retainHistory: boolean;
@@ -988,4 +1047,5 @@ export interface WorldOverviewResponse {
   pendingOwners?: WorldPendingOwnerClaim[];
   filters?: WorldInboundFilterRule[];
   workers?: WorldWorkerRunRecord[];
+  questions?: WorldQuestionRecord[];
 }

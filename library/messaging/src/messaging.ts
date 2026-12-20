@@ -17,6 +17,7 @@ import type {
   UpsertWorldCursorInput,
   UpsertWorldDiscoveredScopeInput,
   UpsertWorldInboundFilterInput,
+  UpsertWorldQuestionInput,
   UpsertWorldRecentSpeakerInput,
   UpsertWorldWorkerRunInput,
 } from "./repos/world-state.js";
@@ -31,6 +32,8 @@ import type {
   WorldHistoryPolicy,
   WorldInboundFilterRule,
   WorldPlatform,
+  WorldQuestionRecord,
+  WorldQuestionStatus,
   WorldRecentSpeakerRecord,
   WorldScopeMessagesResponse,
   WorldWorkerRunRecord,
@@ -153,4 +156,8 @@ export abstract class WorldState {
   abstract findWorkerRun(sessionId: string): WorldWorkerRunRecord | null;
   abstract upsertWorkerRun(input: UpsertWorldWorkerRunInput): WorldWorkerRunRecord;
   abstract deleteWorkerRun(sessionId: string): boolean;
+  abstract listQuestions(filter?: { scopeKey?: string; status?: WorldQuestionStatus }): WorldQuestionRecord[];
+  abstract findQuestion(id: string): WorldQuestionRecord | null;
+  abstract upsertQuestion(input: UpsertWorldQuestionInput): WorldQuestionRecord;
+  abstract deleteQuestion(id: string): boolean;
 }

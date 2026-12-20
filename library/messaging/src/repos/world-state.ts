@@ -10,6 +10,7 @@ import type { WorldState } from "../messaging.js";
 import {
   normalizeWorldGroupJoinPolicy,
   normalizeWorldSessionGranularity,
+  normalizeWorldTurnProgressMode,
   type WorldAccountRecord,
   type WorldApprovalEffect,
   WorldApprovalKind,
@@ -25,6 +26,9 @@ import {
   type WorldInboundFilterRule,
   WorldOnMode,
   WorldPlatform,
+  type WorldQuestionOption,
+  type WorldQuestionRecord,
+  type WorldQuestionStatus,
   WorldRecentSpeakerRecord,
   type WorldWorkerRunRecord,
   type WorldWorkerRunStatus,
@@ -85,6 +89,7 @@ function mapAccountRow(r: Record<string, unknown>): WorldAccountRecord {
   const config = parseJsonObject(r.config_json);
   const sessionGranularity = normalizeWorldSessionGranularity(config.sessionGranularity);
   const groupJoinPolicy = normalizeWorldGroupJoinPolicy(config.groupJoinPolicy);
+  const turnProgressMode = normalizeWorldTurnProgressMode(config.turnProgressMode);
   const accountSessionId =
     typeof config.accountSessionId === "string" && config.accountSessionId.trim() !== ""
       ? config.accountSessionId.trim()
@@ -98,6 +103,7 @@ function mapAccountRow(r: Record<string, unknown>): WorldAccountRecord {
     autoSession: Number(r.auto_session) === 1,
     sessionGranularity,
     groupJoinPolicy,
+    turnProgressMode,
     ...(accountSessionId ? { accountSessionId } : {}),
     defaultOn: (r.default_on_mode === "off" || r.default_on_mode === "all"
       ? r.default_on_mode
@@ -283,6 +289,24 @@ export interface UpsertWorldWorkerRunInput {
   summary?: string;
   prUrl?: string;
   startedAt?: string;
+  updatedAt?: string;
+}
+
+export interface UpsertWorldQuestionInput {
+  id: string;
+  scopeKey: string;
+  sessionId?: string;
+  question: string;
+  options: WorldQuestionOption[];
+  allowedSenderIds?: string[];
+  status?: WorldQuestionStatus;
+  selectedOptionId?: string;
+  answerText?: string;
+  answeredBy?: string;
+  messageId?: string;
+  renderMode?: "buttons" | "text";
+  expiresAt: string;
+  createdAt?: string;
   updatedAt?: string;
 }
 
@@ -475,6 +499,25 @@ export class WorldStateRepo implements WorldState {
         updated_at        TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_world_worker_runs_scope ON world_worker_runs(scope_key, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS world_questions (
+        id                   TEXT PRIMARY KEY,
+        scope_key            TEXT NOT NULL,
+        session_id           TEXT,
+        question             TEXT NOT NULL,
+        options_json         TEXT NOT NULL DEFAULT '[]',
+        allowed_senders_json TEXT,
+        status               TEXT NOT NULL DEFAULT 'pending',
+        selected_option_id   TEXT,
+        answer_text          TEXT,
+        answered_by          TEXT,
+        message_id           TEXT,
+        render_mode          TEXT,
+        expires_at           TEXT NOT NULL,
+        created_at           TEXT NOT NULL,
+        updated_at           TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_world_questions_scope ON world_questions(scope_key, updated_at DESC);
     `);
     // Non-breaking additive migration for existing SQLite databases created before Round 3 / Round 7.1.
     try {
@@ -1366,6 +1409,166 @@ export class WorldStateRepo implements WorldState {
     const res = this.db
       .prepare("DELETE FROM world_worker_runs WHERE session_id = ?")
       .run(sessionId.trim());
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  // ---- Interactive Questions (`world_ask_user`) ----
+
+  private mapQuestionRow(r: Record<string, unknown>): WorldQuestionRecord {
+    let options: WorldQuestionOption[] = [];
+    try {
+      const parsed = JSON.parse(typeof r.options_json === "string" ? r.options_json : "[]");
+      if (Array.isArray(parsed)) {
+        options = parsed
+          .filter((o): o is Record<string, unknown> => Boolean(o && typeof o === "object"))
+          .map((o) => ({
+            id: typeof o.id === "string" ? o.id : "",
+            label: typeof o.label === "string" ? o.label : "",
+            ...(typeof o.description === "string" && o.description ? { description: o.description } : {}),
+          }))
+          .filter((o) => o.id && o.label);
+      }
+    } catch {
+      options = [];
+    }
+    let allowedSenderIds: string[] | undefined;
+    if (typeof r.allowed_senders_json === "string" && r.allowed_senders_json.trim()) {
+      try {
+        const parsed = JSON.parse(r.allowed_senders_json);
+        if (Array.isArray(parsed)) {
+          const clean = parsed.map((v) => String(v ?? "").trim()).filter(Boolean);
+          if (clean.length > 0) allowedSenderIds = clean;
+        }
+      } catch {
+        allowedSenderIds = undefined;
+      }
+    }
+    const rawStatus = typeof r.status === "string" ? r.status : "pending";
+    const status: WorldQuestionStatus =
+      rawStatus === "answered" || rawStatus === "expired" || rawStatus === "cancelled"
+        ? rawStatus
+        : "pending";
+    const rawRenderMode = typeof r.render_mode === "string" ? r.render_mode : undefined;
+    const renderMode: "buttons" | "text" | undefined =
+      rawRenderMode === "buttons" || rawRenderMode === "text" ? rawRenderMode : undefined;
+    return {
+      id: String(r.id ?? ""),
+      scopeKey: String(r.scope_key ?? ""),
+      ...(typeof r.session_id === "string" && r.session_id ? { sessionId: r.session_id } : {}),
+      question: String(r.question ?? ""),
+      options,
+      ...(allowedSenderIds ? { allowedSenderIds } : {}),
+      status,
+      ...(typeof r.selected_option_id === "string" && r.selected_option_id
+        ? { selectedOptionId: r.selected_option_id }
+        : {}),
+      ...(typeof r.answer_text === "string" && r.answer_text ? { answerText: r.answer_text } : {}),
+      ...(typeof r.answered_by === "string" && r.answered_by ? { answeredBy: r.answered_by } : {}),
+      ...(typeof r.message_id === "string" && r.message_id ? { messageId: r.message_id } : {}),
+      ...(renderMode ? { renderMode } : {}),
+      expiresAt: String(r.expires_at ?? ""),
+      createdAt: String(r.created_at ?? ""),
+      updatedAt: String(r.updated_at ?? ""),
+    };
+  }
+
+  listQuestions(filter?: { scopeKey?: string; status?: WorldQuestionStatus }): WorldQuestionRecord[] {
+    this.ensureSchema();
+    const scopeKey = filter?.scopeKey?.trim();
+    const status = filter?.status?.trim();
+    let rows: Record<string, unknown>[];
+    if (scopeKey && status) {
+      rows = this.db
+        .prepare("SELECT * FROM world_questions WHERE scope_key = ? AND status = ? ORDER BY updated_at DESC LIMIT 100")
+        .all(scopeKey, status) as Record<string, unknown>[];
+    } else if (scopeKey) {
+      rows = this.db
+        .prepare("SELECT * FROM world_questions WHERE scope_key = ? ORDER BY updated_at DESC LIMIT 100")
+        .all(scopeKey) as Record<string, unknown>[];
+    } else if (status) {
+      rows = this.db
+        .prepare("SELECT * FROM world_questions WHERE status = ? ORDER BY updated_at DESC LIMIT 100")
+        .all(status) as Record<string, unknown>[];
+    } else {
+      rows = this.db
+        .prepare("SELECT * FROM world_questions ORDER BY updated_at DESC LIMIT 100")
+        .all() as Record<string, unknown>[];
+    }
+    return rows.map((r) => this.mapQuestionRow(r));
+  }
+
+  findQuestion(id: string): WorldQuestionRecord | null {
+    this.ensureSchema();
+    const row = this.db
+      .prepare("SELECT * FROM world_questions WHERE id = ?")
+      .get(id.trim()) as Record<string, unknown> | undefined;
+    return row ? this.mapQuestionRow(row) : null;
+  }
+
+  upsertQuestion(input: UpsertWorldQuestionInput): WorldQuestionRecord {
+    this.ensureSchema();
+    const id = input.id.trim();
+    const existing = this.findQuestion(id);
+    const now = input.updatedAt ?? new Date().toISOString();
+    const createdAt = input.createdAt ?? existing?.createdAt ?? now;
+    const scopeKey = input.scopeKey.trim() || existing?.scopeKey || "";
+    const sessionId = input.sessionId ?? existing?.sessionId ?? null;
+    const question = input.question || existing?.question || "";
+    const options = input.options.length > 0 ? input.options : existing?.options ?? [];
+    const allowedSenderIds = input.allowedSenderIds ?? existing?.allowedSenderIds;
+    const status: WorldQuestionStatus = input.status ?? existing?.status ?? "pending";
+    const selectedOptionId = input.selectedOptionId ?? existing?.selectedOptionId ?? null;
+    const answerText = input.answerText ?? existing?.answerText ?? null;
+    const answeredBy = input.answeredBy ?? existing?.answeredBy ?? null;
+    const messageId = input.messageId ?? existing?.messageId ?? null;
+    const renderMode = input.renderMode ?? existing?.renderMode ?? null;
+    const expiresAt = input.expiresAt || existing?.expiresAt || now;
+
+    this.db
+      .prepare(
+        `INSERT INTO world_questions
+           (id, scope_key, session_id, question, options_json, allowed_senders_json, status, selected_option_id, answer_text, answered_by, message_id, render_mode, expires_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           scope_key = excluded.scope_key,
+           session_id = excluded.session_id,
+           question = excluded.question,
+           options_json = excluded.options_json,
+           allowed_senders_json = excluded.allowed_senders_json,
+           status = excluded.status,
+           selected_option_id = excluded.selected_option_id,
+           answer_text = excluded.answer_text,
+           answered_by = excluded.answered_by,
+           message_id = excluded.message_id,
+           render_mode = excluded.render_mode,
+           expires_at = excluded.expires_at,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        id,
+        scopeKey,
+        sessionId,
+        question,
+        JSON.stringify(options),
+        allowedSenderIds && allowedSenderIds.length > 0 ? JSON.stringify(allowedSenderIds) : null,
+        status,
+        selectedOptionId,
+        answerText,
+        answeredBy,
+        messageId,
+        renderMode,
+        expiresAt,
+        createdAt,
+        now,
+      );
+    return this.findQuestion(id)!;
+  }
+
+  deleteQuestion(id: string): boolean {
+    this.ensureSchema();
+    const res = this.db
+      .prepare("DELETE FROM world_questions WHERE id = ?")
+      .run(id.trim());
     return Number(res.changes ?? 0) > 0;
   }
 }
