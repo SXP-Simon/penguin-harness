@@ -1,6 +1,6 @@
 /**
  * The messages of the session command, its CLI contribution's own group: the host's table
- * spreads this file in. Field names and shapes are unchanged.
+ * spreads this file in.
  */
 
 export interface SessionText {
@@ -8,6 +8,8 @@ export interface SessionText {
   session: {
     /** Group description. */
     desc: string;
+    createDesc: string;
+    createApprove: string;
     /** `penguin session rename`'s own description. */
     renameDesc: string;
     /** rename's optional session_id argument. */
@@ -22,7 +24,9 @@ export interface SessionText {
 /** The English half of this contribution's messages. */
 export const sessionEn: SessionText = {
   session: {
-    desc: "Work with the project's sessions: list them, read a session's history, send it a message, rename it",
+    desc: "Create, list, read, message or rename project sessions",
+    createDesc: "Create an empty session and print its full ID without starting a task",
+    createApprove: "Tool approval mode for the new session (default deny-all)",
     renameDesc:
       "Set a session's title (the manual rename; the auto-generated title never overwrites it)",
     renameSessionId:
@@ -35,7 +39,9 @@ export const sessionEn: SessionText = {
 /** The Chinese half of this contribution's messages. */
 export const sessionZh: SessionText = {
   session: {
-    desc: "管理 Project 的会话：列出会话、查看历史、发送消息、重命名",
+    desc: "新建、列出、读取、发送消息或重命名项目会话",
+    createDesc: "新建空会话并输出完整 ID，不启动任务",
+    createApprove: "新会话的工具审批模式，默认为 deny-all",
     renameDesc: "设置会话标题（手动重命名；自动生成的标题不会覆盖它）",
     renameSessionId:
       "要重命名的会话，完整 id 或唯一片段（如末尾 8 位十六进制；缺省 PENGUIN_SESSION_ID，再缺省取当前 Agent 最近一次会话）",

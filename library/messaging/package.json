@@ -38,6 +38,14 @@
       "types": "./dist/repos/messaging-conversations.d.ts",
       "import": "./dist/repos/messaging-conversations.js"
     },
+    "./repos/messaging-history": {
+      "types": "./dist/repos/messaging-history.d.ts",
+      "import": "./dist/repos/messaging-history.js"
+    },
+    "./repos/world-state": {
+      "types": "./dist/repos/world-state.d.ts",
+      "import": "./dist/repos/world-state.js"
+    },
     "./repos": {
       "types": "./dist/repos/index.d.ts",
       "import": "./dist/repos/index.js"
@@ -62,6 +70,10 @@
       "types": "./dist/connector.d.ts",
       "import": "./dist/connector.js"
     },
+    "./discord-receiver": {
+      "types": "./dist/discord-receiver.d.ts",
+      "import": "./dist/discord-receiver.js"
+    },
     "./enabled-channel": {
       "types": "./dist/enabled-channel.d.ts",
       "import": "./dist/enabled-channel.js"
@@ -77,6 +89,10 @@
     "./feishu-connector": {
       "types": "./dist/feishu-connector.d.ts",
       "import": "./dist/feishu-connector.js"
+    },
+    "./feishu-receiver": {
+      "types": "./dist/feishu-receiver.d.ts",
+      "import": "./dist/feishu-receiver.js"
     },
     "./feishu-sdk": {
       "types": "./dist/feishu-sdk.d.ts",
@@ -154,6 +170,10 @@
       "types": "./dist/telegram-html.d.ts",
       "import": "./dist/telegram-html.js"
     },
+    "./telegram-receiver": {
+      "types": "./dist/telegram-receiver.d.ts",
+      "import": "./dist/telegram-receiver.js"
+    },
     "./vocabulary": {
       "types": "./dist/vocabulary.d.ts",
       "import": "./dist/vocabulary.js"
@@ -173,6 +193,30 @@
     "./wechat-scan": {
       "types": "./dist/wechat-scan.d.ts",
       "import": "./dist/wechat-scan.js"
+    },
+    "./world-agent-tools": {
+      "types": "./dist/world-agent-tools.d.ts",
+      "import": "./dist/world-agent-tools.js"
+    },
+    "./world-capabilities": {
+      "types": "./dist/world-capabilities.d.ts",
+      "import": "./dist/world-capabilities.js"
+    },
+    "./world-live-controller": {
+      "types": "./dist/world-live-controller.d.ts",
+      "import": "./dist/world-live-controller.js"
+    },
+    "./world-routes": {
+      "types": "./dist/world-routes.d.ts",
+      "import": "./dist/world-routes.js"
+    },
+    "./world-transports": {
+      "types": "./dist/world-transports/index.d.ts",
+      "import": "./dist/world-transports/index.js"
+    },
+    "./world-vocabulary": {
+      "types": "./dist/world-vocabulary.d.ts",
+      "import": "./dist/world-vocabulary.js"
     },
     "./web": "./src/web/index.ts",
     "./web/channels/channel-ids": "./src/web/channels/channel-ids.ts",

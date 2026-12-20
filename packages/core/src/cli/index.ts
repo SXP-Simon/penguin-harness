@@ -143,6 +143,64 @@ export interface CliCommandContext<M extends CliCommandMessages = CliCommandMess
   stderr: CliCommandStream;
   /** This invocation's exit code (default 0; a thrown error is 1). Does not stop the command. */
   exit(code: number): void;
+  /** Allocate an empty conversation for the host's isolated IM agent. No input or Task. */
+  createIMSession?(input: {
+    port: number;
+    projectId: string;
+    agentId: string;
+    workspace: string;
+  }): Promise<{ sessionId: string }>;
+  /** Verify an existing IM Session, or allocate a fresh one without submitting a Task. */
+  imSession?(input: {
+    port: number;
+    projectId: string;
+    agentId: string;
+    workspace: string;
+    sessionId: string;
+    rotate: boolean;
+    outputOnly?: boolean;
+  }): Promise<{ sessionId: string }>;
+  /** Observe complete public text from new, independently started user Tasks. No history replay. */
+  watchIMOutput?(input: {
+    port: number;
+    projectId: string;
+    agentId: string;
+    workspace: string;
+    sessionId: string;
+    signal: AbortSignal;
+    ready(): void;
+    onText(value: { taskId: string; index: number; text: string; final: boolean }): Promise<void>;
+  }): Promise<void>;
+  /** A non-interactive turn with optional verified inline image inputs. */
+  runTextTask?(input: {
+    port: number;
+    projectId: string;
+    agentId: string;
+    workspace: string;
+    sessionId?: string;
+    provider?: string;
+    modelId?: string;
+    text: string;
+    images?: string[];
+    /** Native tool approval only. Opens a one-use grant for this Task, never on text output. */
+    approveCurrentRotation?(eventId: string): Promise<boolean>;
+    /** Optional single-event actions. No caller-selected destination or platform token. */
+    approveCurrentAction?(
+      action: { op: "inspect"; event: string } | { op: "reply"; event: string; text: string },
+    ): Promise<boolean>;
+    /** Task-scoped grants only. Proposals require separate operator confirmation.
+     * The host resolves the live event, permitted group bindings and approved files.
+     * No caller-selected send destination, file path or platform token. */
+    approveDelegatedAction?(
+      action:
+        | { op: "bindings"; event: string }
+        | { op: "propose"; event: string; mode: "share" | "split"; names: string[] }
+        | { op: "report"; event: string; text: string }
+        | { op: "send"; event: string; artifactId: string },
+    ): Promise<boolean>;
+    /** One callback for each completed public assistant text, in order. */
+    onPublicText?(text: string): void;
+  }): Promise<{ sessionId: string; text: string }>;
   /** Who runs it (the server host). */
   caller?: CliCommandCaller;
   /** A file the terminal sent for a `files.read` option, by the option's value as typed; undefined when none was. */

@@ -149,6 +149,10 @@ export interface TelegramMessage {
   video_note?: unknown;
   audio?: unknown;
   voice?: unknown;
+  /** Reply target when this message replies to another message in the same chat. */
+  reply_to_message?: {
+    message_id: number;
+  };
   from?: {
     id?: number;
     first_name?: string;
@@ -216,7 +220,7 @@ export interface TelegramBotClient {
      * telegram-html.ts); a construct it dislikes is a 400 for the WHOLE message, so a
      * caller that sets it must have a plain-text send to fall back to.
      */
-    parseMode?: "HTML";
+    parseMode?: "HTML" | "Markdown" | "MarkdownV2";
   }): Promise<void>;
   /**
    * Long-poll for updates: blocks up to `timeoutSec` (0 = return immediately) and resolves

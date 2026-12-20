@@ -112,6 +112,26 @@ describe("title-generator", () => {
     db.close();
   });
 
+  it("uses a local initial title once, without forwarding content or replacing a person's title", () => {
+    const events = captureChannel();
+    const calls = { count: 0, args: [] as unknown[] };
+    const { session, release } = gatedSession({ title: "generated", usage: null }, calls);
+    const gen = makeGenerator();
+    const run = () =>
+      gen.maybeGenerate(CTX, session, { initialTitle: "Inbox 1", fallbackText: "sensitive" });
+    run();
+    expect(sessions.findById(ROW.sessionId)?.title).toBe("Inbox 1");
+    sessions.updateTitle(ROW.sessionId, "chosen");
+    run();
+    release();
+    expect(sessions.findById(ROW.sessionId)?.title).toBe("chosen");
+    expect(serverEvents(events)).toEqual([
+      { type: "session_title", title: "Inbox 1", sessionId: ROW.sessionId },
+    ]);
+    expect(calls.count).toBe(0);
+    expect(recorded).toHaveLength(0);
+  });
+
   it("persists the user-input fallback synchronously, then the LLM result replaces it; both push session_title; usage recorded", async () => {
     const events = captureChannel();
     const calls = { count: 0, args: [] as unknown[] };

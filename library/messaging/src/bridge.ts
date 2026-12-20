@@ -986,6 +986,11 @@ export interface MessagingTaskRunnerShape {
    * for a Session that is gone or being deleted.
    */
   preload(sessionId: string): Promise<void>;
+  /**
+   * Aborts the active task running on the Session without destroying the Session or its context.
+   * Optional for legacy test doubles; satisfied natively by `SessionManager.abortTask`.
+   */
+  abortTask?(sessionId: string): boolean;
 }
 
 /**

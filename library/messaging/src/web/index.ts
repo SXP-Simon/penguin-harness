@@ -5,3 +5,10 @@
  */
 export { MessagingModule } from "./module";
 export { MessagingBindingModal } from "./messaging-binding-modal";
+export {
+  WorldOnboardCard,
+  parseWorldOnboardResult,
+  registerWorldOnboardInlineCard,
+  WORLD_ONBOARD_SECURITY_REMINDER,
+} from "./world/world-onboard-card";
+export type { ParsedWorldOnboardCard, WorldOnboardCardProps } from "./world/world-onboard-card";

@@ -31,6 +31,7 @@ interface ServerEventFrame {
   contextWindow?: number | string;
   toolCall?: AmspRecord<ToolCallPayload>;
   origin?: string[];
+  reason?: unknown;
   /** The follow-ups queued behind the run, oldest first (`task_state`). */
   pendingFollowUps?: Array<{ id: string; text: string }>;
 }
@@ -178,11 +179,16 @@ export interface WatchTaskOptions {
    * Absent = the request is left pending untouched — a passive watcher (the poll form,
    * `--json` collectors) must never decide another surface's approvals.
    */
-  approvalPrompt?: (tc: AmspRecord<ToolCallPayload>) => Promise<ApprovalDecision>;
+  approvalPrompt?: (
+    tc: AmspRecord<ToolCallPayload>,
+    meta: Pick<ServerEventFrame, "origin" | "reason">,
+  ) => Promise<ApprovalDecision>;
   /** Goal mode: receives the dim round/summary lines (same rhythm as the core-direct loop had); a minimal sink so --json can swallow them. */
   goal?: { out: { write(text: string): unknown } };
   /** Collects main-session assistant text (complete messages) for `--json` output. */
   onAssistantText?: (text: string) => void;
+  /** Complete root records for callers that must correlate input and final output. */
+  onPrimaryRecord?: (record: AmspRecord) => void;
   /**
    * `--timeout` soft-yield deadline (epoch ms): once it passes, the watch detaches
    * cleanly and reports `timedOut` — the exec_command yield-window semantics, applied to
@@ -280,7 +286,7 @@ export async function watchTask(
       let decision: ApprovalDecision = "deny";
       renderer?.beginUserPrompt(tc);
       try {
-        decision = await prompt(tc);
+        decision = await prompt(tc, { origin: ev.origin, reason: ev.reason });
       } finally {
         // The decision line renders before the screen unlocks, keeping
         // call → prompt → result adjacent (same contract as the core-direct loop).
@@ -355,6 +361,7 @@ export async function watchTask(
     if (waiting) continue;
     const msg = JSON.parse(frame.data) as AmspRecord;
     tally.add(msg);
+    if (!tally.compacting && (msg.origin?.length ?? 0) === 0) opts.onPrimaryRecord?.(msg);
     if (opts.goal) {
       // A hook's input is a round boundary: round 1's protocol message (sent right behind
       // the objective), then every stop-hook continue, each announced by the hook's
