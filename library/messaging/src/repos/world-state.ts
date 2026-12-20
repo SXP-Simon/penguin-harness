@@ -9,6 +9,8 @@ import type { Db } from "@prismshadow/penguin-library-db";
 import type { WorldState } from "../messaging.js";
 import {
   normalizeWorldGroupJoinPolicy,
+  normalizeWorldHookFilterDirection,
+  normalizeWorldHookFilterOnError,
   normalizeWorldSessionGranularity,
   normalizeWorldTurnProgressMode,
   type WorldAccountRecord,
@@ -22,6 +24,9 @@ import {
   WorldCursorRecord,
   WorldDiscoveredScope,
   WorldEmitMode,
+  type WorldHookFilterDirection,
+  type WorldHookFilterOnError,
+  type WorldHookFilterRule,
   type WorldInboundFilterKind,
   type WorldInboundFilterRule,
   WorldOnMode,
@@ -79,6 +84,12 @@ function mapBindingRow(r: Record<string, unknown>): WorldBindingRecord {
     retainHistory: Number(r.retain_history) === 1,
     allowProactiveTool: r.allow_proactive_tool === undefined ? true : Number(r.allow_proactive_tool) === 1,
     syncDesktopOutput: r.sync_desktop_output === undefined ? false : Number(r.sync_desktop_output) === 1,
+    ...(typeof r.inbound_filter === "string" && r.inbound_filter.trim() !== ""
+      ? { inboundFilter: r.inbound_filter.trim() }
+      : {}),
+    ...(typeof r.outbound_filter === "string" && r.outbound_filter.trim() !== ""
+      ? { outboundFilter: r.outbound_filter.trim() }
+      : {}),
     enabled: Number(r.enabled) === 1,
     createdAt: r.created_at as string,
     updatedAt: r.updated_at as string,
@@ -204,6 +215,8 @@ export interface UpsertWorldBindingInput {
   retainHistory?: boolean;
   allowProactiveTool?: boolean;
   syncDesktopOutput?: boolean;
+  inboundFilter?: string;
+  outboundFilter?: string;
   enabled?: boolean;
 }
 
@@ -220,6 +233,8 @@ export interface PatchWorldBindingInput {
   retainHistory?: boolean;
   allowProactiveTool?: boolean;
   syncDesktopOutput?: boolean;
+  inboundFilter?: string | null;
+  outboundFilter?: string | null;
   enabled?: boolean;
 }
 
@@ -271,8 +286,11 @@ export interface UpsertWorldCursorInput {
 export interface UpsertWorldInboundFilterInput {
   name: string;
   scopeKey: string;
+  direction?: WorldHookFilterDirection;
+  bindingName?: string;
   kind: WorldInboundFilterKind;
   config?: Record<string, unknown>;
+  onError?: WorldHookFilterOnError;
   enabled?: boolean;
 }
 
@@ -536,6 +554,26 @@ export class WorldStateRepo implements WorldState {
       if (!bcols.some((c) => c.name === "sync_desktop_output")) {
         this.db.exec("ALTER TABLE world_bindings ADD COLUMN sync_desktop_output INTEGER NOT NULL DEFAULT 0");
       }
+      if (!bcols.some((c) => c.name === "inbound_filter")) {
+        this.db.exec("ALTER TABLE world_bindings ADD COLUMN inbound_filter TEXT");
+      }
+      if (!bcols.some((c) => c.name === "outbound_filter")) {
+        this.db.exec("ALTER TABLE world_bindings ADD COLUMN outbound_filter TEXT");
+      }
+    } catch {
+      // Ignore if columns already exist.
+    }
+    try {
+      const fcols = this.db.prepare("PRAGMA table_info(world_inbound_filters)").all() as Array<{ name?: string }>;
+      if (!fcols.some((c) => c.name === "direction")) {
+        this.db.exec("ALTER TABLE world_inbound_filters ADD COLUMN direction TEXT NOT NULL DEFAULT 'inbound'");
+      }
+      if (!fcols.some((c) => c.name === "binding_name")) {
+        this.db.exec("ALTER TABLE world_inbound_filters ADD COLUMN binding_name TEXT");
+      }
+      if (!fcols.some((c) => c.name === "on_error")) {
+        this.db.exec("ALTER TABLE world_inbound_filters ADD COLUMN on_error TEXT");
+      }
     } catch {
       // Ignore if columns already exist.
     }
@@ -591,8 +629,8 @@ export class WorldStateRepo implements WorldState {
           `INSERT INTO world_bindings
              (name, scope_key, session_id, bot_id, platform, chat_kind, chat_label, topic_label,
               on_mode, observe, back_mode, emit_mode, split_lines, render_markdown, retain_history,
-              allow_proactive_tool, sync_desktop_output, enabled, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              allow_proactive_tool, sync_desktop_output, inbound_filter, outbound_filter, enabled, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           input.name,
@@ -612,6 +650,8 @@ export class WorldStateRepo implements WorldState {
           input.retainHistory === true ? 1 : 0,
           resolvedAllowProactiveTool,
           resolvedSyncDesktopOutput,
+          input.inboundFilter?.trim() || null,
+          input.outboundFilter?.trim() || null,
           input.enabled === false ? 0 : 1,
           now,
           now,
@@ -625,13 +665,21 @@ export class WorldStateRepo implements WorldState {
         input.syncDesktopOutput !== undefined
           ? input.syncDesktopOutput
           : (existing.syncDesktopOutput ?? false);
+      const nextInboundFilter =
+        input.inboundFilter !== undefined
+          ? (input.inboundFilter.trim() || null)
+          : (existing.inboundFilter ?? null);
+      const nextOutboundFilter =
+        input.outboundFilter !== undefined
+          ? (input.outboundFilter.trim() || null)
+          : (existing.outboundFilter ?? null);
       this.db
         .prepare(
           `UPDATE world_bindings
              SET scope_key = ?, session_id = ?, bot_id = ?, platform = ?, chat_kind = ?,
                  chat_label = ?, topic_label = ?, on_mode = ?, observe = ?, back_mode = ?,
                  emit_mode = ?, split_lines = ?, render_markdown = ?, retain_history = ?,
-                 allow_proactive_tool = ?, sync_desktop_output = ?, enabled = ?, updated_at = ?
+                 allow_proactive_tool = ?, sync_desktop_output = ?, inbound_filter = ?, outbound_filter = ?, enabled = ?, updated_at = ?
            WHERE name = ?`,
         )
         .run(
@@ -651,6 +699,8 @@ export class WorldStateRepo implements WorldState {
           (input.retainHistory ?? existing.retainHistory) ? 1 : 0,
           nextAllowProactiveTool ? 1 : 0,
           nextSyncDesktopOutput ? 1 : 0,
+          nextInboundFilter,
+          nextOutboundFilter,
           (input.enabled ?? existing.enabled) ? 1 : 0,
           now,
           input.name,
@@ -672,12 +722,25 @@ export class WorldStateRepo implements WorldState {
       patch.syncDesktopOutput !== undefined
         ? patch.syncDesktopOutput
         : (existing.syncDesktopOutput ?? false);
+    const nextInboundFilter =
+      patch.inboundFilter === null
+        ? null
+        : patch.inboundFilter !== undefined
+          ? (patch.inboundFilter.trim() || null)
+          : (existing.inboundFilter ?? null);
+    const nextOutboundFilter =
+      patch.outboundFilter === null
+        ? null
+        : patch.outboundFilter !== undefined
+          ? (patch.outboundFilter.trim() || null)
+          : (existing.outboundFilter ?? null);
     this.db
       .prepare(
         `UPDATE world_bindings
            SET session_id = ?, chat_label = ?, topic_label = ?, on_mode = ?, observe = ?,
                back_mode = ?, emit_mode = ?, split_lines = ?, render_markdown = ?,
                retain_history = ?, allow_proactive_tool = ?, sync_desktop_output = ?,
+               inbound_filter = ?, outbound_filter = ?,
                enabled = ?, updated_at = ?
          WHERE name = ?`,
       )
@@ -694,6 +757,8 @@ export class WorldStateRepo implements WorldState {
         (patch.retainHistory ?? existing.retainHistory) ? 1 : 0,
         nextAllowProactiveTool ? 1 : 0,
         nextSyncDesktopOutput ? 1 : 0,
+        nextInboundFilter,
+        nextOutboundFilter,
         (patch.enabled ?? existing.enabled) ? 1 : 0,
         now,
         name,
@@ -1206,22 +1271,52 @@ export class WorldStateRepo implements WorldState {
     return Number(res.changes ?? 0) > 0;
   }
 
-  // ---- Persisted Runtime Inbound Filters (`world_inbound_filters`) ----
+  // ---- Persisted Runtime Hook Filters (`world_inbound_filters`, symmetric inbound + outbound) ----
+
+  private mapHookFilterRow(row: Record<string, unknown>): WorldHookFilterRule {
+    const direction = normalizeWorldHookFilterDirection(row.direction);
+    const bindingName =
+      typeof row.binding_name === "string" && row.binding_name.trim() !== ""
+        ? row.binding_name.trim()
+        : undefined;
+    const onError =
+      typeof row.on_error === "string" && row.on_error.trim() !== ""
+        ? normalizeWorldHookFilterOnError(row.on_error.trim(), direction)
+        : undefined;
+    return {
+      name: row.name as string,
+      scopeKey: row.scope_key as string,
+      direction,
+      ...(bindingName ? { bindingName } : {}),
+      kind: (row.kind === "command" ? "command" : "debounce") as WorldInboundFilterKind,
+      config: parseJsonObject(row.config_json),
+      ...(onError ? { onError } : {}),
+      enabled: Number(row.enabled) === 1,
+      createdAt: row.created_at as string,
+      updatedAt: row.updated_at as string,
+    };
+  }
 
   listInboundFilters(): WorldInboundFilterRule[] {
+    return this.listHookFilters();
+  }
+
+  listHookFilters(filter?: {
+    direction?: WorldHookFilterDirection;
+    scopeKey?: string;
+    bindingName?: string;
+  }): WorldHookFilterRule[] {
     this.ensureSchema();
     const rows = this.db
       .prepare("SELECT * FROM world_inbound_filters ORDER BY created_at ASC, name ASC")
       .all() as Record<string, unknown>[];
-    return rows.map((row) => ({
-      name: row.name as string,
-      scopeKey: row.scope_key as string,
-      kind: (row.kind === "command" ? "command" : "debounce") as WorldInboundFilterKind,
-      config: parseJsonObject(row.config_json),
-      enabled: Number(row.enabled) === 1,
-      createdAt: row.created_at as string,
-      updatedAt: row.updated_at as string,
-    }));
+    const all = rows.map((row) => this.mapHookFilterRow(row));
+    return all.filter((rule) => {
+      if (filter?.direction && rule.direction !== filter.direction) return false;
+      if (filter?.scopeKey?.trim() && rule.scopeKey !== filter.scopeKey.trim()) return false;
+      if (filter?.bindingName?.trim() && rule.bindingName !== filter.bindingName.trim()) return false;
+      return true;
+    });
   }
 
   findInboundFilter(name: string): WorldInboundFilterRule | null {
@@ -1229,42 +1324,48 @@ export class WorldStateRepo implements WorldState {
     const row = this.db
       .prepare("SELECT * FROM world_inbound_filters WHERE name = ?")
       .get(name.trim()) as Record<string, unknown> | undefined;
-    if (!row) return null;
-    return {
-      name: row.name as string,
-      scopeKey: row.scope_key as string,
-      kind: (row.kind === "command" ? "command" : "debounce") as WorldInboundFilterKind,
-      config: parseJsonObject(row.config_json),
-      enabled: Number(row.enabled) === 1,
-      createdAt: row.created_at as string,
-      updatedAt: row.updated_at as string,
-    };
+    return row ? this.mapHookFilterRow(row) : null;
   }
 
   upsertInboundFilter(input: UpsertWorldInboundFilterInput): WorldInboundFilterRule {
     this.ensureSchema();
     const name = input.name.trim();
     const scopeKey = input.scopeKey.trim() || "*";
+    const direction = normalizeWorldHookFilterDirection(input.direction);
+    const bindingName = input.bindingName?.trim() || null;
     const kind: WorldInboundFilterKind = input.kind === "command" ? "command" : "debounce";
     const configJson = JSON.stringify(input.config ?? {});
+    const onError =
+      input.onError !== undefined
+        ? normalizeWorldHookFilterOnError(input.onError, direction)
+        : null;
     const enabled = input.enabled === false ? 0 : 1;
     const now = new Date().toISOString();
     const existing = this.findInboundFilter(name);
     if (!existing) {
       this.db
         .prepare(
-          `INSERT INTO world_inbound_filters (name, scope_key, kind, config_json, enabled, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO world_inbound_filters
+             (name, scope_key, direction, binding_name, kind, config_json, on_error, enabled, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
-        .run(name, scopeKey, kind, configJson, enabled, now, now);
+        .run(name, scopeKey, direction, bindingName, kind, configJson, onError, enabled, now, now);
     } else {
+      const nextDirection =
+        input.direction !== undefined ? direction : existing.direction;
+      const nextBindingName =
+        input.bindingName !== undefined ? bindingName : (existing.bindingName ?? null);
+      const nextOnError =
+        input.onError !== undefined
+          ? normalizeWorldHookFilterOnError(input.onError, nextDirection)
+          : (existing.onError ?? null);
       this.db
         .prepare(
           `UPDATE world_inbound_filters
-             SET scope_key = ?, kind = ?, config_json = ?, enabled = ?, updated_at = ?
+             SET scope_key = ?, direction = ?, binding_name = ?, kind = ?, config_json = ?, on_error = ?, enabled = ?, updated_at = ?
            WHERE name = ?`,
         )
-        .run(scopeKey, kind, configJson, enabled, now, name);
+        .run(scopeKey, nextDirection, nextBindingName, kind, configJson, nextOnError, enabled, now, name);
     }
     return this.findInboundFilter(name)!;
   }

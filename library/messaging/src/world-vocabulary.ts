@@ -74,16 +74,67 @@ export interface WorldStopTurnResult {
 
 export type WorldInboundFilterKind = "debounce" | "command";
 
-export interface WorldInboundFilterRule {
+export type WorldHookFilterDirection = "inbound" | "outbound";
+
+export type WorldHookFilterOnError = "drop" | "dispatch" | "send";
+
+export function normalizeWorldHookFilterDirection(raw: unknown): WorldHookFilterDirection {
+  return raw === "outbound" ? "outbound" : "inbound";
+}
+
+export function normalizeWorldHookFilterOnError(
+  raw: unknown,
+  direction: WorldHookFilterDirection = "inbound",
+): WorldHookFilterOnError {
+  if (raw === "drop") return "drop";
+  if (direction === "inbound" && raw === "dispatch") return "dispatch";
+  if (direction === "outbound" && raw === "send") return "send";
+  // Safe default: fail-closed drop on both directions (outbound strictly defaults to drop to prevent raw leaks).
+  return "drop";
+}
+
+export interface WorldHookFilterRule {
   name: string;
   /** Exact scopeKey or `*` wildcard (or platform prefix like `telegram/*`). */
   scopeKey: string;
+  /** Hook direction: `inbound` (World -> Session) or `outbound` (Session -> World). Defaults to `inbound`. */
+  direction: WorldHookFilterDirection;
+  /** Optional binding name when attached directly to a specific Binding. */
+  bindingName?: string;
   kind: WorldInboundFilterKind;
   config: Record<string, unknown>;
+  /** Error/timeout fallback policy: defaults to `drop` (fail-closed). */
+  onError?: WorldHookFilterOnError;
   enabled: boolean;
   createdAt: string;
   updatedAt: string;
 }
+
+/** Backwards-compatible alias for persisted runtime hook filter rules. */
+export type WorldInboundFilterRule = WorldHookFilterRule;
+
+export interface WorldOutboundFilterContext {
+  direction: "outbound";
+  source: "inbound_reply" | "desktop_sync";
+  bindingName: string;
+  scopeKey: string;
+  platform: WorldPlatform;
+  sessionId: string;
+  origin: {
+    scopeKey: string;
+    chatId?: string;
+    threadId?: string;
+    replyToMessageId?: string;
+    senderId?: string;
+  };
+  text: string;
+  markdown: boolean;
+  attachments?: WorldHistoryAttachment[];
+}
+
+export type WorldOutboundFilterDecision =
+  | { action: "drop"; reason?: string }
+  | { action: "send"; textOverride?: string; markdown?: boolean; reason?: string };
 
 export type WorldWorkerRunStatus = "running" | "completed" | "failed" | "awaiting_human";
 
@@ -883,6 +934,10 @@ export interface WorldBindingRecord {
   allowProactiveTool?: boolean;
   /** Whether desktop-initiated replies in this session auto-broadcast to this scope (Output Hook broadcast mode; default false). */
   syncDesktopOutput?: boolean;
+  /** Optional direct inbound hook filter name attached to this binding. */
+  inboundFilter?: string;
+  /** Optional direct outbound hook filter name attached to this binding. */
+  outboundFilter?: string;
   enabled: boolean;
   compatibility?: WorldCompatibilityResult;
   isolation?: WorldScopeIsolationInfo;

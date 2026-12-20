@@ -30,6 +30,8 @@ import type {
   WorldCursorRecord,
   WorldDiscoveredScope,
   WorldHistoryPolicy,
+  WorldHookFilterDirection,
+  WorldHookFilterRule,
   WorldInboundFilterRule,
   WorldPlatform,
   WorldQuestionRecord,
@@ -149,6 +151,11 @@ export abstract class WorldState {
   abstract listCursors(filter?: { consumer?: string; scopeKey?: string }): WorldCursorRecord[];
   abstract deleteCursor(consumer: string, scopeKey: string): boolean;
   abstract listInboundFilters(): WorldInboundFilterRule[];
+  abstract listHookFilters(filter?: {
+    direction?: WorldHookFilterDirection;
+    scopeKey?: string;
+    bindingName?: string;
+  }): WorldHookFilterRule[];
   abstract findInboundFilter(name: string): WorldInboundFilterRule | null;
   abstract upsertInboundFilter(input: UpsertWorldInboundFilterInput): WorldInboundFilterRule;
   abstract deleteInboundFilter(name: string): boolean;
