@@ -1241,6 +1241,122 @@ describe("penguin world — live Penguin Server sync mode", () => {
         return;
       }
 
+      // ---- Round 18 endpoints: stop, relay, ask, sessions ----
+      if (method === "POST" && pathname === "/api/world/runtime/stop") {
+        const body = (parsedBody ?? {}) as {
+          scopeKey: string;
+          sessionId?: string;
+          reason?: string;
+        };
+        sendJson(200, {
+          ok: true,
+          scopeKey: body.scopeKey,
+          sessionId: body.sessionId ?? "sess_alpha",
+          aborted: true,
+          clearedQueued: 2,
+          summary: body.reason
+            ? `已中止当前轮次（原因：${body.reason}），上下文已完整保留。`
+            : "已中止当前轮次，上下文已完整保留。",
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/world/runtime/relay") {
+        const body = (parsedBody ?? {}) as {
+          fromScopeKey: string;
+          toScopeKey: string;
+          force?: boolean;
+        };
+        sendJson(200, {
+          ok: true,
+          fromScopeKey: body.fromScopeKey,
+          toScopeKey: body.toScopeKey,
+          sessionId: "sess_dm_relayed",
+          removedBindingNames: body.force ? ["bind_dm_src", "bind_grp_prev"] : ["bind_dm_src"],
+          createdBindingName: "bind_grp_relayed",
+          notifiedScopes: [
+            { scopeKey: body.fromScopeKey, delivered: true },
+            { scopeKey: body.toScopeKey, delivered: true },
+          ],
+          summary: `已将会话 sess_dm_relayed 从 ${body.fromScopeKey} 接力搬迁至 ${body.toScopeKey}${body.force ? "（已强制覆盖旧绑定）" : ""}`,
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/world/runtime/ask") {
+        const body = (parsedBody ?? {}) as {
+          scopeKey: string;
+          sessionId?: string;
+          question: string;
+          options: Array<{ id: string; label: string; description?: string }>;
+          timeoutSec?: number;
+        };
+        const isButtons =
+          body.scopeKey.startsWith("telegram/") || body.scopeKey.startsWith("discord/");
+        const renderMode = isButtons ? "buttons" : "text";
+        sendJson(200, {
+          question: {
+            id: "q_cli_1",
+            scopeKey: body.scopeKey,
+            ...(body.sessionId ? { sessionId: body.sessionId } : {}),
+            question: body.question,
+            options: body.options,
+            status: "pending",
+            messageId: "msg_ask_1",
+            renderMode,
+            expiresAt: "2026-12-20T06:00:00.000Z",
+            createdAt: "2026-12-20T05:50:00.000Z",
+            updatedAt: "2026-12-20T05:50:00.000Z",
+          },
+          delivery: {
+            delivered: true,
+            renderMode,
+            messageId: "msg_ask_1",
+          },
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/world/runtime/sessions") {
+        const account = urlObj.searchParams.get("account");
+        const allSessions = [
+          {
+            scopeKey: "qq/bot-qq/group/10001",
+            platform: "qq",
+            botId: "bot-qq",
+            chatLabel: "研发群",
+            sessionId: "sess_alpha",
+            on: "mention",
+            back: "reply",
+            activeTurn: true,
+          },
+          {
+            scopeKey: "github/12345/repo/octocat/penguin/pr/43",
+            platform: "github",
+            botId: "12345",
+            chatLabel: "octocat/penguin #43 (PR)",
+            sessionId: "sess_worker_43",
+            on: "all",
+            back: "reply",
+            isPassThrough: true,
+            activeTurn: true,
+            workerStatus: "running",
+            workerBranch: "fix/pr-43",
+            prUrl: "https://github.com/octocat/penguin/pull/43",
+          },
+        ];
+        const filtered = account
+          ? allSessions.filter((s) => account.includes(s.platform) || s.botId === account)
+          : allSessions;
+        sendJson(200, {
+          sessions: filtered,
+          activeWorkerCount: 1,
+          maxConcurrentWorkers: 3,
+          queuedDispatchCount: 2,
+        });
+        return;
+      }
+
       if (method === "POST" && pathname === "/api/world/runtime/handover") {
         const body = (parsedBody ?? {}) as {
           action?: string;
@@ -2621,5 +2737,190 @@ describe("penguin world — live Penguin Server sync mode", () => {
     expect(parsed429.code).toBe("worker_concurrency_limit");
     expect(parsed429.maxConcurrentWorkers).toBe(3);
     expect(parsed429.activeWorkers.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("supports Round 18 CLI commands: stop, relay (--force), ask (--options), and sessions in both human-readable and --json modes", async () => {
+    // 0. --help documents all 4 Round 18 subcommands
+    const helpRes = await runBuffered(["--server", baseUrl, "--help"]);
+    expect(helpRes.code).toBe(0);
+    expect(helpRes.out).toContain("stop <scopeKey>");
+    expect(helpRes.out).toContain("relay <fromScopeKey> <toScopeKey>");
+    expect(helpRes.out).toContain("ask <scopeKey> --question <text> --options <a,b,c>");
+    expect(helpRes.out).toContain("sessions [--account <name>]");
+
+    // 1. stop (human-readable + --json)
+    const stopRes = await runBuffered([
+      "--server",
+      baseUrl,
+      "stop",
+      "qq/bot-qq/group/10001",
+      "--session",
+      "sess_alpha",
+      "--reason",
+      "方向跑偏，改用方案 B",
+    ]);
+    expect(stopRes.code).toBe(0);
+    expect(stopRes.out).toContain("已中止当前轮次");
+    expect(stopRes.out).toContain("sess_alpha");
+    expect(stopRes.out).toContain("清理排队消息：2 条");
+    expect(requests.at(-1)?.method).toBe("POST");
+    expect(requests.at(-1)?.url).toBe("/api/world/runtime/stop");
+    expect(requests.at(-1)?.body).toEqual({
+      scopeKey: "qq/bot-qq/group/10001",
+      sessionId: "sess_alpha",
+      reason: "方向跑偏，改用方案 B",
+    });
+
+    const stopJson = await runBuffered([
+      "--server",
+      baseUrl,
+      "stop",
+      "qq/bot-qq/group/10001",
+      "--json",
+    ]);
+    expect(stopJson.code).toBe(0);
+    const stopParsed = JSON.parse(stopJson.out) as { ok: boolean; aborted: boolean; clearedQueued: number };
+    expect(stopParsed.ok).toBe(true);
+    expect(stopParsed.aborted).toBe(true);
+    expect(stopParsed.clearedQueued).toBe(2);
+
+    // 2. relay with --force (human-readable + --json)
+    const relayRes = await runBuffered([
+      "--server",
+      baseUrl,
+      "relay",
+      "telegram/tg1/private/u_owner",
+      "telegram/tg1/group/-100123",
+      "--force",
+    ]);
+    expect(relayRes.code).toBe(0);
+    expect(relayRes.out).toContain("已完成会话接力迁移");
+    expect(relayRes.out).toContain("sess_dm_relayed");
+    expect(relayRes.out).toContain("bind_grp_relayed");
+    expect(requests.at(-1)?.method).toBe("POST");
+    expect(requests.at(-1)?.url).toBe("/api/world/runtime/relay");
+    expect(requests.at(-1)?.body).toEqual({
+      fromScopeKey: "telegram/tg1/private/u_owner",
+      toScopeKey: "telegram/tg1/group/-100123",
+      force: true,
+    });
+
+    const relayJson = await runBuffered([
+      "--server",
+      baseUrl,
+      "relay",
+      "telegram/tg1/private/u_owner",
+      "telegram/tg1/group/-100123",
+      "--json",
+    ]);
+    expect(relayJson.code).toBe(0);
+    const relayParsed = JSON.parse(relayJson.out) as {
+      ok: boolean;
+      sessionId: string;
+      createdBindingName: string;
+    };
+    expect(relayParsed.ok).toBe(true);
+    expect(relayParsed.sessionId).toBe("sess_dm_relayed");
+    expect(relayParsed.createdBindingName).toBe("bind_grp_relayed");
+
+    // 3. ask with --options (human-readable + --json + invalid options guard)
+    const askRes = await runBuffered([
+      "--server",
+      baseUrl,
+      "ask",
+      "telegram/tg1/group/-100123",
+      "--question",
+      "今晚几点发版？",
+      "--options",
+      "20:00 立即发,22:00 压测后发,明天上午",
+      "--session",
+      "sess_tg",
+      "--timeout-sec",
+      "300",
+    ]);
+    expect(askRes.code).toBe(0);
+    expect(askRes.out).toContain("已发送互动提问卡：q_cli_1");
+    expect(askRes.out).toContain("原生按钮卡片 (buttons)");
+    expect(askRes.out).toContain("20:00 立即发");
+    expect(requests.at(-1)?.method).toBe("POST");
+    expect(requests.at(-1)?.url).toBe("/api/world/runtime/ask");
+    expect(requests.at(-1)?.body).toEqual({
+      scopeKey: "telegram/tg1/group/-100123",
+      sessionId: "sess_tg",
+      question: "今晚几点发版？",
+      options: [
+        { id: "opt_1", label: "20:00 立即发" },
+        { id: "opt_2", label: "22:00 压测后发" },
+        { id: "opt_3", label: "明天上午" },
+      ],
+      timeoutSec: 300,
+    });
+
+    const askJson = await runBuffered([
+      "--server",
+      baseUrl,
+      "ask",
+      "qq/bot-qq/group/10001",
+      "--question",
+      "继续还是回滚？",
+      "--options",
+      "继续,回滚",
+      "--json",
+    ]);
+    expect(askJson.code).toBe(0);
+    const askParsed = JSON.parse(askJson.out) as {
+      question: { id: string; status: string };
+      delivery: { delivered: boolean; renderMode: string };
+    };
+    expect(askParsed.question.id).toBe("q_cli_1");
+    expect(askParsed.delivery.delivered).toBe(true);
+    expect(askParsed.delivery.renderMode).toBe("text");
+
+    const askBadOpts = await runBuffered([
+      "--server",
+      baseUrl,
+      "ask",
+      "qq/bot-qq/group/10001",
+      "--question",
+      "只有一个选项？",
+      "--options",
+      "唯一选项",
+    ]);
+    expect(askBadOpts.code).toBe(1);
+    expect(askBadOpts.err).toContain("2 至 4 个");
+
+    // 4. sessions (human-readable + --account filter + --json)
+    const sessionsRes = await runBuffered(["--server", baseUrl, "sessions"]);
+    expect(sessionsRes.code).toBe(0);
+    expect(sessionsRes.out).toContain("活跃 World 会话总览（2 个会话 | 活跃 Worker：1 / 3 | 排队任务：2）");
+    expect(sessionsRes.out).toContain("sess_alpha");
+    expect(sessionsRes.out).toContain("sess_worker_43");
+    expect(sessionsRes.out).toContain("[直通 Pass-Through]");
+    expect(sessionsRes.out).toContain("fix/pr-43");
+    expect(sessionsRes.out).toContain("https://github.com/octocat/penguin/pull/43");
+    expect(requests.at(-1)?.method).toBe("GET");
+    expect(requests.at(-1)?.url).toBe("/api/world/runtime/sessions");
+
+    const sessionsJson = await runBuffered([
+      "--server",
+      baseUrl,
+      "sessions",
+      "--account",
+      "qq-main",
+      "--json",
+    ]);
+    expect(sessionsJson.code).toBe(0);
+    expect(requests.at(-1)?.url).toBe("/api/world/runtime/sessions?account=qq-main");
+    const sessionsParsed = JSON.parse(sessionsJson.out) as {
+      sessions: Array<{ sessionId: string }>;
+      activeWorkerCount: number;
+      maxConcurrentWorkers: number;
+      queuedDispatchCount: number;
+    };
+    expect(sessionsParsed.sessions).toHaveLength(1);
+    expect(sessionsParsed.sessions[0]?.sessionId).toBe("sess_alpha");
+    expect(sessionsParsed.activeWorkerCount).toBe(1);
+    expect(sessionsParsed.maxConcurrentWorkers).toBe(3);
+    expect(sessionsParsed.queuedDispatchCount).toBe(2);
   });
 });

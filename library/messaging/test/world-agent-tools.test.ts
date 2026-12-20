@@ -80,12 +80,14 @@ function createTestHarness(opts: {
   triggerOrigin?: {
     tier: "local_desktop" | "trusted_controller" | "untrusted_member";
     scopeKey?: string;
+    chatKind?: "private" | "group";
     senderId?: string;
     startedAtMs: number;
   };
   getTriggerOrigin?: () => {
     tier: "local_desktop" | "trusted_controller" | "untrusted_member";
     scopeKey?: string;
+    chatKind?: "private" | "group";
     senderId?: string;
     startedAtMs: number;
   };
@@ -106,6 +108,9 @@ function createTestHarness(opts: {
   const handoverCalls: Array<Record<string, unknown>> = [];
   const onboardCalls: Array<Record<string, unknown>> = [];
   const claimOwnerCalls: Array<Record<string, unknown>> = [];
+  const askUserCalls: Array<Record<string, unknown>> = [];
+  const relayCalls: Array<Record<string, unknown>> = [];
+  const stopTurnCalls: Array<Record<string, unknown>> = [];
 
   const controller: WorldAgentToolsController = {
     status() {
@@ -616,6 +621,65 @@ function createTestHarness(opts: {
         summary: `已将 ${args.label ?? args.senderId} 设为可信主人`,
       };
     },
+
+    async askUser(args) {
+      askUserCalls.push(args as unknown as Record<string, unknown>);
+      const isButtonsPlatform =
+        args.scopeKey.startsWith("telegram/") || args.scopeKey.startsWith("discord/");
+      const renderMode = isButtonsPlatform ? "buttons" : "text";
+      const nowIso = "2026-12-20T05:00:00.000Z";
+      const expiresAt = "2026-12-20T05:10:00.000Z";
+      return {
+        question: {
+          id: `q_${askUserCalls.length}`,
+          scopeKey: args.scopeKey,
+          ...(args.sessionId ? { sessionId: args.sessionId } : {}),
+          question: args.question,
+          options: args.options,
+          ...(args.allowedSenderIds ? { allowedSenderIds: args.allowedSenderIds } : {}),
+          status: "pending",
+          messageId: `msg_q_${askUserCalls.length}`,
+          renderMode,
+          expiresAt,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+        delivery: {
+          delivered: true,
+          renderMode,
+          messageId: `msg_q_${askUserCalls.length}`,
+        },
+      };
+    },
+
+    async relaySession(args) {
+      relayCalls.push(args as unknown as Record<string, unknown>);
+      return {
+        ok: true,
+        fromScopeKey: args.fromScopeKey,
+        toScopeKey: args.toScopeKey,
+        sessionId: "sess_relayed_1",
+        removedBindingNames: ["bind_dm_old"],
+        createdBindingName: "bind_group_relayed",
+        notifiedScopes: [
+          { scopeKey: args.fromScopeKey, delivered: true },
+          { scopeKey: args.toScopeKey, delivered: true },
+        ],
+        summary: `已将会话 sess_relayed_1 从 ${args.fromScopeKey} 接力迁移至 ${args.toScopeKey}`,
+      };
+    },
+
+    async abortScopeTurn(scopeKey, stopOpts) {
+      stopTurnCalls.push({ scopeKey, ...(stopOpts ?? {}) });
+      return {
+        ok: true,
+        scopeKey,
+        sessionId: stopOpts?.sessionId ?? "sess_current",
+        aborted: true,
+        clearedQueued: 2,
+        summary: `已中止空间 ${scopeKey} 的当前轮次并保留会话上下文`,
+      };
+    },
   };
 
   const providerId = `test.world.${Math.random().toString(36).slice(2, 10)}`;
@@ -647,6 +711,9 @@ function createTestHarness(opts: {
     handoverCalls,
     onboardCalls,
     claimOwnerCalls,
+    askUserCalls,
+    relayCalls,
+    stopTurnCalls,
   };
 }
 
@@ -795,6 +862,9 @@ describe("Host Tools Seam (packages/core) + World Agent Tools", () => {
       "world_handover_scope",
       "world_filter",
       "world_worker_status",
+      "world_ask_user",
+      "world_relay_session",
+      "world_stop_turn",
     ]);
 
     // Permissions match exact read/write governance
@@ -813,6 +883,9 @@ describe("Host Tools Seam (packages/core) + World Agent Tools", () => {
     expect(env.toolPermission("world_handover_scope")).toBe("rw");
     expect(env.toolPermission("world_filter")).toBe("rw");
     expect(env.toolPermission("world_worker_status")).toBe("r");
+    expect(env.toolPermission("world_ask_user")).toBe("rw");
+    expect(env.toolPermission("world_relay_session")).toBe("rw");
+    expect(env.toolPermission("world_stop_turn")).toBe("rw");
     expect(env.toolPermission("nonexistent_tool")).toBeUndefined();
 
     // Unregistering removes all tools immediately
@@ -2239,5 +2312,252 @@ describe("Host Tools Seam (packages/core) + World Agent Tools", () => {
     expect(
       (queueGuide.parsed.recipes as Array<{ topic: string }>).map((r) => r.topic),
     ).toContain("multi_group");
+  });
+
+  it("Round 18: world_ask_user, world_relay_session, world_stop_turn enforce trust boundaries & HostToolGuard, and world_guide matches 接力/打断/提问卡", async () => {
+    let activeTrigger: {
+      tier: "local_desktop" | "trusted_controller" | "untrusted_member";
+      scopeKey?: string;
+      chatKind?: "private" | "group";
+      senderId?: string;
+      startedAtMs: number;
+    } = { tier: "trusted_controller", senderId: "u_owner", startedAtMs: Date.now() };
+
+    const harness = createTestHarness({
+      sessionId: "sess_round18",
+      getTriggerOrigin: () => activeTrigger,
+    });
+    seedWorldFixture(harness.worldState, harness.messagingHistory);
+
+    // 1. world_ask_user happy path (Telegram buttons with mixed string/object options)
+    const askOk = await runTool(harness.env, "world_ask_user", {
+      scope_key: "telegram/tg_bot_2/group/-1001001",
+      question: "今晚几点发布 v1.2？",
+      options: [
+        "20:00 按计划发布",
+        { id: "delay_22", label: "22:00 压测后发布", description: "等压测报告完成" },
+      ],
+      timeout_sec: 300,
+      allowed_sender_ids: ["u_owner", "u_release_mgr"],
+    });
+    expect(askOk.status).toBe("completed");
+    expect(askOk.parsed.ok).toBe(true);
+    expect(askOk.parsed.questionId).toBe("q_1");
+    expect(askOk.parsed.status).toBe("pending");
+    expect(askOk.parsed.renderMode).toBe("buttons");
+    expect(askOk.parsed.delivered).toBe(true);
+    expect(askOk.parsed.messageId).toBe("msg_q_1");
+    expect(askOk.parsed.expiresAt).toBe("2026-12-20T05:10:00.000Z");
+    expect(String(askOk.parsed.summary)).toContain("原生按钮");
+    expect(harness.askUserCalls).toHaveLength(1);
+    expect(harness.askUserCalls[0]).toMatchObject({
+      scopeKey: "telegram/tg_bot_2/group/-1001001",
+      sessionId: "sess_round18",
+      question: "今晚几点发布 v1.2？",
+      timeoutSec: 300,
+      allowedSenderIds: ["u_owner", "u_release_mgr"],
+      options: [
+        { id: "opt_1", label: "20:00 按计划发布" },
+        { id: "delay_22", label: "22:00 压测后发布", description: "等压测报告完成" },
+      ],
+    });
+
+    // untrusted_member: allowed inside own sourceScopeKey, HARD-BLOCKED for cross-group asking
+    activeTrigger = {
+      tier: "untrusted_member",
+      scopeKey: "feishu/cli_bot_1/group/oc_main",
+      chatKind: "group",
+      senderId: "u_guest_1",
+      startedAtMs: Date.now(),
+    };
+    const askCrossBlocked = await runTool(harness.env, "world_ask_user", {
+      scope_key: "telegram/tg_bot_2/group/-1001001",
+      question: "跨群骚扰投票",
+      options: ["同意", "反对"],
+    });
+    expect(askCrossBlocked.parsed.ok).toBe(false);
+    expect(askCrossBlocked.parsed.code).toBe("untrusted_member_cross_scope_denied");
+    expect(String(askCrossBlocked.parsed.reason)).toContain("严禁跨群");
+    expect(harness.askUserCalls).toHaveLength(1);
+
+    const askOwnScope = await runTool(harness.env, "world_ask_user", {
+      scope_key: "feishu/cli_bot_1/group/oc_main",
+      question: "本群确认一下方案？",
+      options: ["方案 A", "方案 B"],
+    });
+    expect(askOwnScope.parsed.ok).toBe(true);
+    expect(askOwnScope.parsed.renderMode).toBe("text");
+    expect(harness.askUserCalls).toHaveLength(2);
+
+    // 2. world_relay_session: trusted_controller succeeds, untrusted_member HARD-BLOCKED
+    activeTrigger = {
+      tier: "trusted_controller",
+      senderId: "u_owner",
+      startedAtMs: Date.now(),
+    };
+    const relayOk = await runTool(harness.env, "world_relay_session", {
+      from_scope_key: "telegram/tg_bot_2/private/u_owner",
+      to_scope_key: "telegram/tg_bot_2/group/-1001001",
+      force: true,
+    });
+    expect(relayOk.status).toBe("completed");
+    expect(relayOk.parsed.ok).toBe(true);
+    expect(relayOk.parsed.sessionId).toBe("sess_relayed_1");
+    expect(relayOk.parsed.createdBindingName).toBe("bind_group_relayed");
+    expect(harness.relayCalls).toHaveLength(1);
+    expect(harness.relayCalls[0]).toMatchObject({
+      fromScopeKey: "telegram/tg_bot_2/private/u_owner",
+      toScopeKey: "telegram/tg_bot_2/group/-1001001",
+      force: true,
+    });
+
+    activeTrigger = {
+      tier: "untrusted_member",
+      scopeKey: "feishu/cli_bot_1/group/oc_main",
+      chatKind: "group",
+      senderId: "u_guest_1",
+      startedAtMs: Date.now(),
+    };
+    const relayBlocked = await runTool(harness.env, "world_relay_session", {
+      from_scope_key: "telegram/tg_bot_2/private/u_owner",
+      to_scope_key: "feishu/cli_bot_1/group/oc_main",
+    });
+    expect(relayBlocked.parsed.ok).toBe(false);
+    expect(relayBlocked.parsed.code).toBe("untrusted_member_denied");
+    expect(String(relayBlocked.parsed.reason)).toContain("严禁执行会话接力迁移");
+    expect(harness.relayCalls).toHaveLength(1);
+
+    // 3. world_stop_turn: trusted_controller aborts ok; untrusted_member blocked in group & cross-scope; allowed in own DM
+    activeTrigger = {
+      tier: "trusted_controller",
+      senderId: "u_owner",
+      startedAtMs: Date.now(),
+    };
+    const stopOk = await runTool(harness.env, "world_stop_turn", {
+      scope_key: "feishu/cli_bot_1/group/oc_main",
+      session_id: "sess_current",
+      reason: "换个实现方案",
+    });
+    expect(stopOk.status).toBe("completed");
+    expect(stopOk.parsed.ok).toBe(true);
+    expect(stopOk.parsed.aborted).toBe(true);
+    expect(stopOk.parsed.clearedQueued).toBe(2);
+    expect(harness.stopTurnCalls).toHaveLength(1);
+    expect(harness.stopTurnCalls[0]).toMatchObject({
+      scopeKey: "feishu/cli_bot_1/group/oc_main",
+      sessionId: "sess_current",
+      reason: "换个实现方案",
+    });
+
+    activeTrigger = {
+      tier: "untrusted_member",
+      scopeKey: "feishu/cli_bot_1/group/oc_main",
+      chatKind: "group",
+      senderId: "u_guest_1",
+      startedAtMs: Date.now(),
+    };
+    const stopGroupBlocked = await runTool(harness.env, "world_stop_turn", {
+      scope_key: "feishu/cli_bot_1/group/oc_main",
+    });
+    expect(stopGroupBlocked.parsed.ok).toBe(false);
+    expect(stopGroupBlocked.parsed.code).toBe("untrusted_member_denied");
+    expect(String(stopGroupBlocked.parsed.reason)).toContain("群聊中未授权的普通群成员无权中止");
+    expect(harness.stopTurnCalls).toHaveLength(1);
+
+    // untrusted_member in own private DM CAN stop their own DM turn, but NOT another scope
+    activeTrigger = {
+      tier: "untrusted_member",
+      scopeKey: "telegram/tg_bot_2/private/u_guest_dm",
+      chatKind: "private",
+      senderId: "u_guest_dm",
+      startedAtMs: Date.now(),
+    };
+    const stopCrossBlocked = await runTool(harness.env, "world_stop_turn", {
+      scope_key: "feishu/cli_bot_1/group/oc_main",
+    });
+    expect(stopCrossBlocked.parsed.ok).toBe(false);
+    expect(stopCrossBlocked.parsed.code).toBe("untrusted_member_denied");
+    expect(harness.stopTurnCalls).toHaveLength(1);
+
+    const stopOwnDmOk = await runTool(harness.env, "world_stop_turn", {
+      scope_key: "telegram/tg_bot_2/private/u_guest_dm",
+      reason: "我自己先停一下",
+    });
+    expect(stopOwnDmOk.parsed.ok).toBe(true);
+    expect(stopOwnDmOk.parsed.aborted).toBe(true);
+    expect(harness.stopTurnCalls).toHaveLength(2);
+
+    // 4. HostToolGuard in chat_only mode blocks all 3 write tools for untrusted_member
+    const blockedTools: string[] = [];
+    activeTrigger = {
+      tier: "untrusted_member",
+      scopeKey: "feishu/cli_bot_1/group/oc_main",
+      chatKind: "group",
+      senderId: "u_guest_1",
+      startedAtMs: Date.now(),
+    };
+    cleanups.push(
+      registerHostToolGuard(
+        "test.r18.guard",
+        createWorldHostToolGuard({
+          getActiveTriggerOrigin: () => activeTrigger,
+          getMemberToolPolicy: () => "chat_only",
+          recordToolGuardBlock: (evt) => blockedTools.push(evt.toolName),
+        }),
+      ),
+    );
+    for (const [toolName, args] of [
+      [
+        "world_ask_user",
+        { scope_key: "feishu/cli_bot_1/group/oc_main", question: "q", options: ["a", "b"] },
+      ],
+      [
+        "world_relay_session",
+        {
+          from_scope_key: "feishu/cli_bot_1/group/oc_main",
+          to_scope_key: "telegram/tg_bot_2/group/-1001001",
+        },
+      ],
+      ["world_stop_turn", { scope_key: "feishu/cli_bot_1/group/oc_main" }],
+    ] as const) {
+      const recs: AmspRecord[] = [];
+      for await (const rec of harness.env.executeTool({
+        toolCall: toolCall({
+          name: toolName,
+          arguments: JSON.stringify(args),
+          toolCallId: `tc_r18_guard_${toolName}`,
+        }),
+      })) {
+        recs.push(rec);
+      }
+      expect((recs.at(-1)!.payload as { status: string }).status).toBe("fatal");
+    }
+    expect(blockedTools).toEqual(["world_ask_user", "world_relay_session", "world_stop_turn"]);
+
+    // 5. world_guide fuzzy matching for 接力 / 打断 / 提问卡 while preserving exact 5-topic catalog
+    const allGuide = await runTool(harness.env, "world_guide", { topic: "all" });
+    expect((allGuide.parsed.recipes as unknown[]).length).toBe(5);
+
+    const relayGuide = await runTool(harness.env, "world_guide", { topic: "接力" });
+    expect(relayGuide.parsed.ok).toBe(true);
+    expect((relayGuide.parsed.recipes as Array<{ topic: string }>).map((r) => r.topic)).toContain(
+      "multi_group",
+    );
+    expect(relayGuide.rawOutput).toContain("world_relay_session");
+
+    const stopGuide = await runTool(harness.env, "world_guide", { topic: "打断" });
+    expect(stopGuide.parsed.ok).toBe(true);
+    expect((stopGuide.parsed.recipes as Array<{ topic: string }>).map((r) => r.topic)).toContain(
+      "router_worker",
+    );
+    expect(stopGuide.rawOutput).toContain("/stop");
+    expect(stopGuide.rawOutput).toContain("live_edit");
+
+    const askGuide = await runTool(harness.env, "world_guide", { topic: "提问卡" });
+    expect(askGuide.parsed.ok).toBe(true);
+    const askTopics = (askGuide.parsed.recipes as Array<{ topic: string }>).map((r) => r.topic);
+    expect(askTopics).toContain("multi_group");
+    expect(askTopics).toContain("router_worker");
+    expect(askGuide.rawOutput).toContain("world_ask_user");
   });
 });
