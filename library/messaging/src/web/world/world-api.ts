@@ -27,6 +27,9 @@ import {
   type WorldGroupJoinPolicy,
   type WorldHistoryPolicy,
   type WorldHistorySource,
+  type WorldHookFilterDirection,
+  type WorldHookFilterOnError,
+  type WorldHookFilterRule,
   type WorldInboundFilterKind,
   type WorldInboundFilterRule,
   type WorldMemberToolPolicy,
@@ -54,6 +57,9 @@ import { apiFetch } from "@prismshadow/penguin-web/internal";
 export type {
   WorldAccountCredentialsInput,
   WorldGroupJoinPolicy,
+  WorldHookFilterDirection,
+  WorldHookFilterOnError,
+  WorldHookFilterRule,
   WorldInboundFilterKind,
   WorldInboundFilterRule,
   WorldQuestionOption,
@@ -326,31 +332,60 @@ export async function getWorldOverview(): Promise<WorldOverviewResponse> {
   };
 }
 
-export interface UpsertWorldInboundFilterInput {
+export interface ListWorldFiltersQuery {
+  direction?: WorldHookFilterDirection;
+  scopeKey?: string;
+  bindingName?: string;
+}
+
+export function listWorldFilters(
+  filter: ListWorldFiltersQuery = {},
+): Promise<{ filters: WorldHookFilterRule[]; count?: number }> {
+  return apiFetch("/api/world/filters", {
+    query: {
+      ...(filter.direction ? { direction: filter.direction } : {}),
+      ...(filter.scopeKey ? { scopeKey: filter.scopeKey } : {}),
+      ...(filter.bindingName ? { bindingName: filter.bindingName } : {}),
+    },
+    server: null,
+  });
+}
+
+export interface UpsertWorldFilterInput {
   name: string;
   scopeKey: string;
+  direction?: WorldHookFilterDirection;
+  bindingName?: string;
   kind: WorldInboundFilterKind;
   config?: Record<string, unknown>;
+  onError?: WorldHookFilterOnError;
   enabled?: boolean;
 }
 
-export function upsertWorldInboundFilter(
-  input: UpsertWorldInboundFilterInput,
-): Promise<{ filter: WorldInboundFilterRule; filters?: WorldInboundFilterRule[] }> {
+export type UpsertWorldInboundFilterInput = UpsertWorldFilterInput;
+
+export function upsertWorldFilter(
+  input: UpsertWorldFilterInput,
+): Promise<{ filter: WorldHookFilterRule; filters?: WorldHookFilterRule[] }> {
   return apiFetch("/api/world/filters", {
     method: "POST",
     body: {
       name: input.name,
       scopeKey: input.scopeKey,
+      ...(input.direction !== undefined ? { direction: input.direction } : {}),
+      ...(input.bindingName ? { bindingName: input.bindingName } : {}),
       kind: input.kind,
       ...(input.config !== undefined ? { config: input.config } : {}),
+      ...(input.onError !== undefined ? { onError: input.onError } : {}),
       ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
     },
     server: null,
   });
 }
 
-export function deleteWorldInboundFilter(
+export const upsertWorldInboundFilter = upsertWorldFilter;
+
+export function deleteWorldFilter(
   name: string,
 ): Promise<{ ok: true; name: string; removed?: boolean }> {
   return apiFetch(`/api/world/filters/${encodeURIComponent(name)}`, {
@@ -358,6 +393,8 @@ export function deleteWorldInboundFilter(
     server: null,
   });
 }
+
+export const deleteWorldInboundFilter = deleteWorldFilter;
 
 export function getWorldWorkers(): Promise<{ workers: WorldWorkerRunRecord[]; count?: number }> {
   return apiFetch("/api/world/runtime/workers", { server: null });
@@ -503,6 +540,8 @@ export interface CreateWorldBindingPayload {
   retainHistory?: boolean;
   allowProactiveTool?: boolean;
   syncDesktopOutput?: boolean;
+  inboundFilter?: string;
+  outboundFilter?: string;
   enabled?: boolean;
 }
 
@@ -525,6 +564,8 @@ export interface PatchWorldBindingPayload {
   retainHistory?: boolean;
   allowProactiveTool?: boolean;
   syncDesktopOutput?: boolean;
+  inboundFilter?: string | null;
+  outboundFilter?: string | null;
   enabled?: boolean;
 }
 

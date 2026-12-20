@@ -19,13 +19,14 @@ import {
   parseWorldOnboardResult,
   registerWorldOnboardInlineCard,
 } from "@prismshadow/penguin-library-messaging/web/world/world-onboard-card";
+import { listWorldFilters } from "@prismshadow/penguin-library-messaging/web/world/world-api";
 import { SessionWorkGroup } from "@prismshadow/penguin-library-session/web/chat/work-group";
 import type { StreamRenderContext } from "@prismshadow/penguin-library-session/web/chat/message-stream";
 import type { ToolCallItem } from "../src/lib/amsp/stream-model";
 import { ChatSessionContext, type ChatSession } from "../src/lib/chat-session";
 import { ProjectProvider } from "../src/state/project";
 import { json, stubFetch } from "./helpers/fetch";
-import { button, click, mount, switchNamed, type, unmountAll, waitFor } from "./helpers/dom";
+import { button, click, mount, run, switchNamed, type, unmountAll, waitFor } from "./helpers/dom";
 import { stubLocalStorage } from "./helpers/storage";
 
 const inProject = (...children: ReactNode[]) =>
@@ -155,7 +156,7 @@ function stubWorldServer(
   let lastUpsertFilterRequest: Record<string, unknown> | null = null;
   let deletedFilterNames: string[] = [];
 
-  stubFetch(({ path, method, body }) => {
+  stubFetch(({ path, method, query, body }) => {
     if (path === "/api/projects") {
       return json({
         projects: [
@@ -597,14 +598,34 @@ function stubWorldServer(
         ...(questions.length > 0 ? { questions } : {}),
       });
     }
+    if (path === "/api/world/filters" && method === "GET") {
+      const dir = query.get("direction");
+      const scope = query.get("scopeKey");
+      const binding = query.get("bindingName");
+      const matched = filters.filter((f) => {
+        if (dir && (f.direction ?? "inbound") !== dir) return false;
+        if (scope && f.scopeKey !== scope) return false;
+        if (binding && f.bindingName !== binding) return false;
+        return true;
+      });
+      return json({ filters: matched, count: matched.length });
+    }
     if (path === "/api/world/filters" && method === "POST") {
       const req = (body ?? {}) as Record<string, unknown>;
       lastUpsertFilterRequest = req;
       const rule = {
         name: String(req.name ?? "default-debounce"),
         scopeKey: String(req.scopeKey ?? "*"),
+        direction: req.direction === "outbound" ? "outbound" : "inbound",
+        ...(typeof req.bindingName === "string" && req.bindingName
+          ? { bindingName: req.bindingName }
+          : {}),
         kind: req.kind === "command" ? "command" : "debounce",
         config: (req.config as Record<string, unknown>) ?? {},
+        onError:
+          req.onError === "dispatch" || req.onError === "send" || req.onError === "drop"
+            ? req.onError
+            : "drop",
         enabled: req.enabled !== false,
         createdAt: "2026-12-19T17:00:00Z",
         updatedAt: "2026-12-19T17:00:00Z",
@@ -2621,5 +2642,184 @@ describe("World Workspace Panel inside MessagingPanel (Round 4)", () => {
         document.body.textContent?.includes("✅ 已选择：先走灰度 10%（由 电脑端主人 回答）") ===
         true,
     );
+  });
+
+  it("Round 19: renders dual-direction filter sections (被动接收脚本 & 被动发送脚本), binding/fail-safe badges, attached scope filters, and active vs passive copy", async () => {
+    stubWorldServer({
+      bindingsOverride: [
+        {
+          name: "tg-release-s1",
+          scopeKey: "telegram/bot42/group/-10088/topic/7",
+          sessionId: "s1",
+          botId: "bot42",
+          platform: "telegram",
+          chatKind: "group",
+          chatLabel: "核心研发群",
+          topicLabel: "发布频道",
+          on: "all",
+          observe: true,
+          back: "send",
+          emit: "final",
+          split: false,
+          markdown: true,
+          retainHistory: true,
+          inboundFilter: "sample-30pct",
+          outboundFilter: "mask-internal-ip",
+          enabled: true,
+          createdAt: "2026-12-20T06:00:00Z",
+          updatedAt: "2026-12-20T06:00:00Z",
+        },
+      ],
+      filtersOverride: [
+        {
+          name: "sample-30pct",
+          scopeKey: "telegram/bot42/group/-10088/topic/7",
+          direction: "inbound",
+          bindingName: "tg-release-s1",
+          kind: "command",
+          config: { command: "node ./scripts/sample-30pct.mjs", timeoutMs: 5000 },
+          onError: "drop",
+          enabled: true,
+          createdAt: "2026-12-20T06:00:00Z",
+          updatedAt: "2026-12-20T06:00:00Z",
+        },
+        {
+          name: "mask-internal-ip",
+          scopeKey: "telegram/bot42/group/-10088/topic/7",
+          direction: "outbound",
+          bindingName: "tg-release-s1",
+          kind: "command",
+          config: { command: "node ./scripts/mask-ip.mjs", args: ["--redact"], timeoutMs: 5000 },
+          onError: "drop",
+          enabled: true,
+          createdAt: "2026-12-20T06:01:00Z",
+          updatedAt: "2026-12-20T06:01:00Z",
+        },
+        {
+          name: "global-debounce",
+          scopeKey: "*",
+          direction: "inbound",
+          kind: "debounce",
+          config: { windowMs: 3000 },
+          onError: "drop",
+          enabled: true,
+          createdAt: "2026-12-20T06:02:00Z",
+          updatedAt: "2026-12-20T06:02:00Z",
+        },
+      ],
+    });
+
+    await mount(inProject(h(MessagingPanel, { sessionId: "s1", active: false })));
+    await waitFor(() => document.body.textContent?.includes("被动接收脚本（进 AI 前）") === true);
+
+    const text = document.body.textContent ?? "";
+    // Both dual-direction subsections & plain-Chinese explanations render cleanly
+    expect(text).toContain("被动接收脚本（进 AI 前）");
+    expect(text).toContain("决定群消息是否唤醒 AI，可配防抖合批或自定义脚本（如 30% 概率触发）");
+    expect(text).toContain("被动发送脚本（发出前）");
+    expect(text).toContain(
+      "在自动回复发出前拦截或改写内容（如内网 IP 打码、屏蔽内部草稿；脚本异常默认安全拦截不发）",
+    );
+
+    // Direction, binding/scope, kind, and fail-safe badges
+    expect(text).toContain("被动接收");
+    expect(text).toContain("被动发送");
+    expect(text).toContain("sample-30pct");
+    expect(text).toContain("mask-internal-ip");
+    expect(text).toContain("global-debounce");
+    expect(text).toContain("绑定专属：tg-release-s1");
+    expect(text).toContain("空间/通配：*");
+    expect(text).toContain("自定义脚本");
+    expect(text).toContain("连发防抖");
+    expect(text).toContain("3秒合批");
+    expect(text).toContain("异常默认拦截");
+
+    // Selected bound scope detail card displays attached inbound/outbound filter badges + active vs passive distinction
+    expect(text).toContain("被动接收脚本：sample-30pct");
+    expect(text).toContain("被动发送脚本：mask-internal-ip");
+    expect(text).toContain("主动看/发（无需绑定，随时按需操作）");
+    expect(text).toContain("被动收/发（通过绑定挂在对话两端，可挂脚本）");
+
+    // Verify listWorldFilters query forwarding against stubbed GET /api/world/filters
+    const outboundOnly = await listWorldFilters({
+      direction: "outbound",
+      bindingName: "tg-release-s1",
+    });
+    expect(outboundOnly.filters.map((f) => f.name)).toEqual(["mask-internal-ip"]);
+  });
+
+  it("Round 19: creates an outbound custom script filter via the UI form with direction=outbound and onError=drop", async () => {
+    const server = stubWorldServer();
+
+    const changeSelect = async (el: HTMLSelectElement, value: string) => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+      await run(() => {
+        setter?.call(el, value);
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+    };
+
+    await mount(inProject(h(MessagingPanel, { sessionId: "s1", active: false })));
+    await waitFor(() => document.body.textContent?.includes("被动发送脚本（发出前）") === true);
+
+    // Open "新增过滤规则" form
+    await click(button("+ 新增过滤规则"));
+    await waitFor(() => document.querySelector('select[aria-label="过滤方向"]') !== null);
+
+    const dirSelect = document.querySelector<HTMLSelectElement>('select[aria-label="过滤方向"]')!;
+    const kindSelect = document.querySelector<HTMLSelectElement>('select[aria-label="规则类型"]')!;
+    const bindingSelect = document.querySelector<HTMLSelectElement>('select[aria-label="挂载到绑定"]')!;
+    const onErrorSelect = document.querySelector<HTMLSelectElement>(
+      'select[aria-label="异常兜底策略"]',
+    )!;
+
+    // Inbound initially offers debounce + command; switching to outbound enforces command-only
+    expect([...kindSelect.options].map((o) => o.value)).toEqual(["command", "debounce"]);
+    await changeSelect(dirSelect, "outbound");
+    expect([...kindSelect.options].map((o) => o.value)).toEqual(["command"]);
+    expect(kindSelect.value).toBe("command");
+    expect(onErrorSelect.value).toBe("drop");
+
+    // Attach to existing binding "tg-release-s1"
+    await changeSelect(bindingSelect, "tg-release-s1");
+
+    // Fill name, command, args, timeout
+    const nameInput = document.querySelector<HTMLInputElement>('input[aria-label="规则名称"]')!;
+    const cmdInput = document.querySelector<HTMLInputElement>('input[aria-label="脚本命令"]')!;
+    const argsInput = document.querySelector<HTMLInputElement>('input[aria-label="命令参数"]')!;
+    const timeoutInput = document.querySelector<HTMLInputElement>(
+      'input[aria-label="超时时间（毫秒）"]',
+    )!;
+
+    await type(nameInput, "redact-drafts");
+    await type(cmdInput, "node ./scripts/redact-outbound.mjs");
+    await type(argsInput, "--strict --mask-ip");
+    await type(timeoutInput, "4500");
+
+    // Submit form -> POST /api/world/filters
+    await click(button("保存过滤规则"));
+    await waitFor(() => server.lastUpsertFilterRequest !== null);
+
+    expect(server.lastUpsertFilterRequest).toEqual({
+      name: "redact-drafts",
+      scopeKey: "telegram/bot42/group/-10088/topic/7",
+      direction: "outbound",
+      bindingName: "tg-release-s1",
+      kind: "command",
+      config: {
+        command: "node ./scripts/redact-outbound.mjs",
+        args: ["--strict", "--mask-ip"],
+        timeoutMs: 4500,
+      },
+      onError: "drop",
+      enabled: true,
+    });
+
+    // Newly created outbound rule renders with direction, binding, kind, and fail-safe badges
+    await waitFor(() => document.body.textContent?.includes("redact-drafts") === true);
+    expect(document.body.textContent).toContain("被动发送");
+    expect(document.body.textContent).toContain("绑定专属：tg-release-s1");
+    expect(document.body.textContent).toContain("异常默认拦截");
+    expect(document.body.textContent).toContain("被动发送脚本：redact-drafts");
   });
 });

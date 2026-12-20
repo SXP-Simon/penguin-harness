@@ -344,7 +344,7 @@ export function WorldBindingsView({
           <div>
             <div className="text-xs font-semibold text-fg">群聊与私聊的回复规则</div>
             <div className="text-[11px] text-fg-muted">
-              决定机器人在每个群里「什么时候说话」「回复发到哪」「怎么发」。
+              决定被动收/发（通过绑定挂在对话两端，可挂脚本）；主动看/发（无需绑定，随时按需操作）不受此限制。
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
@@ -609,6 +609,16 @@ export function WorldBindingsView({
                             🎯 精确直通 (Pass-Through)
                           </Badge>
                         </span>
+                      )}
+                      {b.inboundFilter && (
+                        <Badge tone="info" size="sm">
+                          被动接收脚本：{b.inboundFilter}
+                        </Badge>
+                      )}
+                      {b.outboundFilter && (
+                        <Badge tone="attention" size="sm">
+                          被动发送脚本：{b.outboundFilter}
+                        </Badge>
                       )}
                       {compat && (
                         <Badge tone={COMPATIBILITY_BADGE_META[compat.status].tone} size="sm">

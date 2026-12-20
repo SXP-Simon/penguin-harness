@@ -35,7 +35,7 @@ import {
   createWorldBinding,
   deleteWorldAccount,
   deleteWorldBinding,
-  deleteWorldInboundFilter,
+  deleteWorldFilter,
   friendlyWorldError,
   getTransportBadgeMeta,
   getWorldOverview,
@@ -43,13 +43,13 @@ import {
   requestCrossGroupShare,
   resolveWorldApproval,
   splitScopeIndependent,
-  upsertWorldInboundFilter,
+  upsertWorldFilter,
   WORLD_PLATFORM_META,
   type ClaimWorldFirstOwnerResponse,
   type CreateWorldAccountPayload,
   type CreateWorldBindingPayload,
   type PatchWorldBindingPayload,
-  type UpsertWorldInboundFilterInput,
+  type UpsertWorldFilterInput,
 } from "./world-api";
 import {
   WorldApprovalModal,
@@ -311,31 +311,33 @@ export function WorldWorkspacePanel({
     }
   };
 
-  const handleUpsertInboundFilter = async (input: UpsertWorldInboundFilterInput) => {
+  const handleUpsertFilter = async (input: UpsertWorldFilterInput) => {
     setBusy(true);
     try {
-      await upsertWorldInboundFilter(input);
+      await upsertWorldFilter(input);
       toastSuccess(
         input.kind === "debounce"
           ? "已开启防连发合批规则"
-          : `已保存入站过滤规则「${input.name}」`,
+          : input.direction === "outbound"
+            ? `已保存被动发送脚本「${input.name}」`
+            : `已保存被动接收脚本「${input.name}」`,
       );
       await refresh();
     } catch (err) {
-      toastError(friendlyWorldError(err, "保存入站过滤规则失败，请稍后重试。"));
+      toastError(friendlyWorldError(err, "保存过滤规则失败，请稍后重试。"));
     } finally {
       setBusy(false);
     }
   };
 
-  const handleDeleteInboundFilter = async (name: string) => {
+  const handleDeleteFilter = async (name: string) => {
     setBusy(true);
     try {
-      await deleteWorldInboundFilter(name);
+      await deleteWorldFilter(name);
       toastSuccess(`已移除过滤规则「${name}」`);
       await refresh();
     } catch (err) {
-      toastError(friendlyWorldError(err, "移除入站过滤规则失败，请稍后重试。"));
+      toastError(friendlyWorldError(err, "移除过滤规则失败，请稍后重试。"));
     } finally {
       setBusy(false);
     }
@@ -643,7 +645,7 @@ export function WorldWorkspacePanel({
       cmd: `${cliPrefix} auth onetime telegram`,
     },
     { id: "ls", label: "查看所有群与机器人", cmd: `${cliPrefix} ls` },
-    { id: "filter-ls", label: "查看入站前过滤与防连发合批规则", cmd: `${cliPrefix} filter ls` },
+    { id: "filter-ls", label: "查看被动收发过滤脚本与防连发合批规则", cmd: `${cliPrefix} filter ls` },
     { id: "workers-ls", label: "查看活跃与最近完成的 Worker 运行状态", cmd: `${cliPrefix} workers ls` },
     { id: "cursor-ls", label: "查看各群持久化已读游标", cmd: `${cliPrefix} cursor ls` },
     {
@@ -975,8 +977,8 @@ export function WorldWorkspacePanel({
                 handleRequestCrossGroupShare(scope.scopeKey, targetScopeKey)
               }
               onClaimFirstOwner={handleClaimFirstOwner}
-              onUpsertFilter={handleUpsertInboundFilter}
-              onDeleteFilter={handleDeleteInboundFilter}
+              onUpsertFilter={handleUpsertFilter}
+              onDeleteFilter={handleDeleteFilter}
               onSelectScopeKey={setSelectedScopeKey}
               onOpenSession={openSession}
               onRefresh={refresh}
