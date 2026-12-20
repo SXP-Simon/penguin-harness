@@ -4983,7 +4983,8 @@ describe("Round 7: WorldLiveController real 5-platform transport integration (Mo
     expect(dropAfterRestart.outcome).toBe("ignored");
     expect(dropAfterRestart.reason).toBe("non_vip_filtered");
 
-    // 4. Timeout safety: hung command filter times out, logs warning activity, and safely falls back to dispatch
+    // 4. Timeout safety (v2 spec): hung command filter times out, logs warning activity,
+    //    defaults to fail-closed `drop`, and dispatches ONLY when `onError: "dispatch"` is explicit.
     restarted.deletePersistedInboundFilter("vip-image-gate");
     restarted.upsertPersistedInboundFilter({
       name: "slow-timeout-filter",
@@ -4992,11 +4993,11 @@ describe("Round 7: WorldLiveController real 5-platform transport integration (Mo
       config: {
         command: process.execPath,
         args: ["-e", "setTimeout(() => {}, 10000);"],
-        timeoutMs: 150,
+        timeoutMs: 500,
       },
       enabled: true,
     });
-    const timeoutRes = await restarted.ingestFrame({
+    const timeoutDropRes = await restarted.ingestFrame({
       platform: "telegram",
       botId: "tg-f1",
       waitForReplyMs: 2_000,
@@ -5005,16 +5006,44 @@ describe("Round 7: WorldLiveController real 5-platform transport integration (Mo
           message_id: 24,
           chat: { id: -100555, type: "supergroup", title: "测试滤镜群" },
           from: { id: 1234, first_name: "用户" },
-          text: "超时兜底放行",
+          text: "默认超时 fail-closed 丢弃",
         },
       },
     });
-    expect(timeoutRes.outcome).toBe("dispatched");
+    expect(timeoutDropRes.outcome).toBe("ignored");
     expect(
       restarted
         .getRecentActivity({ limit: 10 })
         .some((a) => a.kind === "skipped" && a.status === "warning" && a.summary.includes("slow-timeout-filter")),
     ).toBe(true);
+
+    restarted.upsertPersistedFilter({
+      name: "slow-timeout-filter",
+      direction: "inbound",
+      scopeKey: tgScope,
+      kind: "command",
+      onError: "dispatch",
+      config: {
+        command: process.execPath,
+        args: ["-e", "setTimeout(() => {}, 10000);"],
+        timeoutMs: 500,
+      },
+      enabled: true,
+    });
+    const timeoutDispatchRes = await restarted.ingestFrame({
+      platform: "telegram",
+      botId: "tg-f1",
+      waitForReplyMs: 2_000,
+      frame: {
+        message: {
+          message_id: 25,
+          chat: { id: -100555, type: "supergroup", title: "测试滤镜群" },
+          from: { id: 1234, first_name: "用户" },
+          text: "显式 onError=dispatch 超时放行",
+        },
+      },
+    });
+    expect(timeoutDispatchRes.outcome).toBe("dispatched");
   });
 
   it("Round 16 Gap 3: handoverScope with real Git Worktree + prompt dispatch + PR Pass-Through auto-bind + notifyScopeKey + worker status + cleanupWorktree", async () => {
@@ -6880,5 +6909,293 @@ describe("Round 7: WorldLiveController real 5-platform transport integration (Mo
     expect(statusTextAfter).toContain("输入 320");
     expect(statusTextAfter).toContain("输出 85");
     expect(statusTextAfter).toContain("总计 405");
+  });
+
+  it("Round 19: Symmetric Outbound Filter intercepts/rewrites inbound_reply & desktop_sync, Active Push bypasses passive outbound filters, /stop fast-path bypasses passive inbound drop, and SQLite restart hydrates both inbound & outbound filters", async () => {
+    const stores = makeStores();
+    closers.push(stores.close);
+    const messagingHistory = wire(MessagingHistoryRepo, { db: stores.db });
+    const worldState = wire(WorldStateRepo, { db: stores.db });
+    const channels = new FakeChannelHub();
+    const taskCalls: FakeTaskCall[] = [];
+    const abortedSessions: string[] = [];
+
+    const scopeKey = "telegram/tg-r19/group/-100999";
+    worldState.upsertAccount({
+      name: "tg-r19-acc",
+      platform: "telegram",
+      botId: "tg-r19",
+      botLabel: "R19 Bot",
+      agentId: "default_agent",
+      autoSession: false,
+      enabled: true,
+      config: {
+        controllers: [{ senderId: "7777", label: "Owner", grantedAt: new Date().toISOString() }],
+      },
+    });
+    worldState.upsertBinding({
+      name: "r19-group",
+      scopeKey,
+      sessionId: "sess-r19",
+      platform: "telegram",
+      botId: "tg-r19",
+      chatKind: "group",
+      chatLabel: "R19测试群",
+      on: "all",
+      back: "send",
+      syncDesktopOutput: true,
+      emit: "final",
+      markdown: true,
+      enabled: true,
+    });
+
+    const scriptDir = fs.mkdtempSync(path.join(os.tmpdir(), "world-r19-filter-"));
+    closers.push(() => {
+      try {
+        fs.rmSync(scriptDir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+    });
+
+    const outboundScript = path.join(scriptDir, "outbound-guard.mjs");
+    fs.writeFileSync(
+      outboundScript,
+      `
+      import fs from "node:fs";
+      const evt = JSON.parse(fs.readFileSync(0, "utf8"));
+      const text = String(evt.text ?? "");
+      if (text.includes("[INTERNAL_DRAFT]")) {
+        process.stdout.write(JSON.stringify({ action: "drop", reason: "draft_suppressed" }));
+      } else {
+        const redacted = text.replace(/\\b10\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\b/g, "[REDACTED_IP]");
+        process.stdout.write(JSON.stringify({
+          action: "send",
+          textOverride: redacted + " [checked:" + evt.source + "]",
+          markdown: false,
+          reason: "outbound_redacted",
+        }));
+      }
+      `,
+      "utf8",
+    );
+
+    const inboundDropScript = path.join(scriptDir, "inbound-drop-all.mjs");
+    fs.writeFileSync(
+      inboundDropScript,
+      `
+      import fs from "node:fs";
+      fs.readFileSync(0, "utf8");
+      process.stdout.write(JSON.stringify({ action: "drop", reason: "all_normal_inbound_dropped" }));
+      `,
+      "utf8",
+    );
+
+    const makeController = (replyText: () => string) =>
+      new WorldLiveController({
+        worldState,
+        messagingHistory,
+        channels,
+        runner: {
+          statusOf: () => "idle",
+          async startTask(sessionId, input) {
+            taskCalls.push({ sessionId, input });
+            const text = replyText();
+            setTimeout(() => {
+              channels.emitAssistantTurn(sessionId, [text]);
+            }, 10);
+            return { sessionId, queued: false };
+          },
+          abortTask: (sessionId) => {
+            abortedSessions.push(sessionId);
+            return true;
+          },
+          keepLoaded: () => {},
+          preload: async () => {},
+        },
+      });
+
+    let nextReply = "集群 10.0.1.24 已就绪";
+    const controller = makeController(() => nextReply);
+    await controller.start();
+    closers.push(() => controller.stopAsync());
+
+    // Persist an outbound filter attached to `r19-group` with explicit onError: "drop"
+    controller.upsertPersistedFilter({
+      name: "r19-out-guard",
+      direction: "outbound",
+      bindingName: "r19-group",
+      scopeKey: "*",
+      kind: "command",
+      onError: "drop",
+      config: { command: process.execPath, args: [outboundScript], timeoutMs: 3000 },
+      enabled: true,
+    });
+
+    // 1. Passive `inbound_reply` is intercepted & rewritten by outbound filter BEFORE sendChecked!
+    const replyRes = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-r19",
+      waitForReplyMs: 3_000,
+      frame: {
+        message: {
+          message_id: 901,
+          chat: { id: -100999, type: "supergroup", title: "R19测试群" },
+          from: { id: 7777, first_name: "Owner" },
+          text: "查一下节点地址",
+        },
+      },
+    });
+    expect(replyRes.outcome).toBe("dispatched");
+    expect(replyRes.receipts).toHaveLength(1);
+    expect(replyRes.receipts![0]!.text).toBe("集群 [REDACTED_IP] 已就绪 [checked:inbound_reply]");
+    expect(replyRes.receipts![0]!.markdown).toBe(false);
+
+    // 2. Passive `inbound_reply` carrying `[INTERNAL_DRAFT]` is dropped cleanly with sanitized delivery activity
+    nextReply = "[INTERNAL_DRAFT] 未公开内部结论";
+    const draftReplyRes = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-r19",
+      waitForReplyMs: 1_500,
+      frame: {
+        message: {
+          message_id: 902,
+          chat: { id: -100999, type: "supergroup", title: "R19测试群" },
+          from: { id: 7777, first_name: "Owner" },
+          text: "生成草稿",
+        },
+      },
+    });
+    expect(draftReplyRes.outcome).toBe("dispatched");
+    expect(draftReplyRes.receipts ?? []).toHaveLength(0);
+    const dropAct = controller
+      .getRecentActivity({ limit: 10 })
+      .find((a) => a.kind === "delivery" && a.status === "info" && a.detail === "draft_suppressed");
+    expect(dropAct).toBeDefined();
+    expect(dropAct!.summary).not.toContain("未公开内部结论");
+
+    // 3. Passive `desktop_sync` (emitted from desktop session without an active inbound turn) is ALSO intercepted!
+    const outboxBeforeDesktop = controller.getOutbox({ limit: 50 }).length;
+    channels.emitAssistantTurn("sess-r19", ["桌面端同步：数据库 10.9.8.7 备份完成"]);
+    await waitForCondition(() => controller.getOutbox({ limit: 50 }).length > outboxBeforeDesktop, 3_000);
+    const afterDesktopOutbox = controller.getOutbox({ limit: 50 });
+    expect(afterDesktopOutbox.length).toBe(outboxBeforeDesktop + 1);
+    expect(afterDesktopOutbox.at(-1)!.text).toBe(
+      "桌面端同步：数据库 [REDACTED_IP] 备份完成 [checked:desktop_sync]",
+    );
+    expect(afterDesktopOutbox.at(-1)!.markdown).toBe(false);
+
+    // 3b. Passive `desktop_sync` with `[INTERNAL_DRAFT]` is dropped too!
+    const outboxBeforeDesktopDrop = controller.getOutbox({ limit: 50 }).length;
+    channels.emitAssistantTurn("sess-r19", ["[INTERNAL_DRAFT] 桌面草稿禁止外发"]);
+    await new Promise((r) => setTimeout(r, 350));
+    expect(controller.getOutbox({ limit: 50 }).length).toBe(outboxBeforeDesktopDrop);
+
+    // 4. Active Push (`sendProactiveMessage`) MUST bypass passive outbound filters cleanly!
+    const proactiveRes = await controller.sendProactiveMessage({
+      scopeKey,
+      text: "[INTERNAL_DRAFT] 显式主动通知 10.0.1.24",
+    });
+    expect(proactiveRes.ok).toBe(true);
+    expect(proactiveRes.receipt?.text).toBe("[INTERNAL_DRAFT] 显式主动通知 10.0.1.24");
+
+    // 5. Control `/stop` fast-path MUST bypass passive inbound `drop` filters cleanly!
+    controller.upsertPersistedFilter({
+      name: "r19-in-drop-all",
+      direction: "inbound",
+      bindingName: "r19-group",
+      scopeKey: "*",
+      kind: "command",
+      onError: "drop",
+      config: { command: process.execPath, args: [inboundDropScript], timeoutMs: 3000 },
+      enabled: true,
+    });
+    const normalDropped = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-r19",
+      frame: {
+        message: {
+          message_id: 903,
+          chat: { id: -100999, type: "supergroup", title: "R19测试群" },
+          from: { id: 7777, first_name: "Owner" },
+          text: "普通闲聊应该被入站过滤器丢弃",
+        },
+      },
+    });
+    expect(normalDropped.outcome).toBe("ignored");
+    expect(normalDropped.reason).toBe("all_normal_inbound_dropped");
+
+    const stopRes = await controller.ingestFrame({
+      platform: "telegram",
+      botId: "tg-r19",
+      frame: {
+        message: {
+          message_id: 904,
+          chat: { id: -100999, type: "supergroup", title: "R19测试群" },
+          from: { id: 7777, first_name: "Owner" },
+          text: "/stop",
+        },
+      },
+    });
+    expect(stopRes.outcome).toBe("observed");
+    expect(stopRes.reason).toBe("turn_aborted");
+    expect(abortedSessions).toContain("sess-r19");
+
+    // 6. Restart SQLite hydration restores BOTH inbound & outbound persisted filters (including bindingName & onError)
+    await controller.stopAsync();
+    const restarted = makeController(() => "重启后节点 10.4.5.6 正常");
+    await restarted.start();
+    closers.push(() => restarted.stopAsync());
+
+    const persistedInbound = restarted.listPersistedFilters({ direction: "inbound" });
+    const persistedOutbound = restarted.listPersistedFilters({ direction: "outbound" });
+    expect(persistedInbound).toHaveLength(1);
+    expect(persistedInbound[0]!.name).toBe("r19-in-drop-all");
+    expect(persistedInbound[0]!.bindingName).toBe("r19-group");
+    expect(persistedInbound[0]!.onError).toBe("drop");
+
+    expect(persistedOutbound).toHaveLength(1);
+    expect(persistedOutbound[0]!.name).toBe("r19-out-guard");
+    expect(persistedOutbound[0]!.bindingName).toBe("r19-group");
+    expect(persistedOutbound[0]!.onError).toBe("drop");
+
+    expect(restarted.listInboundFilters()).toContain("persisted:r19-in-drop-all");
+    expect(restarted.listOutboundFilters()).toContain("persisted:r19-out-guard");
+
+    // Verify hydrated inbound filter drops normal messages after restart
+    const postRestartDrop = await restarted.ingestFrame({
+      platform: "telegram",
+      botId: "tg-r19",
+      frame: {
+        message: {
+          message_id: 905,
+          chat: { id: -100999, type: "supergroup", title: "R19测试群" },
+          from: { id: 7777, first_name: "Owner" },
+          text: "重启后普通消息仍被拦截",
+        },
+      },
+    });
+    expect(postRestartDrop.outcome).toBe("ignored");
+    expect(postRestartDrop.reason).toBe("all_normal_inbound_dropped");
+
+    // Remove inbound drop rule and verify hydrated outbound rule still redacts replies after restart!
+    expect(restarted.deletePersistedFilter("r19-in-drop-all")).toBe(true);
+    const postRestartReply = await restarted.ingestFrame({
+      platform: "telegram",
+      botId: "tg-r19",
+      waitForReplyMs: 3_000,
+      frame: {
+        message: {
+          message_id: 906,
+          chat: { id: -100999, type: "supergroup", title: "R19测试群" },
+          from: { id: 7777, first_name: "Owner" },
+          text: "重启后检查脱敏",
+        },
+      },
+    });
+    expect(postRestartReply.outcome).toBe("dispatched");
+    expect(postRestartReply.receipts![0]!.text).toBe(
+      "重启后节点 [REDACTED_IP] 正常 [checked:inbound_reply]",
+    );
   });
 });
