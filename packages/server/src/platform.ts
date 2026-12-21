@@ -32,18 +32,6 @@ import {
 } from "./hmr/capabilities.js";
 import { ScryptHasher, PasswordHasher } from "@prismshadow/penguin-library-auth/password";
 import { LiveStreamRegistry, LiveStreams } from "@prismshadow/penguin-library-auth/live-streams";
-import { Messaging, MessagingTaskRunner } from "@prismshadow/penguin-library-messaging/bridge";
-import {
-  DefaultMessagingTuning,
-  MessagingAccountsModule,
-  MessagingModule,
-} from "./runtime/messaging/module.js";
-import { FeishuSdkProvider } from "@prismshadow/penguin-library-messaging/feishu-connector";
-import { TelegramTransportProvider } from "@prismshadow/penguin-library-messaging/telegram-connector";
-import { QQTransportProvider } from "@prismshadow/penguin-library-messaging/qq-connector";
-import { QQScanTransportProvider } from "@prismshadow/penguin-library-messaging/qq-scan";
-import { WeChatTransportProvider } from "@prismshadow/penguin-library-messaging/wechat-connector";
-import { WeChatScanTransportProvider } from "@prismshadow/penguin-library-messaging/wechat-scan";
 import { PluginConfig, PluginConfigProvider } from "@prismshadow/penguin-library-plugin/config";
 import {
   PluginConfigAdmin,
@@ -93,8 +81,6 @@ import { AgentsRepo } from "@prismshadow/penguin-library-project/repos/agents";
 import { UsageRepo } from "@prismshadow/penguin-library-observability/repos/usage";
 import { SchedulesRepo } from "@prismshadow/penguin-library-session/repos/schedules";
 import { TraceIndexRepo } from "@prismshadow/penguin-library-trace/repos/trace-index";
-import { MessagingBindingsRepo } from "@prismshadow/penguin-library-messaging/repos/messaging-bindings";
-import { MessagingConversationsRepo } from "@prismshadow/penguin-library-messaging/repos/messaging-conversations";
 import { OrgCacheRepo } from "@prismshadow/penguin-library-organization/organizations";
 import { ErrorsRepo } from "@prismshadow/penguin-library-observability/repos/errors";
 import { AgentStateStore } from "@prismshadow/penguin-library-session/runtime/agent-state";
@@ -176,6 +162,7 @@ import {
   configurePluginLibraryHost,
 } from "@prismshadow/penguin-library-plugin/library-module";
 import { serverPackageDir } from "./plugin/library-host.js";
+import { pluginBases } from "./plugin/loader.js";
 import { pushedLibraryDir, unpackedAssetsDir } from "./hmr/asset-archives.js";
 import { listProjectDirs, setRipgrepAssetsSource } from "@prismshadow/penguin-core";
 import { createRequire } from "node:module";
@@ -227,6 +214,10 @@ import {
 import { Workbenches } from "@prismshadow/penguin-library-workbench";
 import { WorkbenchService } from "@prismshadow/penguin-library-workbench/service";
 import { AgentStateHistoryModule } from "@prismshadow/penguin-library-workbench/engines";
+import {
+  AgentStateHistorySettings,
+  AgentStateHistorySettingsStatus,
+} from "./workbenches/settings.js";
 import { WorkbenchPlatformTableProvider, WorkbenchRoutes } from "./workbenches/routes.js";
 import { ThemeRoutes } from "./http/routes/themes.js";
 import {
@@ -257,7 +248,6 @@ import {
   BackgroundImageStore,
   UserDraftsStore,
 } from "@prismshadow/penguin-library-auth";
-import { MessagingBindings } from "@prismshadow/penguin-library-messaging";
 import { OrgCache } from "@prismshadow/penguin-library-organization";
 import { PreviewModule, PreviewTokens } from "./http/routes/preview.js";
 import { Http, HttpModule } from "./http/app.js";
@@ -488,7 +478,6 @@ export class ProjectsModule {}
     SessionActivity,
     ScheduleTaskRunner,
     ScheduleSessionCreator,
-    MessagingTaskRunner,
     OrgRuns,
     OrgSessions,
     ProjectRuns,
@@ -559,6 +548,13 @@ export class PluginIndexModule {}
 })
 export class SandboxSettingsModule {}
 
+/** Agent State Git engine preference settings group and live engine status reporter. */
+@Module({
+  children: [AgentStateHistorySettings, AgentStateHistorySettingsStatus],
+  exports: [],
+})
+export class AgentStateHistorySettingsModule {}
+
 /** Error logging and token/cost usage recording and query services. */
 @Module({
   children: [ErrorsRepo, ErrorRecorder, UsageRepo, UsageRecorder, UsageServiceProvider],
@@ -594,25 +590,6 @@ export class AgentsModule {}
   exports: [WorkspaceFiles, FileReveal, PreviewTokens],
 })
 export class WorkspaceModule {}
-
-/** External messaging connectors (Feishu, Telegram, QQ, WeChat), account stores, and message routing. */
-@Module({
-  children: [
-    FeishuSdkProvider,
-    TelegramTransportProvider,
-    QQTransportProvider,
-    QQScanTransportProvider,
-    WeChatTransportProvider,
-    WeChatScanTransportProvider,
-    DefaultMessagingTuning,
-    MessagingBindingsRepo,
-    MessagingConversationsRepo,
-    MessagingModule,
-    MessagingAccountsModule,
-  ],
-  exports: [Messaging, MessagingBindings],
-})
-export class MessagingHubModule {}
 
 /**
  * Company mode: the organization runtime, its routes and the caches they project into.
@@ -662,17 +639,13 @@ export class CompanyModule {}
 export class ApiModule {}
 
 /**
- * Workbenches, and the Agent State history behind their versions: `AgentStateHistoryModule`
- * owns the `engines` slot a plugin contributes a faster engine to (./workbenches/engines.ts).
+ * Workbenches; the Agent State history behind their versions (`AgentStateHistoryModule`) sits
+ * above, next to the other groups: it provides the `engines` slot a plugin contributes a faster
+ * engine to (@prismshadow/penguin-library-workbench/engines), and the Agent service and the API
+ * routes read it too.
  */
-/** Agent-owned Workbenches runtime, Agent State history engines, and workbench HTTP routes. */
 @Module({
-  children: [
-    AgentStateHistoryModule,
-    WorkbenchPlatformTableProvider,
-    WorkbenchService,
-    WorkbenchRoutes,
-  ],
+  children: [WorkbenchPlatformTableProvider, WorkbenchService, WorkbenchRoutes],
   exports: [Workbenches],
 })
 export class WorkbenchesModule {}
@@ -732,8 +705,8 @@ export class PluginModulesModule {}
     ObservabilityModule,
     TracesModule,
     AgentsModule,
+    AgentStateHistoryModule,
     WorkspaceModule,
-    MessagingHubModule,
     CompanyModule,
     ApiModule,
     PluginLibraryModule,
@@ -741,6 +714,7 @@ export class PluginModulesModule {}
     DocsModule,
     SandboxModule,
     SandboxSettingsModule,
+    AgentStateHistorySettingsModule,
     TerminalModule,
     MachinesModule,
     TerminalRelay,
@@ -782,6 +756,9 @@ export function platformDef(
     pushed: pushedLibraryDir(caps.hmr.assetsDir()),
     host: serverPackageDir(),
     installedPrefix: pluginsPrefix(caps.config.root),
+    builtinPrefixes: pluginBases(caps.config.root, caps.hmr.assetsDir())
+      .filter((base) => base.builtin)
+      .map((base) => path.dirname(base.file)),
   });
   setRipgrepAssetsSource(() => {
     const pushed = caps.hmr.assetsDir() ?? null;
