@@ -581,7 +581,14 @@ describe("the QQ gateway session", () => {
         d: { id: "m1", content: " status?", author: { user_openid: "u1" } },
       });
       expect(h.inbound).toEqual([
-        { kind: "c2c", openid: "u1", messageId: "m1", content: "status?", senderOpenid: "u1" },
+        {
+          kind: "c2c",
+          openid: "u1",
+          messageId: "m1",
+          content: "status?",
+          senderOpenid: "u1",
+          original: true,
+        },
       ]);
       // `GET /gateway` is rate limited to 2 requests a minute; one lookup per session.
       expect(calls.filter((c) => c.url.endsWith("/gateway"))).toHaveLength(1);

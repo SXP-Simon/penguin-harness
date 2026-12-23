@@ -66,8 +66,16 @@ import {
   createTelegramTransport,
 } from "./telegram-api.js";
 import { Bind, Component, Interface, Module, Provide, Use } from "@prismshadow/penguin-core/kernel";
-import type { ClassCtx, Opaque } from "@prismshadow/penguin-core/kernel";
+import type { ClassCtx, Opaque, Slot } from "@prismshadow/penguin-core/kernel";
 import type { MessagingTuning } from "./bridge.js";
+import {
+  telegramReceiversOf,
+  withTelegramReceiverStream,
+  withTelegramReceivers,
+  type TelegramGatewayReceiver,
+  type TelegramStreamHandlers,
+  type TelegramStreamSource,
+} from "./telegram-receiver.js";
 
 /** The Telegram binding's stored config document (`messaging_bindings.config_json`). */
 export interface TelegramBindingConfig extends Record<string, unknown> {
@@ -107,6 +115,8 @@ function defaultRetryDelayMs(failures: number): number {
 export interface TelegramConnectorOpts {
   /** Test hook: backoff between failed polls (default: exponential, 1s → 60s). */
   retryDelayMs?: (failures: number) => number;
+  /** Optional World gateway receivers sharing this connector's long-poll loop. */
+  receivers?: readonly TelegramGatewayReceiver[];
 }
 
 /**
@@ -465,12 +475,14 @@ function omittedOf(msg: TelegramMessage): MessagingOmittedPart[] {
 export class TelegramConnector implements MessagingChannelConnector {
   readonly channel = "telegram" as const;
   private readonly retryDelayMs: (failures: number) => number;
+  private readonly receivers: readonly TelegramGatewayReceiver[];
 
   constructor(
     private readonly transport: TelegramTransport,
     opts: TelegramConnectorOpts = {},
   ) {
     this.retryDelayMs = opts.retryDelayMs ?? defaultRetryDelayMs;
+    this.receivers = opts.receivers ?? telegramReceiversOf(transport);
   }
 
   private credsOf(config: Record<string, unknown>): TelegramCredentials {
@@ -522,7 +534,25 @@ export class TelegramConnector implements MessagingChannelConnector {
     config: Record<string, unknown>,
     handlers: MessagingConnectorHandlers,
   ): Promise<MessagingConnection> {
-    const bot = this.transport.createClient(this.credsOf(config));
+    const creds = this.credsOf(config);
+    const baseStream: TelegramStreamSource = {
+      connect: (c, streamHandlers) => this.connectStream(c, streamHandlers),
+    };
+    return withTelegramReceiverStream(baseStream, this.receivers).connect(creds, {
+      onReady: () => handlers.onReady?.(),
+      onError: (err) => handlers.onError?.(err),
+      onUpdate: async (update, bot, me) => {
+        const msg = normalizeUpdate(update, bot, me);
+        if (msg !== null) await handlers.onMessage(msg);
+      },
+    });
+  }
+
+  private async connectStream(
+    creds: TelegramCredentials,
+    handlers: TelegramStreamHandlers,
+  ): Promise<MessagingConnection> {
+    const bot = this.transport.createClient(creds);
     const abort = new AbortController();
     let closed = false;
     void this.poll(bot, handlers, abort.signal, () => closed);
@@ -536,7 +566,7 @@ export class TelegramConnector implements MessagingChannelConnector {
 
   private async poll(
     bot: TelegramBotClient,
-    handlers: MessagingConnectorHandlers,
+    handlers: TelegramStreamHandlers,
     signal: AbortSignal,
     isClosed: () => boolean,
   ): Promise<void> {
@@ -591,12 +621,11 @@ export class TelegramConnector implements MessagingChannelConnector {
         reported = "none";
         if (!ready) {
           ready = true;
-          handlers.onReady?.();
+          handlers.onReady?.(me!, bot);
         }
         for (const update of updates) {
           offset = update.update_id + 1;
-          const msg = normalizeUpdate(update, bot, me);
-          if (msg !== null) await handlers.onMessage(msg);
+          await handlers.onUpdate(update, bot, me);
         }
       } catch (err) {
         if (isClosed()) return;
@@ -649,10 +678,18 @@ export class TelegramMessaging {
 export abstract class TelegramTransportHandle {
   abstract transport: Opaque<"TelegramTransport", TelegramTransport>;
 }
+export interface TelegramTransportHandleSlots {
+  receivers: Slot<{ version: number }, TelegramGatewayReceiver>;
+}
 @Module()
 export class TelegramTransportProvider {
   @Provide() telegramTransport!: TelegramTransportHandle;
-  setup() {
-    this.telegramTransport = { transport: createTelegramTransport() };
+  setup({ contributions }: ClassCtx) {
+    const receivers = (contributions.receivers ?? []).map(
+      (c) => c.code as TelegramGatewayReceiver,
+    );
+    this.telegramTransport = {
+      transport: withTelegramReceivers(createTelegramTransport(), receivers),
+    };
   }
 }
